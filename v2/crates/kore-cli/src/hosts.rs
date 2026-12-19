@@ -201,27 +201,68 @@ pub fn candidate_uds_paths() -> Vec<PathBuf> {
         let uid = unsafe { libc::geteuid() };
         out.push(PathBuf::from(format!("/tmp/kore-v2-{uid}/daemon.sock")));
     }
-    out.push(PathBuf::from("/tmp/kore-v2-live/daemon.sock"));
     out
 }
 
-/// Return the first live, connectable local daemon UDS path owned by the current EUID.
+/// Return the first live, connectable local daemon UDS path inside a verified
+/// private `0700` directory, owned by the current EUID, and attested via peer cred.
 pub fn discover_local_uds() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let my_uid = unsafe { libc::geteuid() };
         for p in candidate_uds_paths() {
-            let Ok(meta) = fs::metadata(&p) else { continue };
-            if meta.uid() != my_uid {
+            let Some(parent) = p.parent() else { continue };
+            if kore_proto::fs_sec::verify_private_dir_lstat(parent).is_err() {
                 continue;
             }
-            if std::os::unix::net::UnixStream::connect(&p).is_ok() {
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() || meta.uid() != my_uid {
+                continue;
+            }
+            let Ok(stream) = std::os::unix::net::UnixStream::connect(&p) else {
+                continue;
+            };
+            if verify_std_unix_peer_uid(&stream, my_uid).is_ok() {
                 return Some(p);
             }
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn verify_std_unix_peer_uid(stream: &std::os::unix::net::UnixStream, expected_uid: u32) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if cred.uid != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("UDS peer uid {} != expected {}", cred.uid, expected_uid),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stream, expected_uid);
+        Ok(())
+    }
 }
 
 /// Normalize a `-S` / `KORE_SERVER` raw server selector: a bare `host:port`

@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use kore_pty::CreateBlockOpts;
 use serde_json::{json, Value};
 
-use crate::api::blocks::full_session_name;
+use crate::api::blocks::{full_session_name, parse_and_validate_env, resolve_block_or_err};
 use crate::api::{check_auth, resolve_remote_peer, TokenQ};
 use crate::layout_tree::parse_split_dir;
 use crate::server::{DaemonState, IsLocalUds};
@@ -25,21 +25,32 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/layout/resize", post(api_layout_resize))
 }
 
-fn resolve_id(st: &DaemonState, raw: &str) -> String {
-    let trimmed = raw.trim();
-    st.pty
-        .resolve_block_id(trimmed)
-        .unwrap_or_else(|| trimmed.to_string())
-}
-
-fn resolve_opt_id(st: &DaemonState, raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| resolve_id(st, s))
+fn resolve_opt_checked(
+    st: &DaemonState,
+    raw: Option<&str>,
+) -> Result<Option<String>, (StatusCode, Json<Value>)> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(q) => resolve_block_or_err(st, q).map(Some),
+    }
 }
 
 fn bad_req(msg: impl Into<String>) -> (StatusCode, Json<Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg.into() })))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "ok": false, "code": "bad_request", "error": msg.into() })),
+    )
+}
+
+fn tree_err(msg: String) -> (StatusCode, Json<Value>) {
+    if msg.contains("not found") {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": msg })),
+        )
+    } else {
+        bad_req(msg)
+    }
 }
 
 async fn api_layout_tree(
@@ -70,15 +81,21 @@ async fn api_layout_split(
         return bad_req(e.to_string());
     }
     let ratio = body["ratio"].as_f64().map(|v| v as f32).unwrap_or(0.5);
-    let anchor = resolve_opt_id(&st, body["block_id"].as_str());
-    let explicit_new = resolve_opt_id(&st, body["new_block_id"].as_str());
+    let anchor = match resolve_opt_checked(&st, body["block_id"].as_str()) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let explicit_new = match resolve_opt_checked(&st, body["new_block_id"].as_str()) {
+        Ok(nb) => nb,
+        Err(e) => return e,
+    };
 
     // Pre-validate anchor/duplicate before spawning a new PTY process.
     {
         let tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref a) = anchor {
             if !tree.contains(a) {
-                return bad_req(format!("anchor block not found: {a}"));
+                return tree_err(format!("anchor block not found: {a}"));
             }
         }
         if let Some(ref nb) = explicit_new {
@@ -124,14 +141,10 @@ async fn api_layout_split(
     } else {
         let name = full_session_name(body["name"].as_str().unwrap_or(""));
         let cwd = body["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
-        let env: Vec<(String, String)> = body["env"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let env = match parse_and_validate_env(&body["env"]) {
+            Ok(e) => e,
+            Err(resp) => return resp,
+        };
         match st
             .pty
             .create_block(CreateBlockOpts {
@@ -252,13 +265,16 @@ async fn api_layout_focus(
     }
     let target = match raw.to_ascii_lowercase().as_str() {
         "left" | "right" | "up" | "down" | "next" | "prev" => raw.to_string(),
-        _ => resolve_id(&st, raw),
+        _ => match resolve_block_or_err(&st, raw) {
+            Ok(id) => id,
+            Err(e) => return e,
+        },
     };
     let (focused, tree_snap) = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         match tree.focus(&target) {
             Ok(f) => (f, tree.clone()),
-            Err(e) => return bad_req(e.to_string()),
+            Err(e) => return tree_err(e.to_string()),
         }
     };
     st.broadcast_layout_tree(&tree_snap);
@@ -275,12 +291,15 @@ async fn api_layout_zoom(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let bid = resolve_opt_id(&st, body["block_id"].as_str());
+    let bid = match resolve_opt_checked(&st, body["block_id"].as_str()) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let (zoomed, tree_snap) = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         match tree.zoom(bid.as_deref()) {
             Ok(z) => (z, tree.clone()),
-            Err(e) => return bad_req(e.to_string()),
+            Err(e) => return tree_err(e.to_string()),
         }
     };
     st.broadcast_layout_tree(&tree_snap);
@@ -297,17 +316,21 @@ async fn api_layout_move(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let Some(src) = resolve_opt_id(&st, body["block_id"].as_str()) else {
-        return bad_req("missing block_id");
+    let src = match resolve_opt_checked(&st, body["block_id"].as_str()) {
+        Ok(Some(s)) => s,
+        Ok(None) => return bad_req("missing block_id"),
+        Err(e) => return e,
     };
-    let Some(dst) = resolve_opt_id(&st, body["target_block_id"].as_str()) else {
-        return bad_req("missing target_block_id");
+    let dst = match resolve_opt_checked(&st, body["target_block_id"].as_str()) {
+        Ok(Some(d)) => d,
+        Ok(None) => return bad_req("missing target_block_id"),
+        Err(e) => return e,
     };
     let dir = body["dir"].as_str().unwrap_or("right");
     let tree_snap = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = tree.move_block(&src, &dst, dir) {
-            return bad_req(e.to_string());
+            return tree_err(e.to_string());
         }
         tree.clone()
     };
@@ -325,16 +348,20 @@ async fn api_layout_swap(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let Some(a) = resolve_opt_id(&st, body["block_a"].as_str()) else {
-        return bad_req("missing block_a");
+    let a = match resolve_opt_checked(&st, body["block_a"].as_str()) {
+        Ok(Some(v)) => v,
+        Ok(None) => return bad_req("missing block_a"),
+        Err(e) => return e,
     };
-    let Some(b) = resolve_opt_id(&st, body["block_b"].as_str()) else {
-        return bad_req("missing block_b");
+    let b = match resolve_opt_checked(&st, body["block_b"].as_str()) {
+        Ok(Some(v)) => v,
+        Ok(None) => return bad_req("missing block_b"),
+        Err(e) => return e,
     };
     let tree_snap = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = tree.swap(&a, &b) {
-            return bad_req(e.to_string());
+            return tree_err(e.to_string());
         }
         tree.clone()
     };
@@ -352,14 +379,17 @@ async fn api_layout_resize(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let bid = resolve_opt_id(&st, body["block_id"].as_str());
+    let bid = match resolve_opt_checked(&st, body["block_id"].as_str()) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let dir = body["dir"].as_str();
     let delta = body["delta"].as_f64().map(|v| v as f32);
     let ratio = body["ratio"].as_f64().map(|v| v as f32);
     let tree_snap = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = tree.resize(bid.as_deref(), dir, delta, ratio) {
-            return bad_req(e.to_string());
+            return tree_err(e.to_string());
         }
         tree.clone()
     };

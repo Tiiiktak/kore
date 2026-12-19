@@ -57,7 +57,15 @@ struct Cli {
     token: Option<String>,
 
     /// Start a missing local server automatically when connecting locally
-    #[arg(long, default_value_t = true, action = ArgAction::Set, global = true)]
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+        global = true
+    )]
     autostart: bool,
 
     /// Limit each connection and non-streaming request (e.g. 10s, 500ms, 1m)
@@ -115,6 +123,9 @@ enum Command {
     },
     /// Create a new persistent terminal block
     New {
+        /// Optional label for the new block (max 128 characters)
+        #[arg(value_name = "LABEL")]
+        label: Option<String>,
         #[arg(short, long)] name: Option<String>,
         #[arg(short = 'd', long)] cwd: Option<String>,
         #[arg(long)] node: Option<String>,
@@ -209,8 +220,11 @@ enum Command {
         #[arg(long)]
         node: Option<String>,
     },
-    /// Send a raw REST request to any daemon endpoint (e.g. `kore api GET /api/v2/roster`)
-    Api { method: String, path: String, #[arg(short = 'd', long)] data: Option<String> },
+    /// Inspect and call the Kore server API (`api call`, `api list`, `api describe`, or `api raw`)
+    Api {
+        #[command(subcommand)]
+        action: ApiAction,
+    },
     /// Manage ~/.config/kore/hosts.json and query cluster/relay hosts
     Hosts { #[command(subcommand)] action: Option<HostsAction> },
     /// Show resolved server, Kore environment variables, and target host info
@@ -227,6 +241,28 @@ enum Command {
     /// Internal entrypoints invoked by skill stubs and SessionStart hooks
     #[command(name = "__internal", hide = true)]
     Internal { #[command(subcommand)] action: InternalAction },
+}
+
+#[derive(Subcommand)]
+enum ApiAction {
+    /// Call a server API method with optional JSON arguments
+    Call {
+        method: String,
+        args: Option<String>,
+    },
+    /// List available server API methods
+    List,
+    /// Describe a server API method
+    Describe {
+        method: String,
+    },
+    /// Send a raw REST HTTP request (`kore api raw GET /api/v2/roster`)
+    Raw {
+        method: String,
+        path: String,
+        #[arg(short = 'd', long)]
+        data: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -376,21 +412,39 @@ fn init_tracing(is_server: bool, verbose: u8, color: ColorWhen) {
     }
 }
 
-fn try_autostart_local_daemon(runtime_dir: &std::path::Path) -> Option<PathBuf> {
+fn try_autostart_local_daemon(
+    runtime_dir: &std::path::Path,
+    timeout: Duration,
+) -> std::result::Result<PathBuf, String> {
     let sock_path = runtime_dir.join("daemon.sock");
-    if kore_proto::fs_sec::ensure_private_dir(runtime_dir).is_err() {
-        return None;
-    }
-    let exe = std::env::current_exe().ok()?;
+    kore_proto::fs_sec::ensure_private_dir(runtime_dir)
+        .map_err(|e| format!("verify runtime dir {}: {e}", runtime_dir.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current executable: {e}"))?;
+
+    let err_log_path = runtime_dir.join("autostart.stderr.log");
+    let err_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&err_log_path)
+        .map_err(|e| format!("open autostart stderr log: {e}"))?;
+
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
         .arg("--runtime-dir")
         .arg(runtime_dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::from(err_file));
     #[cfg(unix)]
     {
+        let euid = unsafe { libc::geteuid() };
+        let env_allow_root = std::env::var("KORE_ALLOW_ROOT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        if euid == 0 || env_allow_root {
+            cmd.arg("--allow-root");
+        }
         use std::os::unix::process::CommandExt;
         unsafe {
             cmd.pre_exec(|| {
@@ -399,17 +453,44 @@ fn try_autostart_local_daemon(runtime_dir: &std::path::Path) -> Option<PathBuf> 
             });
         }
     }
-    if cmd.spawn().is_err() {
-        return None;
-    }
-    for _ in 0..50 {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn local kore daemon: {e}"))?;
+
+    let poll_budget = timeout.min(Duration::from_millis(2500));
+    let deadline = std::time::Instant::now() + poll_budget;
+    loop {
         #[cfg(unix)]
         if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
-            return Some(sock_path);
+            let _ = std::fs::remove_file(&err_log_path);
+            return Ok(sock_path);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let detail = std::fs::read_to_string(&err_log_path)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let _ = std::fs::remove_file(&err_log_path);
+            if detail.is_empty() {
+                return Err(format!("daemon exited early with {status}"));
+            }
+            return Err(format!("daemon exited early ({status}): {detail}"));
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    None
+    let detail = std::fs::read_to_string(&err_log_path)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let _ = std::fs::remove_file(&err_log_path);
+    if detail.is_empty() {
+        Err(format!("timed out after {poll_budget:?} waiting for daemon socket"))
+    } else {
+        Err(format!("timed out after {poll_budget:?}: {detail}"))
+    }
 }
 
 fn make_client(
@@ -424,14 +505,23 @@ fn make_client(
     let mut resolved = resolve_target(server, token, node_override, &cfg);
     if resolved.source == "fallback" {
         let rdir = default_runtime_dir();
+        let sock = rdir.join("daemon.sock");
+        resolved.server = format!("unix://{}", sock.display());
         if autostart {
-            if let Some(sock) = try_autostart_local_daemon(&rdir) {
-                resolved.server = format!("unix://{}", sock.display());
-                resolved.source = "uds:autostart".into();
+            match try_autostart_local_daemon(&rdir, timeout) {
+                Ok(started) => {
+                    resolved.server = format!("unix://{}", started.display());
+                    resolved.source = "uds:autostart".into();
+                }
+                Err(detail) => {
+                    return Err(CliExitError::unreachable(format!(
+                        "could not start a local Kore server at {}: {detail}",
+                        sock.display()
+                    ))
+                    .into());
+                }
             }
         } else {
-            let sock = rdir.join("daemon.sock");
-            resolved.server = format!("unix://{}", sock.display());
             resolved.source = "uds:default".into();
         }
     }
@@ -454,15 +544,68 @@ fn format_error_prefix() -> &'static str {
     }
 }
 
+fn pre_init_stderr_color_from_args() {
+    use std::io::IsTerminal;
+    let args: Vec<String> = std::env::args().collect();
+    let mut color = ColorWhen::Auto;
+    let mut i = 1;
+    while i < args.len() {
+        if let Some(v) = args[i].strip_prefix("--color=") {
+            match v {
+                "always" => color = ColorWhen::Always,
+                "never" => color = ColorWhen::Never,
+                "auto" => color = ColorWhen::Auto,
+                _ => {}
+            }
+        } else if args[i] == "--color" {
+            if let Some(v) = args.get(i + 1) {
+                match v.as_str() {
+                    "always" => color = ColorWhen::Always,
+                    "never" => color = ColorWhen::Never,
+                    "auto" => color = ColorWhen::Auto,
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    let use_color = match color {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        ColorWhen::Auto => std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal(),
+    };
+    STDERR_COLOR.store(use_color, Ordering::Relaxed);
+}
+
 #[tokio::main]
 async fn main() {
-    if let Err(err) = run_main().await {
+    pre_init_stderr_color_from_args();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            match e.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    let _ = e.print();
+                    std::process::exit(0);
+                }
+                _ => {
+                    let raw = e.to_string();
+                    let cleaned = raw.strip_prefix("error: ").unwrap_or(&raw);
+                    eprintln!("{} {}", format_error_prefix(), cleaned.trim_end());
+                    std::process::exit(exit::EXIT_USAGE);
+                }
+            }
+        }
+    };
+    if let Err(err) = run_main(cli).await {
         eprintln!("{} {err:#}", format_error_prefix());
         std::process::exit(exit::classify_error(&err));
     }
 }
 
-async fn run_main() -> Result<()> {
+async fn run_main(cli: Cli) -> Result<()> {
     let Cli {
         server,
         client: client_target,
@@ -473,7 +616,7 @@ async fn run_main() -> Result<()> {
         verbose,
         json,
         cmd,
-    } = Cli::parse();
+    } = cli;
     let is_server = matches!(cmd, Command::Daemon { .. } | Command::Relay { .. });
     init_tracing(is_server, verbose, color);
     let req_timeout = exit::parse_duration(&timeout)?;
@@ -554,18 +697,33 @@ async fn run_main() -> Result<()> {
             eprintln!("kore-relay v{APP_VERSION} listening on http://{bind}");
             serve_relay(bind, relay_tok).await
         }
-        Command::New { name, cwd, node, env, ephemeral, command } => {
+        Command::New { label, name, cwd, node, env, ephemeral, command } => {
+            let effective_name = name.or(label);
+            if let Some(ref lbl) = effective_name {
+                if lbl.trim().chars().count() > 128 {
+                    return Err(CliExitError::usage("label must be at most 128 characters").into());
+                }
+                if lbl.chars().any(char::is_control) {
+                    return Err(CliExitError::usage("label must not contain control characters").into());
+                }
+            }
             let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_new(&c, name, cwd, node.as_deref(), &env, ephemeral, command, json).await
+            commands::cmd_new(&c, effective_name, cwd, node.as_deref(), &env, ephemeral, command, json).await
         }
         Command::Ls { node } => {
             let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_ls(&c, node.as_deref(), json).await
         }
         Command::Run { cwd, name, node, env, wait, keep, ephemeral, command } => {
+            if let Some(ref lbl) = name {
+                if lbl.trim().chars().count() > 128 {
+                    return Err(CliExitError::usage("label must be at most 128 characters").into());
+                }
+            }
             let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             let code = commands::cmd_run(&c, name, cwd, node.as_deref(), &env, wait, keep, ephemeral, command, json).await?;
             if code != 0 {
+                eprintln!("{} exit status {code}", format_error_prefix());
                 std::process::exit(code);
             }
             Ok(())
@@ -679,9 +837,20 @@ async fn run_main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Api { method, path, data } => {
+        Command::Api { action } => {
             let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
-            net_cmds::cmd_api(&c, &method, &path, data.as_deref()).await
+            match action {
+                ApiAction::Call { method, args } => {
+                    net_cmds::cmd_api_call(&c, &method, args.as_deref()).await
+                }
+                ApiAction::List => net_cmds::cmd_api_list(&c, json).await,
+                ApiAction::Describe { method } => {
+                    net_cmds::cmd_api_describe(&c, &method, json).await
+                }
+                ApiAction::Raw { method, path, data } => {
+                    net_cmds::cmd_api(&c, &method, &path, data.as_deref()).await
+                }
+            }
         }
         Command::Hosts { action } => match action.unwrap_or(HostsAction::List) {
             HostsAction::List => {
@@ -767,5 +936,44 @@ async fn run_main() -> Result<()> {
                 Ok(())
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_flag_matches_cobra_bool_semantics() {
+        // Bare `--autostart` is true and does not swallow the subcommand.
+        let c1 = Cli::try_parse_from(["kore", "--autostart", "ls"]).expect("bare --autostart");
+        assert!(c1.autostart);
+        assert!(matches!(c1.cmd, Command::Ls { .. }));
+
+        // `--autostart=false` sets false.
+        let c2 = Cli::try_parse_from(["kore", "--autostart=false", "ls"]).expect("--autostart=false");
+        assert!(!c2.autostart);
+        assert!(matches!(c2.cmd, Command::Ls { .. }));
+
+        // Space-separated `--autostart false ls` must be rejected (`false` is treated as subcommand).
+        assert!(Cli::try_parse_from(["kore", "--autostart", "false", "ls"]).is_err());
+    }
+
+    #[test]
+    fn api_call_and_new_positional_label_parse_cleanly() {
+        let c1 = Cli::try_parse_from(["kore", "api", "call", "does.not.exist", "{}"])
+            .expect("api call");
+        assert!(matches!(
+            c1.cmd,
+            Command::Api {
+                action: ApiAction::Call { .. }
+            }
+        ));
+
+        let c2 = Cli::try_parse_from(["kore", "new", "my-session"]).expect("new positional label");
+        match c2.cmd {
+            Command::New { label, .. } => assert_eq!(label.as_deref(), Some("my-session")),
+            _ => panic!("expected Command::New"),
+        }
     }
 }

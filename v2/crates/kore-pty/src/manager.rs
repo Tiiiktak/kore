@@ -45,7 +45,14 @@ impl std::fmt::Display for ResolveBlockError {
             Self::Ambiguous { query, candidates } => {
                 write!(f, "block target \"{query}\" is ambiguous; matches:")?;
                 for c in candidates {
-                    write!(f, "\n  {}  {}", c.id, c.name)?;
+                    let label = c.name.strip_prefix("kore-").unwrap_or(&c.name);
+                    let hex: String = c.id.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
+                    let short = if hex.len() > 6 {
+                        &hex[hex.len() - 6..]
+                    } else {
+                        hex.as_str()
+                    };
+                    write!(f, "\n  {label}  …{short}")?;
                 }
                 Ok(())
             }
@@ -63,6 +70,48 @@ pub struct PtyManager {
     pub(crate) server_env: Mutex<ServerEnv>,
     pub(crate) blocks: Arc<Mutex<HashMap<String, ManagedBlock>>>,
     pub(crate) global_tx: broadcast::Sender<GlobalBlockEvent>,
+}
+
+/// Validate a user-supplied environment variable key/value pair before passing
+/// it to a PTY child. Enforces POSIX identifier syntax `[A-Za-z_][A-Za-z0-9_]*`,
+/// rejects `=` and NUL bytes, and blocks Kore-managed reserved variables.
+pub fn validate_user_env_pair(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.contains('=') || key.contains('\0') {
+        return Err(format!("invalid env key {key:?}: must match [A-Za-z_][A-Za-z0-9_]*"));
+    }
+    let mut chars = key.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !first_ok || !rest_ok {
+        return Err(format!("invalid env key {key:?}: must match [A-Za-z_][A-Za-z0-9_]*"));
+    }
+    if value.contains('\0') {
+        return Err(format!("invalid env value for {key:?}: NUL byte not allowed"));
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "KORE_BLOCK"
+            | "KORE_SESSION"
+            | "KORE_SERVER"
+            | "KORE_HOST"
+            | "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+    ) || upper.starts_with("OSC7577_")
+        || upper.starts_with("TERM_PROGRAM")
+    {
+        return Err(format!("env key {key:?} is reserved by Kore"));
+    }
+    Ok(())
+}
+
+pub fn validate_user_env_pairs(pairs: &[(String, String)]) -> Result<(), String> {
+    for (k, v) in pairs {
+        validate_user_env_pair(k, v)?;
+    }
+    Ok(())
 }
 
 impl PtyManager {
@@ -154,7 +203,11 @@ impl PtyManager {
         if !server_url.is_empty() {
             out.push(("KORE_SERVER".into(), server_url));
         }
-        out.extend(extra);
+        for (k, v) in extra {
+            if validate_user_env_pair(&k, &v).is_ok() {
+                out.push((k, v));
+            }
+        }
         // Kore-managed terminal identity and OSC 7577 MAC token are placed last so
         // user `--env` pairs cannot spoof block identity or resume verification.
         out.push(("KORE_BLOCK".into(), block_id.to_string()));

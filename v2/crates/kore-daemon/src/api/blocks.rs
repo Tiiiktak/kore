@@ -38,7 +38,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/blocks/capture", get(api_capture_block))
 }
 
-fn resolve_block_or_err(
+pub(crate) fn resolve_block_or_err(
     st: &DaemonState,
     query: &str,
 ) -> Result<String, (StatusCode, Json<Value>)> {
@@ -63,6 +63,37 @@ fn resolve_block_or_err(
             )
         }
     })
+}
+
+pub(crate) fn parse_and_validate_env(
+    val: &Value,
+) -> Result<Vec<(String, String)>, (StatusCode, Json<Value>)> {
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(obj) = val.as_object() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "env must be a JSON object" })),
+        ));
+    };
+    let mut pairs = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        let Some(s) = v.as_str() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "code": "bad_request", "error": format!("env value for {k:?} must be a string") })),
+            ));
+        };
+        if let Err(msg) = kore_pty::manager::validate_user_env_pair(k, s) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "code": "bad_request", "error": msg })),
+            ));
+        }
+        pairs.push((k.clone(), s.to_string()));
+    }
+    Ok(pairs)
 }
 
 async fn api_get_block(
@@ -217,10 +248,10 @@ async fn api_create_block(
     let cwd = body["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
     let ephemeral = body["ephemeral"].as_bool().unwrap_or(false);
     let size = body.get("size").and_then(|v| serde_json::from_value::<PaneSize>(v.clone()).ok());
-    let env: Vec<(String, String)> = body["env"]
-        .as_object()
-        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
-        .unwrap_or_default();
+    let env = match parse_and_validate_env(&body["env"]) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
 
     match st
         .pty

@@ -1,20 +1,21 @@
 //! REX-class authoritative split-tree layout CLI commands (`split`, `focus`, `zoom`,
 //! `move`, `swap`, `resize`, `layout`).
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use clap::Args;
 use serde_json::{json, Value};
 
 use crate::client::KoreClient;
+use crate::exit::CliExitError;
 
 #[derive(Args, Debug)]
 pub struct SplitArgs {
     /// Split direction: right, down, left, or up
     #[arg(long, default_value = "right")]
     pub dir: String,
-    /// Split ratio in (0.0, 1.0) (daemon clamps to 0.1..=0.9)
-    #[arg(long, default_value_t = 0.5)]
-    pub ratio: f32,
+    /// Split ratio percentage between 1 and 99 (default 50)
+    #[arg(long, default_value_t = 50)]
+    pub ratio: i32,
     /// Anchor block ID to split (defaults to focused block)
     #[arg(long)]
     pub target: Option<String>,
@@ -76,28 +77,32 @@ pub struct ResizeArgs {
     /// Relative ratio adjustment (e.g. 0.05 or -0.05)
     #[arg(long, allow_hyphen_values = true)]
     pub delta: Option<f32>,
-    /// Explicit split ratio in (0.0, 1.0)
+    /// Explicit split ratio percentage between 1 and 99
     #[arg(long)]
-    pub ratio: Option<f32>,
+    pub ratio: Option<i32>,
 }
 
-/// Validate and normalize a split/move/resize direction.
+/// Validate and normalize a split/move/resize direction (CLI usage error -> exit 2).
 pub fn validate_dir(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "right" => Ok("right"),
         "down" => Ok("down"),
         "left" => Ok("left"),
         "up" => Ok("up"),
-        other => Err(anyhow!("invalid direction '{other}'; expected right|down|left|up")),
+        other => Err(CliExitError::usage(format!(
+            "invalid direction '{other}'; expected right|down|left|up"
+        ))
+        .into()),
     }
 }
 
-/// Validate that a split ratio is finite and strictly within (0.0, 1.0).
-pub fn validate_ratio(ratio: f32) -> Result<f32> {
-    if !ratio.is_finite() || ratio <= 0.0 || ratio >= 1.0 {
-        return Err(anyhow!("invalid ratio {ratio}; expected a finite value in (0.0, 1.0)"));
+/// Validate a Rex-compatible integer percentage split ratio (1..=99) and convert
+/// it to a `(0.0, 1.0)` fraction for the daemon (CLI usage error -> exit 2).
+pub fn validate_ratio(ratio_pct: i32) -> Result<f32> {
+    if !(1..=99).contains(&ratio_pct) {
+        return Err(CliExitError::usage("ratio must be between 1 and 99").into());
     }
-    Ok(ratio)
+    Ok(ratio_pct as f32 / 100.0)
 }
 
 pub async fn cmd_layout(client: &KoreClient, json_out: bool) -> Result<()> {
@@ -126,7 +131,9 @@ pub async fn cmd_split(client: &KoreClient, args: SplitArgs, json_out: bool) -> 
 
 pub async fn cmd_focus(client: &KoreClient, args: FocusArgs, json_out: bool) -> Result<()> {
     let target = args.target.trim();
-    if target.is_empty() { return Err(anyhow!("focus target cannot be empty")); }
+    if target.is_empty() {
+        return Err(CliExitError::usage("focus target cannot be empty").into());
+    }
     let resp = client.layout_focus(target).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -167,7 +174,12 @@ pub async fn cmd_resize(client: &KoreClient, args: ResizeArgs, json_out: bool) -
     if let Some(ref d) = args.dir { body["dir"] = json!(validate_dir(d)?); }
     if let Some(r) = args.ratio { body["ratio"] = json!(validate_ratio(r)?); }
     if let Some(delta) = args.delta {
-        if !delta.is_finite() { return Err(anyhow!("invalid delta {delta}; expected a finite number")); }
+        if !delta.is_finite() {
+            return Err(CliExitError::usage(format!(
+                "invalid delta {delta}; expected a finite number"
+            ))
+            .into());
+        }
         body["delta"] = json!(delta);
     } else if args.ratio.is_none() {
         body["delta"] = json!(0.05_f32);
@@ -231,15 +243,22 @@ mod tests {
 
     #[test]
     fn validate_dir_and_ratio() {
+        use crate::exit::{classify_error, EXIT_USAGE};
+
         assert_eq!(validate_dir("right").unwrap(), "right");
         assert_eq!(validate_dir("DOWN").unwrap(), "down");
         assert_eq!(validate_dir(" Left ").unwrap(), "left");
         assert_eq!(validate_dir("Up").unwrap(), "up");
-        assert!(validate_dir("diagonal").is_err() && validate_dir("").is_err());
+        assert_eq!(classify_error(&validate_dir("diagonal").unwrap_err()), EXIT_USAGE);
+        assert_eq!(classify_error(&validate_dir("").unwrap_err()), EXIT_USAGE);
 
-        assert_eq!(validate_ratio(0.5).unwrap(), 0.5);
-        for bad in [0.0, 1.0, -0.2, f32::NAN, f32::INFINITY] {
-            assert!(validate_ratio(bad).is_err());
+        assert!((validate_ratio(50).unwrap() - 0.5).abs() < 1e-6);
+        assert!((validate_ratio(1).unwrap() - 0.01).abs() < 1e-6);
+        assert!((validate_ratio(99).unwrap() - 0.99).abs() < 1e-6);
+        for bad in [0, 100, -5, 101] {
+            let err = validate_ratio(bad).unwrap_err();
+            assert_eq!(classify_error(&err), EXIT_USAGE, "bad ratio {bad}");
+            assert_eq!(err.to_string(), "ratio must be between 1 and 99");
         }
     }
 

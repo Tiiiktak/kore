@@ -589,6 +589,15 @@ pub fn build_uds_router(state: DaemonState) -> Router {
 }
 
 pub async fn serve(cfg: DaemonConfig) -> Result<()> {
+    // Acquire the process-lifetime exclusive daemon lock BEFORE PtyManager::boot
+    // so a second daemon on the same runtime_dir fails fast without probing or
+    // evicting live immortal shims owned by the running daemon.
+    kore_proto::fs_sec::ensure_private_dir(&cfg.runtime_dir)
+        .map_err(|e| anyhow::anyhow!("verify runtime directory {}: {e}", cfg.runtime_dir.display()))?;
+    let lock_path = cfg.runtime_dir.join("daemon.lock");
+    let daemon_lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
+        .map_err(|e| anyhow::anyhow!("acquire daemon lock {}: {e}", lock_path.display()))?;
+
     let pty = PtyManager::boot(cfg.host_id.clone(), cfg.runtime_dir.clone()).await?;
     let hostname = std::fs::read_to_string("/etc/hostname")
         .ok()
@@ -668,7 +677,9 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
     }
 
     let global_bridge = state.spawn_global_event_bridge();
-    let uds_handle = spawn_uds_listener(state.clone(), sock_path.clone()).await?;
+    let uds_handle =
+        crate::uds::spawn_uds_listener_with_lock(state.clone(), sock_path.clone(), Some(daemon_lock))
+            .await?;
     let shutdown_pty = Arc::clone(&pty);
     let shutdown_sock = sock_path.clone();
 

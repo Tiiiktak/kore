@@ -797,7 +797,23 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
     let base = format!("http://{addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. Spawn block via REST with custom env + spoof attempts on KORE_BLOCK / OSC7577_TOKEN.
+    // 1a. Daemon MUST reject invalid/reserved env keys with HTTP 400 (including '=' key spoofing).
+    for bad_env in [
+        json!({ "KORE_BLOCK=block:victim": "" }),
+        json!({ "KORE_BLOCK": "spoofed-block" }),
+        json!({ "OSC7577_TOKEN": "spoofed-token" }),
+    ] {
+        let rej = http
+            .post(format!("{base}/api/v2/blocks"))
+            .bearer_auth(token)
+            .json(&json!({ "name": "bad-env-blk", "cwd": "/tmp", "command": ["/bin/sh"], "env": bad_env }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rej.status(), reqwest::StatusCode::BAD_REQUEST, "bad env must be rejected with 400");
+    }
+
+    // 1b. Spawn block via REST with valid custom env.
     let created: Value = http
         .post(format!("{base}/api/v2/blocks"))
         .bearer_auth(token)
@@ -806,9 +822,7 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
             "cwd": "/tmp",
             "command": ["/bin/sh"],
             "env": {
-                "MY_CUSTOM_ENV": "hello=world",
-                "KORE_BLOCK": "spoofed-block",
-                "OSC7577_TOKEN": "spoofed-token"
+                "MY_CUSTOM_ENV": "hello=world"
             }
         }))
         .send()
@@ -1349,6 +1363,53 @@ async fn e2e_ambiguous_target_swap_same_and_single_instance_uds_lock() {
         .await
         .unwrap();
     assert_eq!(swap_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Layout focus/zoom/swap on missing targets return 404 code=not_found, and ambiguous return 409 code=ambiguous.
+    for (path, body) in [
+        ("/api/v2/layout/focus", json!({ "target": "nonexistent-xyz" })),
+        ("/api/v2/layout/zoom", json!({ "block_id": "nonexistent-xyz" })),
+        ("/api/v2/layout/swap", json!({ "block_a": "nonexistent-xyz", "block_b": ids[0] })),
+    ] {
+        let r = http.post(format!("{base}{path}")).bearer_auth(token).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND, "{path} missing target must be 404");
+        let j: Value = r.json().await.unwrap();
+        assert_eq!(j["code"], "not_found", "{path} missing target must carry code=not_found");
+    }
+    for (path, body) in [
+        ("/api/v2/layout/focus", json!({ "target": "dup" })),
+        ("/api/v2/layout/zoom", json!({ "block_id": "dup" })),
+        ("/api/v2/layout/swap", json!({ "block_a": "dup", "block_b": ids[0] })),
+    ] {
+        let r = http.post(format!("{base}{path}")).bearer_auth(token).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::CONFLICT, "{path} ambiguous target must be 409");
+        let j: Value = r.json().await.unwrap();
+        assert_eq!(j["code"], "ambiguous", "{path} ambiguous target must carry code=ambiguous");
+    }
+
+    // 5. Second `kore_daemon::serve` on the same runtime_dir must fail on daemon.lock BEFORE
+    //    touching shims, leaving daemon A's live blocks running.
+    let uds_hold = kore_daemon::uds::spawn_uds_listener(state.clone(), sock_path.clone())
+        .await
+        .expect("re-bind UDS for serve lock test");
+    let dup_serve = kore_daemon::serve(kore_daemon::DaemonConfig {
+        bind: None,
+        token: token.into(),
+        host_id: "host-dup-2".into(),
+        label: "dup2".into(),
+        runtime_dir: rdir.clone(),
+        join_url: None,
+        peers: Vec::new(),
+        relay_url: None,
+        relay_token: None,
+    })
+    .await;
+    assert!(dup_serve.is_err(), "second serve() on same runtime_dir must fail on flock");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for id in &ids {
+        let blk = state.pty.get_block(id).expect("block must still exist");
+        assert_eq!(blk.status, kore_proto::model::BlockStatus::Running, "block {id} must remain running");
+    }
+    uds_hold.abort();
 
     for id in ids {
         let _ = state.pty.kill_block(&id);

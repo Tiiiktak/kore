@@ -81,6 +81,22 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
                 };
                 anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
             })?;
+            #[cfg(unix)]
+            {
+                let expected_uid = unsafe { libc::geteuid() };
+                let cred = stream.peer_cred().map_err(|e| {
+                    anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                        "verify UDS peer credentials for {sock_path}: {e}"
+                    )))
+                })?;
+                if cred.uid() != expected_uid {
+                    return Err(crate::exit::CliExitError::unreachable(format!(
+                        "refusing UDS {sock_path}: server uid {} does not match euid {expected_uid}",
+                        cred.uid()
+                    ))
+                    .into());
+                }
+            }
             client_async(url.as_str(), stream)
                 .await
                 .map_err(|e| anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
@@ -358,6 +374,19 @@ pub async fn wait_block(
         .to_string();
     if blk["status"].as_str() == Some("exited") {
         let code = blk["exit_code"].as_i64().map(|c| c as i32);
+        if stream_output {
+            if let Ok(cap) = client.capture(&canonical_id, node_ip, 500, false, false).await {
+                let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
+                if !txt.is_empty() {
+                    let mut stdout = io::stdout();
+                    let _ = write!(stdout, "{txt}");
+                    if !txt.ends_with('\n') {
+                        let _ = writeln!(stdout);
+                    }
+                    let _ = stdout.flush();
+                }
+            }
+        }
         return Ok(crate::exit::normalize_child_exit_code(code));
     }
 

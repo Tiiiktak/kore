@@ -406,6 +406,67 @@ pub async fn cmd_whoami(
     Ok(())
 }
 
+pub async fn cmd_api_call(
+    client: &KoreClient,
+    method: &str,
+    args_json: Option<&str>,
+) -> Result<()> {
+    let body: Value = match args_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+            .map_err(|e| crate::exit::CliExitError::usage(format!("invalid JSON args: {e}")))?,
+        _ => json!({}),
+    };
+    let path = format!("/api/v2/call/{}", crate::client::pct_encode(method));
+    let resp = client.api("POST", &path, Some(&body)).await?;
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}
+
+pub async fn cmd_api_list(client: &KoreClient, json_out: bool) -> Result<()> {
+    let resp = client.api("GET", "/api/v2/help", None).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    if let Some(methods) = resp["methods"].as_array() {
+        for m in methods {
+            println!(
+                "{:<24} {}",
+                m["name"].as_str().unwrap_or(""),
+                m["description"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn cmd_api_describe(
+    client: &KoreClient,
+    method: &str,
+    json_out: bool,
+) -> Result<()> {
+    let resp = client.api("GET", "/api/v2/help", None).await?;
+    let found = resp["methods"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["name"].as_str() == Some(method)))
+        .cloned();
+    let Some(entry) = found else {
+        return Err(
+            crate::exit::CliExitError::not_found(format!("unknown method \"{method}\"")).into(),
+        );
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        println!(
+            "{}\n  {}",
+            entry["name"].as_str().unwrap_or(method),
+            entry["description"].as_str().unwrap_or(""),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +475,9 @@ mod tests {
     fn parse_host_port_ipv4_and_ipv6() {
         assert_eq!(parse_host_port("127.0.0.1:8080").unwrap(), ("127.0.0.1".into(), 8080));
         assert_eq!(parse_host_port("[::1]:3000").unwrap(), ("::1".into(), 3000));
-        assert!(parse_host_port("missing_port").is_err());
+        assert_eq!(
+            crate::exit::classify_error(&parse_host_port("missing_port").unwrap_err()),
+            crate::exit::EXIT_USAGE
+        );
     }
 }

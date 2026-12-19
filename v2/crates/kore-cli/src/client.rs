@@ -50,7 +50,7 @@ impl HttpStatusError {
 
 impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.code.as_deref() == Some("ambiguous") {
+        if self.code.is_some() {
             return f.write_str(&self.message);
         }
         write!(f, "HTTP {} {} {}: {}", self.status, self.method, self.path, self.message)
@@ -510,6 +510,22 @@ async fn uds_http_request(
             };
             anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
         })?;
+        #[cfg(unix)]
+        {
+            let expected_uid = unsafe { libc::geteuid() };
+            let cred = stream.peer_cred().map_err(|e| {
+                anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                    "verify UDS peer credentials for {sock_path}: {e}"
+                )))
+            })?;
+            if cred.uid() != expected_uid {
+                return Err(crate::exit::CliExitError::unreachable(format!(
+                    "refusing UDS {sock_path}: server uid {} does not match euid {expected_uid}",
+                    cred.uid()
+                ))
+                .into());
+            }
+        }
         stream.write_all(&req_bytes).await?;
         stream.flush().await?;
         let mut buf = Vec::with_capacity(4096);

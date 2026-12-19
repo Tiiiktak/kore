@@ -29,7 +29,24 @@ pub async fn spawn_uds_listener(
     state: DaemonState,
     sock_path: PathBuf,
 ) -> Result<JoinHandle<()>> {
-    let lock_guard = if let Some(parent) = sock_path.parent() {
+    spawn_uds_listener_with_lock(state, sock_path, None).await
+}
+
+/// Same as [`spawn_uds_listener`], accepting an already-acquired `daemon.lock`
+/// file guard (acquired before `PtyManager::boot` so a second daemon never
+/// reattaches to or evicts live shims before failing on the lock).
+pub async fn spawn_uds_listener_with_lock(
+    state: DaemonState,
+    sock_path: PathBuf,
+    existing_lock: Option<std::fs::File>,
+) -> Result<JoinHandle<()>> {
+    let lock_guard = if let Some(guard) = existing_lock {
+        if let Some(parent) = sock_path.parent() {
+            ensure_private_dir(parent)
+                .with_context(|| format!("verify runtime directory {}", parent.display()))?;
+        }
+        Some(guard)
+    } else if let Some(parent) = sock_path.parent() {
         ensure_private_dir(parent)
             .with_context(|| format!("verify runtime directory {}", parent.display()))?;
         let lock_path = parent.join("daemon.lock");
