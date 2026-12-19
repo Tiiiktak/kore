@@ -162,7 +162,10 @@ pub(crate) fn emit_attach_payload(
         }
         outbox.send_resync_frames(sub_id, batch);
         if want_scrollback && vp.scrollback_lines > 0 {
-            if let Ok(chunk) = st.pty.scrollback_slice(block_id, None, 200, None) {
+            if let Ok(chunk) =
+                st.pty
+                    .scrollback_slice(block_id, None, 200, Some(vp.scrollback_epoch))
+            {
                 if let Ok(pl) = serde_json::to_vec(&chunk) {
                     outbox.send_binary(
                         OutboxTier::Bulk,
@@ -251,7 +254,7 @@ pub(crate) fn spawn_local_pump(
                         }
                     }
                     Ok(BlockEvent::Metadata { seq, mut event }) => {
-                        if paused.load(Ordering::Relaxed) || (seq > 0 && seq <= resync_floor_seq) {
+                        if paused.load(Ordering::Relaxed) {
                             continue;
                         }
                         let at = match &mut event {

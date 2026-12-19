@@ -46,24 +46,43 @@ pub enum WsFrame {
     Binary(Bytes),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    /// Replayable stream frames (`TERM_DATA`, `TERM_VIEWPORT`, `TERM_RESUME_ACK`)
+    /// that may be evicted/suppressed on overflow in favor of an explicit `seq_gap` + fresh
+    /// `TERM_VIEWPORT`.
+    Discardable,
+    /// Resync frames (`seq_gap` + `TERM_VIEWPORT` / `geom` / `TERM_RESUME_ACK`) emitted by
+    /// `send_resync_frames`. Any newer `send_resync_frames` for the same `sub_id` supersedes
+    /// the older pair atomically, and overflow eviction drops an entire resync pair cleanly
+    /// if no `Discardable` frames remain.
+    Resync,
+    /// Non-replayable lifecycle/control events (`TERM_EVENT` such as `child_exited` or
+    /// metadata notifications, `TERM_RESIZE`, non-resync control frames) that must NEVER be
+    /// evicted or suppressed on overflow.
+    Lifecycle,
+}
+
 struct QueuedFrame {
     sub_id: Option<u16>,
-    /// True for replayable stream frames (`TERM_DATA`, `TERM_VIEWPORT`, `TERM_RESUME_ACK`)
-    /// that may be evicted/suppressed on overflow in favor of an explicit `seq_gap` + fresh
-    /// `TERM_VIEWPORT`. False for non-replayable lifecycle/control events (`TERM_EVENT`,
-    /// `TERM_RESIZE`, `geom`) that must survive overflow and `pending_resync`.
-    discardable: bool,
+    kind: FrameKind,
     frame: WsFrame,
 }
 
-fn is_discardable_frame(frame: &WsFrame) -> bool {
+fn frame_kind_for(frame: &WsFrame) -> FrameKind {
     match frame {
-        WsFrame::Binary(b) if b.len() >= 2 && b[0] == WIRE_VERSION => matches!(
-            b[1],
-            FTYPE_TERM_DATA | FTYPE_TERM_VIEWPORT | FTYPE_TERM_RESUME_ACK
-        ),
-        WsFrame::Binary(_) => true,
-        WsFrame::Text(_) => true,
+        WsFrame::Binary(b) if b.len() >= 2 && b[0] == WIRE_VERSION => {
+            if matches!(
+                b[1],
+                FTYPE_TERM_DATA | FTYPE_TERM_VIEWPORT | FTYPE_TERM_RESUME_ACK
+            ) {
+                FrameKind::Discardable
+            } else {
+                FrameKind::Lifecycle
+            }
+        }
+        WsFrame::Binary(_) => FrameKind::Discardable,
+        WsFrame::Text(_) => FrameKind::Discardable,
     }
 }
 
@@ -194,18 +213,26 @@ impl PriorityOutbox {
         }
     }
 
-    /// Evict a discardable frame from tier `idx`, preferring the `sub_id` with
-    /// the largest discardable backlog in that tier so a flooding pane absorbs
-    /// its own overflow rather than evicting quiet neighbor panes. Purges all
-    /// remaining discardable frames of the evicted `sub_id` (preserving
-    /// non-discardable lifecycle/metadata frames) and flags it for resync.
-    /// Returns `(evicted_sub, triggered_resync)`.
-    fn evict_one_locked(g: &mut OutboxInner, idx: usize) -> (Option<u16>, bool) {
-        let evict_pos = if idx == OutboxTier::Active as usize || idx == OutboxTier::Background as usize {
+    /// Evict a discardable or resync frame from tier `idx`, preferring:
+    /// 1. The `sub_id` with the largest `Discardable` backlog in `Active`/`Background`
+    ///    (purging all remaining `Discardable`/`Resync` frames of that `sub_id` while
+    ///    preserving its `Lifecycle` events and flagging it for resync);
+    /// 2. Any non-sub `Discardable` frame in that tier;
+    /// 3. The oldest `Resync` pair in `Active`/`Background` (purging the whole pair
+    ///    for that `sub_id` atomically and re-flagging it for resync);
+    /// 4. NEVER evicting `Lifecycle` frames (`child_exited`, metadata, resize) in
+    ///    `Active`/`Background`.
+    ///
+    /// Returns `(evicted_sub, triggered_resync, evicted_any)`.
+    fn evict_one_locked(g: &mut OutboxInner, idx: usize) -> (Option<u16>, bool, bool) {
+        let is_term_tier =
+            idx == OutboxTier::Active as usize || idx == OutboxTier::Background as usize;
+        if is_term_tier {
+            // 1. Largest-backlog Discardable subscription victim.
             let mut counts: std::collections::HashMap<u16, (usize, usize)> =
                 std::collections::HashMap::new();
             for (pos, item) in g.queues[idx].iter().enumerate() {
-                if item.discardable {
+                if item.kind == FrameKind::Discardable {
                     if let Some(sid) = item.sub_id {
                         counts
                             .entry(sid)
@@ -214,45 +241,83 @@ impl PriorityOutbox {
                     }
                 }
             }
-            counts
+            if let Some((_, first_pos)) = counts
                 .into_values()
                 .max_by(|(c1, p1), (c2, p2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
-                .map(|(_, first_pos)| first_pos)
-                .or_else(|| g.queues[idx].iter().position(|item| item.discardable))
-                .unwrap_or(0)
-        } else {
-            g.queues[idx]
+            {
+                if let Some(evicted) = g.queues[idx].remove(first_pos) {
+                    g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                    if let Some(ev_sub) = evicted.sub_id {
+                        let before = g.queues[idx].len();
+                        g.queues[idx].retain(|item| {
+                            item.sub_id != Some(ev_sub) || item.kind == FrameKind::Lifecycle
+                        });
+                        let extra_purged = (before - g.queues[idx].len()) as u64;
+                        g.dropped[idx] = g.dropped[idx].saturating_add(extra_purged);
+                        g.pending_resync.insert(ev_sub);
+                        g.resync_edge.insert(ev_sub);
+                        return (Some(ev_sub), true, true);
+                    }
+                    return (None, false, true);
+                }
+            }
+
+            // 2. Non-subscription discardable frame (e.g., roster/layout_sync in Background).
+            if let Some(pos) = g.queues[idx]
                 .iter()
-                .position(|item| item.discardable)
-                .unwrap_or(0)
-        };
+                .position(|item| item.kind == FrameKind::Discardable)
+            {
+                let _ = g.queues[idx].remove(pos);
+                g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                return (None, false, true);
+            }
+
+            // 3. Oldest Resync pair: evict the entire pair atomically and re-flag resync.
+            if let Some(pos) = g.queues[idx]
+                .iter()
+                .position(|item| item.kind == FrameKind::Resync)
+            {
+                if let Some(evicted) = g.queues[idx].remove(pos) {
+                    g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                    if let Some(ev_sub) = evicted.sub_id {
+                        let before = g.queues[idx].len();
+                        g.queues[idx].retain(|item| {
+                            item.sub_id != Some(ev_sub) || item.kind == FrameKind::Lifecycle
+                        });
+                        let extra_purged = (before - g.queues[idx].len()) as u64;
+                        g.dropped[idx] = g.dropped[idx].saturating_add(extra_purged);
+                        g.pending_resync.insert(ev_sub);
+                        g.resync_edge.insert(ev_sub);
+                        return (Some(ev_sub), true, true);
+                    }
+                    return (None, false, true);
+                }
+            }
+
+            // 4. Only Lifecycle frames remain: never evict them.
+            return (None, false, false);
+        }
+
+        // Critical / Bulk tiers: oldest discardable if any, else FIFO head.
+        let evict_pos = g.queues[idx]
+            .iter()
+            .position(|item| item.kind == FrameKind::Discardable)
+            .unwrap_or(0);
         let Some(evicted) = g.queues[idx].remove(evict_pos) else {
-            return (None, false);
+            return (None, false, false);
         };
         g.dropped[idx] = g.dropped[idx].saturating_add(1);
-        if (idx == OutboxTier::Active as usize || idx == OutboxTier::Background as usize)
-            && evicted.sub_id.is_some()
-        {
-            if let Some(ev_sub) = evicted.sub_id {
-                let before = g.queues[idx].len();
-                // Purge ONLY discardable stream frames for `ev_sub`, preserving
-                // non-replayable lifecycle events (`child_exited`, metadata, resize).
-                g.queues[idx].retain(|item| item.sub_id != Some(ev_sub) || !item.discardable);
-                let extra_purged = (before - g.queues[idx].len()) as u64;
-                g.dropped[idx] = g.dropped[idx].saturating_add(extra_purged);
-                g.pending_resync.insert(ev_sub);
-                g.resync_edge.insert(ev_sub);
-                return (Some(ev_sub), true);
-            }
-        }
-        (evicted.sub_id, false)
+        (evicted.sub_id, false, true)
     }
 
     fn enforce_tier_cap(g: &mut OutboxInner, idx: usize) -> bool {
         let mut trigger_resync = false;
         while g.queues[idx].len() > TIER_CAPS[idx] {
-            let (_, trig) = Self::evict_one_locked(g, idx);
+            let (_, trig, evicted_any) = Self::evict_one_locked(g, idx);
             trigger_resync |= trig;
+            if !evicted_any {
+                break;
+            }
         }
         trigger_resync
     }
@@ -262,22 +327,25 @@ impl PriorityOutbox {
         g: &mut OutboxInner,
         idx: usize,
         sub_id: Option<u16>,
-        discardable: bool,
+        kind: FrameKind,
         frame: WsFrame,
     ) -> (bool, bool) {
         let mut trigger_resync = false;
         while g.queues[idx].len() >= TIER_CAPS[idx] {
-            let (ev_sub, trig) = Self::evict_one_locked(g, idx);
+            let (ev_sub, trig, evicted_any) = Self::evict_one_locked(g, idx);
             trigger_resync |= trig;
             // If we just evicted this same sub's stream frames and the incoming
             // frame is discardable, do NOT enqueue a post-gap stream frame.
-            if discardable && ev_sub.is_some() && ev_sub == sub_id {
+            if kind == FrameKind::Discardable && ev_sub.is_some() && ev_sub == sub_id {
                 return (false, trigger_resync);
+            }
+            if !evicted_any {
+                break;
             }
         }
         g.queues[idx].push_back(QueuedFrame {
             sub_id,
-            discardable,
+            kind,
             frame,
         });
         (true, trigger_resync)
@@ -291,8 +359,8 @@ impl PriorityOutbox {
             if g.closed {
                 return false;
             }
-            let disc = is_discardable_frame(&frame);
-            Self::push_locked(&mut g, idx, None, disc, frame)
+            let kind = frame_kind_for(&frame);
+            Self::push_locked(&mut g, idx, None, kind, frame)
         };
         self.shared.notify.notify_one();
         if trigger_resync {
@@ -312,18 +380,18 @@ impl PriorityOutbox {
         self.send(tier, WsFrame::Binary(bytes))
     }
 
-    fn send_sub_inner(&self, sub_id: u16, discardable: bool, frame: WsFrame) -> bool {
+    fn send_sub_inner(&self, sub_id: u16, kind: FrameKind, frame: WsFrame) -> bool {
         let (enqueued, trigger_resync) = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
                 return false;
             }
             let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
-            if discardable && g.pending_resync.contains(&sub_id) {
+            if kind == FrameKind::Discardable && g.pending_resync.contains(&sub_id) {
                 g.dropped[idx] = g.dropped[idx].saturating_add(1);
                 return false;
             }
-            Self::push_locked(&mut g, idx, Some(sub_id), discardable, frame)
+            Self::push_locked(&mut g, idx, Some(sub_id), kind, frame)
         };
         self.shared.notify.notify_one();
         if trigger_resync {
@@ -341,13 +409,13 @@ impl PriorityOutbox {
     /// Returns `true` if the frame was enqueued, `false` if dropped due to `pending_resync`
     /// or closed outbox (callers should check `is_closed()` before terminating).
     pub fn send_sub(&self, sub_id: u16, frame: WsFrame) -> bool {
-        let disc = is_discardable_frame(&frame);
-        self.send_sub_inner(sub_id, disc, frame)
+        let kind = frame_kind_for(&frame);
+        self.send_sub_inner(sub_id, kind, frame)
     }
 
     /// Enqueue a non-discardable lifecycle/control frame for `sub_id` (survives overflow & `pending_resync`).
     pub fn send_sub_event(&self, sub_id: u16, frame: WsFrame) -> bool {
-        self.send_sub_inner(sub_id, false, frame)
+        self.send_sub_inner(sub_id, FrameKind::Lifecycle, frame)
     }
 
     pub fn send_binary_sub(&self, sub_id: u16, bytes: Bytes) -> bool {
@@ -363,8 +431,8 @@ impl PriorityOutbox {
 
     /// Enqueue a batch of attach/resync frames (e.g. `seq_gap` + `TERM_VIEWPORT`)
     /// atomically under the outbox lock, clearing `pending_resync` for `sub_id`
-    /// and purging any stale discardable frames for `sub_id` first while preserving
-    /// non-replayable lifecycle events.
+    /// and purging any stale `Discardable` AND superseded `Resync` frames for
+    /// `sub_id` first while preserving non-replayable `Lifecycle` events.
     pub fn send_resync_frames(&self, sub_id: u16, frames: Vec<WsFrame>) -> bool {
         let trigger_resync = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -375,13 +443,26 @@ impl PriorityOutbox {
             g.resync_edge.remove(&sub_id);
             let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
             g.queues[OutboxTier::Active as usize]
-                .retain(|item| item.sub_id != Some(sub_id) || !item.discardable);
+                .retain(|item| item.sub_id != Some(sub_id) || item.kind == FrameKind::Lifecycle);
             g.queues[OutboxTier::Background as usize]
-                .retain(|item| item.sub_id != Some(sub_id) || !item.discardable);
+                .retain(|item| item.sub_id != Some(sub_id) || item.kind == FrameKind::Lifecycle);
+            // Make room for the full resync batch BEFORE pushing so a resync pair can
+            // never split itself or evict a neighbor's Lifecycle frame.
             let mut trig = false;
-            for f in frames {
-                let (_, t) = Self::push_locked(&mut g, idx, Some(sub_id), false, f);
+            let target_len = TIER_CAPS[idx].saturating_sub(frames.len());
+            while g.queues[idx].len() > target_len {
+                let (_, t, evicted_any) = Self::evict_one_locked(&mut g, idx);
                 trig |= t;
+                if !evicted_any {
+                    break;
+                }
+            }
+            for f in frames {
+                g.queues[idx].push_back(QueuedFrame {
+                    sub_id: Some(sub_id),
+                    kind: FrameKind::Resync,
+                    frame: f,
+                });
             }
             trig
         };
@@ -749,6 +830,116 @@ mod rv_hard_tests {
                 .await
                 .is_err(),
             "wait_resync must not busy-spin while pending without a new eviction"
+        );
+    }
+
+    #[tokio::test]
+    async fn rv3_resync_frames_do_not_accumulate_or_evict_neighbor_child_exited() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        // Both sub 1 and sub 2 sit in Background (focused_sub = 0).
+        tx.send_binary_sub(
+            2,
+            pack_frame(
+                FTYPE_TERM_EVENT,
+                2,
+                1,
+                br#"{"type":"child_exited","exit_code":0}"#,
+            ),
+        );
+        // Simulate a stalled reader while sub 1 floods and immediately resyncs on every overflow.
+        let mut resyncs = 0usize;
+        for seq in 1..=20_000u64 {
+            tx.send_binary_sub(1, pack_frame(FTYPE_TERM_DATA, 1, seq, b"flood"));
+            if tx.needs_resync(1) {
+                resyncs += 1;
+                tx.send_resync_frames(
+                    1,
+                    vec![
+                        WsFrame::Binary(pack_frame(
+                            FTYPE_TERM_EVENT,
+                            1,
+                            seq,
+                            br#"{"type":"seq_gap","reason":"outbox_overflow"}"#,
+                        )),
+                        WsFrame::Binary(pack_frame(FTYPE_TERM_VIEWPORT, 1, seq, b"vp")),
+                    ],
+                );
+            }
+        }
+        assert!(resyncs > 10, "expected repeated resync cycles");
+        assert!(
+            !tx.needs_resync(2),
+            "quiet neighbor sub 2 must never be flagged for resync"
+        );
+
+        tx.close();
+        let mut sub2_child_exited = false;
+        let mut sub1_gaps = 0usize;
+        let mut sub1_vps = 0usize;
+        while let Some(f) = rx.recv().await {
+            if let WsFrame::Binary(raw) = f {
+                if let Some((ft, sid, _, pl)) = unpack_frame(&raw) {
+                    if sid == 2
+                        && ft == FTYPE_TERM_EVENT
+                        && std::str::from_utf8(pl).unwrap_or("").contains("child_exited")
+                    {
+                        sub2_child_exited = true;
+                    }
+                    if sid == 1 && ft == FTYPE_TERM_EVENT {
+                        sub1_gaps += 1;
+                    }
+                    if sid == 1 && ft == FTYPE_TERM_VIEWPORT {
+                        sub1_vps += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            sub2_child_exited,
+            "neighbor sub 2 child_exited lifecycle frame must never be evicted"
+        );
+        assert!(
+            sub1_gaps <= 1 && sub1_vps <= 1,
+            "newer resync frames must supersede prior queued resync pair (gaps={sub1_gaps}, vps={sub1_vps})"
+        );
+    }
+
+    #[tokio::test]
+    async fn rv3_stale_viewports_are_superseded_while_reader_stalled() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        tx.set_focused_sub(1);
+        for round in 1..=200u64 {
+            tx.send_resync_frames(
+                1,
+                vec![
+                    WsFrame::Binary(pack_frame(
+                        FTYPE_TERM_EVENT,
+                        1,
+                        round,
+                        br#"{"type":"seq_gap","reason":"outbox_overflow"}"#,
+                    )),
+                    WsFrame::Binary(pack_frame(
+                        FTYPE_TERM_VIEWPORT,
+                        1,
+                        round,
+                        format!("vp-{round}").as_bytes(),
+                    )),
+                ],
+            );
+        }
+        tx.close();
+        let mut vps = Vec::new();
+        while let Some(f) = rx.recv().await {
+            if let WsFrame::Binary(raw) = f {
+                if let Some((FTYPE_TERM_VIEWPORT, 1, seq, _)) = unpack_frame(&raw) {
+                    vps.push(seq);
+                }
+            }
+        }
+        assert_eq!(
+            vps,
+            vec![200],
+            "only the newest resync viewport should remain queued"
         );
     }
 }
