@@ -1424,23 +1424,45 @@ impl ObjectModelStore {
     }
 
     /// Peer side of migration step 3: `hub` asked this node to give up a
-    /// block the hub's tree places. It leaves this store, and the daemon
-    /// must rewrite the block's shim metadata and checkpoint meta to
-    /// `GiveUp::rewrite_home` *before* it writes this store and
-    /// acknowledges. A shim from v2.0 has no home, which boot step 4 would
-    /// read as this node's own and reap once the block is out of the store.
-    /// `None` if this store doesn't hold the block.
-    pub fn give_up_block(&mut self, id: &BlockId, hub: &NodeId) -> Option<GiveUp> {
-        let removed = self.remove_block(id)?;
-        Some(GiveUp { block_id: id.clone(), removed, rewrite_home: hub.clone() })
+    /// block the hub's tree places. Only a block this store holds detached
+    /// is given up: it leaves this store, and the daemon must rewrite the
+    /// block's shim metadata and checkpoint meta to `GiveUp::rewrite_home`
+    /// *before* it writes this store and acknowledges. A shim from v2.0 has
+    /// no home, which boot step 4 would read as this node's own and reap
+    /// once the block is out of the store. A block this node's own tree
+    /// places stays here, and the hub drops its leaf ([`GiveUpRefused::Placed`]).
+    pub fn give_up_block(&mut self, id: &BlockId, hub: &NodeId) -> Result<GiveUp, GiveUpRefused> {
+        let b = self.block(id).ok_or(GiveUpRefused::NotHeld)?;
+        if !self.is_local(b) {
+            return Err(GiveUpRefused::NotHeld);
+        }
+        let detached = self.sessions.iter().any(|s| s.detached_block_ids.contains(id));
+        if !detached {
+            return Err(GiveUpRefused::Placed);
+        }
+        let removed = self.remove_block(id).ok_or(GiveUpRefused::NotHeld)?;
+        Ok(GiveUp { block_id: id.clone(), removed, rewrite_home: hub.clone() })
+    }
+
+    /// Whether this store places `id` in one of its windows.
+    fn places(&self, id: &BlockId) -> bool {
+        self.sessions.iter().any(|s| s.windows.iter().any(|w| w.block_ids().contains(&id)))
     }
 
     /// Node side of boot step 5: `home` sent `listed`
-    /// ([`Self::home_list_for`]). The node reports the listed blocks it
-    /// still runs; gives up a listed block its own store still holds (a
-    /// give-up the node didn't finish before a crash); and hangs up every
-    /// PTY, and deletes every checkpoint, homed on `home` that the list
-    /// doesn't name. A PTY whose home is unknown is never touched here.
+    /// ([`Self::home_list_for`]). For each listed block the node runs:
+    /// - homed on `home`: running;
+    /// - with no home (a v2.0 shim) and detached in this node's own store:
+    ///   running, and given up now (a give-up the node didn't finish before
+    ///   a crash);
+    /// - with no home and placed by this node's own tree: kept here, as in
+    ///   migration step 3; not running for `home`, which drops its leaf;
+    /// - homed on another node: not running for `home`. An 8-hex ID minted
+    ///   on two nodes never lets one hub claim the other's PTY.
+    ///
+    /// The node also hangs up every PTY, and deletes every checkpoint,
+    /// homed on `home` that the list doesn't name. A PTY whose home is
+    /// unknown is never touched here.
     pub fn reconcile_home_list(
         &mut self,
         home: &NodeId,
@@ -1449,11 +1471,17 @@ impl ObjectModelStore {
     ) -> HomeListReconciliation {
         let mut out = HomeListReconciliation::default();
         for id in listed {
-            if local.contains_key(id) {
-                out.running.push(id.clone());
-            }
-            if self.block(id).is_some_and(|b| self.is_local(b)) {
-                out.give_up.extend(self.give_up_block(id, home));
+            let Some(pty) = local.get(id) else { continue };
+            match pty.home() {
+                Some(h) if h == home => out.running.push(id.clone()),
+                Some(_) => {}
+                None if self.places(id) => out.kept_placed.push(id.clone()),
+                None => {
+                    out.running.push(id.clone());
+                    if let Ok(g) = self.give_up_block(id, home) {
+                        out.give_up.push(g);
+                    }
+                }
             }
         }
         for (id, pty) in local {
@@ -1466,6 +1494,16 @@ impl ObjectModelStore {
         }
         out
     }
+}
+
+/// Why [`ObjectModelStore::give_up_block`] kept a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveUpRefused {
+    /// This node's own tree places the block: it stays in this store, and
+    /// the node answers so; the hub drops its leaf (migration step 3).
+    Placed,
+    /// This store doesn't hold the block as one of its own.
+    NotHeld,
 }
 
 /// A block a node gave up to its hub ([`ObjectModelStore::give_up_block`]).
@@ -1484,8 +1522,11 @@ pub struct HomeListReconciliation {
     /// Listed blocks this node still runs; the home removes the rest with
     /// `block_closed` (or drops them from their hold).
     pub running: Vec<BlockId>,
-    /// Listed blocks this node's own store still held, now given up.
+    /// Listed blocks this node's own store still held detached, now given up.
     pub give_up: Vec<GiveUp>,
+    /// Listed blocks this node's own tree places: kept here; `home` drops
+    /// them from its store, and its step 5 list stops naming them.
+    pub kept_placed: Vec<BlockId>,
     /// PTYs homed on that home that the list doesn't name: hang them up.
     pub reap: Vec<BlockId>,
     /// Checkpoints homed on that home that the list doesn't name: delete.
@@ -2009,10 +2050,12 @@ pub enum InputVerdict {
     Write,
     /// Already written: skip it, ack `ok: true, deduped: true`.
     Duplicate,
-    /// The original is still being written: skip it, ack
-    /// `ok: false, deduped: false, error: "in_flight"`. The client keeps it
-    /// and sends it again after the original's ack, which then gets
-    /// `Duplicate` or, if the original failed, `Write`.
+    /// The original is still being written, or every slot of the window
+    /// holds a write still in flight: skip it, ack
+    /// `ok: false, deduped: false, error: "in_flight"` (over a control
+    /// method, `conflict` with message `in_flight`, [`Self::rpc_error`]).
+    /// The client keeps it and sends it again after an ack, which then gets
+    /// `Duplicate` or `Write`.
     InFlight,
 }
 
@@ -2025,6 +2068,14 @@ pub struct InputAck {
 }
 
 impl InputVerdict {
+    /// The error `kore.terminal.write` (direct or through `block.method`)
+    /// and `block.event` answer for a verdict, if any. `Duplicate` is a
+    /// success with the method's normal result (`{}` for `block.event`;
+    /// `{bytes_written: 0}` for `write`, which wrote nothing this time).
+    pub fn rpc_error(self) -> Option<RpcError> {
+        (self == InputVerdict::InFlight).then(|| RpcError::new(ErrorCode::Conflict, "in_flight"))
+    }
+
     /// The ack for a verdict that skips the write (`None` for `Write`,
     /// whose ack comes from the write's outcome).
     pub fn ack(self) -> Option<InputAck> {
@@ -2048,12 +2099,18 @@ impl InputDedupWindow {
             Some(false) => return InputVerdict::InFlight,
             None => {}
         }
-        self.slots.insert(client_seq, false);
-        while self.slots.len() > INPUT_DEDUP_WINDOW {
-            // Evict the oldest written value; an in-flight one stays.
-            let Some(oldest) = self.slots.iter().find(|(_, written)| **written).map(|(s, _)| *s) else { break };
-            self.slots.remove(&oldest);
+        if self.slots.len() >= INPUT_DEDUP_WINDOW {
+            // Make room by evicting the oldest written value. If every slot
+            // is still in flight, refuse: the window never grows past its
+            // bound, and the client retries after an ack frees a slot.
+            match self.slots.iter().find(|(_, written)| **written).map(|(s, _)| *s) {
+                Some(oldest) => {
+                    self.slots.remove(&oldest);
+                }
+                None => return InputVerdict::InFlight,
+            }
         }
+        self.slots.insert(client_seq, false);
         InputVerdict::Write
     }
 
@@ -3383,8 +3440,8 @@ pub struct DesiredSize {
     pub updated_at: String,
 }
 
-/// `kore.terminal.size` result, and the `size_changed` event's payload
-/// (rex-api/com.superlogical.terminal.size.txt).
+/// `kore.terminal.size` result (rex-api/com.superlogical.terminal.size.txt).
+/// The `size_changed` event has its own shape ([`SizeChangedPayload`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSizeResult {
     pub columns: u32,
@@ -3618,7 +3675,8 @@ pub struct ProgramOwner {
     pub name: String,
 }
 
-/// `kore.terminal.pwd` result, and the `pwd_changed` event's payload.
+/// `kore.terminal.pwd` result. The `pwd_changed` event has its own shape,
+/// with `pwd` required ([`PwdChangedPayload`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPwdResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4093,6 +4151,13 @@ impl Event {
     pub fn snapshot_scope(&self) -> Option<SnapshotScope> {
         match self {
             Event::SessionEvent(e) => Some(SnapshotScope::Session(e.session_id.clone())),
+            // A replacement falls under the original's snapshot: it sits at
+            // the original's seq, so it is deferred and dropped the same way.
+            Event::EventDropped(d) => match d.event_type.as_str() {
+                "session_created" | "session_destroyed" | "session_moved" => Some(SnapshotScope::SessionList),
+                t if EVENT_TYPES.contains(&t) => None,
+                _ => d.session_id.clone().map(SnapshotScope::Session),
+            },
             Event::SessionCreated(_) | Event::SessionDestroyed(_) | Event::SessionMoved(_) => Some(SnapshotScope::SessionList),
             _ => None,
         }
@@ -5575,10 +5640,15 @@ pub fn migrate_layout_tree(
     if let Some(root) = root {
         let window_id = WindowId::from_uuid(mint());
         let focused_block_id = focused.filter(|f| placed.contains(f)).unwrap_or_else(|| placed[0].clone());
-        let tiled_zoomed_block_id = zoomed.filter(|z| placed.contains(z));
-        // v2.0 zooms only the focused block, and Rex's zoomed_block_id is
-        // "the focused block, if it is zoomed" (rex-api/session.view.txt).
-        let zoomed_block_id = tiled_zoomed_block_id.clone().filter(|z| *z == focused_block_id);
+        // v2.0 lets focus and zoom differ: `focus()` doesn't clear the zoom,
+        // `zoom(Some(id))` doesn't move focus, and a focused leaf that goes
+        // away falls back to the first leaf. In Rex, focus on a different
+        // tiled block ends the tiled zoom (rex-api/session.zoom_block.txt),
+        // so the zoom migrates only when it is on the focused block, and
+        // then zoomed_block_id, "the focused block, if it is zoomed", is it
+        // too (invariant 7).
+        let tiled_zoomed_block_id = zoomed.filter(|z| *z == focused_block_id);
+        let zoomed_block_id = tiled_zoomed_block_id.clone();
         windows.push(WindowEntity {
             label: default_label("Window", window_id.as_str()),
             window_id: window_id.clone(),
@@ -7067,6 +7137,24 @@ mod tests {
         }
         assert_eq!(w.reserve(1), InputVerdict::InFlight, "still in flight");
         assert_eq!(w.reserve(2), InputVerdict::Write, "the oldest written value was evicted");
+        // agy round 3, Medium 4: every slot in flight. The window refuses
+        // new reservations instead of growing.
+        let mut w = InputDedupWindow::default();
+        for seq in 1..=INPUT_DEDUP_WINDOW as u64 {
+            assert_eq!(w.reserve(seq), InputVerdict::Write);
+        }
+        for seq in (INPUT_DEDUP_WINDOW as u64 + 1)..(INPUT_DEDUP_WINDOW as u64 + 100) {
+            assert_eq!(w.reserve(seq), InputVerdict::InFlight, "full of writes in flight");
+        }
+        assert_eq!(w.slots.len(), INPUT_DEDUP_WINDOW, "bounded");
+        w.commit(1);
+        assert_eq!(w.reserve(9_999), InputVerdict::Write, "an ack frees a slot");
+        assert_eq!(w.slots.len(), INPUT_DEDUP_WINDOW);
+        assert_eq!(w.reserve(1), InputVerdict::InFlight, "full again: the window refuses rather than grows");
+        // Over a control method: conflict "in_flight", exit 1.
+        let e = InputVerdict::InFlight.rpc_error().unwrap();
+        assert_eq!((e.code, e.message.as_str(), e.code.cli_exit_code()), (ErrorCode::Conflict, "in_flight", 1));
+        assert!(InputVerdict::Duplicate.rpc_error().is_none() && InputVerdict::Write.rpc_error().is_none());
 
         // Finding 13: a bad instance_id is refused, not silently replaced.
         assert_eq!(validate_instance_id("bad\u{7}id").unwrap_err().code, ErrorCode::BadRequest);
@@ -8263,29 +8351,48 @@ mod tests {
     fn give_ups_and_flapping_links_never_reap_a_remote_pty() {
         let hub = NodeId::from("n-hub");
         // Round 3 finding 2: the peer (this store, node n-local) gives up
-        // b(1), whose v2.0 shim has no home, to the hub. The daemon rewrites
-        // the shim's home before writing the store, so the next boot leaves
-        // it for the hub instead of reaping it.
+        // b(5), held detached, whose v2.0 shim has no home. The daemon
+        // rewrites the shim's home before writing the store, so the next
+        // boot leaves it for the hub instead of reaping it.
         let mut peer = sample_store();
-        let g = peer.give_up_block(&b(1), &hub).unwrap();
+        let g = peer.give_up_block(&b(5), &hub).unwrap();
         assert_eq!(g.rewrite_home, hub);
-        assert!(peer.block(&b(1)).is_none());
-        let rewritten: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: Some(hub.clone()) })].into();
+        assert!(peer.block(&b(5)).is_none());
+        let rewritten: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: Some(hub.clone()) })].into();
         let r = peer.clone().reconcile_boot(&rewritten);
-        assert!(r.reap.is_empty() && r.foreign == [(b(1), hub.clone())], "{r:?}");
-        let not_rewritten: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: None })].into();
-        assert_eq!(peer.clone().reconcile_boot(&not_rewritten).reap, [b(1)], "why the rewrite must come first");
-        // The hub's list then confirms it.
-        let listed: BTreeSet<BlockId> = [b(1)].into();
+        assert!(r.reap.is_empty() && r.foreign == [(b(5), hub.clone())], "{r:?}");
+        let not_rewritten: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: None })].into();
+        assert_eq!(peer.clone().reconcile_boot(&not_rewritten).reap, [b(5)], "why the rewrite must come first");
+        let listed: BTreeSet<BlockId> = [b(5)].into();
         let h = peer.reconcile_home_list(&hub, &listed, &rewritten);
-        assert_eq!((h.running.as_slice(), h.reap.len()), (std::slice::from_ref(&b(1)), 0));
-        // A peer that crashed before its give-up: the hub's list finishes it.
+        assert_eq!((h.running.as_slice(), h.reap.len()), (std::slice::from_ref(&b(5)), 0));
+
+        // agy round 3, High 3: a block the peer's own tree places is kept,
+        // and the hub drops its leaf (migration step 3).
+        let mut peer = sample_store();
+        assert_eq!(peer.give_up_block(&b(1), &hub).unwrap_err(), GiveUpRefused::Placed);
+        assert!(peer.block(&b(1)).is_some(), "still placed here");
+        assert_eq!(peer.give_up_block(&b(2), &hub).unwrap_err(), GiveUpRefused::NotHeld, "b(2) runs on n-gpu");
+        assert_eq!(peer.give_up_block(&b(77), &hub).unwrap_err(), GiveUpRefused::NotHeld);
+
+        // A peer that crashed before its give-up: the hub's list finishes it
+        // for a detached block, and keeps a placed one here.
         let mut crashed = sample_store();
-        let local: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: None })].into();
+        let local: BTreeMap<BlockId, LocalPty> =
+            [(b(1), LocalPty::Live { home: None }), (b(5), LocalPty::Live { home: None })].into();
+        let listed: BTreeSet<BlockId> = [b(1), b(5)].into();
         let h = crashed.reconcile_home_list(&hub, &listed, &local);
-        assert_eq!(h.give_up.iter().map(|g| &g.block_id).collect::<Vec<_>>(), [&b(1)]);
-        assert!(crashed.block(&b(1)).is_none() && h.reap.is_empty());
-        assert!(crashed.give_up_block(&b(77), &hub).is_none());
+        assert_eq!(h.give_up.iter().map(|g| &g.block_id).collect::<Vec<_>>(), [&b(5)]);
+        assert_eq!(h.running, [b(5)]);
+        assert_eq!(h.kept_placed, [b(1)]);
+        assert!(crashed.block(&b(1)).is_some() && crashed.block(&b(5)).is_none() && h.reap.is_empty());
+
+        // An 8-hex ID on two hubs: a PTY homed on another hub is never
+        // claimed as running for this one, and never reaped by it.
+        let mut node = ObjectModelStore::new("h-gpu".into(), "n-gpu".into());
+        let other_hub: BTreeMap<BlockId, LocalPty> = [(b(6), LocalPty::Live { home: Some("n-hub-2".into()) })].into();
+        let h = node.reconcile_home_list(&hub, &[b(6)].into(), &other_hub);
+        assert!(h.running.is_empty() && h.reap.is_empty() && h.give_up.is_empty() && h.kept_placed.is_empty(), "{h:?}");
 
         // Finding 7: the hub holds b(9) for undo on n-gpu, out of its
         // store. Its step 5 list names it, so the node keeps it running.
@@ -8309,6 +8416,95 @@ mod tests {
         assert_eq!(h.reap, [b(8)], "only the closed block is hung up");
         assert_eq!(h.delete_checkpoints, [b(10)]);
         assert!(h.running.contains(&held) && h.running.contains(&b(2)));
+    }
+
+    #[test]
+    fn migration_drops_a_zoom_that_isnt_on_the_focused_block() {
+        // agy round 3, High 1: v2.0 lets focus and zoom differ; migration
+        // must still produce a store that boots.
+        let leaf = |id: &str| json!({"type": "leaf", "block_id": id});
+        let root = json!({"type": "split", "id": "sp-1", "dir": "row", "ratio": 0.5,
+            "a": leaf("block:aaaa0001"), "b": leaf("block:aaaa0002")});
+        let legacy = |id: &str| LegacyBlock { block_id: BlockId::new(id), label: "b".into(), host_id: "h-local".into(), node_id: "n-local".into(), created_at_ms: 1 };
+        let blocks = [legacy("block:aaaa0001"), legacy("block:aaaa0002")];
+        let mut n = 0u128;
+        let mut mint = || {
+            n += 1;
+            uuid_v7(1_797_612_000_000, n)
+        };
+        let shapes = [
+            // focus() moved focus without clearing the zoom.
+            ("focus moved after zoom", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0001", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0001"), None),
+            // zoom(Some(other)) zoomed a block without moving focus.
+            ("zoom of another block", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0002", "zoomed_block": "block:aaaa0001"}), Some("block:aaaa0002"), None),
+            // The focused leaf died; focus fell back to the first leaf.
+            ("dead focused leaf", json!({"revision": 4, "root": root, "focused_block": "block:dead0001", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0001"), None),
+            // No focus recorded at all.
+            ("no focus", json!({"revision": 4, "root": root, "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0001"), None),
+            // The ordinary shape: zoom on the focused block migrates.
+            ("zoom on focus", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0002", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0002"), Some("block:aaaa0002")),
+            // A zoom on a leaf the tree no longer has.
+            ("zoom on a dead leaf", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0001", "zoomed_block": "block:dead0002"}), Some("block:aaaa0001"), None),
+        ];
+        for (what, old, focus, zoom) in shapes {
+            let m = migrate(Some(&old), &blocks, &BTreeMap::new(), false, &mut mint).unwrap();
+            m.store.check_invariants().unwrap_or_else(|e| panic!("{what}: {e}"));
+            let w = &m.store.sessions[0].windows[0];
+            assert_eq!(w.focused_block_id.as_ref().map(BlockId::as_str), focus, "{what}");
+            assert_eq!(w.tiled_zoomed_block_id.as_ref().map(BlockId::as_str), zoom, "{what}");
+            assert_eq!(w.zoomed_block_id, w.tiled_zoomed_block_id, "{what}");
+            // It boots: restore and write back.
+            m.store.restore().persist(|s| s.check_invariants()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_dropped_event_falls_under_its_originals_snapshot() {
+        // agy round 3, High 2.
+        let s = SessionId::from_uuid(7);
+        let in_session = |event| Event::SessionEvent(SessionEventEnvelope { session_id: s.clone(), event });
+        let block_event = in_session(SessionEvent::BlockEvent(BlockEventPayload {
+            block_id: b(1),
+            creator_name: TERMINAL_CREATOR.into(),
+            name: "title_changed".into(),
+            payload: json!({"title": "x".repeat(10)}),
+        }));
+        let originals = [
+            block_event,
+            in_session(SessionEvent::SessionViewChanged(RevisionPayload { revision: 4 })),
+            in_session(SessionEvent::BlockCreated(BlockRef { block_id: b(1) })),
+            Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: s.clone(), label: "w".into() } }),
+            Event::SessionDestroyed(SessionRef { session_id: s.clone() }),
+            Event::SessionMoved(SessionMovedPayload { session_id: s.clone(), before_session_id: None }),
+            Event::ClientJoined(ClientPayload { client: client_info() }),
+            Event::HostsChanged(HostsChangedPayload { hash: "h".into() }),
+        ];
+        for e in &originals {
+            assert_eq!(e.dropped(2_000_000).snapshot_scope(), e.snapshot_scope(), "{e:?}");
+        }
+        let perform = Event::ClientPerformRequested(ClientPerformRequestedPayload {
+            call_id: "1".into(),
+            action: "a".into(),
+            args: None,
+            origin: None,
+            session_id: Some(s.clone()),
+            block_id: None,
+            requested_by: ClientId::from_uuid(2),
+            timeout_ms: 1,
+        });
+        assert_eq!(perform.call_ended().unwrap().snapshot_scope(), None, "call_ended is never suppressed");
+        assert_eq!(perform.dropped(9).snapshot_scope(), None, "a top-level type with a session_id is still unscoped");
+        // In a SeqTracker: a dropped block_event of S at or below the attach
+        // response's seq is held back and then dropped, as the original would be.
+        let mut t = SeqTracker::default();
+        let p = PendingSnapshot::Scope(SnapshotScope::Session(s.clone()));
+        t.begin_snapshot(&p);
+        let dropped = originals[0].dropped(2_000_000);
+        assert_eq!(t.observe(1, dropped.snapshot_scope().as_ref()), SeqVerdict::Defer);
+        assert_eq!(t.observe(2, dropped.snapshot_scope().as_ref()), SeqVerdict::Defer);
+        t.end_snapshot(&p, 1, &[SnapshotScope::Session(s.clone())]);
+        assert_eq!(t.settle(1, dropped.snapshot_scope().as_ref()), SeqVerdict::Stale);
+        assert_eq!(t.settle(2, dropped.snapshot_scope().as_ref()), SeqVerdict::Apply);
     }
 
     #[test]
