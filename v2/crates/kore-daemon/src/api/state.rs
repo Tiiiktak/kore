@@ -135,6 +135,7 @@ async fn api_undo_post(
             };
             if let Some(b) = blk {
                 let _ = st.pty.kill_block(&b.id);
+                st.layout_remove_leaf(&b.id);
                 st.notify_roster();
             }
             st.store.push_undo_close(rec.clone());
@@ -163,6 +164,7 @@ async fn api_undo_post(
                 .await
             {
                 Ok(blk) => {
+                    st.layout_ensure_leaf(&blk.id);
                     st.notify_roster();
                     let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({
                         "t": "undo_close",

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kore_proto::terminal_event::TermEventPayload;
 use kore_proto::wire::ScrollbackChunk;
 use kore_pty::BlockEvent;
 use serde_json::json;
@@ -15,8 +16,8 @@ use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox};
 use crate::ws::{
-    pack_frame, tier_for_sub, BroadcastEvent, FTYPE_TERM_DATA, FTYPE_TERM_EVENT,
-    FTYPE_TERM_RESIZE, FTYPE_TERM_RESUME_ACK, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_VIEWPORT,
+    pack_frame, tier_for_sub, BroadcastEvent, FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_RESIZE,
+    FTYPE_TERM_RESUME_ACK, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_VIEWPORT,
 };
 
 pub(crate) fn spawn_broadcast_pusher(
@@ -39,7 +40,12 @@ pub(crate) fn spawn_broadcast_pusher(
                                 break;
                             }
                         }
-                        Ok(BroadcastEvent::LayoutSync(v)) | Ok(BroadcastEvent::LayoutTree(v)) => {
+                        Ok(BroadcastEvent::LayoutSync(v)) => {
+                            if !outbox.send_json(OutboxTier::Background, &v) && outbox.is_closed() {
+                                break;
+                            }
+                        }
+                        Ok(BroadcastEvent::LayoutTree(v)) => {
                             if !outbox.send_json(OutboxTier::Background, &v) && outbox.is_closed() {
                                 break;
                             }
@@ -106,9 +112,10 @@ pub(crate) fn emit_attach_payload(
             "resumed": true,
             "cols": attach.block.size.cols,
             "rows": attach.block.size.rows,
-            "seq": seq,
         }))
         .unwrap_or_default();
+        // The binary frame header is the single source of truth for the resume
+        // watermark (`seq`); the JSON payload carries geometry only.
         outbox.send_binary(tier, pack_frame(FTYPE_TERM_RESUME_ACK, sub_id, seq, &ack));
         if !delta.is_empty() {
             outbox.send_binary(tier, pack_frame(FTYPE_TERM_DATA, sub_id, seq, delta));
@@ -117,8 +124,12 @@ pub(crate) fn emit_attach_payload(
     }
     if let Some(ref vp) = attach.viewport {
         if attach.had_gap {
-            let ev = serde_json::to_vec(&json!({ "type": "seq_gap", "seq": vp.seq }))
-                .unwrap_or_default();
+            let ev = serde_json::to_vec(&json!({
+                "type": "seq_gap",
+                "seq": vp.seq,
+                "reason": "since_seq_unavailable",
+            }))
+            .unwrap_or_default();
             outbox.send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev));
         }
         if let Ok(snap_bytes) = vp.to_bytes(true) {
@@ -126,6 +137,19 @@ pub(crate) fn emit_attach_payload(
                 tier,
                 pack_frame(FTYPE_TERM_VIEWPORT, sub_id, vp.seq, &snap_bytes),
             );
+            if attach.had_gap {
+                // The outbox is priority-based and not a strict FIFO across tiers,
+                // so repeat the marker after the authoritative viewport snapshot.
+                // Clients that discard state on `seq_gap` still observe the reset
+                // once the replacement snapshot has arrived.
+                let ev = serde_json::to_vec(&json!({
+                    "type": "seq_gap",
+                    "seq": vp.seq,
+                    "reason": "since_seq_unavailable",
+                }))
+                .unwrap_or_default();
+                outbox.send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev));
+            }
         }
         if want_scrollback && vp.scrollback_lines > 0 {
             if let Ok((start, total, lines)) = st.pty.scrollback_slice(block_id, None, 200) {
@@ -175,6 +199,26 @@ pub(crate) fn spawn_local_pump(
                         break;
                     }
                 }
+                Ok(BlockEvent::Metadata { seq, event }) => {
+                    if paused.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let tier = tier_for_sub(&focused, sub_id);
+                    let payload = match serde_json::to_vec(&TermEventPayload::Metadata {
+                        event,
+                        block_id: block_id.clone(),
+                        at: seq,
+                    }) {
+                        Ok(payload) => payload,
+                        Err(_) => continue,
+                    };
+                    if !outbox
+                        .send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &payload))
+                        && outbox.is_closed()
+                    {
+                        break;
+                    }
+                }
                 Ok(BlockEvent::Resized { size }) => {
                     let tier = tier_for_sub(&focused, sub_id);
                     if let Ok(pl) = serde_json::to_vec(&size) {
@@ -206,8 +250,8 @@ pub(crate) fn spawn_local_pump(
                 }
                 Ok(BlockEvent::Woken { .. }) => {
                     let tier = tier_for_sub(&focused, sub_id);
-                    let ev = serde_json::to_vec(&json!({ "type": "session_woken" }))
-                        .unwrap_or_default();
+                    let ev =
+                        serde_json::to_vec(&json!({ "type": "session_woken" })).unwrap_or_default();
                     outbox.send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &ev));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -216,9 +260,14 @@ pub(crate) fn spawn_local_pump(
                             if let Some(vp) = att.viewport {
                                 last_sent_seq.store(vp.seq, Ordering::Relaxed);
                                 let tier = tier_for_sub(&focused, sub_id);
-                                let ev = serde_json::to_vec(&json!({ "type": "seq_gap", "seq": vp.seq }))
-                                    .unwrap_or_default();
-                                outbox.send_binary(tier, pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev));
+                                let ev = serde_json::to_vec(
+                                    &json!({ "type": "seq_gap", "seq": vp.seq }),
+                                )
+                                .unwrap_or_default();
+                                outbox.send_binary(
+                                    tier,
+                                    pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev),
+                                );
                                 if let Ok(snap) = vp.to_bytes(true) {
                                     outbox.send_binary(
                                         tier,

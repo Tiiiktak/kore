@@ -88,8 +88,8 @@ async fn api_layout_split(
         }
     }
 
-    let (new_bid, created_block) = if let Some(nb) = explicit_new {
-        (nb, None)
+    let (new_bid, created_block, created_now) = if let Some(nb) = explicit_new {
+        (nb, None, false)
     } else if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
         let mut req = json!({ "provider": "shell" });
         if let Some(c) = body["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -113,7 +113,7 @@ async fn api_layout_split(
             );
         };
         st.notify_roster();
-        (bid, Some(resp["block"].clone()))
+        (bid, Some(resp["block"].clone()), true)
     } else {
         let name = full_session_name(body["name"].as_str().unwrap_or(""));
         let cwd = body["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
@@ -136,7 +136,7 @@ async fn api_layout_split(
                     "t": "block_created", "node_ip": st.self_ip, "block": blk_json,
                 })));
                 st.notify_roster();
-                (blk.id, Some(blk_json))
+                (blk.id, Some(blk_json), true)
             }
             Err(e) => {
                 return (
@@ -147,14 +147,39 @@ async fn api_layout_split(
         }
     };
 
+    // Serialize the tree mutation with block creation. Split owns leaf insertion
+    // so a newly created block becomes the focused split leaf instead of being
+    // pre-appended as an unfocused root leaf.
     let tree_snap = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
-        if tree.root.is_none() {
-            if let Some(ref a) = anchor {
-                tree.ensure_leaf(a);
+        let split_result = if tree.contains(&new_bid) {
+            // A concurrently reconciled leaf can already contain the id. The
+            // split call below would reject it, so surface the duplicate.
+            Err(format!("block already in layout tree: {new_bid}"))
+        } else {
+            let result = if tree.root.is_none() {
+                if let Some(ref a) = anchor {
+                    if a == &new_bid {
+                        tree.ensure_leaf(&new_bid);
+                        Ok(())
+                    } else {
+                        tree.split(Some(a), dir, ratio, &new_bid).map_err(|e| e.to_string())
+                    }
+                } else {
+                    // First block in an empty window becomes the root leaf.
+                    tree.ensure_leaf(&new_bid);
+                    Ok(())
+                }
+            } else {
+                tree.split(anchor.as_deref(), dir, ratio, &new_bid).map_err(|e| e.to_string())
+            };
+            result
+        };
+        if let Err(e) = split_result {
+            if created_now {
+                let _ = st.pty.kill_block(&new_bid);
+                st.layout_remove_leaf(&new_bid);
             }
-        }
-        if let Err(e) = tree.split(anchor.as_deref(), dir, ratio, &new_bid) {
             return bad_req(e.to_string());
         }
         tree.clone()

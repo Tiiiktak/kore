@@ -119,6 +119,7 @@ pub fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
 
 pub fn build_local_roster_json(st: &DaemonState) -> Value {
     let blocks = st.pty.list_blocks();
+    crate::server::sync_layout_from_blocks(st, &blocks);
     let sessions: Vec<Value> = blocks.iter().map(|b| block_to_session_json(st, b)).collect();
     let mut labels = st.store.labels();
     if !st.label.is_empty() && !labels.nodes.contains_key(&st.self_ip) {

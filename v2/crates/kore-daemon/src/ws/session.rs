@@ -46,17 +46,21 @@ struct SubEntry {
 }
 
 impl SubEntry {
-    fn abort(&self) {
-        match &self.backend {
+    async fn shutdown(&mut self) {
+        match &mut self.backend {
             SubBackend::Local { task, .. } => task.abort(),
-            SubBackend::Remote(bridge) => bridge.abort(),
+            SubBackend::Remote(bridge) => bridge.shutdown().await,
         }
     }
 }
 
 struct SessionCtx {
     st: DaemonState,
-    client_id: String,
+    /// Identity bound once by the first valid `hello`. Input dedup for this
+    /// connection must never be rebound by a later `hello`, otherwise a
+    /// reconnecting client could bypass its `(client_id, block_id)` dedup window.
+    bound_client_id: String,
+    hello_bound: bool,
     outbox: PriorityOutbox,
     focused: Arc<AtomicU16>,
     roster_sub: Arc<AtomicBool>,
@@ -100,7 +104,8 @@ pub async fn run_ws_session(
 
     let mut ctx = SessionCtx {
         st,
-        client_id,
+        bound_client_id: client_id,
+        hello_bound: false,
         outbox,
         focused,
         roster_sub,
@@ -119,20 +124,187 @@ pub async fn run_ws_session(
     }
 
     bg_task.abort();
-    ctx.cleanup();
+    ctx.cleanup().await;
     ctx.outbox.close();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn recv_text(rx: &mut crate::ws::outbox::OutboxReceiver) -> Value {
+        loop {
+            match rx.recv().await.expect("outbox closed") {
+                WsFrame::Text(text) => return serde_json::from_str(&text).unwrap(),
+                WsFrame::Binary(_) => continue,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_hello_cannot_rebind_existing_session_identity() {
+        let rdir = std::env::temp_dir().join(format!(
+            "kore-ws-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&rdir).unwrap();
+        // Session hello handling does not spawn PTYs; a bogus shim path avoids
+        // compiling the Linux-only shim just to exercise pure WS control state.
+        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
+            "host".into(),
+            rdir.clone(),
+            std::path::PathBuf::from("/bin/false"),
+        ).unwrap());
+        let st = DaemonState::new(
+            "host".into(),
+            "host".into(),
+            "test-host".into(),
+            "127.0.0.1".into(),
+            0,
+            "token".into(),
+            None,
+            None,
+            pty,
+            &rdir,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+
+        let initial = recv_text(&mut out_rx).await;
+        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
+        assert!(ephemeral.starts_with("ws_"));
+
+        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "first-client" }).to_string())).unwrap();
+        let first = recv_text(&mut out_rx).await;
+        assert_eq!(first["client_id"], "first-client");
+        assert_eq!(first["dedup_client_id"], "first-client");
+
+        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "attacker" }).to_string())).unwrap();
+        let duplicate = recv_text(&mut out_rx).await;
+        assert_eq!(duplicate["client_id"], "first-client");
+        assert_eq!(duplicate["dedup_client_id"], "first-client");
+
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
+    #[tokio::test]
+    async fn hello_without_client_id_keeps_ephemeral_identity() {
+        let rdir = std::env::temp_dir().join(format!(
+            "kore-ws-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&rdir).unwrap();
+        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
+            "host".into(),
+            rdir.clone(),
+            std::path::PathBuf::from("/bin/false"),
+        ).unwrap());
+        let st = DaemonState::new(
+            "host".into(),
+            "host".into(),
+            "test-host".into(),
+            "127.0.0.1".into(),
+            0,
+            "token".into(),
+            None,
+            None,
+            pty,
+            &rdir,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+
+        let initial = recv_text(&mut out_rx).await;
+        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
+        assert!(ephemeral.starts_with("ws_"));
+
+        in_tx.send(WsFrame::Text(json!({ "t": "hello" }).to_string())).unwrap();
+        let reply = recv_text(&mut out_rx).await;
+        assert_eq!(reply["client_id"], ephemeral);
+        assert_eq!(reply["dedup_client_id"], ephemeral);
+
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_unsupported_protocol_version_without_binding_identity() {
+        let rdir = std::env::temp_dir().join(format!(
+            "kore-ws-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&rdir).unwrap();
+        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
+            "host".into(),
+            rdir.clone(),
+            std::path::PathBuf::from("/bin/false"),
+        ).unwrap());
+        let st = DaemonState::new(
+            "host".into(),
+            "host".into(),
+            "test-host".into(),
+            "127.0.0.1".into(),
+            0,
+            "token".into(),
+            None,
+            None,
+            pty,
+            &rdir,
+        );
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+
+        let initial = recv_text(&mut out_rx).await;
+        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
+
+        in_tx.send(WsFrame::Text(json!({
+            "t": "hello",
+            "client_id": "legacy-client",
+            "protocol_version": 1,
+        }).to_string())).unwrap();
+        let err = recv_text(&mut out_rx).await;
+        assert_eq!(err["t"], "err");
+        assert!(err["error"].as_str().unwrap().contains("unsupported protocol_version"));
+
+        // A rejected hello must not bind the connection's identity. A subsequent
+        // v2 hello can still bind a fresh stable client id.
+        in_tx.send(WsFrame::Text(json!({
+            "t": "hello",
+            "client_id": "v2-client",
+            "protocol_version": 2,
+        }).to_string())).unwrap();
+        let hello = recv_text(&mut out_rx).await;
+        assert_eq!(hello["t"], "hello");
+        assert_eq!(hello["client_id"], "v2-client");
+        assert_eq!(hello["dedup_client_id"], "v2-client");
+        assert_ne!(hello["client_id"], ephemeral);
+
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+}
+
 impl SessionCtx {
-    fn cleanup(&mut self) {
-        for (_, entry) in self.subs_by_id.drain() {
-            entry.abort();
-            if let SubBackend::Local { block_id, .. } = entry.backend {
-                let _ = self.st.pty.own_block(&block_id, &self.client_id, ResizeLeaseAction::Disown, None);
+    async fn cleanup(&mut self) {
+        let mut entries: Vec<SubEntry> = self.subs_by_id.drain().map(|(_, entry)| entry).collect();
+        for entry in &mut entries {
+            entry.shutdown().await;
+            if let SubBackend::Local { block_id, .. } = &entry.backend {
+                let _ = self.st.pty.own_block(block_id, &self.bound_client_id, ResizeLeaseAction::Disown, None);
             }
         }
         for bid in self.owned_blocks.drain() {
-            let _ = self.st.pty.own_block(&bid, &self.client_id, ResizeLeaseAction::Disown, None);
+            let _ = self.st.pty.own_block(&bid, &self.bound_client_id, ResizeLeaseAction::Disown, None);
         }
     }
 
@@ -160,9 +332,9 @@ impl SessionCtx {
         self.num_to_id.get(&num).cloned()
     }
 
-    fn remove_sub(&mut self, id: &str) {
-        if let Some(old) = self.subs_by_id.remove(id) {
-            old.abort();
+    async fn remove_sub(&mut self, id: &str) {
+        if let Some(mut old) = self.subs_by_id.remove(id) {
+            old.shutdown().await;
             if self.num_to_id.get(&old.sub_id).map(String::as_str) == Some(id) {
                 self.num_to_id.remove(&old.sub_id);
             }
@@ -171,7 +343,7 @@ impl SessionCtx {
                 self.focused.store(next_focus, Ordering::Relaxed);
             }
             if let SubBackend::Local { block_id, .. } = old.backend {
-                let _ = self.st.pty.own_block(&block_id, &self.client_id, ResizeLeaseAction::Disown, None);
+                let _ = self.st.pty.own_block(&block_id, &self.bound_client_id, ResizeLeaseAction::Disown, None);
             }
         }
     }
@@ -194,7 +366,7 @@ impl SessionCtx {
             .input_dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_duplicate(&self.client_id, block_id, client_seq);
+            .is_duplicate(&self.bound_client_id, block_id, client_seq);
         if already_seen {
             self.outbox.send_json(
                 OutboxTier::Critical,
@@ -215,7 +387,7 @@ impl SessionCtx {
                 .input_dedup
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_success(&self.client_id, block_id, client_seq);
+                .record_success(&self.bound_client_id, block_id, client_seq);
         }
         let mut ack = json!({
             "t": "term_input_ack",
@@ -257,7 +429,7 @@ impl SessionCtx {
                     } else {
                         self.owned_blocks.insert(bid.clone());
                     }
-                    let _ = self.st.pty.own_block(&bid, &self.client_id, action, sz);
+                    let _ = self.st.pty.own_block(&bid, &self.bound_client_id, action, sz);
                 }
             }
             (FTYPE_TERM_SCROLLBACK_REQ, SubBackend::Local { block_id, .. }) => {
@@ -285,13 +457,67 @@ impl SessionCtx {
         };
         match v["t"].as_str().unwrap_or("") {
             "hello" => {
+                if let Some(version) = v["protocol_version"].as_u64() {
+                    if version != 2 {
+                        self.outbox.send_json(
+                            OutboxTier::Critical,
+                            &json!({
+                                "t": "err",
+                                "id": "",
+                                "error": format!("unsupported protocol_version: {version} (supported: 2)"),
+                            }),
+                        );
+                        return;
+                    }
+                }
                 let requested = v["client_id"]
                     .as_str()
                     .or_else(|| v["reconnect_token"].as_str())
                     .and_then(sanitize_client_id);
-                if let Some(cid) = requested {
-                    self.client_id = cid;
-                }
+                let (dedup_identity, identity_rebound) = if !self.hello_bound {
+                    self.hello_bound = true;
+                    match requested {
+                        Some(cid) => {
+                            let rebound = self.bound_client_id != cid;
+                            (cid, rebound)
+                        }
+                        None => (self.bound_client_id.clone(), false),
+                    }
+                } else {
+                    // A duplicate hello on an established connection is an identity
+                    // probe only. It must not re-key input dedup or lease ownership.
+                    (self.bound_client_id.clone(), false)
+                };
+                if identity_rebound {
+                    // Lease ownership belongs to the identity that took it. Release
+                    // the previous identity's leases before switching dedup/lease key.
+                    let mut old_entries: Vec<SubEntry> =
+                        self.subs_by_id.drain().map(|(_, entry)| entry).collect();
+                    for entry in &mut old_entries {
+                        entry.shutdown().await;
+                        if let SubBackend::Local { block_id, .. } = &entry.backend {
+                            let _ = self.st.pty.own_block(
+                                block_id,
+                                &self.bound_client_id,
+                                ResizeLeaseAction::Disown,
+                                None,
+                            );
+                        }
+                    }
+                    // Keep the local `sub_id -> id` routing entries valid. The
+                    // protocol forbids re-keying an established connection via a
+                    // duplicate hello, so the old remote bridges are replaced with
+                    // fresh local subscriptions below using the same client id.
+                    for bid in self.owned_blocks.drain() {
+                        let _ = self.st.pty.own_block(
+                            &bid,
+                            &self.bound_client_id,
+                            ResizeLeaseAction::Disown,
+                            None,
+                        );
+                    }
+                };
+                self.bound_client_id = dedup_identity;
                 self.outbox.send_json(
                     OutboxTier::Critical,
                     &json!({
@@ -300,7 +526,8 @@ impl SessionCtx {
                         "host_id": self.st.host_id,
                         "node_ip": self.st.self_ip,
                         "proto": 2,
-                        "client_id": self.client_id,
+                        "client_id": self.bound_client_id,
+                        "dedup_client_id": self.bound_client_id,
                         "boot_id": self.st.boot_id,
                     }),
                 );
@@ -315,10 +542,10 @@ impl SessionCtx {
                     }
                 }
             }
-            "sub" | "subscribe" => self.handle_subscribe(&v),
+            "sub" | "subscribe" => self.handle_subscribe(&v).await,
             "unsub" | "unsubscribe" => {
                 if let Some(id) = self.resolve_sub_key(&v) {
-                    self.remove_sub(&id);
+                    self.remove_sub(&id).await;
                 }
             }
             "term_pause" | "pause" => {
@@ -366,24 +593,38 @@ impl SessionCtx {
         }
     }
 
-    fn handle_subscribe(&mut self, v: &Value) {
+    async fn handle_subscribe(&mut self, v: &Value) {
         let req_sub = v["sub_id"].as_u64().or_else(|| v["sub_num"].as_u64())
             .and_then(|n| u16::try_from(n).ok()).unwrap_or(0);
         let sub_id = self.alloc_sub_id(req_sub);
         let id = v["id"].as_str().filter(|s| !s.is_empty()).map(String::from)
             .unwrap_or_else(|| format!("sub-{sub_id}"));
+        let want_layout = v["layout"].as_bool().unwrap_or(false)
+            || v["name"].as_str().map(str::trim) == Some("__layout__");
         let node_ip = v["node_ip"].as_str().unwrap_or(&self.st.self_ip).trim().to_string();
         let name = v["name"].as_str().or_else(|| v["block_id"].as_str()).unwrap_or("").trim().to_string();
+        let remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
+        if want_layout && !remote_requested {
+            let tree = self.st.layout_tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            self.outbox.send_json(
+                OutboxTier::Background,
+                &json!({ "t": "layout_tree", "tree": tree }),
+            );
+        }
         let since_seq = v["since_seq"].as_u64().unwrap_or(0);
         let want_sb = v["want_scrollback"].as_bool().unwrap_or(false);
+        if want_layout && name.is_empty() && !remote_requested {
+            self.num_to_id.insert(sub_id, id.clone());
+            return;
+        }
         if name.is_empty() {
             self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": "missing block name" }));
             return;
         }
 
-        self.remove_sub(&id);
+        self.remove_sub(&id).await;
         if let Some(prev_id) = self.num_to_id.get(&sub_id).cloned() {
-            self.remove_sub(&prev_id);
+            self.remove_sub(&prev_id).await;
         }
         if self.focused.load(Ordering::Relaxed) == 0 {
             self.focused.store(sub_id, Ordering::Relaxed);
@@ -394,10 +635,16 @@ impl SessionCtx {
                 self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": format!("unknown remote node: {node_ip}") }));
                 return;
             };
-            let bridge = RemoteBridge::spawn(
-                peer.ws_v2_url(), self.client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
+            let bridge = match RemoteBridge::spawn(
+                peer.ws_v2_url(), self.bound_client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
                 Arc::clone(&self.focused), self.outbox.clone(),
-            );
+            ).await {
+                Ok(bridge) => bridge,
+                Err(e) => {
+                    self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": e.to_string() }));
+                    return;
+                }
+            };
             self.num_to_id.insert(sub_id, id.clone());
             self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Remote(bridge) });
             return;
@@ -491,7 +738,7 @@ impl SessionCtx {
             } else {
                 self.owned_blocks.insert(bid.clone());
             }
-            let _ = self.st.pty.own_block(&bid, &self.client_id, action, sz);
+            let _ = self.st.pty.own_block(&bid, &self.bound_client_id, action, sz);
         }
     }
 
@@ -507,7 +754,7 @@ impl SessionCtx {
                 SubBackend::Local { block_id, .. } => {
                     let bid = block_id.clone();
                     self.owned_blocks.insert(bid.clone());
-                    let _ = self.st.pty.own_block(&bid, &self.client_id, ResizeLeaseAction::Take, Some(PaneSize::clamped(cols, rows, pw, ph)));
+                    let _ = self.st.pty.own_block(&bid, &self.bound_client_id, ResizeLeaseAction::Take, Some(PaneSize::clamped(cols, rows, pw, ph)));
                 }
                 SubBackend::Remote(b) => b.forward_text(raw_txt),
             }

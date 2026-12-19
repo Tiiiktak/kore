@@ -21,6 +21,8 @@ pub enum FrameType {
     /// Resize request/notification JSON payload (Client <-> Server).
     TermResize = 0x04,
     /// Confirms zero-wipe `since_seq` delta resume (Server -> Client).
+    /// Frame header `seq` is the authoritative resume watermark; payload is JSON
+    /// `{"resumed":true,"cols":u16,"rows":u16}`.
     TermResumeAck = 0x05,
     /// Lazy-streamed scrollback slice chunk (Server -> Client).
     TermScrollback = 0x06,
@@ -178,6 +180,10 @@ pub enum ClientControl {
         since_seq: u64,
         #[serde(default)]
         want_scrollback: bool,
+        /// Request the current authoritative `layout_tree` snapshot on this
+        /// subscription. When `name` is empty this creates a layout-only subscription.
+        #[serde(default)]
+        layout: bool,
     },
     #[serde(alias = "unsubscribe")]
     Unsub {
@@ -272,6 +278,10 @@ pub enum ServerControl {
         node_ip: String,
         proto: u32,
         client_id: String,
+        /// Identity used for `(client_id, block_id)` input deduplication. Equal to
+        /// `client_id` for local clients; echoed by the daemon after `hello`.
+        #[serde(default)]
+        dedup_client_id: String,
         #[serde(default)]
         boot_id: String,
     },
@@ -383,6 +393,7 @@ mod tests {
             block_id: None,
             since_seq: 42,
             want_scrollback: false,
+            layout: false,
         };
         let s = serde_json::to_string(&msg).unwrap();
         assert!(s.contains("\"t\":\"sub\""));

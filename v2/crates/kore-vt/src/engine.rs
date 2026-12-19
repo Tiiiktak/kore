@@ -6,10 +6,12 @@ use std::ptr;
 
 use kore_proto::model::{mode_bits, CursorState, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
+use kore_proto::terminal_event::TerminalMetadataEvent;
 
 use crate::callbacks::{
-    on_pwd_changed, on_reset, on_title_changed, on_write_pty, trim_trailing_empty_lines,
-    CallbackState, MAX_CWD_CHARS, MAX_TITLE_CHARS,
+    on_desktop_notification, on_program_status, on_progress_report, on_pwd_changed, on_reset,
+    on_semantic_prompt, on_title_changed, on_write_pty, trim_trailing_empty_lines, CallbackState,
+    MAX_CWD_CHARS, MAX_TITLE_CHARS,
 };
 use crate::format::{format_range_lines, format_text_tail};
 use crate::sys::*;
@@ -75,6 +77,26 @@ impl GhosttyVtEngine {
                 self.raw,
                 GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
                 on_pwd_changed as GhosttyTerminalPwdChangedFn as *const c_void,
+            );
+            ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                on_desktop_notification as GhosttyTerminalDesktopNotificationFn as *const c_void,
+            );
+            ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                on_progress_report as GhosttyTerminalProgressReportFn as *const c_void,
+            );
+            ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                on_semantic_prompt as GhosttyTerminalSemanticPromptFn as *const c_void,
+            );
+            ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
+                on_program_status as GhosttyTerminalProgramStatusFn as *const c_void,
             );
             ghostty_terminal_set(
                 self.raw,
@@ -152,13 +174,21 @@ impl GhosttyVtEngine {
     fn get_usize(&self, key: GhosttyTerminalData) -> usize {
         let mut val: usize = 0;
         let rc = unsafe { ghostty_terminal_get(self.raw, key, (&mut val as *mut usize).cast()) };
-        if rc == GHOSTTY_SUCCESS { val } else { 0 }
+        if rc == GHOSTTY_SUCCESS {
+            val
+        } else {
+            0
+        }
     }
 
     fn get_u16(&self, key: GhosttyTerminalData) -> u16 {
         let mut val: u16 = 0;
         let rc = unsafe { ghostty_terminal_get(self.raw, key, (&mut val as *mut u16).cast()) };
-        if rc == GHOSTTY_SUCCESS { val } else { 0 }
+        if rc == GHOSTTY_SUCCESS {
+            val
+        } else {
+            0
+        }
     }
 
     fn get_bool(&self, key: GhosttyTerminalData) -> bool {
@@ -209,6 +239,14 @@ impl Drop for GhosttyVtEngine {
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_WRITE_PTY, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, ptr::null());
+            ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                ptr::null(),
+            );
+            ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, ptr::null());
+            ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, ptr::null());
+            ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_RESET, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
             ghostty_terminal_free(self.raw);
@@ -346,7 +384,11 @@ impl VtEngine for GhosttyVtEngine {
         }
     }
 
-    fn scrollback_slice(&self, before_line: Option<usize>, count: usize) -> (usize, usize, Vec<String>) {
+    fn scrollback_slice(
+        &self,
+        before_line: Option<usize>,
+        count: usize,
+    ) -> (usize, usize, Vec<String>) {
         if self.is_alt_screen() {
             return (0, 0, Vec::new());
         }
@@ -407,6 +449,10 @@ impl VtEngine for GhosttyVtEngine {
         std::mem::take(&mut self.cb.replies)
     }
 
+    fn take_pending_events(&mut self) -> Vec<TerminalMetadataEvent> {
+        self.cb.events.drain(..).collect()
+    }
+
     fn restore_snapshot(&mut self, snap: &ViewportSnapshot) {
         self.reset();
         if snap.size.cols > 0 && snap.size.rows > 0 {
@@ -428,18 +474,39 @@ impl VtEngine for GhosttyVtEngine {
         self.feed(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
 
         self.set_mode(MODE_CURSOR_VISIBLE, snap.cursor.visible);
-        self.set_mode(MODE_BRACKETED_PASTE, (snap.mode_bits & mode_bits::BRACKETED_PASTE) != 0);
-        self.set_mode(MODE_CURSOR_KEYS, (snap.mode_bits & mode_bits::APP_CURSOR_KEYS) != 0);
-        self.set_mode(MODE_FOCUS_EVENT, (snap.mode_bits & mode_bits::FOCUS_EVENTS) != 0);
-        self.set_mode(MODE_SYNCHRONIZED_OUTPUT, (snap.mode_bits & mode_bits::SYNC_OUTPUT) != 0);
-        self.set_mode(MODE_MOUSE_FORMAT_SGR, (snap.mode_bits & mode_bits::MOUSE_SGR) != 0);
-        self.set_mode(MODE_WRAPAROUND, (snap.mode_bits & mode_bits::AUTO_WRAP) != 0);
+        self.set_mode(
+            MODE_BRACKETED_PASTE,
+            (snap.mode_bits & mode_bits::BRACKETED_PASTE) != 0,
+        );
+        self.set_mode(
+            MODE_CURSOR_KEYS,
+            (snap.mode_bits & mode_bits::APP_CURSOR_KEYS) != 0,
+        );
+        self.set_mode(
+            MODE_FOCUS_EVENT,
+            (snap.mode_bits & mode_bits::FOCUS_EVENTS) != 0,
+        );
+        self.set_mode(
+            MODE_SYNCHRONIZED_OUTPUT,
+            (snap.mode_bits & mode_bits::SYNC_OUTPUT) != 0,
+        );
+        self.set_mode(
+            MODE_MOUSE_FORMAT_SGR,
+            (snap.mode_bits & mode_bits::MOUSE_SGR) != 0,
+        );
+        self.set_mode(
+            MODE_WRAPAROUND,
+            (snap.mode_bits & mode_bits::AUTO_WRAP) != 0,
+        );
         if (snap.mode_bits & mode_bits::MOUSE_ANY) != 0 {
             self.set_mode(MODE_MOUSE_EVENT_NORMAL, true);
         }
 
         if !snap.title.is_empty() {
-            let s = GhosttyString { ptr: snap.title.as_ptr(), len: snap.title.len() };
+            let s = GhosttyString {
+                ptr: snap.title.as_ptr(),
+                len: snap.title.len(),
+            };
             unsafe {
                 let _ = ghostty_terminal_set(
                     self.raw,
@@ -450,7 +517,10 @@ impl VtEngine for GhosttyVtEngine {
             self.cb.title = snap.title.chars().take(MAX_TITLE_CHARS).collect();
         }
         if !snap.cwd.is_empty() {
-            let s = GhosttyString { ptr: snap.cwd.as_ptr(), len: snap.cwd.len() };
+            let s = GhosttyString {
+                ptr: snap.cwd.as_ptr(),
+                len: snap.cwd.len(),
+            };
             unsafe {
                 let _ = ghostty_terminal_set(
                     self.raw,
@@ -461,6 +531,7 @@ impl VtEngine for GhosttyVtEngine {
             self.cb.cwd = snap.cwd.chars().take(MAX_CWD_CHARS).collect();
         }
         self.cb.replies.clear();
+        self.cb.events.clear();
     }
 
     fn reset(&mut self) {
@@ -471,5 +542,160 @@ impl VtEngine for GhosttyVtEngine {
         self.cb.title.clear();
         self.cb.cwd.clear();
         self.cb.replies.clear();
+        self.cb.events.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kore_proto::terminal_event::{
+        ProgressState, SemanticPromptKind, SemanticPromptPromptKind, TerminalMetadataEvent,
+    };
+
+    fn engine() -> GhosttyVtEngine {
+        GhosttyVtEngine::new(PaneSize::default(), 100)
+    }
+
+    fn feed_str(engine: &mut GhosttyVtEngine, value: &str) -> Vec<TerminalMetadataEvent> {
+        engine.feed(value.as_bytes());
+        engine.take_pending_events()
+    }
+
+    #[test]
+    fn program_status_events_parse_working_blocked_done_and_clear() {
+        let mut engine = engine();
+        let events = feed_str(
+            &mut engine,
+            "\x1b]7501;state=working:progress=42:app=cargo:title=QnVpbGQ=:msg=V29ya2luZw==\x1b\\",
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            TerminalMetadataEvent::ProgramStatus(event) => {
+                assert_eq!(event.record.state, "working");
+                assert_eq!(event.record.kind, "none");
+                assert_eq!(event.record.progress, 42);
+                assert_eq!(event.record.app, "cargo");
+                assert_eq!(event.record.title, "Build");
+                assert_eq!(event.record.message, "Working");
+                assert!(event.record.updated_at > 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let events = feed_str(
+            &mut engine,
+            "\x1b]7501;state=blocked:kind=permission:msg=QXBwbHk/\x1b\\",
+        );
+        match &events[0] {
+            TerminalMetadataEvent::ProgramStatus(event) => {
+                assert_eq!(event.record.state, "blocked");
+                assert_eq!(event.record.kind, "permission");
+                assert_eq!(event.record.progress, -1);
+                assert_eq!(event.record.message, "Apply?");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let events = feed_str(&mut engine, "\x1b]7501;state=done:msg=RG9uZQ==\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::ProgramStatus(event)
+                if event.record.state == "done" && event.record.message == "Done"
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]7501;state=clear\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::ProgramStatus(event)
+                if event.record.state == "clear" && event.record.id.is_empty()
+        ));
+    }
+
+    #[test]
+    fn semantic_prompt_events_parse_all_phases() {
+        let mut engine = engine();
+        let events = feed_str(&mut engine, "\x1b]133;A\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::SemanticPrompt(event)
+                if event.kind == SemanticPromptKind::PromptStart
+                    && event.prompt_kind == SemanticPromptPromptKind::Primary
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]133;B\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::SemanticPrompt(event)
+                if event.kind == SemanticPromptKind::InputStart
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]133;C\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::SemanticPrompt(event)
+                if event.kind == SemanticPromptKind::OutputStart
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]133;D;7\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::SemanticPrompt(event)
+                if event.kind == SemanticPromptKind::CommandEnd
+                    && event.has_exit_code
+                    && event.exit_code == 7
+        ));
+    }
+
+    #[test]
+    fn desktop_notification_events_parse_osc9_and_osc777() {
+        let mut engine = engine();
+        let events = feed_str(&mut engine, "\x1b]9;Build finished\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::Notification(event)
+                if event.source == "osc9" && event.title.is_empty() && event.body == "Build finished"
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]777;notify;Build;All tests passed\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::Notification(event)
+                if event.source == "osc777"
+                    && event.title == "Build"
+                    && event.body == "All tests passed"
+        ));
+    }
+
+    #[test]
+    fn progress_report_events_parse_all_states() {
+        let mut engine = engine();
+        let events = feed_str(&mut engine, "\x1b]9;4;1;64\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::Progress(event)
+                if event.state == ProgressState::Set && event.progress == 64
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]9;4;3;0\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::Progress(event)
+                if event.state == ProgressState::Indeterminate
+        ));
+
+        let events = feed_str(&mut engine, "\x1b]9;4;0;0\x1b\\");
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::Progress(event) if event.state == ProgressState::Remove
+        ));
+    }
+
+    #[test]
+    fn reset_clears_pending_terminal_events() {
+        let mut engine = engine();
+        engine.feed(b"\x1b]9;4;1;10\x1b\\");
+        engine.reset();
+        assert!(engine.take_pending_events().is_empty());
     }
 }

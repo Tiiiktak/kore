@@ -132,6 +132,7 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
         .unwrap();
     let bound_hello = wait_for_hello(&mut stream1, Some("apple-client-1")).await;
     assert_eq!(bound_hello["boot_id"], boot_id_1);
+    assert_eq!(bound_hello["dedup_client_id"], "apple-client-1");
 
     sink1
         .send(WsMsg::Text(
@@ -232,11 +233,29 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let cmd2 = format!("echo NEW_CLIENT_SEQ10 >> {}\n", marker_file.display());
-    let f10_new = BinaryFrame::new(FrameType::TermInput, 1, 10, cmd2.into_bytes()).encode();
+    let f10_new = BinaryFrame::new(FrameType::TermInput, 1, 10, cmd2.clone().into_bytes()).encode();
     sink3.send(WsMsg::Binary(f10_new.to_vec())).await.unwrap();
     let ack_new = wait_for_ack(&mut stream3, 10).await;
     assert_eq!(ack_new["ok"], true);
     assert_eq!(ack_new["deduped"], false);
+
+    // --- 4. A duplicate hello on the same connection must NOT re-key input dedup ---
+    sink3
+        .send(WsMsg::Text(
+            json!({ "t": "hello", "client_id": "attacker-rebind", "client_kind": "macos" }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let rebound_hello = wait_for_hello(&mut stream3, Some("apple-client-2")).await;
+    assert_eq!(rebound_hello["dedup_client_id"], "apple-client-2");
+    let f10_rebound = BinaryFrame::new(FrameType::TermInput, 1, 10, cmd2.into_bytes()).encode();
+    sink3.send(WsMsg::Binary(f10_rebound.to_vec())).await.unwrap();
+    let ack_rebound = wait_for_ack(&mut stream3, 10).await;
+    assert_eq!(ack_rebound["ok"], true);
+    assert_eq!(
+        ack_rebound["deduped"], true,
+        "duplicate hello must not bypass the original client_id dedup window"
+    );
 
     // Wait for shell to flush marker_file and verify EXACT line counts
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -267,7 +286,7 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
         "fresh client_id must NOT collide with previous client's seq=10! got: {final_lines:?}"
     );
 
-    // --- 4. Verify daemon restart produces a fresh boot_id ---
+    // --- 5. Verify daemon restart produces a fresh boot_id ---
     let rdir2 = temp_runtime_dir("ws-boot2");
     let (_, state2) = spawn_test_daemon(token, rdir2.clone()).await;
     assert_ne!(state.boot_id, state2.boot_id);

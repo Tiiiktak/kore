@@ -77,7 +77,11 @@ impl PtyManager {
                     Ok(Some(ShimFrame::AttachAck(bin))) => {
                         let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(blk) = map.get_mut(&block_id) {
-                            blk.info.pid = if bin.child_pid > 0 { Some(bin.child_pid) } else { None };
+                            blk.info.pid = if bin.child_pid > 0 {
+                                Some(bin.child_pid)
+                            } else {
+                                None
+                            };
                             blk.fg_pgid = bin.fg_pgid;
                             blk.shim_mode_bits = bin.mode_bits;
                             if bin.gap {
@@ -116,6 +120,9 @@ impl PtyManager {
                                 }
                             }
                             let _ = blk.tx.send(BlockEvent::Data { seq, bytes });
+                            for event in blk.vt.take_pending_events() {
+                                let _ = blk.tx.send(BlockEvent::Metadata { seq, event });
+                            }
                         }
                     }
                     Ok(Some(ShimFrame::Exited { exit_code, .. })) => {
@@ -212,7 +219,12 @@ impl PtyManager {
         )
         .await;
         if let Err(e) = spawn_res {
-            if let Some(blk) = self.blocks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(block_id) {
+            if let Some(blk) = self
+                .blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(block_id)
+            {
                 blk.waking = false;
             }
             return Err(e);
@@ -222,7 +234,12 @@ impl PtyManager {
         let (bin, _) = match probe_res {
             Ok(v) => v,
             Err(e) => {
-                if let Some(blk) = self.blocks.lock().unwrap_or_else(|e| e.into_inner()).get_mut(block_id) {
+                if let Some(blk) = self
+                    .blocks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(block_id)
+                {
                     blk.waking = false;
                 }
                 return Err(e);
@@ -244,7 +261,11 @@ impl PtyManager {
             let _ = blk.vt.take_pending_replies();
             blk.ring.set_watermark(0);
             blk.info.status = BlockStatus::Running;
-            blk.info.pid = if bin.child_pid > 0 { Some(bin.child_pid) } else { None };
+            blk.info.pid = if bin.child_pid > 0 {
+                Some(bin.child_pid)
+            } else {
+                None
+            };
             blk.info.exit_code = None;
             blk.info.seq = 0;
             blk.info.updated_at = unix_now();

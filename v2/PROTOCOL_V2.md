@@ -27,21 +27,24 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 | `0x02` | `TERM_VIEWPORT` | S → C | `KORESNP1` binary snapshot (`[8B magic "KORESNP1"][u8 flags: bit0=zlib][u32 crc32 BE][payload]`). Payload is JSON `ViewportSnapshot` (compact: `size`, `cursor`, `mode_bits`, `seq`, `scrollback_lines`, `title`, `cwd`, `viewport_ansi`, `scrollback_ansi=""`). Trailing blank rows are trimmed! |
 | `0x03` | `TERM_INPUT` | C → S | Raw keystroke bytes (`seq` = `client_seq` for at-most-once dedup & ACK; see §2.1.1). Server replies immediately on **Tier 0** with JSON `{"t":"term_input_ack","id":"<sub_id_str>","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":false}`. |
 | `0x04` | `TERM_RESIZE` | C ↔ S | JSON `{"cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16,"lease":"take"|"request"|"disown"}` |
-| `0x05` | `TERM_RESUME_ACK` | S → C | JSON `{"resumed":true,"cols":u16,"rows":u16,"seq":u64}` |
+| `0x05` | `TERM_RESUME_ACK` | S → C | Header `seq` = authoritative resume watermark `u64`; JSON payload `{"resumed":true,"cols":u16,"rows":u16}` |
 | `0x06` | `TERM_SCROLLBACK` | S → C | JSON `{"start_line":usize,"total_lines":usize,"lines":[...ansi strings...]}` |
 | `0x07` | `TERM_SCROLLBACK_REQ` | C → S | JSON `{"before_line":usize|null,"count":usize}` (default 200, max 2000) |
-| `0x08` | `TERM_EVENT` | S → C | JSON `{"type":"child_exited"|"session_dormant"|"session_woken"|"seq_gap"|"title"|"resize"|"osc7501"|"theme", ...}` |
+| `0x08` | `TERM_EVENT` | S → C | JSON lifecycle events (`child_exited`, `session_dormant`, `session_woken`, `seq_gap`, `title`, `resize`, `theme`) or terminal metadata events (`program_status`, `semantic_prompt`, `notification`, `progress`); see §2.1.2 |
 | `0x09` | `PING` / `PONG` | C ↔ S | 8-byte monotonic timestamp |
 
 ### 2.1.1 `TERM_INPUT` (`0x03` & `"term_input"`) Deduplication & ACK Contract
 - **Scope**: Daemon maintains an in-memory bounded cache keyed by **`(client_id, block_id)`** (sliding window of the last **512** `client_seq` values per key, up to **4,096** keys, **5-minute** idle TTL; purged immediately when the block is killed).
 - **Client Identity (`hello`)**: Each new WS connection starts with an ephemeral random `ws_<12hex>` ID. To enable **cross-reconnect deduplication**, clients generate one stable `client_id` per running client process/tab and send `{"t":"hello","client_id":"<id>","client_kind":"macos|ios|web|cli"}` immediately after WS open (before `sub` / `TERM_INPUT`). `RemoteBridge` forwards `hello.client_id` to peer nodes so remote-bridged inputs deduplicate identically.
+- **Identity binding is once per connection**: The first valid `hello` binds both the session `client_id` and the input-dedup identity (`dedup_client_id`, echoed in the server `hello`). Later `hello` frames on the same connection are identity probes and cannot re-key input dedup or resize-lease ownership. A client that needs a new identity must open a new WS connection (and must mint a fresh `client_id` after a client process restart). If an existing connection legitimately changes identity via its first `hello`, the daemon disowns leases tied to the previous identity and tears down old subscriptions before rebinding.
 - **Unsequenced Writes (`client_seq == 0`)**: Always written to PTY and never recorded in the dedup cache; ACKed with `ok: true, deduped: false`.
 - **Duplicate `client_seq > 0`**: If `(client_id, block_id)` already recorded `client_seq`, the daemon **skips writing to PTY** (zero duplicate execution) and immediately replies on **Tier 0** with `{"t":"term_input_ack","id":"...","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":true}` so the client can drain its retry buffer.
 - **Failed PTY Write**: Only **successful** `pty.write_input(...)` calls record `client_seq` in the dedup cache. On error, daemon replies `{"t":"term_input_ack",...,"ok":false,"deduped":false,"error":"..."}` and leaves `client_seq` unrecorded so client retries can succeed once the block recovers/wakes.
 - **Client Restart vs. Daemon Restart**:
   - **Client restart / new tab**: Client mints a fresh `client_id` and resets `client_seq` to `1` — isolated from previous client instances.
   - **Daemon restart**: Dedup cache is in-memory and resets on daemon boot. Server `hello` includes a per-boot `boot_id` (`boot_<12hex>`). If a reconnecting client observes a changed `boot_id`, it knows the daemon rebooted and should not blindly replay stale pre-reboot inputs.
+- **Reconnect Replay Safety**: A reconnecting client must wait for the server `hello` and verify `boot_id` before replaying any unacked input. If `boot_id` changed (or is missing where the client previously observed one), the client must discard its pre-reboot input queue rather than replaying it. The first `hello` on a fresh connection binds the stable `client_id`; only `client_seq` values issued after that bind may enter the retry queue.
+- **Resume Gap**: If `since_seq` is evicted from the 4 MiB ring or is ahead of the daemon's current `head_seq` (for example after a shim/daemon restart), the daemon sends `TERM_EVENT` `{"type":"seq_gap","seq":<new_head>,"reason":"since_seq_unavailable"}` around a full `TERM_VIEWPORT` snapshot. The client must discard its previous terminal state and replace it with the snapshot before applying further `TERM_DATA`.
 
 ### 2.2 Mode Bits (`ViewportSnapshot.mode_bits` — u32 bitmask)
 - `1 << 0` (`0x01`): `ALT_SCREEN`
@@ -54,10 +57,43 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 - `1 << 7` (`0x80`): `CANONICAL_ECHO`
 - `1 << 8` (`0x100`): `MOUSE_SGR`
 - `1 << 9` (`0x200`): `AUTO_WRAP`
+- `1 << 10` (`0x400`): `KITTY_KEYBOARD`
+
+### 2.1.2 Terminal Metadata Events (`TERM_EVENT`, `0x08`)
+
+Terminal metadata is produced by `libghostty-vt` while feeding PTY output and
+forwarded after the corresponding `TERM_DATA` frame. The binary frame header
+`seq` is the PTY byte watermark at which the event was observed. Every metadata
+payload also contains `block_id` and `at` (the same observation timestamp in
+Unix seconds as the enclosing event record's creation time).
+
+`program_status` (OSC 7501):
+```json
+{"type":"program_status","block_id":"block-1","at":1797612000,"record":{"id":"build/test","state":"working","kind":"none","progress":42,"app":"cargo","title":"tests","message":"Running","updated_at":1797612000}}
+```
+`state` is `idle|working|done|blocked|error|clear`; `kind` is `none|permission|question|auth`; `progress` is `0..100` or `-1`. A `clear` record removes the given id and descendants, and an empty id clears all records.
+
+`semantic_prompt` (OSC 133):
+```json
+{"type":"semantic_prompt","block_id":"block-1","at":1797612000,"kind":"command_end","prompt_kind":"primary","has_exit_code":true,"exit_code":0,"command":"cargo test","error":""}
+```
+`kind` is `prompt_start|input_start|output_start|command_end`; `prompt_kind` is `primary|right|continuation|secondary`.
+
+`notification` (OSC 9 / OSC 777):
+```json
+{"type":"notification","block_id":"block-1","at":1797612000,"source":"osc9","title":"","body":"Build finished"}
+```
+`source` is `osc9` or `osc777`. `libghostty-vt` normalizes both protocols to title plus body; Kore classifies an empty title as OSC 9 and a non-empty title as OSC 777.
+
+`progress` (OSC 9;4):
+```json
+{"type":"progress","block_id":"block-1","at":1797612000,"state":"set","progress":64}
+```
+`state` is `remove|set|error|indeterminate|pause`; `progress` is `0..100` or `-1`.
 
 ### 2.3 Control JSON Messages (WS Text Frames — 1:1 with `kore_proto::wire::{ClientControl, ServerControl}` and `ws/session.rs::handle_text`)
 - **Server → Client (`ServerControl`)**:
-  - `{"t":"hello","version":"2.0.0-alpha.1","host_id":"...","node_ip":"...","proto":2,"client_id":"...","boot_id":"boot_..."}`
+  - `{"t":"hello","version":"2.0.0-alpha.1","host_id":"...","node_ip":"...","proto":2,"client_id":"...","dedup_client_id":"...","boot_id":"boot_..."}` (`dedup_client_id` is the input-dedup identity bound by the first valid client `hello`; for local clients it equals `client_id`)
   - `{"t":"term_input_ack","id":"...","sub_id":1,"client_seq":1,"ok":true,"deduped":false,"error":"..."?}`
   - `{"t":"roster","data":{...roster_json...}}`
   - `{"t":"layout_sync","profile":"default","revision":u64,"payload":{...}}`
@@ -72,6 +108,7 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 - **Client → Server (`ClientControl`)**:
   - `{"t":"hello","client_id":"...","client_kind":"macos"|"ios"|"web"|"cli","protocol_version":2}` (optional; binds stable `client_id` for cross-reconnect dedup; server replies with updated `hello`)
   - `{"t":"sub","id":"...","sub_id":u16,"node_ip":"...","name":"...","since_seq":u64,"want_scrollback":bool}` (aliases: `"t":"subscribe"`, `sub_num`, `block_id`)
+    - `layout:true` (or `name:"__layout__"`) on `sub` requests the current authoritative `layout_tree` snapshot without creating a terminal subscription; `node_ip` may be omitted for the local daemon.
   - `{"t":"unsub","id":"..."}` (alias: `"t":"unsubscribe"`)
   - `{"t":"focus","id":"..."}` (promotes `sub_id` to **Tier 1** in 4-tier priority outbox!)
   - `{"t":"term_pause","id":"..."}` (alias: `"t":"pause"`)

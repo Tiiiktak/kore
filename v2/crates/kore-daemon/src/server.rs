@@ -1,6 +1,6 @@
 //! Axum HTTP + Unified WS v2 daemon server with dual TCP + `0600` Unix Domain Socket listeners.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, generate_token, parse_bearer};
 use kore_proto::model::HostInfo;
+use kore_proto::model::BlockStatus;
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
 use serde::Deserialize;
@@ -57,6 +58,74 @@ pub use crate::uds::spawn_uds_listener;
 /// arrived via the local `0600` Unix Domain Socket (`daemon.sock`).
 #[derive(Clone, Copy, Debug)]
 pub struct IsLocalUds(pub bool);
+
+fn reconcile_layout_tree_for_blocks(
+    blocks: &[kore_proto::model::BlockInfo],
+    layout_tree: &Arc<Mutex<LayoutTree>>,
+) -> Option<LayoutTree> {
+    let live_ids: HashSet<String> = blocks
+        .iter()
+        .filter(|b| !b.ephemeral && b.status != BlockStatus::Exited)
+        .map(|b| b.id.clone())
+        .collect();
+    let mut ordered_ids: Vec<String> = live_ids.iter().cloned().collect();
+    ordered_ids.sort_by_key(|id| {
+        blocks
+            .iter()
+            .find(|b| &b.id == id)
+            .map(|b| b.created_at)
+            .unwrap_or(0)
+    });
+    let snap = {
+        let mut tree = layout_tree.lock().unwrap_or_else(|e| e.into_inner());
+        // `ensure_leaf` assigns a topology revision of 0 for a tree rebuilt
+        // from scratch (for example after a missing or corrupt persisted
+        // layout file). Clients only accept authoritative layout updates when
+        // the revision advances, so seed the first generated revision.
+        let had_root = tree.root.is_some();
+        if !had_root && !ordered_ids.is_empty() {
+            tree.revision = tree.revision.saturating_add(1);
+        }
+        let mut changed = false;
+        for id in tree.leaf_ids() {
+            if !live_ids.contains(&id) {
+                changed |= tree.remove_leaf(&id);
+            }
+        }
+        for id in &ordered_ids {
+            changed |= tree.ensure_leaf(id);
+        }
+        if !had_root && tree.root.is_some() {
+            changed = true;
+        }
+        if let Some(ref root) = tree.root {
+            if let Some(focused) = tree.focused_block.as_deref() {
+                if !root.contains(focused) {
+                    tree.focused_block = Some(root.first_leaf().to_string());
+                    changed = true;
+                }
+            }
+        }
+        changed.then(|| tree.clone())
+    };
+    snap
+}
+
+fn reconcile_layout_tree(pty: &Arc<PtyManager>, layout_tree: &Arc<Mutex<LayoutTree>>) -> Option<LayoutTree> {
+    let blocks = pty.list_blocks();
+    reconcile_layout_tree_for_blocks(&blocks, layout_tree)
+}
+
+pub(crate) fn sync_layout_from_blocks(st: &DaemonState, blocks: &[kore_proto::model::BlockInfo]) {
+    let Some(tree) = reconcile_layout_tree_for_blocks(blocks, &st.layout_tree) else {
+        return;
+    };
+    st.persist_layout_tree(&tree);
+    let _ = st.broadcast_tx.send(BroadcastEvent::LayoutTree(serde_json::json!({
+        "t": "layout_tree",
+        "tree": tree,
+    })));
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -122,8 +191,11 @@ impl DaemonState {
         let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
         let (roster_tx, _) = broadcast::channel(64);
         let (broadcast_tx, _) = broadcast::channel(128);
-        let layout_tree = Arc::new(Mutex::new(LayoutTree::new()));
-        Self {
+        let layout_tree = Arc::new(Mutex::new(
+            crate::share_store::read_json::<LayoutTree>(&store.layout_tree_path())
+                .unwrap_or_default(),
+        ));
+        let state = Self {
             host_id,
             label,
             hostname,
@@ -145,7 +217,11 @@ impl DaemonState {
             layout_tree,
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
+        };
+        if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree) {
+            state.persist_layout_tree(&tree);
         }
+        state
     }
 
     pub fn notify_roster(&self) {
@@ -153,10 +229,25 @@ impl DaemonState {
     }
 
     pub fn broadcast_layout_tree(&self, tree: &LayoutTree) {
+        self.persist_layout_tree(tree);
         let _ = self.broadcast_tx.send(BroadcastEvent::LayoutTree(serde_json::json!({
             "t": "layout_tree",
             "tree": tree,
         })));
+    }
+
+    pub fn persist_layout_tree(&self, tree: &LayoutTree) {
+        self.store.save_layout_tree(tree);
+    }
+
+    pub fn layout_ensure_leaf(&self, block_id: &str) {
+        let snap = {
+            let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
+            tree.ensure_leaf(block_id).then(|| tree.clone())
+        };
+        if let Some(tree) = snap {
+            self.broadcast_layout_tree(&tree);
+        }
     }
 
     pub fn layout_remove_leaf(&self, block_id: &str) {
@@ -169,6 +260,16 @@ impl DaemonState {
             tree.remove_leaf(block_id).then(|| tree.clone())
         };
         if let Some(tree) = snap {
+            self.broadcast_layout_tree(&tree);
+        }
+    }
+
+    /// Ensure every live, non-ephemeral block has a leaf in the authoritative layout.
+    ///
+    /// This is used after startup recovery and periodic roster refresh so a missed
+    /// lifecycle event cannot leave a running terminal invisible to clients.
+    pub fn reconcile_layout_blocks(&self) {
+        if let Some(tree) = reconcile_layout_tree(&self.pty, &self.layout_tree) {
             self.broadcast_layout_tree(&tree);
         }
     }
@@ -475,4 +576,81 @@ async fn handle_unified_ws(st: DaemonState, socket: WebSocket) {
     drop(in_tx);
     let _ = session_task.await;
     writer.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
+
+    fn block(id: &str, created_at: u64, ephemeral: bool, status: BlockStatus) -> BlockInfo {
+        BlockInfo {
+            id: id.into(),
+            name: format!("kore-{id}"),
+            session_id: format!("session-{id}"),
+            host_id: "host".into(),
+            cwd: "/tmp".into(),
+            title: String::new(),
+            custom_title: String::new(),
+            title_source: String::new(),
+            status,
+            size: PaneSize::default(),
+            seq: 0,
+            pid: None,
+            fg_process: String::new(),
+            fg_pid: None,
+            exit_code: None,
+            ephemeral,
+            agent: None,
+            created_at,
+            updated_at: created_at,
+        }
+    }
+
+    #[test]
+    fn reconcile_rebuilds_missing_tree_with_positive_revision_and_creation_order() {
+        let tree = Arc::new(Mutex::new(LayoutTree::new()));
+        let blocks = vec![
+            block("b-late", 20, false, BlockStatus::Running),
+            block("b-early", 10, false, BlockStatus::Running),
+        ];
+        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree).unwrap();
+        assert_eq!(reconciled.leaf_ids(), vec!["b-early".to_string(), "b-late".to_string()]);
+        assert!(reconciled.revision > 0);
+        assert_eq!(reconciled.focused_block.as_deref(), Some("b-early"));
+    }
+
+    #[test]
+    fn reconcile_preserves_split_topology_and_replaces_only_stale_leaves() {
+        let tree = Arc::new(Mutex::new(LayoutTree::new()));
+        {
+            let mut t = tree.lock().unwrap();
+            t.split(None, "right", 0.4, "a").unwrap();
+            t.split(Some("a"), "down", 0.5, "stale").unwrap();
+        }
+        let blocks = vec![
+            block("a", 1, false, BlockStatus::Running),
+            block("b", 2, false, BlockStatus::Running),
+        ];
+        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree).unwrap();
+        assert_eq!(reconciled.leaf_ids(), vec!["a".to_string(), "b".to_string()]);
+        match reconciled.root.as_ref().unwrap() {
+            crate::layout_tree::SplitNode::Split { .. } => {}
+            crate::layout_tree::SplitNode::Leaf { .. } => {
+                panic!("expected the original split topology to be preserved")
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_ignores_ephemeral_and_exited_blocks() {
+        let tree = Arc::new(Mutex::new(LayoutTree::new()));
+        let blocks = vec![
+            block("live", 1, false, BlockStatus::Running),
+            block("temp", 2, true, BlockStatus::Running),
+            block("done", 3, false, BlockStatus::Exited),
+        ];
+        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree).unwrap();
+        assert_eq!(reconciled.leaf_ids(), vec!["live".to_string()]);
+    }
 }

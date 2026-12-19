@@ -122,6 +122,7 @@ struct Inner {
 pub struct WorkbenchStore {
     state_dir: PathBuf,
     telemetry_path: PathBuf,
+    layout_tree_path: PathBuf,
     pub shares: ShareStore,
     inner: Arc<Mutex<Inner>>,
 }
@@ -188,8 +189,9 @@ impl WorkbenchStore {
             read_json(&state_dir.join("peers.json")).unwrap_or_default();
 
         Self {
-            state_dir,
+            state_dir: state_dir.clone(),
             telemetry_path,
+            layout_tree_path: state_dir.join("layout_tree.json"),
             shares,
             inner: Arc::new(Mutex::new(Inner {
                 labels,
@@ -206,6 +208,14 @@ impl WorkbenchStore {
                 broker_seq: 1,
             })),
         }
+    }
+
+    pub fn layout_tree_path(&self) -> PathBuf {
+        self.layout_tree_path.clone()
+    }
+
+    pub fn save_layout_tree<T: Serialize>(&self, tree: &T) {
+        let _ = write_json_atomic(&self.layout_tree_path, tree);
     }
 
     pub fn next_seq(&self) -> u64 {

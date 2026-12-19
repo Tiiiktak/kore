@@ -1,0 +1,221 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+		A1000001 /* PBXBuildFile */ = {isa = PBXBuildFile; fileRef = A2000002 /* App.swift */; };
+		A1000002 = {isa = PBXBuildFile; fileRef = A2000003 /* WorkspaceModel.swift */; };
+		A1000003 = {isa = PBXBuildFile; fileRef = A2000004 /* WorkspaceView.swift */; };
+		A1000005 = {isa = PBXBuildFile; fileRef = A2000005 /* TerminalStreamModel.swift */; };
+		A1000006 = {isa = PBXBuildFile; fileRef = A2000006 /* TerminalViewportView.swift */; };
+		A1000007 = {isa = PBXBuildFile; fileRef = A2000007 /* TerminalGridView.swift */; };
+		A1000004 /* KoreProtocol */ = {isa = PBXBuildFile; productRef = A3000001 /* KoreProtocol */; };
+
+/* Begin PBXFileReference section */
+		A2000001 /* KoreApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KoreApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A2000002 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/KoreApp.swift; sourceTree = "<group>"; };
+		A2000003 /* WorkspaceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/WorkspaceModel.swift; sourceTree = "<group>"; };
+		A2000004 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/WorkspaceView.swift; sourceTree = "<group>"; };
+		A2000005 /* TerminalStreamModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TerminalStreamModel.swift; sourceTree = "<group>"; };
+		A2000006 /* TerminalViewportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TerminalViewportView.swift; sourceTree = "<group>"; };
+		A2000007 /* TerminalGridView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TerminalGridView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		A3000002 = {
+			isa = PBXGroup;
+			children = (
+				A3000003 /* Kore */,
+				A3000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A3000003 /* Kore */ = {
+			isa = PBXGroup;
+			children = (
+				A2000002,
+				A2000003,
+				A2000004,
+				A2000005,
+				A2000006,
+				A2000007,
+			);
+			path = .;
+			sourceTree = "<group>";
+		};
+		A3000004 /* Products */ = {
+			isa = PBXGroup;
+			children = ( A2000001 /* KoreApp.app */, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A4000001 /* KoreApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A5000001 /* Build configuration list for PBXNativeTarget "KoreApp" */;
+			buildPhases = (
+				A6000001 /* Sources */,
+				A6000002 /* Frameworks */,
+			);
+			buildRules = ( );
+			dependencies = ( );
+			name = KoreApp;
+			packageProductDependencies = ( A3000001 /* KoreProtocol */, );
+			productName = KoreApp;
+			productReference = A2000001 /* KoreApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A7000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 2700;
+				TargetAttributes = { A4000001 = { CreatedOnToolsVersion = 27.0; }; };
+			};
+			buildConfigurationList = A5000002 /* Build configuration list for PBXProject "KoreApp" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = ( en, Base, );
+			mainGroup = A3000002;
+			packageReferences = ( A8000001 /* XCLocalSwiftPackageReference "KoreProtocol" */, );
+			productRefGroup = A3000004 /* Products */;
+			projectDirPath = .;
+			projectRoot = "";
+			targets = ( A4000001 /* KoreApp */, );
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A6000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ( A1000004 /* KoreProtocol */, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A6000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ( A1000001, A1000002, A1000003, A1000005, A1000006, A1000007, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A9000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				SWIFT_VERSION = 5.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_IDENTITY = "-";
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1.0;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kore.client;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A9000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_IDENTITY = "-";
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1.0;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.kore.client;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		A9000003 /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				ENABLE_PREVIEWS = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A9000004 /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				ENABLE_PREVIEWS = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A5000001 /* Build configuration list for PBXNativeTarget "KoreApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( A9000001 /* Debug */, A9000002 /* Release */, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A5000002 /* Build configuration list for PBXProject "KoreApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = ( A9000003 /* Project Debug */, A9000004 /* Project Release */, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A3000001 /* KoreProtocol */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreProtocol; };
+/* End XCSwiftPackageProductDependency section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A8000001 /* XCLocalSwiftPackageReference "KoreProtocol" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ".";
+		};
+/* End XCLocalSwiftPackageReference section */
+	};
+	rootObject = A7000001 /* Project object */;
+}

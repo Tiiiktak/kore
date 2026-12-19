@@ -1,0 +1,87 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// An authenticated connection to a Kore daemon. Tokens stay in headers.
+public struct KoreEndpoint: Sendable {
+    public let baseURL: URL
+    private let token: String
+
+    public enum EndpointError: Error, Equatable {
+        case invalidURL
+    }
+
+    public init(baseURL: URL, token: String) throws {
+        guard let scheme = baseURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              baseURL.host != nil, baseURL.user == nil, baseURL.password == nil,
+              baseURL.query == nil, baseURL.fragment == nil else {
+            throw EndpointError.invalidURL
+        }
+        self.baseURL = baseURL
+        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Paths are appended beneath any base path, so reverse proxy prefixes remain intact.
+    public func request(path: String, method: String = "GET", body: Data? = nil) throws -> URLRequest {
+        guard path.hasPrefix("/"), !path.hasPrefix("//"),
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              let relative = URLComponents(string: path), relative.scheme == nil,
+              relative.host == nil, relative.fragment == nil else {
+            throw EndpointError.invalidURL
+        }
+        let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + relative.percentEncodedPath
+        components.percentEncodedQuery = relative.percentEncodedQuery
+        guard let url = components.url else { throw EndpointError.invalidURL }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        if !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
+    public func webSocketRequest() throws -> URLRequest {
+        var request = try request(path: "/ws")
+        guard let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw EndpointError.invalidURL
+        }
+        parts.scheme = parts.scheme == "https" ? "wss" : "ws"
+        guard let wsURL = parts.url else { throw EndpointError.invalidURL }
+        request.url = wsURL
+        return request
+    }
+}
+
+public enum KoreAPIError: Error {
+    case invalidResponse
+    case server(status: Int, message: String)
+    case rejected(message: String)
+}
+
+/// Stateless REST transport. A failed request never exposes the authorization header in its error.
+public struct KoreHTTPClient: Sendable {
+    public let endpoint: KoreEndpoint
+    private let session: URLSession
+
+    public init(endpoint: KoreEndpoint, session: URLSession = .shared) {
+        self.endpoint = endpoint
+        self.session = session
+    }
+
+    @available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *)
+    public func send(path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
+        let request = try endpoint.request(path: path, method: method, body: body)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw KoreAPIError.invalidResponse }
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let message = object?["error"] as? String ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+        guard (200..<300).contains(http.statusCode) else {
+            throw KoreAPIError.server(status: http.statusCode, message: message)
+        }
+        if object?["ok"] as? Bool == false { throw KoreAPIError.rejected(message: message) }
+        return data
+    }
+}

@@ -36,6 +36,27 @@ pub struct PtyManager {
 }
 
 impl PtyManager {
+    /// Construct a manager around an existing shim binary without probing or
+    /// compiling one. Intended for daemon unit tests that do not spawn PTYs.
+    pub fn with_shim_binary_for_test(
+        host_id: String,
+        runtime_dir: PathBuf,
+        shim_bin: PathBuf,
+    ) -> Result<Self> {
+        let store = VtStore::open(&runtime_dir)?;
+        Ok(Self {
+            host_id: host_id.clone(),
+            runtime_dir,
+            shim_bin,
+            store,
+            server_env: Mutex::new(ServerEnv {
+                server_url: String::new(),
+                host_id,
+            }),
+            blocks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
     /// Boot `PtyManager`: compiles C99 shim, re-attaches any live shims from `<runtime_dir>/s/`,
     /// and hydrates any unattached `VtStore` checkpoints as dormant blocks!
     pub async fn boot(host_id: String, runtime_dir: PathBuf) -> Result<Arc<Self>> {
@@ -356,16 +377,19 @@ impl PtyManager {
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
         let rx = blk.tx.subscribe();
         let head = blk.ring.head_seq();
-        if since_seq > 0 {
-            if let Some(delta) = blk.ring.slice_since(since_seq) {
-                return Ok(BlockAttach {
-                    block: blk.info.clone(),
-                    viewport: None,
-                    resume_delta: Some((head, delta)),
-                    had_gap: false,
-                    rx,
-                });
-            }
+        let resume = attach_resume_plan(&blk.ring, since_seq);
+        if let Some(head) = resume.delta_head {
+            let delta = blk
+                .ring
+                .slice_since(since_seq)
+                .expect("resume plan only returns Some for retained deltas");
+            return Ok(BlockAttach {
+                block: blk.info.clone(),
+                viewport: None,
+                resume_delta: Some((head, delta)),
+                had_gap: false,
+                rx,
+            });
         }
         let mut vp = blk.vt.viewport_snapshot(head, false);
         apply_shim_canonical_echo(&mut vp, blk.shim_mode_bits);
@@ -373,7 +397,7 @@ impl PtyManager {
             block: blk.info.clone(),
             viewport: Some(vp),
             resume_delta: None,
-            had_gap: since_seq > 0,
+            had_gap: resume.had_gap,
             rx,
         })
     }
@@ -481,5 +505,75 @@ impl PtyManager {
         }
         self.store.remove(block_id);
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AttachResumePlan {
+    /// `Some(head)` when the exact byte delta `(since_seq..head]` is retained.
+    delta_head: Option<u64>,
+    /// True when a nonzero cursor could not be resumed exactly and the client
+    /// must discard stale terminal state after replacing it with a snapshot.
+    had_gap: bool,
+}
+
+fn attach_resume_plan(ring: &ByteRing, since_seq: u64) -> AttachResumePlan {
+    if since_seq == 0 {
+        return AttachResumePlan { delta_head: None, had_gap: false };
+    }
+    if ring.slice_since(since_seq).is_some() {
+        return AttachResumePlan { delta_head: Some(ring.head_seq()), had_gap: false };
+    }
+    // The cursor was evicted from the byte ring or is ahead of the daemon's
+    // durable stream (e.g. stale state after a shim/daemon restart). Both
+    // require a full viewport snapshot and a gap signal so clients discard
+    // stale terminal state instead of resuming from an unsafe cursor.
+    AttachResumePlan { delta_head: None, had_gap: true }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_resume_plan_covers_first_attach_delta_eviction_and_ahead_cursor() {
+        let mut ring = ByteRing::new(64 * 1024);
+
+        // First attach has no cursor and no gap.
+        assert_eq!(
+            attach_resume_plan(&ring, 0),
+            AttachResumePlan { delta_head: None, had_gap: false }
+        );
+
+        ring.push(b"hello");
+        ring.push(b" world");
+        assert_eq!(ring.head_seq(), 11);
+
+        // A retained cursor resumes from the exact delta without a gap.
+        assert_eq!(
+            attach_resume_plan(&ring, 5),
+            AttachResumePlan { delta_head: Some(11), had_gap: false }
+        );
+        // Resuming from the current head is still an exact empty delta.
+        assert_eq!(
+            attach_resume_plan(&ring, 11),
+            AttachResumePlan { delta_head: Some(11), had_gap: false }
+        );
+
+        // A cursor ahead of the daemon's durable stream must force a snapshot
+        // and signal a gap so clients discard their stale state.
+        assert_eq!(
+            attach_resume_plan(&ring, 12),
+            AttachResumePlan { delta_head: None, had_gap: true }
+        );
+
+        // A cursor evicted from the bounded ring also forces a gap snapshot.
+        let big = vec![b'A'; 70_000];
+        let head = ring.push(&big);
+        assert!(head > 70_000);
+        assert_eq!(
+            attach_resume_plan(&ring, 1),
+            AttachResumePlan { delta_head: None, had_gap: true }
+        );
     }
 }

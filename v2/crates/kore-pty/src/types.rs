@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use kore_proto::model::{mode_bits, BlockInfo, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
+use kore_proto::terminal_event::TerminalMetadataEvent;
 use kore_vt::VtEngine;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
@@ -18,10 +19,24 @@ pub(crate) const SHIM_INPUT_CHUNK: usize = 64 * 1024;
 /// Live event broadcast to attached clients for a single block.
 #[derive(Debug, Clone)]
 pub enum BlockEvent {
-    Data { seq: u64, bytes: Bytes },
-    Resized { size: PaneSize },
-    Exited { exit_code: i32, seq: u64 },
-    Woken { block: Box<BlockInfo> },
+    Data {
+        seq: u64,
+        bytes: Bytes,
+    },
+    Metadata {
+        seq: u64,
+        event: TerminalMetadataEvent,
+    },
+    Resized {
+        size: PaneSize,
+    },
+    Exited {
+        exit_code: i32,
+        seq: u64,
+    },
+    Woken {
+        block: Box<BlockInfo>,
+    },
 }
 
 /// Result of attaching to a block: immediate viewport-first snapshot + optional delta + live stream.
@@ -31,7 +46,10 @@ pub struct BlockAttach {
     pub viewport: Option<ViewportSnapshot>,
     /// Present when client delta-resumes cleanly from `since_seq` with zero wipe!
     pub resume_delta: Option<(u64, Bytes)>,
-    /// True when `since_seq > 0` missed the 4 MiB ring and fell back to a fresh viewport snapshot.
+    /// True when `since_seq > 0` could not be resumed from the retained byte ring
+    /// (evicted, or ahead of the daemon's current head after a restart) and fell
+    /// back to a fresh viewport snapshot. The client must discard stale terminal
+    /// state when it receives the snapshot following this gap signal.
     pub had_gap: bool,
     pub rx: broadcast::Receiver<BlockEvent>,
 }

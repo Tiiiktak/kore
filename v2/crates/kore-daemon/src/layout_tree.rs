@@ -77,7 +77,7 @@ impl SplitNode {
         }
     }
 
-    fn first_leaf(&self) -> &str {
+    pub(crate) fn first_leaf(&self) -> &str {
         match self {
             SplitNode::Leaf { block_id } => block_id,
             SplitNode::Split { a, .. } => a.first_leaf(),

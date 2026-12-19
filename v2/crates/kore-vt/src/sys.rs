@@ -147,10 +147,85 @@ pub const GHOSTTY_TERMINAL_OPT_TITLE_CHANGED: GhosttyTerminalOption = 6;
 pub const GHOSTTY_TERMINAL_OPT_TITLE: GhosttyTerminalOption = 10;
 pub const GHOSTTY_TERMINAL_OPT_PWD: GhosttyTerminalOption = 11;
 pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: GhosttyTerminalOption = 26;
+pub const GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION: GhosttyTerminalOption = 30;
+pub const GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT: GhosttyTerminalOption = 31;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES: GhosttyTerminalOption = 28;
 pub const GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES: GhosttyTerminalOption = 29;
 pub const GHOSTTY_TERMINAL_OPT_MODE: GhosttyTerminalOption = 35;
+pub const GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT: GhosttyTerminalOption = 43;
 pub const GHOSTTY_TERMINAL_OPT_RESET: GhosttyTerminalOption = 44;
+pub const GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS: GhosttyTerminalOption = 47;
+
+pub type GhosttyProgramStatusState = c_int;
+pub const GHOSTTY_PROGRAM_STATUS_STATE_IDLE: GhosttyProgramStatusState = 0;
+pub const GHOSTTY_PROGRAM_STATUS_STATE_WORKING: GhosttyProgramStatusState = 1;
+pub const GHOSTTY_PROGRAM_STATUS_STATE_DONE: GhosttyProgramStatusState = 2;
+pub const GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED: GhosttyProgramStatusState = 3;
+pub const GHOSTTY_PROGRAM_STATUS_STATE_ERROR: GhosttyProgramStatusState = 4;
+pub const GHOSTTY_PROGRAM_STATUS_STATE_CLEAR: GhosttyProgramStatusState = 5;
+
+pub type GhosttyProgramStatusKind = c_int;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_NONE: GhosttyProgramStatusKind = 0;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION: GhosttyProgramStatusKind = 1;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_QUESTION: GhosttyProgramStatusKind = 2;
+pub const GHOSTTY_PROGRAM_STATUS_KIND_AUTH: GhosttyProgramStatusKind = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalProgramStatus {
+    pub state: GhosttyProgramStatusState,
+    pub kind: GhosttyProgramStatusKind,
+    pub progress: i8,
+    pub id: GhosttyString,
+    pub app: GhosttyString,
+    pub title: GhosttyString,
+    pub message: GhosttyString,
+}
+
+pub type GhosttySemanticPromptKind = c_int;
+pub const GHOSTTY_SEMANTIC_PROMPT_INVALID: GhosttySemanticPromptKind = 0;
+pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: GhosttySemanticPromptKind = 1;
+pub const GHOSTTY_SEMANTIC_PROMPT_INPUT_START: GhosttySemanticPromptKind = 2;
+pub const GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: GhosttySemanticPromptKind = 3;
+pub const GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: GhosttySemanticPromptKind = 4;
+
+pub type GhosttySemanticPromptPromptKind = c_int;
+pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY: GhosttySemanticPromptPromptKind = 0;
+pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT: GhosttySemanticPromptPromptKind = 1;
+pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION: GhosttySemanticPromptPromptKind = 2;
+pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY: GhosttySemanticPromptPromptKind = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalSemanticPrompt {
+    pub kind: GhosttySemanticPromptKind,
+    pub prompt_kind: GhosttySemanticPromptPromptKind,
+    pub has_exit_code: bool,
+    pub exit_code: i32,
+    pub command: GhosttyString,
+    pub error: GhosttyString,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalDesktopNotification {
+    pub title: GhosttyString,
+    pub body: GhosttyString,
+}
+
+pub type GhosttyTerminalProgressState = c_int;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE: GhosttyTerminalProgressState = 0;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_SET: GhosttyTerminalProgressState = 1;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_ERROR: GhosttyTerminalProgressState = 2;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_INDETERMINATE: GhosttyTerminalProgressState = 3;
+pub const GHOSTTY_TERMINAL_PROGRESS_STATE_PAUSE: GhosttyTerminalProgressState = 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GhosttyTerminalProgressReport {
+    pub state: GhosttyTerminalProgressState,
+    pub progress: i8,
+}
 
 pub type GhosttyTerminalData = c_int;
 pub const GHOSTTY_TERMINAL_DATA_COLS: GhosttyTerminalData = 1;
@@ -217,6 +292,26 @@ pub type GhosttyTerminalTitleChangedFn =
     extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
 pub type GhosttyTerminalPwdChangedFn =
     extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
+pub type GhosttyTerminalDesktopNotificationFn = extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    notification: *const GhosttyTerminalDesktopNotification,
+);
+pub type GhosttyTerminalProgressReportFn = extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const GhosttyTerminalProgressReport,
+);
+pub type GhosttyTerminalSemanticPromptFn = extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    event: *const GhosttyTerminalSemanticPrompt,
+);
+pub type GhosttyTerminalProgramStatusFn = extern "C" fn(
+    terminal: GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const GhosttyTerminalProgramStatus,
+);
 pub type GhosttyTerminalResetFn = extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void);
 
 extern "C" {
@@ -313,6 +408,10 @@ mod abi_tests {
             assert_eq!(size_of::<GhosttyString>(), 16);
             assert_eq!(size_of::<GhosttyTerminalModeConfig>(), 4);
             assert_eq!(size_of::<GhosttyPoint>(), 24);
+            assert_eq!(size_of::<GhosttyTerminalDesktopNotification>(), 32);
+            assert_eq!(size_of::<GhosttyTerminalProgressReport>(), 8);
+            assert_eq!(size_of::<GhosttyTerminalProgramStatus>(), 80);
+            assert_eq!(size_of::<GhosttyTerminalSemanticPrompt>(), 48);
         }
     }
 }

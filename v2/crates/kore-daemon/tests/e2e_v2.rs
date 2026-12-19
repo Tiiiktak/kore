@@ -13,12 +13,13 @@ use futures_util::{SinkExt, StreamExt};
 use kore_daemon::server::{build_router, spawn_uds_listener, DaemonState};
 use kore_daemon::ws::{
     pack_frame, unpack_frame, FTYPE_TERM_DATA, FTYPE_TERM_INPUT, FTYPE_TERM_RESUME_ACK,
-    FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ, FTYPE_TERM_VIEWPORT,
+    FTYPE_TERM_EVENT, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ, FTYPE_TERM_VIEWPORT,
 };
 use kore_proto::model::{BlockStatus, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::wire::{ScrollbackChunk, ScrollbackRequest};
 use kore_pty::{CreateBlockOpts, PtyManager};
+use kore_pty::store::{StoredBlockMeta, VtStore};
 use kore_relay::{build_router as build_relay_router, RelayState};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -54,6 +55,19 @@ fn sh_opts(name: &str, cols: u16, rows: u16) -> CreateBlockOpts {
         size: Some(PaneSize::clamped(cols, rows, cols * 8, rows * 16)),
         env: Vec::new(),
         ephemeral: false,
+    }
+}
+
+fn collect_layout_leaf_ids(node: &Value, out: &mut Vec<String>) {
+    if let Some(id) = node.get("block_id").and_then(Value::as_str) {
+        out.push(id.to_string());
+        return;
+    }
+    if let Some(a) = node.get("a") {
+        collect_layout_leaf_ids(a, out);
+    }
+    if let Some(b) = node.get("b") {
+        collect_layout_leaf_ids(b, out);
     }
 }
 
@@ -130,12 +144,18 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     sink.send(WsMsg::Text(json!({ "t": "term_resume", "id": "tab-bench", "since_seq": vp.seq }).to_string())).await.unwrap();
 
-    let (mut saw_ack, mut delta_buf) = (false, String::new());
+    let (mut saw_ack, mut ack_seq, mut delta_buf) = (false, 0u64, String::new());
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
         if let Ok(Some(Ok(WsMsg::Binary(raw)))) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
-            if let Some((ftype, 7, _, pl)) = unpack_frame(&raw) {
-                if ftype == FTYPE_TERM_RESUME_ACK { saw_ack = true; }
+            if let Some((ftype, 7, seq, pl)) = unpack_frame(&raw) {
+                if ftype == FTYPE_TERM_RESUME_ACK {
+                    saw_ack = true;
+                    ack_seq = seq;
+                    let ack: Value = serde_json::from_slice(pl).unwrap();
+                    assert_eq!(ack["resumed"], true);
+                    assert!(ack.get("seq").is_none(), "resume watermark must live in the binary header");
+                }
                 else if ftype == FTYPE_TERM_DATA {
                     delta_buf.push_str(&String::from_utf8_lossy(pl));
                     if saw_ack && delta_buf.contains("DELTA_RESUME_OK") { break; }
@@ -143,7 +163,32 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
             }
         }
     }
-    assert!(saw_ack && delta_buf.contains("DELTA_RESUME_OK"));
+    assert!(saw_ack && ack_seq > vp.seq && delta_buf.contains("DELTA_RESUME_OK"));
+
+    // A cursor ahead of the daemon head is not resumable: the daemon must signal
+    // a gap and replace stale client state with a fresh viewport snapshot.
+    sink.send(WsMsg::Text(json!({
+        "t": "term_resume", "id": "tab-bench", "since_seq": u64::MAX / 4
+    }).to_string())).await.unwrap();
+    let (mut saw_gap, mut saw_viewport) = (false, false);
+    let gap_end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < gap_end && !(saw_gap && saw_viewport) {
+        if let Ok(Some(Ok(WsMsg::Binary(raw)))) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
+            if let Some((FTYPE_TERM_EVENT, 7, gap_seq, pl)) = unpack_frame(&raw) {
+                let ev: Value = serde_json::from_slice(pl).unwrap();
+                if ev["type"] == "seq_gap" {
+                    assert_eq!(ev["reason"], "since_seq_unavailable");
+                    assert_eq!(gap_seq, ev["seq"]);
+                    saw_gap = true;
+                }
+            }
+            if let Some((FTYPE_TERM_VIEWPORT, 7, vp_seq, _)) = unpack_frame(&raw) {
+                assert!(vp_seq >= vp.seq);
+                saw_viewport = true;
+            }
+        }
+    }
+    assert!(saw_gap && saw_viewport, "ahead cursor must emit seq_gap and a viewport snapshot");
 
     // Broadcast delivery of ui_prompt & open_url on Tier 0
     http.post(format!("{base}/api/v2/ui-prompt")).bearer_auth(token)
@@ -356,6 +401,24 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
     assert_eq!(t0["ok"], true);
     assert!(t0["tree"]["root"].is_null());
 
+    // Generic block creation and wake must stay synchronized with the layout tree.
+    let created: Value = http.post(format!("{base}/api/v2/blocks")).bearer_auth(token)
+        .json(&json!({ "name": "direct-a", "cwd": "/tmp", "provider": "shell" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(created["ok"], true);
+    let direct = created["entity_id"].as_str().unwrap().to_string();
+    let direct_tree: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(direct_tree["tree"]["focused_block"], direct);
+    let _ = wait_layout_ev(&mut stream, direct_tree["tree"]["revision"].as_u64().unwrap()).await;
+
+    let del_direct = http.delete(format!("{base}/api/v2/blocks/{direct}")).bearer_auth(token)
+        .send().await.unwrap();
+    assert!(del_direct.status().is_success());
+    let after_direct_del: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(after_direct_del["tree"]["root"].is_null());
+
     // 1. Auto-spawn first block via split on empty tree
     let s1: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
         .json(&json!({ "cwd": "/tmp", "name": "pane-a" }))
@@ -442,5 +505,120 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
 
     let _ = state.pty.kill_block(&b1);
     let _ = state.pty.kill_block(&b2);
+    let _ = std::fs::remove_dir_all(&rdir);
+}
+
+#[tokio::test]
+async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
+    let rdir = temp_runtime_dir("layout-restore");
+    let token = "tok-layout-restore";
+    let (addr, state) = spawn_test_daemon("host-layout-restore", token, rdir.clone()).await;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let s1: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
+        .json(&json!({ "cwd": "/tmp", "name": "restore-a" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let b1 = s1["block_id"].as_str().unwrap().to_string();
+    let s2: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
+        .json(&json!({ "block_id": b1, "dir": "right", "cwd": "/tmp", "name": "restore-b" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let b2 = s2["block_id"].as_str().unwrap().to_string();
+    let expected_tree = s2["tree"].clone();
+
+    // Simulate a daemon restart with both live shims still running.
+    drop(state);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pty2 = PtyManager::boot("host-layout-restore".into(), rdir.clone()).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener.local_addr().unwrap();
+    let state2 = DaemonState::new(
+        "host-layout-restore".into(), "host-layout-restore".into(), "test-host".into(),
+        "127.0.0.1".into(), addr2.port(), token.into(), None, None, pty2, &rdir,
+    );
+    let app2 = build_router(state2.clone());
+    tokio::spawn(async move { let _ = axum::serve(listener, app2).await; });
+    let base2 = format!("http://{addr2}");
+
+    let restored: Value = http.get(format!("{base2}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(restored["tree"]["root"], expected_tree["root"]);
+    assert_eq!(restored["tree"]["focused_block"], expected_tree["focused_block"]);
+    assert_eq!(restored["tree"]["revision"], expected_tree["revision"]);
+
+    // A terminal exit detected by the roster refresh must collapse its leaf.
+    let _ = http.delete(format!("{base2}/api/v2/blocks/{b2}")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap();
+    let _ = state2.pty.write_input(&b1, bytes::Bytes::from_static(b"exit\r")).unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let _ = http.get(format!("{base2}/api/v2/roster")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap();
+    let after_exit: Value = http.get(format!("{base2}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(after_exit["tree"]["root"].is_null(), "exited block must leave the layout: {after_exit}");
+
+    // A persisted dormant checkpoint must rejoin the layout when woken.
+    // `kill_block` deletes checkpoints by design, so persist a real checkpoint
+    // directly to simulate a daemon shutdown with a dormant session.
+    let dormant_id = "block:restore-dormant".to_string();
+    let dormant_name = "kore-restore-dormant".to_string();
+    let dormant_size = PaneSize::clamped(80, 24, 640, 384);
+    {
+        let store = VtStore::open(&rdir).unwrap();
+        let meta = StoredBlockMeta {
+            id: dormant_id.clone(),
+            name: dormant_name.clone(),
+            session_id: "session:restore-dormant".into(),
+            cwd: "/tmp".into(),
+            command: vec!["/bin/sh".into()],
+            provider: "shell".into(),
+            custom_title: String::new(),
+            title_source: String::new(),
+            size: dormant_size,
+            checkpoint_seq: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let snap = ViewportSnapshot {
+            size: dormant_size,
+            cursor: Default::default(),
+            mode_bits: 0,
+            seq: 0,
+            scrollback_lines: 0,
+            title: String::new(),
+            cwd: "/tmp".into(),
+            viewport_ansi: String::new(),
+            scrollback_ansi: String::new(),
+        };
+        store.save(&meta, &snap).unwrap();
+    }
+    drop(state2);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let pty3 = PtyManager::boot("host-layout-restore".into(), rdir.clone()).await.unwrap();
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let state3 = DaemonState::new(
+        "host-layout-restore".into(), "host-layout-restore".into(), "test-host".into(),
+        "127.0.0.1".into(), addr3.port(), token.into(), None, None, pty3, &rdir,
+    );
+    let app3 = build_router(state3.clone());
+    tokio::spawn(async move { let _ = axum::serve(listener3, app3).await; });
+    let base3 = format!("http://{addr3}");
+
+    let restored_dormant: Value = http.get(format!("{base3}/api/v2/layout/tree")).bearer_auth(token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let mut leaves = Vec::new();
+    collect_layout_leaf_ids(&restored_dormant["tree"]["root"], &mut leaves);
+    assert_eq!(leaves, vec![dormant_id.clone()]);
+
+    let woken: Value = http.post(format!("{base3}/api/v2/blocks/wake")).bearer_auth(token)
+        .json(&json!({ "name": dormant_name }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(woken["ok"], true);
+    assert_eq!(woken["block"]["status"], "running");
+
+    let _ = state3.pty.kill_block(&b1);
+    let _ = state3.pty.kill_block(&dormant_id);
     let _ = std::fs::remove_dir_all(&rdir);
 }

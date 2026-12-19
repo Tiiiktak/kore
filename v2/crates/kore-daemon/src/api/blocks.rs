@@ -170,6 +170,9 @@ async fn api_create_block(
         .await
     {
         Ok(blk) => {
+            if !blk.ephemeral {
+                st.layout_ensure_leaf(&blk.id);
+            }
             let resp_val = json!({
                 "ok": true, "state": "done", "name": blk.name, "session": blk.name,
                 "node_ip": st.self_ip, "cwd": blk.cwd, "runtime": "native-pty",
@@ -286,6 +289,9 @@ async fn api_wake_block(
     };
     match st.pty.wake_block(&bid).await {
         Ok(blk) => {
+            if !blk.ephemeral {
+                st.layout_ensure_leaf(&blk.id);
+            }
             let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
                 "t": "block_woken", "node_ip": st.self_ip, "block": blk,
             })));

@@ -1,0 +1,252 @@
+import Foundation
+
+/// Stable identity for `(client_id, block_id)` input deduplication.
+///
+/// The identifier is persisted by the caller (for example in UserDefaults) so
+/// reconnecting apps replay unacked inputs under the same daemon-side key. A
+/// new identifier must be minted for a fresh client installation/process when
+/// the caller intentionally wants a new dedup namespace.
+public struct KoreClientIdentity: Codable, Equatable, Sendable {
+    public let clientID: String
+
+    public init(clientID: String) {
+        self.clientID = clientID
+    }
+
+    public static func generate(kind: String) -> KoreClientIdentity {
+        let prefix: String
+        switch kind {
+        case "macos": prefix = "mac"
+        case "ios": prefix = "ios"
+        case "web": prefix = "web"
+        default: prefix = "cli"
+        }
+        let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return KoreClientIdentity(clientID: "\(prefix)-\(raw.prefix(12))")
+    }
+
+    public static func loadOrCreate(kind: String, defaults: UserDefaults = .standard, key: String = "kore.clientIdentity.v2") -> KoreClientIdentity {
+        if let data = defaults.data(forKey: key),
+           let stored = try? JSONDecoder().decode(KoreClientIdentity.self, from: data),
+           isValidClientID(stored.clientID) {
+            return stored
+        }
+        let identity = generate(kind: kind)
+        if let data = try? JSONEncoder().encode(identity) {
+            defaults.set(data, forKey: key)
+        }
+        return identity
+    }
+
+    public static func isValidClientID(_ value: String) -> Bool {
+        let permitted = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+        return !value.isEmpty && value.utf8.count <= 128 && value.unicodeScalars.allSatisfy(permitted.contains)
+    }
+}
+
+/// One input that has been accepted by the local transport but not yet ACKed
+/// by the daemon. The same `clientSeq` must be reused when replaying after a
+/// reconnect so the daemon's `(client_id, block_id)` cache suppresses duplicates.
+public struct KorePendingInput: Equatable, Sendable {
+    public let clientSeq: UInt64
+    public let bytes: Data
+
+    public init(clientSeq: UInt64, bytes: Data) {
+        self.clientSeq = clientSeq
+        self.bytes = bytes
+    }
+}
+
+public enum KoreInputAckDisposition: Equatable, Sendable {
+    case accepted(deduped: Bool)
+    case rejected(String)
+    case unknownSequence
+}
+
+/// Per-subscription input sequence allocator and retry queue.
+///
+/// The sequence is allocated only when the caller opts into a tracked send.
+/// The queue is cleared only by the matching ACK, and is discarded when the
+/// daemon `bootID` changes because the daemon's in-memory dedup cache is lost
+/// across a restart and stale commands must not be replayed blindly.
+public struct KoreInputTrackingState: Equatable, Sendable {
+    public private(set) var nextClientSeq: UInt64 = 1
+    public private(set) var pending: [KorePendingInput] = []
+
+    public init() {}
+
+    /// Allocate the next sequence and queue the payload. `clientSeq == 0` is
+    /// reserved for fire-and-forget writes and therefore returns nil.
+    public mutating func enqueue(_ bytes: Data, sequenced: Bool = true) -> KorePendingInput? {
+        guard sequenced else { return nil }
+        let item = KorePendingInput(clientSeq: nextClientSeq, bytes: bytes)
+        if nextClientSeq == UInt64.max {
+            nextClientSeq = 1
+        } else {
+            nextClientSeq += 1
+        }
+        pending.append(item)
+        return item
+    }
+
+    public mutating func acknowledge(_ clientSeq: UInt64) -> KoreInputAckDisposition {
+        guard clientSeq != 0 else { return .accepted(deduped: false) }
+        guard let index = pending.firstIndex(where: { $0.clientSeq == clientSeq }) else {
+            return .unknownSequence
+        }
+        pending.remove(at: index)
+        return .accepted(deduped: false)
+    }
+
+    public mutating func reject(_ clientSeq: UInt64, error: String) -> KoreInputAckDisposition {
+        guard clientSeq != 0 else { return .rejected(error) }
+        pending.removeAll { $0.clientSeq == clientSeq }
+        return .rejected(error)
+    }
+
+    /// Returns the oldest pending item matching `clientSeq` for replay.
+    public func replayableInput(clientSeq: UInt64) -> KorePendingInput? {
+        pending.first { $0.clientSeq == clientSeq }
+    }
+
+    /// Drop all queued input after an observed daemon restart or identity change.
+    public mutating func discardPending(reason _: String = "identity_or_boot_changed") {
+        pending.removeAll()
+    }
+}
+
+/// Observed daemon lifecycle and output watermark for a terminal subscription.
+public struct KoreTerminalSyncState: Equatable, Sendable {
+    public private(set) var bootID: String?
+    public private(set) var lastAppliedSeq: UInt64 = 0
+    public private(set) var needsFullSnapshot = true
+    public private(set) var sawGap = false
+
+    public init() {}
+
+    /// Returns `true` when the daemon restarted and the caller must discard any
+    /// queued inputs and terminal state associated with the previous boot.
+    @discardableResult
+    public mutating func observeHello(bootID: String?) -> Bool {
+        let restarted = bootID != nil && bootID != self.bootID
+        if let bootID { self.bootID = bootID }
+        if restarted {
+            lastAppliedSeq = 0
+            needsFullSnapshot = true
+            sawGap = false
+        }
+        return restarted
+    }
+
+    public mutating func observeViewport(seq: UInt64) {
+        lastAppliedSeq = seq
+        needsFullSnapshot = false
+        sawGap = false
+    }
+
+    public mutating func observeData(seq: UInt64) {
+        if seq > lastAppliedSeq { lastAppliedSeq = seq }
+    }
+
+    public mutating func observeGap(seq: UInt64) {
+        sawGap = true
+        needsFullSnapshot = true
+        lastAppliedSeq = seq
+    }
+
+    /// Resume request watermark. A gap or an unconfirmed daemon boot must force
+    /// a full viewport (`since_seq == 0`) rather than an unsafe delta replay.
+    public var resumeSinceSeq: UInt64 {
+        needsFullSnapshot ? 0 : lastAppliedSeq
+    }
+}
+
+/// One lazy page of ANSI-formatted scrollback lines returned by
+/// `TERM_SCROLLBACK` (0x06) in response to `TERM_SCROLLBACK_REQ` (0x07).
+public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
+    public let startLine: Int
+    public let totalLines: Int
+    public let lines: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case startLine = "start_line"
+        case totalLines = "total_lines"
+        case lines
+    }
+
+    public init(startLine: Int, totalLines: Int, lines: [String]) {
+        self.startLine = startLine
+        self.totalLines = totalLines
+        self.lines = lines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        startLine = try c.decode(Int.self, forKey: .startLine)
+        totalLines = try c.decode(Int.self, forKey: .totalLines)
+        lines = try c.decode([String].self, forKey: .lines)
+    }
+}
+
+/// Client-side paging state for lazily loaded scrollback history.
+///
+/// Lines are keyed by their absolute index so overlapping pages from retries or
+/// reconnects merge idempotently. `oldestLoadedLine` is the next line to request
+/// when the user scrolls toward the top of the viewport.
+public struct KoreScrollbackState: Equatable, Sendable {
+    public private(set) var linesByIndex: [Int: String] = [:]
+    public private(set) var totalLines: Int = 0
+    public private(set) var oldestLoadedLine: Int?
+    public private(set) var isLoadingPage = false
+    public private(set) var hasMore: Bool = true
+
+    public init() {}
+
+    public var orderedLines: [String] {
+        linesByIndex.keys.sorted().compactMap { linesByIndex[$0] }
+    }
+
+    public var isEmpty: Bool { linesByIndex.isEmpty }
+
+    /// Merge one server page. Returns false when the page carried no new lines.
+    @discardableResult
+    public mutating func merge(_ chunk: KoreScrollbackChunk) -> Bool {
+        totalLines = max(totalLines, chunk.totalLines)
+        var inserted = false
+        for (offset, line) in chunk.lines.enumerated() {
+            let index = chunk.startLine + offset
+            guard index >= 0, index < chunk.totalLines else { continue }
+            if linesByIndex[index] == nil { inserted = true }
+            linesByIndex[index] = line
+        }
+        if let first = linesByIndex.keys.min() {
+            oldestLoadedLine = first
+        } else if chunk.startLine > 0 {
+            oldestLoadedLine = chunk.startLine
+        }
+        hasMore = (oldestLoadedLine ?? 0) > 0
+        isLoadingPage = false
+        return inserted
+    }
+
+    /// Begin loading the next older page. Returns the `before_line` argument
+    /// for `TERM_SCROLLBACK_REQ`, or nil when a load is already in flight or
+    /// the beginning of history has been reached.
+    public mutating func beginLoadPage(count _: Int = 200) -> Int? {
+        guard !isLoadingPage, hasMore else { return nil }
+        isLoadingPage = true
+        return oldestLoadedLine ?? totalLines
+    }
+
+    public mutating func cancelLoadPage() {
+        isLoadingPage = false
+    }
+
+    public mutating func reset() {
+        linesByIndex.removeAll()
+        totalLines = 0
+        oldestLoadedLine = nil
+        isLoadingPage = false
+        hasMore = true
+    }
+}
