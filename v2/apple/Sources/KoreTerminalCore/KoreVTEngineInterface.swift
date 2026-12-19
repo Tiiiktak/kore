@@ -36,10 +36,26 @@ public protocol KoreVTEngineInterface: AnyObject {
     var modeBits: UInt32 { get }
     var cursorPosition: KoreVTPoint { get }
     var scrollbackRowCount: Int { get }
+    func takePrunedRowCount() -> Int?
 
     func snapshotGrid() -> KoreTerminalGrid
     func historyRows(_ range: Range<Int>) -> [[KoreCell]]
     func text(from start: KoreVTPoint, to end: KoreVTPoint, in space: KoreVTCoordinateSpace,
               rectangle: Bool, unwrap: Bool) -> String?
     func viewportText() -> String
+
+    /// Whether a mouse tracking mode (9, 1000, 1002 or 1003) is on.
+    var reportsMouse: Bool { get }
+    /// Encodes one mouse event at a 0-based screen cell, clamped into the
+    /// grid first. `button` nil is motion with no button; `buttonsHeld` says
+    /// whether any button is down (drag reporting in mode 1002). Returns
+    /// empty data when the current modes do not report the event.
+    func encodeMouse(_ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
+                     modifiers: KoreMouseModifiers, buttonsHeld: Bool) -> Data
+    /// Wheel input for `lines` notches (positive scrolls toward older output).
+    /// With mouse reporting on: wheel presses at `cell` (empty when the mode
+    /// does not report wheels). Otherwise, on the alternate screen with
+    /// alternate scroll (1007) set: arrow keys honouring DECCKM. Otherwise
+    /// nil, and the caller scrolls its own view.
+    func encodeWheel(lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers) -> Data?
 }

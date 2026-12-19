@@ -35,6 +35,7 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
 
     public var isAlternateScreen: Bool { modeBits & KoreTerminalMode.altScreen != 0 }
     public var scrollbackRowCount: Int { 0 }
+    public func takePrunedRowCount() -> Int? { 0 }
 
     public init(cols: Int, rows: Int, scrollback: Int = 10_000, theme: KoreVTTheme = .kore,
                 cellPixelWidth: Int = 8, cellPixelHeight: Int = 16) {
@@ -112,4 +113,13 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
                      rectangle: Bool = false, unwrap: Bool = true) -> String? { nil }
 
     public func viewportText() -> String { "" }
+
+    /// The stub parses no mode changes, so it never reports the mouse.
+    public var reportsMouse: Bool { false }
+
+    public func encodeMouse(_ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
+                            modifiers: KoreMouseModifiers = [], buttonsHeld: Bool = false) -> Data { Data() }
+
+    /// Always nil: the caller scrolls its own view.
+    public func encodeWheel(lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers = []) -> Data? { nil }
 }
