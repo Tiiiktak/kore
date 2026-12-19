@@ -1,6 +1,6 @@
 //! Roster JSON builders: local block -> session projection and concurrent multi-host peer fan-out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -121,6 +121,10 @@ pub fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
 pub fn build_local_roster_json(st: &DaemonState) -> Value {
     let blocks = st.pty.list_blocks();
     crate::server::sync_layout_from_blocks(st, &blocks);
+    build_local_roster_json_for(st, &blocks)
+}
+
+fn build_local_roster_json_for(st: &DaemonState, blocks: &[BlockInfo]) -> Value {
     let sessions: Vec<Value> = blocks.iter().map(|b| block_to_session_json(st, b)).collect();
     let mut labels = st.store.labels();
     if !st.label.is_empty() && !labels.nodes.contains_key(&st.self_ip) {
@@ -156,15 +160,46 @@ pub fn build_local_roster_json(st: &DaemonState) -> Value {
 }
 
 pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
-    let st_local = st.clone();
-    let mut base = tokio::task::spawn_blocking(move || build_local_roster_json(&st_local))
-        .await
-        .unwrap_or_else(|_| json!({ "ok": true, "sessions": [], "nodes": [], "prefix": PREFIX }));
-
+    let now = unix_now();
+    st.cluster.reap_stale_dynamic_peers(now, 120);
     let peers = st.cluster.list_peers();
+    let expected_revision = st
+        .layout_tree
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .revision;
+
+    let st_local = st.clone();
+    let (mut base, local_blocks) = tokio::task::spawn_blocking(move || {
+        let blocks = st_local.pty.list_blocks();
+        crate::server::sync_layout_from_blocks(&st_local, &blocks);
+        let json = build_local_roster_json_for(&st_local, &blocks);
+        (json, blocks)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            json!({ "ok": true, "sessions": [], "nodes": [], "prefix": PREFIX }),
+            Vec::new(),
+        )
+    });
+
     if peers.is_empty() {
         return base;
     }
+
+    // Re-read revision after our own local sync so only *external* concurrent
+    // layout mutations (e.g. a concurrent split) skip cluster pruning.
+    let revision_after_local = st
+        .layout_tree
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .revision;
+    let sync_rev = if revision_after_local == expected_revision {
+        expected_revision
+    } else {
+        revision_after_local
+    };
 
     let mut handles = Vec::with_capacity(peers.len());
     for peer in peers {
@@ -185,11 +220,16 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
     }
 
     let mut unreachable = Vec::new();
-    let mut remote_live_ids: HashSet<String> = HashSet::new();
+    let mut healthy_remote_by_peer: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut all_peers_healthy = true;
     for h in handles {
-        let Ok((peer, opt_val)) = h.await else { continue };
-        let Some(pv) = opt_val else {
+        let Ok((peer, opt_val)) = h.await else {
+            all_peers_healthy = false;
+            continue;
+        };
+        let Some(pv) = opt_val.filter(|v| v["ok"] == true && v["sessions"].is_array()) else {
             unreachable.push(peer.node_ip.clone());
+            all_peers_healthy = false;
             continue;
         };
         if let Some(p_nodes) = pv["nodes"].as_array() {
@@ -203,13 +243,14 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
                 }
             }
         }
+        let mut peer_live = HashSet::new();
         if let Some(p_sess) = pv["sessions"].as_array() {
             for s in p_sess {
                 let dead = s["state"].as_str() == Some("dead");
                 let eph = s["ephemeral"].as_bool().unwrap_or(false);
                 if !dead && !eph {
                     if let Some(eid) = s["entity_id"].as_str() {
-                        remote_live_ids.insert(eid.to_string());
+                        peer_live.insert(eid.to_string());
                     }
                 }
             }
@@ -217,6 +258,7 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
                 dst_sess.extend(p_sess.iter().cloned());
             }
         }
+        healthy_remote_by_peer.insert(peer.node_ip.clone(), peer_live);
         if let Some(p_nl) = pv.pointer("/labels/nodes").and_then(|v| v.as_object()) {
             if let Some(dst_nl) = base.pointer_mut("/labels/nodes").and_then(|v| v.as_object_mut()) {
                 for (k, v) in p_nl {
@@ -233,9 +275,18 @@ pub async fn build_cluster_roster_json(st: &DaemonState) -> Value {
         }
     }
 
-    if unreachable.is_empty() {
-        let local_blocks = st.pty.list_blocks();
-        crate::server::sync_layout_from_cluster(st, &local_blocks, &remote_live_ids);
+    if !healthy_remote_by_peer.is_empty() || all_peers_healthy {
+        let st_sync = st.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::server::sync_layout_from_cluster(
+                &st_sync,
+                &local_blocks,
+                &healthy_remote_by_peer,
+                all_peers_healthy,
+                sync_rev,
+            );
+        })
+        .await;
     }
 
     let count = base["sessions"].as_array().map(|a| a.len()).unwrap_or(0);

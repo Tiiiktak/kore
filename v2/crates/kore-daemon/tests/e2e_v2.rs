@@ -155,6 +155,7 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
                     let ack: Value = serde_json::from_slice(pl).unwrap();
                     assert_eq!(ack["resumed"], true);
                     assert!(ack.get("seq").is_none(), "resume watermark must live in the binary header");
+                    assert!(ack["delta_bytes"].as_u64().unwrap_or(0) > 0, "non-empty delta resume must advertise delta_bytes > 0");
                 }
                 else if ftype == FTYPE_TERM_DATA {
                     delta_buf.push_str(&String::from_utf8_lossy(pl));

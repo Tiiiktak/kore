@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::{check_auth, parse_bool_q, pct_q, remote_peer_for, TokenQ, PREFIX};
+use crate::api::{check_auth, parse_bool_q, pct_q, remote_peer_for, resolve_remote_peer, TokenQ, PREFIX};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::share_store::unix_now;
 use crate::state_store::UndoCloseRecord;
@@ -136,10 +136,14 @@ async fn api_create_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks", &body).await;
-        st.notify_roster();
-        return resp;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => {
+            let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks", &body).await;
+            st.notify_roster();
+            return resp;
+        }
+        Ok(None) => {}
+        Err(e) => return e,
     }
 
     let req_id = body["client_request_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
@@ -224,10 +228,25 @@ async fn api_kill_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/kill", &body).await;
-        st.notify_roster();
-        return resp;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => {
+            let (status, Json(resp)) = st.cluster.proxy_post(&peer, "/api/v2/blocks/kill", &body).await;
+            if status.is_success() && resp["ok"] == true {
+                if let Some(bid) = resp["block_id"]
+                    .as_str()
+                    .or_else(|| resp["entity_id"].as_str())
+                    .or_else(|| body["block_id"].as_str())
+                    .or_else(|| body["name"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    st.layout_remove_leaf(bid);
+                }
+            }
+            st.notify_roster();
+            return (status, Json(resp));
+        }
+        Ok(None) => {}
+        Err(e) => return e,
     }
     let name = block_name_arg(&body);
     let Some(bid) = st.pty.resolve_block_id(name) else {
@@ -264,7 +283,7 @@ async fn api_kill_block(
                 "t": "block_killed", "node_ip": st.self_ip, "block_id": bid,
             })));
             st.notify_roster();
-            (StatusCode::OK, Json(json!({ "ok": true })))
+            (StatusCode::OK, Json(json!({ "ok": true, "block_id": bid })))
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))),
     }

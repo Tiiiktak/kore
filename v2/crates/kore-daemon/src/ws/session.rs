@@ -91,6 +91,7 @@ pub async fn run_ws_session(
             "node_ip": st.self_ip,
             "proto": 2,
             "client_id": client_id,
+            "dedup_client_id": client_id,
             "boot_id": st.boot_id,
         }),
     );
@@ -392,6 +393,23 @@ mod tests {
         let pong = recv_text(&mut out_rx).await;
         assert_eq!(pong["t"], "pong");
 
+        // Invalid client_id must return an explicit `err` rather than silently falling back.
+        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "bad id!" }).to_string())).unwrap();
+        let bad_cid = recv_text(&mut out_rx).await;
+        assert_eq!(bad_cid["t"], "err");
+        assert!(bad_cid["error"].as_str().unwrap().contains("invalid client_id"));
+
+        // Remote layout_only subscription must return explicit `err` instead of leaking a bridge.
+        in_tx.send(WsFrame::Text(json!({
+            "t": "sub",
+            "id": "remote-layout",
+            "node_ip": "198.51.100.99",
+            "block_id": "__layout__",
+        }).to_string())).unwrap();
+        let rem_err = recv_text(&mut out_rx).await;
+        assert_eq!(rem_err["t"], "err");
+        assert!(rem_err["error"].as_str().unwrap().contains("remote layout_only"));
+
         drop(in_tx);
         task.await.unwrap();
         let _ = std::fs::remove_dir_all(&rdir);
@@ -465,13 +483,27 @@ impl SessionCtx {
         client_seq: u64,
         bytes: Bytes,
     ) {
-        let already_seen = self
+        if bytes.is_empty() {
+            self.outbox.send_json(
+                OutboxTier::Critical,
+                &json!({
+                    "t": "term_input_ack",
+                    "id": sub_key,
+                    "sub_id": sub_id,
+                    "client_seq": client_seq,
+                    "ok": true,
+                    "deduped": false,
+                }),
+            );
+            return;
+        }
+        let reserved = self
             .st
             .input_dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_duplicate(&self.bound_client_id, block_id, client_seq);
-        if already_seen {
+            .try_reserve(&self.bound_client_id, block_id, client_seq);
+        if !reserved {
             self.outbox.send_json(
                 OutboxTier::Critical,
                 &json!({
@@ -486,12 +518,12 @@ impl SessionCtx {
             return;
         }
         let res = self.st.pty.write_input(block_id, bytes);
-        if res.is_ok() {
+        if res.is_err() {
             self.st
                 .input_dedup
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_success(&self.bound_client_id, block_id, client_seq);
+                .rollback(&self.bound_client_id, block_id, client_seq);
         }
         let mut ack = json!({
             "t": "term_input_ack",
@@ -551,7 +583,27 @@ impl SessionCtx {
                 }
             }
             (FTYPE_TERM_INPUT | FTYPE_TERM_RESIZE | FTYPE_TERM_SCROLLBACK_REQ, SubBackend::Remote(b)) => {
-                b.forward_binary(raw);
+                if let Err(err) = b.forward_binary(raw) {
+                    if ftype == FTYPE_TERM_INPUT {
+                        self.outbox.send_json(
+                            OutboxTier::Critical,
+                            &json!({
+                                "t": "term_input_ack",
+                                "id": id,
+                                "sub_id": sub_id,
+                                "client_seq": seq,
+                                "ok": false,
+                                "deduped": false,
+                                "error": err,
+                            }),
+                        );
+                    } else {
+                        self.outbox.send_json(
+                            OutboxTier::Critical,
+                            &json!({ "t": "err", "id": id, "error": err }),
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -577,10 +629,26 @@ impl SessionCtx {
                         return;
                     }
                 }
-                let requested = v["client_id"]
+                let raw_requested = v["client_id"]
                     .as_str()
-                    .or_else(|| v["reconnect_token"].as_str())
-                    .and_then(sanitize_client_id);
+                    .or_else(|| v["reconnect_token"].as_str());
+                let requested = match raw_requested {
+                    Some(raw) if !raw.trim().is_empty() => match sanitize_client_id(raw) {
+                        Some(cid) => Some(cid),
+                        None => {
+                            self.outbox.send_json(
+                                OutboxTier::Critical,
+                                &json!({
+                                    "t": "err",
+                                    "id": "",
+                                    "error": "invalid client_id",
+                                }),
+                            );
+                            return;
+                        }
+                    },
+                    _ => None,
+                };
                 let (dedup_identity, identity_rebound) = if !self.hello_bound {
                     match requested {
                         Some(cid) => {
@@ -663,7 +731,9 @@ impl SessionCtx {
                     if let Some(e) = self.subs_by_id.get(&id) {
                         match &e.backend {
                             SubBackend::Local { paused, .. } => paused.store(true, Ordering::Relaxed),
-                            SubBackend::Remote(b) => b.forward_text(txt),
+                            SubBackend::Remote(b) => {
+                                let _ = b.forward_text(txt);
+                            }
                         }
                     }
                 }
@@ -695,7 +765,7 @@ impl SessionCtx {
                 if !payload.is_null() {
                     let rev = self.st.store.save_layout(profile, payload.clone());
                     let msg = json!({ "t": "layout_sync", "profile": profile, "revision": rev, "payload": payload });
-                    self.outbox.send_json(OutboxTier::Background, &msg);
+                    // Broadcast delivers once to every connected WS session (including sender).
                     let _ = self.st.broadcast_tx.send(BroadcastEvent::LayoutSync(msg));
                 }
             }
@@ -709,11 +779,11 @@ impl SessionCtx {
         let sub_id = self.alloc_sub_id(req_sub);
         let id = v["id"].as_str().filter(|s| !s.is_empty()).map(String::from)
             .unwrap_or_else(|| format!("sub-{sub_id}"));
-        let want_layout = v["layout"].as_bool().unwrap_or(false)
-            || v["name"].as_str().map(str::trim) == Some("__layout__");
         let node_ip = v["node_ip"].as_str().unwrap_or(&self.st.self_ip).trim().to_string();
         let name = v["name"].as_str().or_else(|| v["block_id"].as_str()).unwrap_or("").trim().to_string();
+        let want_layout = v["layout"].as_bool().unwrap_or(false) || name == "__layout__";
         let remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
+        let layout_only = want_layout && (name.is_empty() || name == "__layout__");
         if want_layout && !remote_requested {
             let tree = self.st.layout_tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
             self.outbox.send_json(
@@ -723,8 +793,13 @@ impl SessionCtx {
         }
         let since_seq = v["since_seq"].as_u64().unwrap_or(0);
         let want_sb = v["want_scrollback"].as_bool().unwrap_or(false);
-        let layout_only = want_layout && (name.is_empty() || name == "__layout__");
-        if layout_only && !remote_requested {
+        if layout_only {
+            if remote_requested {
+                self.outbox.send_json(
+                    OutboxTier::Critical,
+                    &json!({ "t": "err", "id": id, "error": "remote layout_only subscription unsupported" }),
+                );
+            }
             return;
         }
         if name.is_empty() {
@@ -740,15 +815,15 @@ impl SessionCtx {
         if let Some(prev_id) = self.num_to_id.get(&sub_id).cloned() {
             self.remove_sub(&prev_id).await;
         }
-        if self.focused.load(Ordering::Relaxed) == 0 {
-            self.focused.store(sub_id, Ordering::Relaxed);
-        }
 
-        if !node_ip.is_empty() && node_ip != self.st.self_ip {
+        if remote_requested {
             let Some(peer) = self.st.cluster.get_peer(&node_ip) else {
                 self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": format!("unknown remote node: {node_ip}") }));
                 return;
             };
+            if self.focused.load(Ordering::Relaxed) == 0 {
+                self.focused.store(sub_id, Ordering::Relaxed);
+            }
             let bridge = RemoteBridge::spawn(
                 peer.ws_v2_url(), self.bound_client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
                 Arc::clone(&self.focused), self.outbox.clone(),
@@ -769,6 +844,9 @@ impl SessionCtx {
                 return;
             }
         };
+        if self.focused.load(Ordering::Relaxed) == 0 {
+            self.focused.store(sub_id, Ordering::Relaxed);
+        }
 
         let tier = tier_for_sub(&self.focused, sub_id);
         self.outbox.send_json(tier, &json!({ "t": "geom", "id": id, "cols": attach.block.size.cols, "rows": attach.block.size.rows }));
@@ -788,7 +866,11 @@ impl SessionCtx {
         let Some(entry) = self.subs_by_id.get_mut(id) else { return };
         let sub_id = entry.sub_id;
         match &mut entry.backend {
-            SubBackend::Remote(b) => b.forward_text(json!({ "t": "term_resume", "id": id, "since_seq": explicit_since }).to_string()),
+            SubBackend::Remote(b) => {
+                if let Err(err) = b.forward_text(json!({ "t": "term_resume", "id": id, "since_seq": explicit_since }).to_string()) {
+                    self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": err }));
+                }
+            }
             SubBackend::Local { block_id, paused, last_sent_seq, task } => {
                 task.abort();
                 paused.store(false, Ordering::Relaxed);
@@ -819,7 +901,22 @@ impl SessionCtx {
                 SubBackend::Local { block_id, .. } => {
                     self.write_local_input(&id, entry.sub_id, block_id, client_seq, Bytes::from(raw_bytes));
                 }
-                SubBackend::Remote(b) => b.forward_text(raw_txt),
+                SubBackend::Remote(b) => {
+                    if let Err(err) = b.forward_text(raw_txt) {
+                        self.outbox.send_json(
+                            OutboxTier::Critical,
+                            &json!({
+                                "t": "term_input_ack",
+                                "id": id,
+                                "sub_id": entry.sub_id,
+                                "client_seq": client_seq,
+                                "ok": false,
+                                "deduped": false,
+                                "error": err,
+                            }),
+                        );
+                    }
+                }
             }
         }
     }
@@ -831,7 +928,7 @@ impl SessionCtx {
         if !node_ip.is_empty() && node_ip != self.st.self_ip {
             for e in self.subs_by_id.values() {
                 if let SubBackend::Remote(b) = &e.backend {
-                    b.forward_text(raw_txt.clone());
+                    let _ = b.forward_text(raw_txt.clone());
                 }
             }
             return;
@@ -867,7 +964,9 @@ impl SessionCtx {
                     self.owned_blocks.insert(bid.clone());
                     let _ = self.st.pty.own_block(&bid, &self.bound_client_id, ResizeLeaseAction::Take, Some(PaneSize::clamped(cols, rows, pw, ph)));
                 }
-                SubBackend::Remote(b) => b.forward_text(raw_txt),
+                SubBackend::Remote(b) => {
+                    let _ = b.forward_text(raw_txt);
+                }
             }
         }
     }

@@ -130,10 +130,19 @@ export class TerminalEngine {
       getSinceSeq: () => (this.hasLivePaint ? this.lastSeq : 0),
       onFrame: (f) => this.handleFrame(f),
       onInputAck: (seq) => {
-        if (this.inFlight.length) this.inFlight = this.inFlight.filter((i) => i.seq > seq);
+        if (this.inFlight.length) this.inFlight = this.inFlight.filter((i) => i.seq !== seq);
       },
       onGeom: (cols, rows) => this.handleServerGeom(cols, rows),
       onError: (err) => this.cb.onError?.(err),
+      onHelloReady: (restarted) => {
+        if (restarted) {
+          // Daemon rebooted: discard stale sequence cursor and pre-reboot queued inputs
+          // BEFORE `sub` is sent so the server delivers a fresh authoritative viewport.
+          this.lastSeq = 0;
+          this.pendingSeqReset = true;
+          this.inFlight = [];
+        }
+      },
       onReconnect: (restarted) => this.handleReconnect(restarted),
     });
 
@@ -375,10 +384,13 @@ export class TerminalEngine {
     this.pendingDecodeFrames = [];
     const vp = await decodeViewportSnapshot(frame.payload);
     if (this.disposed || gen !== this.frameGen) return;
-    this.decodingViewport = false;
-    if (!vp) return;
+    if (!vp) {
+      this.decodingViewport = false;
+      return;
+    }
 
     this.hasLivePaint = true;
+    const clearScrollback = this.pendingSeqReset;
     if (this.pendingSeqReset) {
       this.lastSeq = vp.seq;
       this.pendingSeqReset = false;
@@ -391,11 +403,15 @@ export class TerminalEngine {
     this.cb.onError?.(null);
 
     if (vp.size.cols >= 2 && vp.size.rows >= 2) this.term.resize(vp.size.cols, vp.size.rows);
-    const queued = this.pendingDecodeFrames;
-    this.pendingDecodeFrames = [];
 
-    this.term.write(buildViewportRestoreAnsi(vp), () => {
+    const restoreAnsi = (clearScrollback ? '\x1b[3J' : '') + buildViewportRestoreAnsi(vp);
+    // Keep `decodingViewport = true` until `term.write` finishes so live frames
+    // arriving asynchronously are queued and applied strictly in order afterwards.
+    this.term.write(restoreAnsi, () => {
       if (this.disposed || gen !== this.frameGen) return;
+      this.decodingViewport = false;
+      const queued = this.pendingDecodeFrames;
+      this.pendingDecodeFrames = [];
       for (const q of queued) if (q.seq > this.lastSeq || q.seq === 0) this.applyLiveData(q);
       this.term.refresh(0, Math.max(0, this.term.rows - 1));
       this.fit(this.focused ? 'take' : 'request');
@@ -418,9 +434,20 @@ export class TerminalEngine {
 
   private handleResumeAck(frame: DecodedFrame): void {
     try {
-      const ack = JSON.parse(dec.decode(frame.payload)) as { cols?: number; rows?: number; seq?: number };
-      const resumeSeq = frame.seq > 0 ? frame.seq : (typeof ack.seq === 'number' ? ack.seq : 0);
-      if (resumeSeq > 0) this.lastSeq = Math.max(this.lastSeq, resumeSeq);
+      const ack = JSON.parse(dec.decode(frame.payload)) as {
+        cols?: number;
+        rows?: number;
+        seq?: number;
+        delta_bytes?: number;
+      };
+      // Only advance `lastSeq` immediately when no `TERM_DATA` delta frame follows
+      // (`delta_bytes === 0`). For non-empty deltas, `emit_attach_payload` sends a
+      // `TERM_DATA` frame with the exact same `frame.seq`, which advances `lastSeq`
+      // inside `applyLiveData` once applied.
+      if (ack.delta_bytes === 0) {
+        const resumeSeq = frame.seq > 0 ? frame.seq : (typeof ack.seq === 'number' ? ack.seq : 0);
+        if (resumeSeq > 0) this.lastSeq = Math.max(this.lastSeq, resumeSeq);
+      }
       if (ack.cols && ack.rows && ack.cols >= 2 && ack.rows >= 2 && (this.term.cols !== ack.cols || this.term.rows !== ack.rows)) {
         this.term.resize(ack.cols, ack.rows);
       }

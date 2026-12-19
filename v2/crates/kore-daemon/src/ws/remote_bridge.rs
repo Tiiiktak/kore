@@ -20,11 +20,24 @@ use crate::ws::{tier_for_ftype, HEADER_LEN, WIRE_VERSION};
 
 const REMOTE_SUB_ID: u16 = 1;
 const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const BRIDGE_QUEUE_CAP: usize = 1024;
 
 pub struct RemoteBridge {
+    local_id: String,
     peer_tx: Option<mpsc::Sender<TungMsg>>,
     task: JoinHandle<()>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for RemoteBridge {
+    fn drop(&mut self) {
+        self.peer_tx.take();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.task.abort();
+    }
 }
 
 impl RemoteBridge {
@@ -44,7 +57,7 @@ impl RemoteBridge {
         focused: Arc<AtomicU16>,
         outbox: PriorityOutbox,
     ) -> Self {
-        let (peer_tx, peer_rx) = mpsc::channel::<TungMsg>(256);
+        let (peer_tx, peer_rx) = mpsc::channel::<TungMsg>(BRIDGE_QUEUE_CAP);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let profile = BridgeProfile {
             local_id: local_id.clone(),
@@ -64,6 +77,7 @@ impl RemoteBridge {
             profile,
         ));
         Self {
+            local_id,
             peer_tx: Some(peer_tx),
             task,
             shutdown_tx: Some(shutdown_tx),
@@ -72,35 +86,64 @@ impl RemoteBridge {
 
     /// Forward a binary client frame (`TERM_INPUT`, `TERM_RESIZE`, `TERM_SCROLLBACK_REQ`)
     /// to the remote peer, remapping `sub_id` to `REMOTE_SUB_ID` (`1`).
-    pub fn forward_binary(&self, raw: &[u8]) {
+    pub fn forward_binary(&self, raw: &[u8]) -> Result<(), &'static str> {
         if raw.len() < HEADER_LEN {
-            return;
+            return Err("truncated binary frame");
         }
         let mut buf = raw.to_vec();
         let be = REMOTE_SUB_ID.to_be_bytes();
         buf[2] = be[0];
         buf[3] = be[1];
-        if let Some(tx) = &self.peer_tx {
-            let _ = tx.try_send(TungMsg::Binary(buf));
-        }
+        let Some(tx) = &self.peer_tx else {
+            return Err("remote bridge closed");
+        };
+        tx.try_send(TungMsg::Binary(buf)).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "remote bridge send queue full",
+            mpsc::error::TrySendError::Closed(_) => "remote bridge disconnected",
+        })
     }
 
-    /// Forward a text control frame (`term_pause`, `term_resume`, `term_input`, `own_block`, `resize`).
-    pub fn forward_text(&self, txt: String) {
-        if let Some(tx) = &self.peer_tx {
-            let _ = tx.try_send(TungMsg::Text(txt));
-        }
+    /// Forward a text control frame (`term_pause`, `term_resume`, `term_input`, `own_block`, `resize`),
+    /// remapping `id`/`sub_id`/`sub_num` so `sub_id`-addressed frames match `REMOTE_SUB_ID` on the peer.
+    pub fn forward_text(&self, txt: String) -> Result<(), &'static str> {
+        let remapped = match serde_json::from_str::<Value>(&txt) {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    let t = obj.get("t").and_then(Value::as_str).unwrap_or("");
+                    if matches!(
+                        t,
+                        "term_pause" | "pause" | "term_resume" | "resume" | "term_input" | "in" | "resize"
+                    ) {
+                        obj.insert("id".into(), json!(self.local_id));
+                        if obj.contains_key("sub_id") {
+                            obj.insert("sub_id".into(), json!(REMOTE_SUB_ID));
+                        }
+                        if obj.contains_key("sub_num") {
+                            obj.insert("sub_num".into(), json!(REMOTE_SUB_ID));
+                        }
+                    }
+                }
+                v.to_string()
+            }
+            Err(_) => txt,
+        };
+        let Some(tx) = &self.peer_tx else {
+            return Err("remote bridge closed");
+        };
+        tx.try_send(TungMsg::Text(remapped)).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "remote bridge send queue full",
+            mpsc::error::TrySendError::Closed(_) => "remote bridge disconnected",
+        })
     }
 
+    #[allow(dead_code)]
     pub fn abort(&self) {
         self.task.abort();
     }
 
-    /// Request a clean bridge teardown and wait until the peer writer task has
+    /// Request a clean bridge teardown and wait until the bridge task has
     /// flushed queued control/input frames and closed the peer WebSocket.
     pub async fn shutdown(&mut self) {
-        // Dropping the sender lets the writer drain already queued frames and
-        // close the peer WebSocket cleanly before this bridge is torn down.
         self.peer_tx.take();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -207,24 +250,26 @@ async fn remote_bridge_loop(
         focused,
         outbox,
     } = profile;
-    // Forward peer-originated frames without holding the bridge's reader task
-    // hostage. The writer finishes when every sender clone (the bridge itself
-    // and any in-flight forward calls) is dropped, or when the socket errors.
-    let mut writer = tokio::spawn(async move {
-        while let Some(msg) = peer_rx.recv().await {
-            if sink.send(msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
 
+    let mut clean_shutdown = false;
     loop {
         tokio::select! {
-            _ = &mut shutdown_rx => break,
-            res = &mut writer => {
-                let _ = res;
+            _ = &mut shutdown_rx => {
+                clean_shutdown = true;
                 break;
+            }
+            outbound = peer_rx.recv() => {
+                match outbound {
+                    Some(msg) => {
+                        if sink.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        clean_shutdown = true;
+                        break;
+                    }
+                }
             }
             next = stream.next() => {
                 match next {
@@ -236,6 +281,7 @@ async fn remote_bridge_loop(
                             raw[3] = be[1];
                             let tier = tier_for_ftype(&focused, local_sub_id, ftype);
                             if !outbox.send_binary(tier, Bytes::from(raw)) && outbox.is_closed() {
+                                clean_shutdown = true;
                                 break;
                             }
                         }
@@ -259,6 +305,7 @@ async fn remote_bridge_loop(
                             _ => OutboxTier::Active,
                         };
                         if !outbox.send_json(tier, &v) && outbox.is_closed() {
+                            clean_shutdown = true;
                             break;
                         }
                     }
@@ -268,14 +315,25 @@ async fn remote_bridge_loop(
             }
         }
     }
-    // The writer exits once every sender clone is dropped, after draining any
-    // queued frames, and sends a clean WebSocket close frame. Only abort if a
-    // peer or writer task is stuck.
-    if tokio::time::timeout(std::time::Duration::from_millis(500), &mut writer)
-        .await
-        .is_err()
-    {
-        writer.abort();
-        let _ = writer.await;
+
+    // Drain any already-queued outbound frames and close the peer WebSocket cleanly
+    // within `BRIDGE_DRAIN_TIMEOUT` (< `shutdown()`'s 500ms budget) in this same task
+    // so aborting the bridge task can never leak a detached writer task.
+    if clean_shutdown {
+        let _ = tokio::time::timeout(BRIDGE_DRAIN_TIMEOUT, async {
+            while let Ok(msg) = peer_rx.try_recv() {
+                if sink.send(msg).await.is_err() {
+                    return;
+                }
+            }
+            let _ = sink.close().await;
+        })
+        .await;
+    } else {
+        outbox.send_json(
+            OutboxTier::Critical,
+            &json!({ "t": "err", "id": local_id, "error": "remote peer disconnected" }),
+        );
+        let _ = tokio::time::timeout(BRIDGE_DRAIN_TIMEOUT, sink.close()).await;
     }
 }

@@ -56,6 +56,27 @@ pub fn remote_peer_for(st: &DaemonState, node_ip: Option<&str>) -> Option<PeerEn
     st.cluster.get_peer(nip)
 }
 
+/// Resolve an optional `node_ip` to local (`Ok(None)`), a known remote peer
+/// (`Ok(Some(peer))`), or an explicit 404 error when a non-local `node_ip` is
+/// unknown (preventing accidental silent fallback to local execution).
+pub fn resolve_remote_peer(
+    st: &DaemonState,
+    node_ip: Option<&str>,
+) -> Result<Option<PeerEntry>, (StatusCode, Json<Value>)> {
+    let Some(nip) = node_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if nip == st.self_ip {
+        return Ok(None);
+    }
+    st.cluster.get_peer(nip).map(Some).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("unknown remote node: {nip}") })),
+        )
+    })
+}
+
 pub fn parse_bool_q(raw: Option<&str>) -> bool {
     matches!(
         raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str(),

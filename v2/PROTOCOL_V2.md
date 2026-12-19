@@ -27,7 +27,7 @@ Single WS endpoint `/ws` serving Web UI, CLI, and future native iOS/macOS client
 | `0x02` | `TERM_VIEWPORT` | S → C | `KORESNP1` binary snapshot (`[8B magic "KORESNP1"][u8 flags: bit0=zlib][u32 crc32 BE][payload]`). Payload is JSON `ViewportSnapshot` (compact: `size`, `cursor`, `mode_bits`, `seq`, `scrollback_lines`, `title`, `cwd`, `viewport_ansi`, `scrollback_ansi=""`). Trailing blank rows are trimmed! |
 | `0x03` | `TERM_INPUT` | C → S | Raw keystroke bytes (`seq` = `client_seq` for at-most-once dedup & ACK; see §2.1.1). Server replies immediately on **Tier 0** with JSON `{"t":"term_input_ack","id":"<sub_id_str>","sub_id":<u16>,"client_seq":<u64>,"ok":true,"deduped":false}`. |
 | `0x04` | `TERM_RESIZE` | C ↔ S | JSON `{"cols":u16,"rows":u16,"pixel_w":u16,"pixel_h":u16,"lease":"take"|"request"|"disown"}` |
-| `0x05` | `TERM_RESUME_ACK` | S → C | Header `seq` = authoritative resume watermark `u64`; JSON payload `{"resumed":true,"cols":u16,"rows":u16}` |
+| `0x05` | `TERM_RESUME_ACK` | S → C | Header `seq` = authoritative resume watermark `u64`; JSON payload `{"resumed":true,"cols":u16,"rows":u16,"delta_bytes":usize}`. When `delta_bytes == 0`, no delta `TERM_DATA` follows and clients may advance `last_seq = header.seq`; when `delta_bytes > 0`, a single `TERM_DATA` frame carrying `delta_bytes` with the same `header.seq` immediately follows, so clients MUST NOT advance `last_seq` ahead of that `TERM_DATA` frame. |
 | `0x06` | `TERM_SCROLLBACK` | S → C | JSON `{"start_line":usize,"total_lines":usize,"lines":[...ansi strings...]}` |
 | `0x07` | `TERM_SCROLLBACK_REQ` | C → S | JSON `{"before_line":usize|null,"count":usize}` (default 200, max 2000) |
 | `0x08` | `TERM_EVENT` | S → C | JSON lifecycle events (`child_exited`, `session_dormant`, `session_woken`, `seq_gap`, `title`, `resize`, `theme`) or terminal metadata events (`program_status`, `semantic_prompt`, `notification`, `progress`); see §2.1.2 |
@@ -70,25 +70,25 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
 
 `program_status` (OSC 7501):
 ```json
-{"type":"program_status","block_id":"block-1","at":1797612000,"record":{"id":"build/test","state":"working","kind":"none","progress":42,"app":"cargo","title":"tests","message":"Running","updated_at":1797612000}}
+{"type":"program_status","block_id":"block-1","at":1797612000,"seq":1024,"record":{"id":"build/test","state":"working","kind":"none","progress":42,"app":"cargo","title":"tests","message":"Running","updated_at":1797612000,"seq":1024}}
 ```
 `state` is `idle|working|done|blocked|error|clear`; `kind` is `none|permission|question|auth`; `progress` is `0..100` or `-1`. A `clear` record removes the given id and descendants, and an empty id clears all records.
 
 `semantic_prompt` (OSC 133):
 ```json
-{"type":"semantic_prompt","block_id":"block-1","at":1797612000,"kind":"command_end","prompt_kind":"primary","has_exit_code":true,"exit_code":0,"command":"cargo test","error":""}
+{"type":"semantic_prompt","block_id":"block-1","at":1797612000,"seq":1088,"kind":"command_end","prompt_kind":"primary","has_exit_code":true,"exit_code":0,"command":"cargo test","error":""}
 ```
 `kind` is `prompt_start|input_start|output_start|command_end`; `prompt_kind` is `primary|right|continuation|secondary`.
 
 `notification` (OSC 9 / OSC 777):
 ```json
-{"type":"notification","block_id":"block-1","at":1797612000,"source":"osc9","title":"","body":"Build finished"}
+{"type":"notification","block_id":"block-1","at":1797612000,"seq":1120,"source":"osc9","title":"","body":"Build finished"}
 ```
 `source` is `osc9` or `osc777`. `libghostty-vt` normalizes both protocols to title plus body; Kore classifies an empty title as OSC 9 and a non-empty title as OSC 777.
 
 `progress` (OSC 9;4):
 ```json
-{"type":"progress","block_id":"block-1","at":1797612000,"state":"set","progress":64}
+{"type":"progress","block_id":"block-1","at":1797612000,"seq":1152,"state":"set","progress":64}
 ```
 `state` is `remove|set|error|indeterminate|pause`; `progress` is `0..100` or `-1`.
 
@@ -109,7 +109,7 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
 - **Client → Server (`ClientControl`)**:
   - `{"t":"hello","client_id":"...","client_kind":"macos"|"ios"|"web"|"cli","protocol_version":2}` (optional; binds stable `client_id` for cross-reconnect dedup; server replies with updated `hello`)
   - `{"t":"sub","id":"...","sub_id":u16,"node_ip":"...","name":"...","since_seq":u64,"want_scrollback":bool}` (aliases: `"t":"subscribe"`, `sub_num`, `block_id`)
-    - `layout:true` (or `name:"__layout__"`) on `sub` requests the current authoritative `layout_tree` snapshot without creating a terminal subscription; `node_ip` may be omitted for the local daemon.
+    - `layout:true` on `sub` also pushes the current authoritative `layout_tree` snapshot; when `name` is empty or `"__layout__"`, this creates a layout-only request without subscribing to a terminal block (`node_ip` must be omitted or local).
   - `{"t":"unsub","id":"..."}` (alias: `"t":"unsubscribe"`)
   - `{"t":"focus","id":"..."}` (promotes `sub_id` to **Tier 1** in 4-tier priority outbox!)
   - `{"t":"term_pause","id":"..."}` (alias: `"t":"pause"`)
