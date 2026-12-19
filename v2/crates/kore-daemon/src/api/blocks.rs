@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use bytes::Bytes;
 use kore_proto::model::PaneSize;
 use kore_proto::wire::ResizeLeaseAction;
-use kore_pty::CreateBlockOpts;
+use kore_pty::{CreateBlockOpts, ResolveBlockError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -26,7 +26,7 @@ use crate::ws::BroadcastEvent;
 pub fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/api/v2/blocks", get(api_list_blocks).post(api_create_block))
-        .route("/api/v2/blocks/:id", delete(api_delete_block))
+        .route("/api/v2/blocks/:id", get(api_get_block).delete(api_delete_block))
         .route("/api/v2/blocks/:id/program-status", get(api_block_program_status))
         .route("/api/v2/blocks/:id/program-resume", get(api_block_program_resume))
         .route("/api/v2/blocks/kill", post(api_kill_block))
@@ -36,6 +36,58 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/blocks/input", post(api_input_block))
         .route("/api/v2/blocks/resize", post(api_resize_block))
         .route("/api/v2/blocks/capture", get(api_capture_block))
+}
+
+fn resolve_block_or_err(
+    st: &DaemonState,
+    query: &str,
+) -> Result<String, (StatusCode, Json<Value>)> {
+    st.pty.resolve_block_id_checked(query).map_err(|err| match err {
+        ResolveBlockError::NotFound(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": err.to_string() })),
+        ),
+        ResolveBlockError::Ambiguous { ref candidates, .. } => {
+            let cand_json: Vec<Value> = candidates
+                .iter()
+                .map(|c| json!({ "id": c.id, "name": c.name }))
+                .collect();
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "ambiguous",
+                    "error": err.to_string(),
+                    "candidates": cand_json,
+                })),
+            )
+        }
+    })
+}
+
+async fn api_get_block(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let path = format!("/api/v2/blocks/{}", pct_q(&id));
+        return st.cluster.proxy_get(&peer, &path).await;
+    }
+    let bid = match resolve_block_or_err(&st, &id) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let Some(block) = st.pty.get_block(&bid) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": format!("block target \"{id}\" not found") })),
+        );
+    };
+    (StatusCode::OK, Json(json!({ "ok": true, "block": block })))
 }
 
 pub(crate) fn full_session_name(raw: &str) -> String {
@@ -208,7 +260,10 @@ async fn api_delete_block(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
+    let resolved = match resolve_block_or_err(&st, &id) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let sess_name = st.pty.get_block(&resolved).map(|b| full_session_name(&b.name));
     match st.pty.kill_block(&resolved) {
         Ok(()) => {
@@ -260,8 +315,9 @@ async fn api_kill_block(
         Err(e) => return e,
     }
     let name = block_name_arg(&body);
-    let Some(bid) = st.pty.resolve_block_id(name) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    let bid = match resolve_block_or_err(&st, name) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     let skip_undo = body["skip_undo"].as_bool().unwrap_or(false);
     let now = unix_now();
@@ -323,8 +379,9 @@ async fn api_wake_block(
         return resp;
     }
     let name = block_name_arg(&body);
-    let Some(bid) = st.pty.resolve_block_id(name) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    let bid = match resolve_block_or_err(&st, name) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     match st.pty.wake_block(&bid).await {
         Ok(blk) => {
@@ -355,7 +412,11 @@ async fn api_promote_block(
         return resp;
     }
     let name = block_name_arg(&body);
-    match st.pty.set_ephemeral(name, false) {
+    let bid = match resolve_block_or_err(&st, name) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    match st.pty.set_ephemeral(&bid, false) {
         Ok(blk) => {
             st.notify_roster();
             (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "name": blk.name, "ephemeral": blk.ephemeral, "block": blk })))
@@ -378,9 +439,13 @@ async fn api_set_title(
         return resp;
     }
     let name = block_name_arg(&body);
+    let bid = match resolve_block_or_err(&st, name) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let title = body["title"].as_str().unwrap_or("").to_string();
     let source = body["source"].as_str().unwrap_or("user").to_string();
-    match st.pty.set_block_title(name, title.clone(), source.clone()) {
+    match st.pty.set_block_title(&bid, title.clone(), source.clone()) {
         Ok(blk) => {
             st.notify_roster();
             (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "name": blk.name, "title": title, "title_source": source })))
@@ -401,8 +466,9 @@ async fn api_input_block(
         return st.cluster.proxy_post(&peer, "/api/v2/blocks/input", &body).await;
     }
     let name = block_name_arg(&body);
-    let Some(bid) = st.pty.resolve_block_id(name) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    let bid = match resolve_block_or_err(&st, name) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     let mut bytes = if let Some(hex) = body["hex"].as_str() {
         decode_hex_codepoints(hex)
@@ -432,8 +498,9 @@ async fn api_resize_block(
         return st.cluster.proxy_post(&peer, "/api/v2/blocks/resize", &body).await;
     }
     let name = block_name_arg(&body);
-    let Some(bid) = st.pty.resolve_block_id(name) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {name}") })));
+    let bid = match resolve_block_or_err(&st, name) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     let cols = u16::try_from(body["cols"].as_u64().unwrap_or(120)).unwrap_or(120);
     let rows = u16::try_from(body["rows"].as_u64().unwrap_or(36)).unwrap_or(36);
@@ -479,8 +546,9 @@ async fn api_capture_block(
         );
         return st.cluster.proxy_get(&peer, &qs).await;
     }
-    let Some(bid) = st.pty.resolve_block_id(&q.name) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {}", q.name) })));
+    let bid = match resolve_block_or_err(&st, &q.name) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     let text = match st.pty.capture(&bid, q.lines.clamp(1, 10_000), ansi, screen) {
         Ok(t) => t,
@@ -511,16 +579,24 @@ async fn api_block_program_status(
         let path = format!("/api/v2/blocks/{}/program-status", pct_q(&id));
         return st.cluster.proxy_get(&peer, &path).await;
     }
-    let Some(bid) = st.pty.resolve_block_id(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+    let bid = match resolve_block_or_err(&st, &id) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     let Some(status) = st.pty.program_status(&bid) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "code": "not_found", "error": format!("block target \"{id}\" not found") })));
     };
+    let rex_records = status.rex_records();
     (StatusCode::OK, Json(json!({
         "ok": true,
         "block_id": bid,
-        "program_status": status,
+        "records": rex_records,
+        "activity": status.activity,
+        "program_status": {
+            "records": rex_records,
+            "activity": status.activity,
+            "focused_record_id": status.focused_record_id,
+        },
     })))
 }
 
@@ -536,11 +612,12 @@ async fn api_block_program_resume(
         let path = format!("/api/v2/blocks/{}/program-resume", pct_q(&id));
         return st.cluster.proxy_get(&peer, &path).await;
     }
-    let Some(bid) = st.pty.resolve_block_id(&id) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+    let bid = match resolve_block_or_err(&st, &id) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
     let Some(records) = st.pty.program_resume_records(&bid) else {
-        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "code": "not_found", "error": format!("block target \"{id}\" not found") })));
     };
     (StatusCode::OK, Json(json!({
         "ok": true,

@@ -14,7 +14,7 @@ pub mod shim;
 pub mod store;
 mod types;
 
-pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager};
+pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager, ResolveBlockError};
 pub use osc7577::{ProgramResumeRecord, ProgramResumeSummary};
 pub use types::GlobalBlockEvent;
 

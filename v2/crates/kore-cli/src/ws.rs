@@ -63,9 +63,14 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
         if relay_host.is_some() {
             return Err(anyhow!("--relay-host cannot be used with a local unix:// daemon socket"));
         }
-        let stream = UnixStream::connect(sock_path)
-            .await
-            .with_context(|| format!("connect UDS {sock_path}"))?;
+        let stream = UnixStream::connect(sock_path).await.map_err(|e| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound && !client.autostart {
+                format!("no Kore server is running at {sock_path}, and autostart is disabled")
+            } else {
+                format!("connect UDS {sock_path}: {e}")
+            };
+            anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
+        })?;
         let url = if client.token.is_empty() {
             "ws://localhost/ws".to_string()
         } else {
@@ -320,19 +325,18 @@ pub async fn wait_block(
     timeout: Option<Duration>,
     stream_output: bool,
 ) -> Result<i32> {
-    // Check initial existence before subscribing: waiting on a nonexistent or
-    // already-closed target must return exit code 3 (`EXIT_NOT_FOUND`).
-    match poll_block_state(client, target, node_ip).await? {
-        PollBlockState::Missing => {
-            return Err(crate::exit::CliExitError::not_found(format!(
-                "block not found: '{target}'"
-            ))
-            .into());
-        }
-        PollBlockState::Exited(code) => {
-            return Ok(crate::exit::normalize_child_exit_code(code));
-        }
-        PollBlockState::Running => {}
+    // Resolve target through the daemon's authoritative `resolve_block_id_checked`
+    // (handles labels, ID suffixes, ambiguity -> exit 3, and missing -> exit 3).
+    let initial = client.get_block(target, node_ip).await?;
+    let blk = &initial["block"];
+    let canonical_id = blk["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(target)
+        .to_string();
+    if blk["status"].as_str() == Some("exited") {
+        let code = blk["exit_code"].as_i64().map(|c| c as i32);
+        return Ok(crate::exit::normalize_child_exit_code(code));
     }
 
     let eff_node = client.effective_node(node_ip).unwrap_or("");
@@ -341,10 +345,10 @@ pub async fn wait_block(
         let _ = sink
             .send_json(&json!({
                 "t": "sub",
-                "id": target,
+                "id": canonical_id,
                 "sub_id": 1u16,
                 "node_ip": eff_node,
-                "name": target,
+                "name": canonical_id,
                 "since_seq": 0u64,
                 "want_scrollback": false,
             }))
@@ -385,21 +389,25 @@ pub async fn wait_block(
                     return Err(crate::exit::CliExitError::runtime(format!("interrupted while waiting for '{target}'")).into());
                 }
                 _ = timeout_fut => {
-                    return Err(crate::exit::CliExitError::unreachable(format!("timed out waiting for block '{target}'")).into());
+                    return Err(crate::exit::CliExitError::runtime(format!(
+                        "wait timed out after {:?}: context deadline exceeded",
+                        timeout.unwrap_or_default()
+                    ))
+                    .into());
                 }
                 _ = poll_tick.tick() => {
-                    match poll_block_state(client, target, node_ip).await? {
+                    match poll_block_state(client, &canonical_id, node_ip).await? {
                         PollBlockState::Running => {}
                         PollBlockState::Missing => {
-                            return Err(crate::exit::CliExitError::not_found(format!(
-                                "block '{target}' closed before exit status was observed"
+                            return Err(crate::exit::CliExitError::runtime(format!(
+                                "block '{canonical_id}' closed before exit status was observed"
                             ))
                             .into());
                         }
                         PollBlockState::Exited(raw_code) => {
                             let code = crate::exit::normalize_child_exit_code(raw_code);
                             if stream_output && !saw_output {
-                                if let Ok(cap) = client.capture(target, node_ip, 500, false, false).await {
+                                if let Ok(cap) = client.capture(&canonical_id, node_ip, 500, false, false).await {
                                     let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
                                     if !txt.is_empty() {
                                         let _ = write!(stdout, "{txt}");

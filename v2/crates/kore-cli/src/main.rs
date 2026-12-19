@@ -10,16 +10,20 @@ mod net_cmds;
 mod skill;
 mod ws;
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use kore_daemon::{serve as serve_daemon, DaemonConfig};
 use kore_proto::auth::generate_token;
-use kore_proto::APP_VERSION;
+use kore_proto::{APP_VERSION, PROTOCOL_VERSION};
 use kore_relay::serve as serve_relay;
+
+static STDERR_COLOR: AtomicBool = AtomicBool::new(false);
 
 use crate::client::KoreClient;
 use crate::exit::CliExitError;
@@ -35,7 +39,8 @@ enum ColorWhen {
 #[derive(Parser)]
 #[command(
     name = "kore",
-    version = APP_VERSION,
+    disable_version_flag = true,
+    disable_help_subcommand = true,
     about = "Kore v2 — Native Rust multi-host terminal multiplexer"
 )]
 struct Cli {
@@ -212,6 +217,13 @@ enum Command {
     Whoami,
     /// Show, inspect, setup, or remove agent skill stubs and SessionStart hooks
     Skill { #[command(subcommand)] action: Option<SkillAction> },
+    /// Print version information
+    Version,
+    /// Help about any command
+    Help {
+        /// Optional command path (unknown topics print root help and exit 0)
+        topic: Vec<String>,
+    },
     /// Internal entrypoints invoked by skill stubs and SessionStart hooks
     #[command(name = "__internal", hide = true)]
     Internal { #[command(subcommand)] action: InternalAction },
@@ -305,25 +317,32 @@ fn default_hostname() -> String {
 }
 
 fn load_or_create_token(explicit: Option<&str>, runtime_dir: &std::path::Path) -> Result<String> {
+    // Always verify/create private 0700 runtime directory before touching secrets.
+    kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
     if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(t.to_string());
     }
-    std::fs::create_dir_all(runtime_dir)?;
     let tok_path = runtime_dir.join("token");
-    if let Ok(existing) = std::fs::read_to_string(&tok_path) {
+    if tok_path.exists() {
+        kore_proto::fs_sec::verify_private_file(&tok_path)?;
+        let existing = std::fs::read_to_string(&tok_path)?;
         let t = existing.trim();
         if !t.is_empty() {
             return Ok(t.to_string());
         }
+        anyhow::bail!("token file {} is empty", tok_path.display());
     }
     let tok = generate_token();
-    std::fs::write(&tok_path, format!("{tok}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600));
-    }
+    kore_proto::fs_sec::write_private_file_new(&tok_path, format!("{tok}\n").as_bytes())?;
     Ok(tok)
+}
+
+fn color_enabled_for_stream(color: ColorWhen, is_tty: bool) -> bool {
+    match color {
+        ColorWhen::Always => true,
+        ColorWhen::Never => false,
+        ColorWhen::Auto => is_tty && std::env::var_os("NO_COLOR").is_none(),
+    }
 }
 
 fn init_tracing(is_server: bool, verbose: u8, color: ColorWhen) {
@@ -336,17 +355,19 @@ fn init_tracing(is_server: bool, verbose: u8, color: ColorWhen) {
         (false, 2) => "debug",
         (false, _) => "trace",
     };
-    let use_ansi = match color {
-        ColorWhen::Always => true,
-        ColorWhen::Never => false,
-        ColorWhen::Auto => std::env::var_os("NO_COLOR").is_none(),
+    let stderr_ansi = color_enabled_for_stream(color, std::io::stderr().is_terminal());
+    STDERR_COLOR.store(stderr_ansi, Ordering::Relaxed);
+    let log_ansi = if is_server {
+        color_enabled_for_stream(color, std::io::stdout().is_terminal())
+    } else {
+        stderr_ansi
     };
     let builder = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
         )
-        .with_ansi(use_ansi)
+        .with_ansi(log_ansi)
         .with_target(false);
     if is_server {
         builder.init();
@@ -355,29 +376,88 @@ fn init_tracing(is_server: bool, verbose: u8, color: ColorWhen) {
     }
 }
 
+fn try_autostart_local_daemon(runtime_dir: &std::path::Path) -> Option<PathBuf> {
+    let sock_path = runtime_dir.join("daemon.sock");
+    if kore_proto::fs_sec::ensure_private_dir(runtime_dir).is_err() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--runtime-dir")
+        .arg(runtime_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    if cmd.spawn().is_err() {
+        return None;
+    }
+    for _ in 0..50 {
+        #[cfg(unix)]
+        if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+            return Some(sock_path);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
 fn make_client(
     server: Option<&str>,
     client_target: Option<&str>,
     token: Option<&str>,
     node_override: Option<&str>,
     timeout: Duration,
+    autostart: bool,
 ) -> Result<(KoreClient, ResolvedTarget)> {
     let cfg = HostsConfig::load_default();
-    let resolved = resolve_target(server, token, node_override, &cfg);
+    let mut resolved = resolve_target(server, token, node_override, &cfg);
+    if resolved.source == "fallback" {
+        let rdir = default_runtime_dir();
+        if autostart {
+            if let Some(sock) = try_autostart_local_daemon(&rdir) {
+                resolved.server = format!("unix://{}", sock.display());
+                resolved.source = "uds:autostart".into();
+            }
+        } else {
+            let sock = rdir.join("daemon.sock");
+            resolved.server = format!("unix://{}", sock.display());
+            resolved.source = "uds:default".into();
+        }
+    }
     let client = KoreClient::with_options(
         resolved.server.clone(),
         resolved.token.clone(),
         resolved.node_ip.clone(),
         client_target.map(String::from),
         timeout,
+        autostart,
     )?;
     Ok((client, resolved))
+}
+
+fn format_error_prefix() -> &'static str {
+    if STDERR_COLOR.load(Ordering::Relaxed) {
+        "\x1b[1;31mError:\x1b[0m"
+    } else {
+        "Error:"
+    }
 }
 
 #[tokio::main]
 async fn main() {
     if let Err(err) = run_main().await {
-        eprintln!("error: {err:#}");
+        eprintln!("{} {err:#}", format_error_prefix());
         std::process::exit(exit::classify_error(&err));
     }
 }
@@ -387,7 +467,7 @@ async fn run_main() -> Result<()> {
         server,
         client: client_target,
         token,
-        autostart: _autostart,
+        autostart,
         timeout,
         color,
         verbose,
@@ -475,15 +555,15 @@ async fn run_main() -> Result<()> {
             serve_relay(bind, relay_tok).await
         }
         Command::New { name, cwd, node, env, ephemeral, command } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_new(&c, name, cwd, node.as_deref(), &env, ephemeral, command, json).await
         }
         Command::Ls { node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_ls(&c, node.as_deref(), json).await
         }
         Command::Run { cwd, name, node, env, wait, keep, ephemeral, command } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             let code = commands::cmd_run(&c, name, cwd, node.as_deref(), &env, wait, keep, ephemeral, command, json).await?;
             if code != 0 {
                 std::process::exit(code);
@@ -491,81 +571,81 @@ async fn run_main() -> Result<()> {
             Ok(())
         }
         Command::Attach { target, relay_host, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             ws::attach(&c, &target, node.as_deref(), relay_host.as_deref()).await
         }
         Command::Send { target, text, enter, raw, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_send(&c, &target, text, enter, raw, node.as_deref(), json).await
         }
         Command::SendKey { target, keys, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_send_key(&c, &target, &keys, node.as_deref(), json).await
         }
         Command::Capture { target, lines, ansi, screen, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_capture(&c, &target, lines, ansi, screen, node.as_deref(), json).await
         }
         Command::Wake { target, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_wake(&c, &target, node.as_deref(), json).await
         }
         Command::Kill { target, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_kill(&c, &target, node.as_deref(), json).await
         }
         Command::Split(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, args.node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, args.node.as_deref(), req_timeout, autostart)?;
             layout_cmds::cmd_split(&c, args, json).await
         }
         Command::Focus(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             layout_cmds::cmd_focus(&c, args, json).await
         }
         Command::Zoom(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             layout_cmds::cmd_zoom(&c, args, json).await
         }
         Command::Move(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             layout_cmds::cmd_move(&c, args, json).await
         }
         Command::Swap(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             layout_cmds::cmd_swap(&c, args, json).await
         }
         Command::Resize(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             layout_cmds::cmd_resize(&c, args, json).await
         }
         Command::Layout => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             layout_cmds::cmd_layout(&c, json).await
         }
         Command::Cp { src, dst, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             net_cmds::cmd_cp(&c, &src, &dst, node.as_deref(), json).await
         }
         Command::Forward { action } => match action.unwrap_or(ForwardAction::List { node: None }) {
             ForwardAction::List { node } => {
-                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
                 net_cmds::cmd_forward_list(&c, node.as_deref(), json).await
             }
             ForwardAction::Add { listen_port, target, node } => {
-                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
                 net_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
             }
             ForwardAction::Rm { id, node } => {
-                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
                 net_cmds::cmd_forward_rm(&c, &id, node.as_deref(), json).await
             }
         },
         Command::Open { url } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             net_cmds::cmd_open(&c, &url, json).await
         }
         Command::Events => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             ws::stream_events(&c).await
         }
         Command::Wait { target, wait_for, node } => {
@@ -573,31 +653,40 @@ async fn run_main() -> Result<()> {
                 Some(raw) => Some(exit::parse_duration(&raw)?),
                 None => None,
             };
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
             let code = ws::wait_block(&c, &target, node.as_deref(), wait_dur, false).await?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&serde_json::json!({
-                        "ok": true,
-                        "target": target,
-                        "exit_code": code,
-                    }))?
-                );
+                if code == 0 {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "exit_code": 0,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&serde_json::json!({
+                            "exit_code": code,
+                            "error": format!("exit status {code}"),
+                        }))?
+                    );
+                }
             }
             if code != 0 {
+                eprintln!("{} exit status {code}", format_error_prefix());
                 std::process::exit(code);
             }
             Ok(())
         }
         Command::Api { method, path, data } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             net_cmds::cmd_api(&c, &method, &path, data.as_deref()).await
         }
         Command::Hosts { action } => match action.unwrap_or(HostsAction::List) {
             HostsAction::List => {
                 let cfg = HostsConfig::load_default();
-                let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
                 net_cmds::cmd_hosts_list(&c, &cfg, json).await
             }
             HostsAction::Add { alias, url, token: host_tok, node_ip, default } => {
@@ -614,7 +703,7 @@ async fn run_main() -> Result<()> {
             }
         },
         Command::Whoami => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, None, req_timeout)?;
+            let (c, resolved) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             net_cmds::cmd_whoami(&c, &resolved, json).await
         }
         Command::Skill { action } => match action.unwrap_or(SkillAction::Show) {
@@ -633,6 +722,41 @@ async fn run_main() -> Result<()> {
                 Ok(())
             }
         },
+        Command::Version => {
+            let vt_ver = kore_daemon::vt_engine_version();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "version": APP_VERSION,
+                        "protocol": PROTOCOL_VERSION,
+                        "vt_engine": vt_ver,
+                    }))?
+                );
+            } else {
+                println!("kore {APP_VERSION} (protocol v{PROTOCOL_VERSION}, vt {vt_ver})");
+            }
+            Ok(())
+        }
+        Command::Help { topic } => {
+            let mut cur = Cli::command();
+            let mut matched = true;
+            for seg in &topic {
+                if let Some(sub) = cur.find_subcommand(seg).cloned() {
+                    cur = sub;
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched && !topic.is_empty() {
+                cur.print_long_help()?;
+            } else {
+                Cli::command().print_long_help()?;
+            }
+            println!();
+            Ok(())
+        }
         Command::Internal { action } => match action {
             InternalAction::Skill => {
                 skill::show();

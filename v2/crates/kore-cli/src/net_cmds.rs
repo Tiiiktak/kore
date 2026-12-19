@@ -347,7 +347,7 @@ pub async fn cmd_whoami(
     } else {
         std::env::var("KORE_HOST").ok().filter(|s| !s.trim().is_empty())
     };
-    let host = client.host_info().await.ok();
+    let host = client.host_info().await?;
     let out = json!({
         "server": resolved.server,
         "source": resolved.source,
@@ -369,15 +369,13 @@ pub async fn cmd_whoami(
         if let Some(ref h) = env_host {
             println!("env:    KORE_HOST={h}");
         }
-        if let Some(ref h) = host {
-            let info = if h.get("host").is_some() { &h["host"] } else { h };
-            println!(
-                "host:   {} ({}, {} blocks)",
-                info["label"].as_str().unwrap_or(""),
-                info["version"].as_str().unwrap_or(""),
-                info["blocks"].as_u64().unwrap_or(0),
-            );
-        }
+        let info = if host.get("host").is_some() { &host["host"] } else { &host };
+        println!(
+            "host:   {} ({}, {} blocks)",
+            info["label"].as_str().unwrap_or(""),
+            info["version"].as_str().unwrap_or(""),
+            info["blocks"].as_u64().unwrap_or(0),
+        );
     }
     Ok(())
 }

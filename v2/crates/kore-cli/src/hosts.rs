@@ -142,12 +142,28 @@ impl HostsConfig {
     }
 }
 
-/// Default private per-user runtime directory (`$XDG_RUNTIME_DIR/kore` or `/tmp/kore-v2-<euid>`).
+/// Default private per-user runtime directory:
+/// `$KORE_RUNTIME_DIR` -> `$XDG_RUNTIME_DIR/kore` -> `$HOME/.local/state/kore` -> `/tmp/kore-v2-<euid>`.
 pub fn default_runtime_dir() -> PathBuf {
+    if let Ok(rdir) = std::env::var("KORE_RUNTIME_DIR") {
+        let trimmed = rdir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("kore");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let h = PathBuf::from(trimmed);
+            if h.is_dir() {
+                return h.join(".local").join("state").join("kore");
+            }
         }
     }
     #[cfg(unix)]
@@ -172,6 +188,12 @@ pub fn candidate_uds_paths() -> Vec<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.trim().is_empty() {
             out.push(PathBuf::from(xdg.trim()).join("kore").join("daemon.sock"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            out.push(PathBuf::from(trimmed).join(".local/state/kore/daemon.sock"));
         }
     }
     #[cfg(unix)]

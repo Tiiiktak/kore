@@ -2,7 +2,6 @@
 //! native `kore-vt` engines, 4 MiB byte rings, and CRC32 `VtStore` checkpoints.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +27,33 @@ use crate::types::{
     unix_now, ManagedBlock, ResizeLease, ServerEnv, ShimCmd, DEFAULT_RING_BYTES,
     DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
 };
+
+/// Typed error returned when resolving a user-supplied block target.
+#[derive(Debug, Clone)]
+pub enum ResolveBlockError {
+    NotFound(String),
+    Ambiguous {
+        query: String,
+        candidates: Vec<BlockInfo>,
+    },
+}
+
+impl std::fmt::Display for ResolveBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(q) => write!(f, "block target \"{q}\" not found"),
+            Self::Ambiguous { query, candidates } => {
+                write!(f, "block target \"{query}\" is ambiguous; matches:")?;
+                for c in candidates {
+                    write!(f, "\n  {}  {}", c.id, c.name)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveBlockError {}
 
 pub struct PtyManager {
     pub(crate) host_id: String,
@@ -63,10 +89,12 @@ impl PtyManager {
         })
     }
 
-    /// Boot `PtyManager`: compiles C99 shim, re-attaches any live shims from `<runtime_dir>/s/`,
-    /// and hydrates any unattached `VtStore` checkpoints as dormant blocks!
+    /// Boot `PtyManager`: validates private dirs, compiles C99 shim, re-attaches
+    /// any live shims from `<runtime_dir>/s/`, and hydrates any unattached
+    /// `VtStore` checkpoints as dormant blocks!
     pub async fn boot(host_id: String, runtime_dir: PathBuf) -> Result<Arc<Self>> {
-        fs::create_dir_all(runtime_dir.join("s"))?;
+        kore_proto::fs_sec::ensure_private_dir(&runtime_dir)?;
+        kore_proto::fs_sec::ensure_private_dir(&runtime_dir.join("s"))?;
         let shim_bin = ensure_shim_binary(&runtime_dir)?;
         let store = VtStore::open(&runtime_dir)?;
         let server_env = ServerEnv {
@@ -242,10 +270,18 @@ impl PtyManager {
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(resume_token),
         };
+        let initial_cp = if !opts.ephemeral {
+            Some(Self::build_checkpoint(&blk))
+        } else {
+            None
+        };
         self.blocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), blk);
+        if let Some((cp_meta, cp_snap)) = initial_cp {
+            self.save_checkpoint_pair(&cp_meta, &cp_snap);
+        }
         self.spawn_shim_pump(id, sock_path, 0, cmd_rx);
         Ok(info)
     }
@@ -382,25 +418,64 @@ impl PtyManager {
             .unwrap_or(false)
     }
 
-    pub fn resolve_block_id(&self, query: &str) -> Option<String> {
+    pub fn resolve_block_id_checked(&self, query: &str) -> std::result::Result<String, ResolveBlockError> {
         let q = query.trim();
         if q.is_empty() {
-            return None;
+            return Err(ResolveBlockError::NotFound(query.to_string()));
         }
+        let q_lower = q.to_ascii_lowercase();
         let stripped = q.strip_prefix("kore-").unwrap_or(q);
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(q) {
-            return Some(q.to_string());
+            return Ok(q.to_string());
         }
-        if let Some(b) = map.values().find(|b| {
-            let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
-            b.info.name == q || b_stripped == stripped || b.info.session_id == q
-        }) {
-            return Some(b.info.id.clone());
+        // Exact ID match (case-insensitive for hex IDs)
+        let exact_id: Vec<&ManagedBlock> = map
+            .values()
+            .filter(|b| b.info.id.eq_ignore_ascii_case(q))
+            .collect();
+        if exact_id.len() == 1 {
+            return Ok(exact_id[0].info.id.clone());
         }
-        map.values()
-            .find(|b| b.info.id.ends_with(q))
-            .map(|b| b.info.id.clone())
+        // Name / stripped-label / session_id match (must be unique!)
+        let mut by_name: Vec<BlockInfo> = map
+            .values()
+            .filter(|b| {
+                let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
+                b.info.name == q || b_stripped == stripped || b.info.session_id == q
+            })
+            .map(|b| b.info.clone())
+            .collect();
+        by_name.sort_by(|a, b| a.id.cmp(&b.id));
+        match by_name.len() {
+            1 => return Ok(by_name[0].id.clone()),
+            n if n > 1 => {
+                return Err(ResolveBlockError::Ambiguous {
+                    query: q.to_string(),
+                    candidates: by_name,
+                });
+            }
+            _ => {}
+        }
+        // Case-insensitive ID suffix match (must be unique!)
+        let mut by_suffix: Vec<BlockInfo> = map
+            .values()
+            .filter(|b| b.info.id.to_ascii_lowercase().ends_with(&q_lower))
+            .map(|b| b.info.clone())
+            .collect();
+        by_suffix.sort_by(|a, b| a.id.cmp(&b.id));
+        match by_suffix.len() {
+            1 => Ok(by_suffix[0].id.clone()),
+            n if n > 1 => Err(ResolveBlockError::Ambiguous {
+                query: q.to_string(),
+                candidates: by_suffix,
+            }),
+            _ => Err(ResolveBlockError::NotFound(q.to_string())),
+        }
+    }
+
+    pub fn resolve_block_id(&self, query: &str) -> Option<String> {
+        self.resolve_block_id_checked(query).ok()
     }
 
     /// Viewport-first attach: returns ONLY visible viewport (~2.6 KiB) or exact `since_seq` delta!

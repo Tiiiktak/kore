@@ -9,33 +9,50 @@ use tokio::net::UnixStream;
 
 const DEFAULT_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Typed HTTP error preserving status code for 5-level CLI exit code classification.
+/// Typed HTTP error preserving status code and optional machine-readable API
+/// error code (e.g. `"ambiguous"`, `"not_found"`) for 5-level CLI exit classification.
 #[derive(Debug)]
 pub struct HttpStatusError {
     pub status: u16,
     pub method: String,
     pub path: String,
     pub message: String,
+    pub code: Option<String>,
 }
 
 impl HttpStatusError {
+    #[allow(dead_code)]
     pub fn new(
         status: u16,
         method: impl Into<String>,
         path: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
+        Self::with_code(status, method, path, message, None)
+    }
+
+    pub fn with_code(
+        status: u16,
+        method: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+        code: Option<String>,
+    ) -> Self {
         Self {
             status,
             method: method.into(),
             path: path.into(),
             message: message.into(),
+            code,
         }
     }
 }
 
 impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code.as_deref() == Some("ambiguous") {
+            return f.write_str(&self.message);
+        }
         write!(f, "HTTP {} {} {}: {}", self.status, self.method, self.path, self.message)
     }
 }
@@ -49,13 +66,14 @@ pub struct KoreClient {
     pub default_node: Option<String>,
     pub client_target: Option<String>,
     pub timeout: Duration,
+    pub autostart: bool,
     http: reqwest::Client,
 }
 
 impl KoreClient {
     #[allow(dead_code)]
     pub fn new(base_url: String, token: String, default_node: Option<String>) -> Result<Self> {
-        Self::with_options(base_url, token, default_node, None, DEFAULT_REQ_TIMEOUT)
+        Self::with_options(base_url, token, default_node, None, DEFAULT_REQ_TIMEOUT, true)
     }
 
     pub fn with_options(
@@ -64,6 +82,7 @@ impl KoreClient {
         default_node: Option<String>,
         client_target: Option<String>,
         timeout: Duration,
+        autostart: bool,
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -76,6 +95,7 @@ impl KoreClient {
             default_node: default_node.filter(|s| !s.trim().is_empty()),
             client_target: client_target.filter(|s| !s.trim().is_empty()),
             timeout,
+            autostart,
             http,
         })
     }
@@ -99,7 +119,16 @@ impl KoreClient {
             format!("/{path}")
         };
         let (status, bytes) = if let Some(sock) = self.uds_path() {
-            uds_http_request(sock, method, &norm_path, &self.token, body, self.timeout).await?
+            uds_http_request(
+                sock,
+                method,
+                &norm_path,
+                &self.token,
+                body,
+                self.timeout,
+                self.autostart,
+            )
+            .await?
         } else {
             self.tcp_http_request(method, &norm_path, body).await?
         };
@@ -117,7 +146,8 @@ impl KoreClient {
                 .as_str()
                 .or_else(|| parsed["raw"].as_str())
                 .unwrap_or("request failed");
-            return Err(HttpStatusError::new(status, method, norm_path, msg).into());
+            let code = parsed["code"].as_str().map(String::from);
+            return Err(HttpStatusError::with_code(status, method, norm_path, msg, code).into());
         }
         if parsed.get("ok") == Some(&Value::Bool(false)) {
             let msg = parsed["error"].as_str().unwrap_or("request returned ok=false");
@@ -176,6 +206,14 @@ impl KoreClient {
             Some(n) => format!("/api/v2/blocks?node_ip={}", pct_encode(n)),
             None => "/api/v2/blocks".to_string(),
         };
+        self.api("GET", &path, None).await
+    }
+
+    pub async fn get_block(&self, target: &str, node_ip: Option<&str>) -> Result<Value> {
+        let mut path = format!("/api/v2/blocks/{}", pct_encode(target));
+        if let Some(n) = self.effective_node(node_ip) {
+            path.push_str(&format!("?node_ip={}", pct_encode(n)));
+        }
         self.api("GET", &path, None).await
     }
 
@@ -407,6 +445,7 @@ async fn uds_http_request(
     token: &str,
     body: Option<&Value>,
     timeout: Duration,
+    autostart: bool,
 ) -> Result<(u16, Vec<u8>)> {
     let payload = match body {
         Some(v) => serde_json::to_vec(v)?,
@@ -433,9 +472,14 @@ async fn uds_http_request(
     req_bytes.extend_from_slice(&payload);
 
     let raw = tokio::time::timeout(timeout, async {
-        let mut stream = UnixStream::connect(sock_path)
-            .await
-            .with_context(|| format!("connect UDS {sock_path}"))?;
+        let mut stream = UnixStream::connect(sock_path).await.map_err(|e| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound && !autostart {
+                format!("no Kore server is running at {sock_path}, and autostart is disabled")
+            } else {
+                format!("connect UDS {sock_path}: {e}")
+            };
+            anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
+        })?;
         stream.write_all(&req_bytes).await?;
         stream.flush().await?;
         let mut buf = Vec::with_capacity(4096);

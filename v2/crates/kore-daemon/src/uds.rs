@@ -8,11 +8,12 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
+use kore_proto::fs_sec::{acquire_exclusive_lock, ensure_private_dir};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tower::Service;
@@ -20,17 +21,33 @@ use tracing::warn;
 
 use crate::server::{build_uds_router, DaemonState};
 
-/// Bind a `0600` local UDS socket inside a `0700` parent directory and serve
-/// HTTP/1.1 + WebSocket requests natively after verifying peer UID matches our EUID.
+/// Bind a `0600` local UDS socket inside a verified `0700` parent directory,
+/// holding a process-lifetime `flock` on `daemon.lock` so a second daemon can
+/// never silently unlink a live socket, and serve HTTP/1.1 + WebSocket
+/// requests natively after verifying peer UID matches our EUID.
 pub async fn spawn_uds_listener(
     state: DaemonState,
     sock_path: PathBuf,
 ) -> Result<JoinHandle<()>> {
-    if let Some(parent) = sock_path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    let lock_guard = if let Some(parent) = sock_path.parent() {
+        ensure_private_dir(parent)
+            .with_context(|| format!("verify runtime directory {}", parent.display()))?;
+        let lock_path = parent.join("daemon.lock");
+        Some(
+            acquire_exclusive_lock(&lock_path)
+                .with_context(|| format!("acquire daemon lock {}", lock_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    if sock_path.exists() {
+        if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+            bail!("daemon already running at {}", sock_path.display());
+        }
+        std::fs::remove_file(&sock_path)
+            .with_context(|| format!("remove stale socket {}", sock_path.display()))?;
     }
-    let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
     std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
 
@@ -38,6 +55,8 @@ pub async fn spawn_uds_listener(
     let app = build_uds_router(state);
 
     let handle = tokio::spawn(async move {
+        // Keep the exclusive flock guard open for the entire lifetime of the listener.
+        let _daemon_lock = lock_guard;
         loop {
             match listener.accept().await {
                 Ok((unix_stream, _)) => {

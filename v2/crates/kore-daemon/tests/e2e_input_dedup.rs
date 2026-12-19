@@ -25,7 +25,7 @@ fn temp_runtime_dir(tag: &str) -> PathBuf {
         std::process::id(),
         &Uuid::new_v4().simple().to_string()[..8]
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    kore_proto::fs_sec::ensure_private_dir(&dir).unwrap();
     dir
 }
 

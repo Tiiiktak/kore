@@ -6,7 +6,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use kore_proto::model::{mode_bits, BlockInfo, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
-use kore_proto::terminal_event::{ProgramStatusState, TerminalMetadataEvent};
+use kore_proto::terminal_event::{
+    ProgramStatusState, RexProgramStatusRecord, TerminalMetadataEvent,
+};
 use kore_vt::VtEngine;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
@@ -48,6 +50,16 @@ pub enum GlobalBlockEvent {
     ProgramStatusChanged {
         block_id: String,
         block_name: String,
+        id: String,
+        record: RexProgramStatusRecord,
+        reason: &'static str,
+        state: ProgramStatusState,
+    },
+    ProgramStatusRemoved {
+        block_id: String,
+        block_name: String,
+        ids: Vec<String>,
+        reason: &'static str,
         state: ProgramStatusState,
     },
     Notification {

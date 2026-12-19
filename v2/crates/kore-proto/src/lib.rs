@@ -2,6 +2,7 @@
 //! viewport-first snapshots, and constant-time token authentication.
 
 pub mod auth;
+pub mod fs_sec;
 pub mod model;
 pub mod terminal_event;
 pub mod snapshot;

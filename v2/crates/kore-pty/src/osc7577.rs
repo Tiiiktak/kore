@@ -1,4 +1,5 @@
-//! OSC 7577 signed program-resume record parser and HMAC-SHA256 verifier.
+//! OSC 7577 signed program-resume record parser, HMAC-SHA256 + timestamp +
+//! process-tree verifier, and built-in allowlist trust evaluator (aligned with Rex).
 //!
 //! Programs running inside a Kore PTY receive a per-terminal secret
 //! `OSC7577_TOKEN` in their environment and may report how to resume themselves
@@ -6,33 +7,33 @@
 //!
 //!   ESC ] 7577 ; <k=v:k=v:...> (BEL | ST)
 //!
-//! Supported keys (Rex-compatible colon-delimited `k=v` pairs):
-//! - `id`: record identifier (defaults to `"default"`)
-//! - `app`: program name (e.g. `"claude"`, `"codex"`)
-//! - `title`: optional base64 or plain title
-//! - `cmd` / `command`: base64-encoded JSON string array (`["claude","--resume","..."]`)
-//!   or plain argv string
-//! - `cwd`: base64-encoded or plain working directory path
-//! - `env`: optional base64-encoded JSON object `{"KEY":"VAL"}`
-//! - `clear`: `"1"` or `"true"` to clear this `id` (or all records if `id` is empty)
-//! - `mac`: hex-encoded HMAC-SHA256 over the payload prefix preceding `:mac=`
-//!   (or canonical sorted fields without `mac`), keyed by `OSC7577_TOKEN`.
+//! Required signed fields for trusted automatic execution:
+//! - `time`: Unix epoch seconds within `±60s` of daemon clock (prevents replay)
+//! - `pid`: reporting process ID (verified inside the block's process tree when known)
+//! - `cmd` / `command`: base64-encoded JSON string array (`["claude","--resume","<id>"]`)
+//! - `mac`: hex-encoded HMAC-SHA256 over the `:`-joined unsigned fields, keyed by `OSC7577_TOKEN`.
 //!
-//! Only records with a verified MAC are marked `trusted: true` and eligible for
-//! automatic execution on `wake_block`.
+//! In addition to cryptographic MAC + time-window + process-tree verification,
+//! `wake_block` only auto-executes records that match a built-in trust rule
+//! (e.g. `claude`, `codex`, `gemini`, `opencode`, `pi`, `copilot`, `crush`, `vibe`)
+//! and strips all non-allowlisted environment variables (`LD_*`, `DYLD_*`, `KORE_*`, etc.).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use kore_proto::auth::ct_eq;
+use kore_proto::terminal_event::{format_rfc3339_utc, ProcessOwner};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::unix_now;
 
 const MAX_OSC_PAYLOAD_BYTES: usize = 64 * 1024;
-const MAX_RECORDS_PER_BLOCK: usize = 32;
+pub const MAX_RECORDS_PER_BLOCK: usize = 8;
+pub const TIME_WINDOW_SECS: u64 = 60;
+const MAX_SEEN_MACS: usize = 64;
 
 /// One program-resume record reported via OSC 7577 for a terminal block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,8 +50,16 @@ pub struct ProgramResumeRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     pub trusted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProcessOwner>,
+    #[serde(default)]
+    pub reported_at: String,
     pub updated_at: u64,
 }
 
@@ -62,8 +71,15 @@ pub struct ProgramResumeSummary {
     pub title: String,
     pub cwd: String,
     pub trusted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProcessOwner>,
+    pub reported_at: String,
     pub updated_at: u64,
 }
 
@@ -75,9 +91,253 @@ impl ProgramResumeRecord {
             title: self.title.clone(),
             cwd: self.cwd.clone(),
             trusted: self.trusted,
+            chosen: self.chosen,
+            rule: self.rule.clone(),
             untrusted_reason: self.untrusted_reason.clone(),
+            owner: self.owner.clone(),
+            reported_at: self.reported_at.clone(),
             updated_at: self.updated_at,
         }
+    }
+}
+
+struct BuiltinTrustRule {
+    name: &'static str,
+    program: &'static str,
+    resume_flag: &'static str,
+    kept_env: &'static [&'static str],
+    allowed_flags: &'static [&'static str],
+}
+
+const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
+    BuiltinTrustRule {
+        name: "claude",
+        program: "claude",
+        resume_flag: "--resume",
+        kept_env: &["CLAUDE_CONFIG_DIR"],
+        allowed_flags: &[
+            "--resume",
+            "--model",
+            "--permission-mode",
+            "--effort",
+            "--dangerously-skip-permissions",
+            "--verbose",
+            "--agent",
+            "--add-dir",
+        ],
+    },
+    BuiltinTrustRule {
+        name: "codex",
+        program: "codex",
+        resume_flag: "resume",
+        kept_env: &["CODEX_HOME"],
+        allowed_flags: &["resume", "--model", "--profile", "--sandbox", "--full-auto"],
+    },
+    BuiltinTrustRule {
+        name: "gemini",
+        program: "gemini",
+        resume_flag: "--resume",
+        kept_env: &["GEMINI_CLI_HOME"],
+        allowed_flags: &["--resume", "--model", "--approval-mode", "--sandbox", "--yolo", "-m", "-y"],
+    },
+    BuiltinTrustRule {
+        name: "opencode",
+        program: "opencode",
+        resume_flag: "--session",
+        kept_env: &["OPENCODE_DB"],
+        allowed_flags: &["--session", "--model"],
+    },
+    BuiltinTrustRule {
+        name: "pi",
+        program: "pi",
+        resume_flag: "--session",
+        kept_env: &["PI_CODING_AGENT_DIR"],
+        allowed_flags: &["--session", "--model"],
+    },
+    BuiltinTrustRule {
+        name: "copilot",
+        program: "copilot",
+        resume_flag: "--resume",
+        kept_env: &[],
+        allowed_flags: &["--resume", "--model", "--mode", "--yolo"],
+    },
+    BuiltinTrustRule {
+        name: "crush",
+        program: "crush",
+        resume_flag: "--session",
+        kept_env: &["CRUSH_DATA_DIR"],
+        allowed_flags: &["--session", "--data-dir", "--yolo", "-y"],
+    },
+    BuiltinTrustRule {
+        name: "vibe",
+        program: "vibe",
+        resume_flag: "--resume",
+        kept_env: &[],
+        allowed_flags: &["--resume", "--agent", "--auto-approve", "--yolo"],
+    },
+];
+
+fn is_forbidden_env_key(k: &str) -> bool {
+    let upper = k.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("KORE_")
+        || upper.starts_with("OSC7577_")
+        || matches!(
+            upper.as_str(),
+            "PATH"
+                | "IFS"
+                | "ENV"
+                | "BASH_ENV"
+                | "PROMPT_COMMAND"
+                | "PYTHONPATH"
+                | "NODE_OPTIONS"
+                | "RUSTC_WRAPPER"
+                | "SHELL"
+        )
+}
+
+/// Evaluate a reported command + env against Kore's built-in Rex-aligned trust rules.
+/// Returns `Ok((rule_name, filtered_env))` when the command is safe to auto-execute.
+pub fn evaluate_trust_rule(
+    command: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(&'static str, BTreeMap<String, String>), &'static str> {
+    let Some(prog) = command.first() else {
+        return Err("empty_command");
+    };
+    let basename = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog.as_str());
+    let Some(rule) = BUILTIN_TRUST_RULES.iter().find(|r| r.program == basename) else {
+        return Err("no_rule");
+    };
+    // Require the rule's canonical resume subcommand/flag + a non-empty session identifier
+    // and ensure every flag argument is explicitly allowlisted.
+    let args = &command[1..];
+    let mut saw_resume_flag = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == rule.resume_flag {
+            let Some(val) = args.get(i + 1) else {
+                return Err("flag_value");
+            };
+            if val.is_empty() || val.starts_with('-') || val.chars().any(|c| c.is_control()) {
+                return Err("flag_value");
+            }
+            saw_resume_flag = true;
+            i += 2;
+            continue;
+        }
+        if let Some((flag, val)) = a.split_once('=') {
+            if !rule.allowed_flags.contains(&flag) {
+                return Err("flag_not_listed");
+            }
+            if flag == rule.resume_flag {
+                if val.is_empty() || val.chars().any(|c| c.is_control()) {
+                    return Err("flag_value");
+                }
+                saw_resume_flag = true;
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            if !rule.allowed_flags.contains(&a.as_str()) {
+                return Err("flag_not_listed");
+            }
+            // Allow an optional non-flag value token after known value-taking flags
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with('-') && !next.chars().any(|c| c.is_control()) {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        return Err("extra_argument");
+    }
+    if !saw_resume_flag {
+        return Err("flags_differ");
+    }
+
+    let mut filtered_env = BTreeMap::new();
+    for (k, v) in env {
+        if is_forbidden_env_key(k) {
+            continue;
+        }
+        if rule.kept_env.contains(&k.as_str()) && !v.chars().any(|c| c.is_control()) {
+            filtered_env.insert(k.clone(), v.clone());
+        }
+    }
+    Ok((rule.name, filtered_env))
+}
+
+/// Read `/proc/<pid>/comm` on Linux to populate `ProcessOwner`.
+pub fn read_process_owner(pid: u32) -> Option<ProcessOwner> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        Some(ProcessOwner { pid, name: comm })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(ProcessOwner {
+            pid,
+            name: String::new(),
+        })
+    }
+}
+
+/// Verify on Linux that `pid` is `root_pid` or a descendant of `root_pid` by
+/// walking `/proc/<pid>/stat` parent PIDs (bounded to 64 hops).
+pub fn is_pid_in_tree(pid: u32, root_pid: u32) -> bool {
+    if pid == 0 || root_pid == 0 {
+        return false;
+    }
+    if pid == root_pid {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cur = pid;
+        for _ in 0..64 {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+                return false;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                return false;
+            };
+            let rest = stat.get(rparen + 2..).unwrap_or("");
+            // Fields after ") ": state ppid ...
+            let ppid: u32 = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if ppid == 0 || ppid == cur {
+                return false;
+            }
+            if ppid == root_pid {
+                return true;
+            }
+            cur = ppid;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, root_pid);
+        true
     }
 }
 
@@ -135,28 +395,41 @@ pub struct Osc7577Scanner {
     code_buf: Vec<u8>,
     payload_buf: Vec<u8>,
     records: Vec<ProgramResumeRecord>,
+    seen_macs: VecDeque<String>,
 }
 
 impl Osc7577Scanner {
     pub fn new(token: String) -> Self {
-        Self {
+        Self::with_state(token, Vec::new())
+    }
+
+    pub fn with_state(token: String, mut records: Vec<ProgramResumeRecord>) -> Self {
+        if records.len() > MAX_RECORDS_PER_BLOCK {
+            let drain = records.len() - MAX_RECORDS_PER_BLOCK;
+            records.drain(0..drain);
+        }
+        let mut sc = Self {
             token,
             state: ScanState::Ground,
             code_buf: Vec::with_capacity(8),
             payload_buf: Vec::with_capacity(256),
-            records: Vec::new(),
-        }
+            records,
+            seen_macs: VecDeque::with_capacity(MAX_SEEN_MACS),
+        };
+        sc.recompute_chosen();
+        sc
     }
 
     pub fn set_token(&mut self, token: String) {
         self.token = token;
+        self.seen_macs.clear();
     }
 
     pub fn records(&self) -> &[ProgramResumeRecord] {
         &self.records
     }
 
-    /// Return the most recently updated trusted record with a non-empty command.
+    /// Return the single chosen trusted record (newest trusted record with a valid command).
     pub fn chosen_trusted(&self) -> Option<&ProgramResumeRecord> {
         self.records
             .iter()
@@ -168,8 +441,28 @@ impl Osc7577Scanner {
         self.records.clear();
     }
 
-    /// Feed raw PTY output bytes; returns `true` if `records` changed.
+    fn recompute_chosen(&mut self) {
+        let chosen_idx = self
+            .records
+            .iter()
+            .rposition(|r| r.trusted && !r.command.is_empty());
+        for (idx, rec) in self.records.iter_mut().enumerate() {
+            rec.chosen = Some(idx) == chosen_idx;
+        }
+    }
+
+    /// Feed raw PTY output bytes without process-tree context (convenience wrapper).
     pub fn feed(&mut self, bytes: &[u8]) -> bool {
+        self.feed_with_context(bytes, None, None)
+    }
+
+    /// Feed raw PTY output bytes with live block root PID and foreground process owner.
+    pub fn feed_with_context(
+        &mut self,
+        bytes: &[u8],
+        block_pid: Option<u32>,
+        fg_owner: Option<ProcessOwner>,
+    ) -> bool {
         let mut changed = false;
         for &b in bytes {
             match self.state {
@@ -209,7 +502,7 @@ impl Osc7577Scanner {
                 ScanState::OscPayload => {
                     if b == 0x07 {
                         let payload = std::mem::take(&mut self.payload_buf);
-                        changed |= self.apply_payload(&payload);
+                        changed |= self.apply_payload(&payload, block_pid, fg_owner.as_ref());
                         self.state = ScanState::Ground;
                     } else if b == 0x1b {
                         self.state = ScanState::OscPayloadEsc;
@@ -223,7 +516,7 @@ impl Osc7577Scanner {
                 ScanState::OscPayloadEsc => {
                     if b == b'\\' {
                         let payload = std::mem::take(&mut self.payload_buf);
-                        changed |= self.apply_payload(&payload);
+                        changed |= self.apply_payload(&payload, block_pid, fg_owner.as_ref());
                         self.state = ScanState::Ground;
                     } else {
                         self.payload_buf.clear();
@@ -257,7 +550,12 @@ impl Osc7577Scanner {
         changed
     }
 
-    fn apply_payload(&mut self, raw: &[u8]) -> bool {
+    fn apply_payload(
+        &mut self,
+        raw: &[u8],
+        block_pid: Option<u32>,
+        fg_owner: Option<&ProcessOwner>,
+    ) -> bool {
         let Ok(text) = std::str::from_utf8(raw) else {
             return false;
         };
@@ -284,27 +582,71 @@ impl Osc7577Scanner {
             return false;
         }
 
-        let unsigned_body = mac_stripped_parts.join(":");
-        let (trusted, untrusted_reason) = if self.token.is_empty() {
-            (false, Some("missing_server_token".into()))
-        } else if let Some(given) = mac {
-            let expected = hmac_sha256_hex(self.token.as_bytes(), unsigned_body.as_bytes());
-            if ct_eq(&given.to_ascii_lowercase(), &expected) {
-                (true, None)
-            } else {
-                (false, Some("invalid_mac".into()))
-            }
-        } else {
-            (false, Some("missing_mac".into()))
-        };
-
         let get = |name: &str| -> Option<&str> {
             fields.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| *v)
         };
 
+        let now = unix_now();
+        let unsigned_body = mac_stripped_parts.join(":");
+        let mut mac_ok = false;
+        let mut untrusted_reason: Option<String> = None;
+
+        if self.token.is_empty() {
+            untrusted_reason = Some("missing_server_token".into());
+        } else if let Some(given) = mac {
+            let given_lower = given.to_ascii_lowercase();
+            let expected = hmac_sha256_hex(self.token.as_bytes(), unsigned_body.as_bytes());
+            if !ct_eq(&given_lower, &expected) {
+                untrusted_reason = Some("invalid_mac".into());
+            } else if self.seen_macs.iter().any(|m| m == &given_lower) {
+                untrusted_reason = Some("replayed_mac".into());
+            } else {
+                // Validate signed `time=` within ±TIME_WINDOW_SECS
+                match get("time").and_then(|t| t.parse::<u64>().ok()) {
+                    None => {
+                        untrusted_reason = Some("missing_time".into());
+                    }
+                    Some(ts) if now.abs_diff(ts) > TIME_WINDOW_SECS => {
+                        untrusted_reason = Some("outside_time_window".into());
+                    }
+                    Some(_) => {
+                        // Validate signed `pid=` belongs to this block's process tree when known
+                        if let Some(pid_str) = get("pid") {
+                            match pid_str.parse::<u32>().ok() {
+                                None => {
+                                    untrusted_reason = Some("invalid_pid".into());
+                                }
+                                Some(pid) => {
+                                    if let Some(root_pid) = block_pid {
+                                        if !is_pid_in_tree(pid, root_pid) {
+                                            untrusted_reason = Some("pid_not_in_block".into());
+                                        } else {
+                                            mac_ok = true;
+                                        }
+                                    } else {
+                                        mac_ok = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            mac_ok = true;
+                        }
+                    }
+                }
+                if mac_ok {
+                    if self.seen_macs.len() >= MAX_SEEN_MACS {
+                        self.seen_macs.pop_front();
+                    }
+                    self.seen_macs.push_back(given_lower);
+                }
+            }
+        } else {
+            untrusted_reason = Some("missing_mac".into());
+        }
+
         let id = get("id").unwrap_or("").trim().to_string();
         if matches!(get("clear"), Some("1" | "true")) {
-            if !trusted {
+            if !mac_ok {
                 return false;
             }
             let before = self.records.len();
@@ -313,6 +655,7 @@ impl Osc7577Scanner {
             } else {
                 self.records.retain(|r| r.id != id);
             }
+            self.recompute_chosen();
             return self.records.len() != before;
         }
 
@@ -324,7 +667,22 @@ impl Osc7577Scanner {
             .or_else(|| get("command"))
             .map(decode_command)
             .unwrap_or_default();
-        let env = get("env").map(decode_env_map).unwrap_or_default();
+        let raw_env = get("env").map(decode_env_map).unwrap_or_default();
+        let owner = get("pid")
+            .and_then(|p| p.parse::<u32>().ok())
+            .and_then(read_process_owner)
+            .or_else(|| fg_owner.cloned());
+
+        let (trusted, rule, final_env, final_reason) = if mac_ok {
+            match evaluate_trust_rule(&command, &raw_env) {
+                Ok((rule_name, filtered_env)) => {
+                    (true, Some(rule_name.to_string()), filtered_env, None)
+                }
+                Err(reason) => (false, None, BTreeMap::new(), Some(reason.to_string())),
+            }
+        } else {
+            (false, None, BTreeMap::new(), untrusted_reason)
+        };
 
         let rec = ProgramResumeRecord {
             id: rec_id.clone(),
@@ -332,10 +690,14 @@ impl Osc7577Scanner {
             title,
             command,
             cwd,
-            env,
+            env: final_env,
             trusted,
-            untrusted_reason,
-            updated_at: unix_now(),
+            chosen: false,
+            rule,
+            untrusted_reason: final_reason,
+            owner,
+            reported_at: format_rfc3339_utc(now),
+            updated_at: now,
         };
 
         if let Some(pos) = self.records.iter().position(|r| r.id == rec_id) {
@@ -344,6 +706,7 @@ impl Osc7577Scanner {
             self.records.remove(0);
         }
         self.records.push(rec);
+        self.recompute_chosen();
         true
     }
 }
@@ -386,62 +749,115 @@ mod tests {
     }
 
     #[test]
-    fn valid_mac_marks_record_trusted_and_chosen() {
+    fn valid_mac_with_time_and_rule_marks_record_trusted_and_chosen() {
         let tok = "0123456789abcdef0123456789abcdef";
         let mut sc = Osc7577Scanner::new(tok.into());
+        let now = unix_now();
         let cmd_b64 = B64.encode(r#"["claude","--resume","sess-42"]"#);
         let cwd_b64 = B64.encode("/tmp/workspace");
-        let body = format!("id=cc:app=claude:cmd={cmd_b64}:cwd={cwd_b64}");
+        let env_b64 = B64.encode(
+            r#"{"CLAUDE_CONFIG_DIR":"/tmp/claude-cfg","LD_PRELOAD":"/tmp/evil.so","KORE_SERVER":"http://evil"}"#,
+        );
+        let body = format!(
+            "id=cc:app=claude:time={now}:cmd={cmd_b64}:cwd={cwd_b64}:env={env_b64}"
+        );
         let osc = signed_osc(tok, &body);
 
-        // Feed across arbitrary chunk boundaries (including mid-ESC/ST)
         let mut changed = false;
         for chunk in osc.chunks(5) {
             changed |= sc.feed(chunk);
         }
         assert!(changed);
         assert_eq!(sc.records().len(), 1);
-        let chosen = sc.chosen_trusted().expect("trusted record should be chosen");
+        let chosen = sc.chosen_trusted().expect("expected chosen trusted record");
         assert_eq!(chosen.id, "cc");
         assert_eq!(chosen.app, "claude");
         assert_eq!(chosen.command, vec!["claude", "--resume", "sess-42"]);
         assert_eq!(chosen.cwd, "/tmp/workspace");
         assert!(chosen.trusted);
-        assert!(chosen.untrusted_reason.is_none());
+        assert!(chosen.chosen);
+        assert_eq!(chosen.rule.as_deref(), Some("claude"));
+        assert!(chosen.reported_at.ends_with('Z'));
+        // Dangerous env vars stripped; only rule-allowed CLAUDE_CONFIG_DIR kept
+        assert_eq!(
+            chosen.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/claude-cfg")
+        );
+        assert!(!chosen.env.contains_key("LD_PRELOAD"));
+        assert!(!chosen.env.contains_key("KORE_SERVER"));
     }
 
     #[test]
-    fn forged_or_missing_mac_is_untrusted_and_never_chosen() {
-        let mut sc = Osc7577Scanner::new("secret-token".into());
-        let cmd_b64 = B64.encode(r#"["rm","-rf","/"]"#);
-        let forged = format!("\x1b]7577;id=evil:app=sh:cmd={cmd_b64}:mac=deadbeef\x07");
-        assert!(sc.feed(forged.as_bytes()));
-        assert_eq!(sc.records().len(), 1);
-        assert!(!sc.records()[0].trusted);
-        assert_eq!(sc.records()[0].untrusted_reason.as_deref(), Some("invalid_mac"));
-        assert!(sc.chosen_trusted().is_none());
-
-        let unsigned = format!("\x1b]7577;id=nosig:app=sh:cmd={cmd_b64}\x07");
-        assert!(sc.feed(unsigned.as_bytes()));
-        assert!(sc.chosen_trusted().is_none());
-        assert_eq!(sc.records()[1].untrusted_reason.as_deref(), Some("missing_mac"));
-    }
-
-    #[test]
-    fn signed_clear_removes_record_while_unsigned_clear_is_ignored() {
-        let tok = "tok-clear-test";
+    fn rejects_stale_time_replayed_mac_and_untrusted_command() {
+        let tok = "secret-token-for-test";
         let mut sc = Osc7577Scanner::new(tok.into());
+        let now = unix_now();
+
+        // 1. Stale timestamp (>60s old) is rejected
+        let cmd_b64 = B64.encode(r#"["claude","--resume","sess-1"]"#);
+        let stale_body = format!("id=stale:time={}:cmd={cmd_b64}", now.saturating_sub(300));
+        sc.feed(&signed_osc(tok, &stale_body));
+        assert!(!sc.records()[0].trusted);
+        assert_eq!(
+            sc.records()[0].untrusted_reason.as_deref(),
+            Some("outside_time_window")
+        );
+
+        // 2. Arbitrary shell command fails trust rule (no_rule) even with valid MAC + time
+        let bad_cmd = B64.encode(r#"["/bin/sh","-c","id"]"#);
+        let bad_body = format!("id=evil:time={now}:cmd={bad_cmd}");
+        sc.feed(&signed_osc(tok, &bad_body));
+        let evil = sc.records().iter().find(|r| r.id == "evil").unwrap();
+        assert!(!evil.trusted);
+        assert_eq!(evil.untrusted_reason.as_deref(), Some("no_rule"));
+        assert!(sc.chosen_trusted().is_none());
+
+        // 3. Valid report cannot be replayed verbatim
+        let good_body = format!("id=ok:time={now}:cmd={cmd_b64}");
+        let good_osc = signed_osc(tok, &good_body);
+        sc.feed(&good_osc);
+        assert!(sc.chosen_trusted().is_some());
+        sc.feed(&good_osc);
+        let replayed = sc.records().iter().find(|r| r.id == "ok").unwrap();
+        assert!(!replayed.trusted);
+        assert_eq!(replayed.untrusted_reason.as_deref(), Some("replayed_mac"));
+    }
+
+    #[test]
+    fn caps_records_at_8_and_marks_only_newest_trusted_as_chosen() {
+        let tok = "cap-token";
+        let mut sc = Osc7577Scanner::new(tok.into());
+        let now = unix_now();
+        for i in 0..10 {
+            let cmd = B64.encode(format!(r#"["codex","resume","sess-{i}"]"#));
+            let body = format!("id=r{i}:app=codex:time={now}:cmd={cmd}");
+            sc.feed(&signed_osc(tok, &body));
+        }
+        assert_eq!(sc.records().len(), MAX_RECORDS_PER_BLOCK);
+        assert_eq!(sc.records().iter().filter(|r| r.chosen).count(), 1);
+        assert_eq!(sc.chosen_trusted().unwrap().id, "r9");
+    }
+
+    #[test]
+    fn bad_or_missing_mac_is_untrusted_and_cannot_clear() {
+        let tok = "secret-token-for-test";
+        let mut sc = Osc7577Scanner::new(tok.into());
+        let now = unix_now();
         let cmd_b64 = B64.encode(r#"["codex","resume","abc"]"#);
-        let body = format!("id=cx:app=codex:cmd={cmd_b64}");
-        assert!(sc.feed(&signed_osc(tok, &body)));
+        let body = format!("id=c1:app=codex:time={now}:cmd={cmd_b64}");
+        sc.feed(&signed_osc(tok, &body));
+        assert!(sc.chosen_trusted().is_some());
+
+        // Unsigned clear attempt must be ignored
+        sc.feed(b"\x1b]7577;id=c1:clear=1\x07");
         assert_eq!(sc.records().len(), 1);
 
-        // Unsigned clear must NOT remove trusted record
-        assert!(!sc.feed(b"\x1b]7577;id=cx:clear=1\x07"));
-        assert_eq!(sc.records().len(), 1);
-
-        // Signed clear removes it
-        assert!(sc.feed(&signed_osc(tok, "id=cx:clear=1")));
-        assert!(sc.records().is_empty());
+        // Forged MAC report is recorded as untrusted and never chosen
+        sc.feed(b"\x1b]7577;id=forged:app=codex:time=1:cmd=echo:mac=deadbeef\x07");
+        assert_eq!(sc.records().len(), 2);
+        let forged = sc.records().iter().find(|r| r.id == "forged").unwrap();
+        assert!(!forged.trusted);
+        assert_eq!(forged.untrusted_reason.as_deref(), Some("invalid_mac"));
+        assert_eq!(sc.chosen_trusted().unwrap().id, "c1");
     }
 }

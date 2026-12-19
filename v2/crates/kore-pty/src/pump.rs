@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus};
-use kore_proto::terminal_event::{SemanticPromptKind, TerminalMetadataEvent};
+use kore_proto::terminal_event::{ProgramStatusDelta, SemanticPromptKind, TerminalMetadataEvent};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::manager::PtyManager;
+use crate::osc7577::read_process_owner;
 use crate::shim::{
     encode_resize, probe_shim_meta, read_frame, spawn_shim, write_frame, ShimFrame, ShimStoredMeta,
     C2S_ACK_EXIT, C2S_ATTACH, C2S_INPUT, C2S_KILL_AND_EXIT, C2S_RESIZE,
@@ -75,6 +76,7 @@ impl PtyManager {
             });
 
             let mut clean_exit = false;
+            let mut replay_done = false;
             loop {
                 match read_frame(&mut rd).await {
                     Ok(Some(ShimFrame::AttachAck(bin))) => {
@@ -95,122 +97,191 @@ impl PtyManager {
                         }
                     }
                     Ok(Some(ShimFrame::Data { bytes, .. })) => {
-                        let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(blk) = map.get_mut(&block_id) {
-                            blk.vt.feed(&bytes);
-                            let seq = blk.ring.push(&bytes);
-                            blk.info.seq = seq;
-                            blk.info.updated_at = unix_now();
-                            blk.last_output_at = Some(Instant::now());
-                            if blk.info.custom_title.is_empty() {
-                                let t = blk.vt.title();
-                                if !t.is_empty() {
-                                    blk.info.title = t.to_string();
-                                }
-                            }
-                            let c = blk.vt.cwd();
-                            if !c.is_empty() {
-                                blk.info.cwd = c.to_string();
-                            }
-                            // Always drain synthetic replies:
-                            // - OSC 7501 capability query replies (`\x1b]7501;...`) are
-                            //   ALWAYS answered authoritatively by the daemon even when
-                            //   clients are attached (so programs reliably detect 7501).
-                            // - Generic DA1/DSR replies are only forwarded when detached
-                            //   (prevents double reply when xterm.js is attached).
-                            let replies = blk.vt.take_pending_replies();
-                            let detached = blk.tx.receiver_count() == 0;
-                            for reply in replies {
-                                let is_osc7501_reply = reply.starts_with(b"\x1b]7501;");
-                                if is_osc7501_reply || detached {
-                                    if let Some(tx) = &blk.cmd_tx {
-                                        let _ = tx.send(ShimCmd::Input(Bytes::from(reply)));
+                        let checkpoint_to_save = {
+                            let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut cp_out = None;
+                            if let Some(blk) = map.get_mut(&block_id) {
+                                blk.vt.feed(&bytes);
+                                let seq = blk.ring.push(&bytes);
+                                blk.info.seq = seq;
+                                blk.info.updated_at = unix_now();
+                                blk.last_output_at = Some(Instant::now());
+                                if blk.info.custom_title.is_empty() {
+                                    let t = blk.vt.title();
+                                    if !t.is_empty() {
+                                        blk.info.title = t.to_string();
                                     }
                                 }
-                            }
-                            if blk.osc7577.feed(&bytes) {
-                                let summaries = blk
-                                    .osc7577
-                                    .records()
-                                    .iter()
-                                    .map(|r| r.summary())
-                                    .collect();
-                                let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramResumeChanged {
-                                    block_id: block_id.clone(),
-                                    block_name: blk.info.name.clone(),
-                                    records: summaries,
-                                });
-                            }
-                            let _ = blk.tx.send(BlockEvent::Data { seq, bytes });
-                            let mut status_changed = false;
-                            for mut event in blk.vt.take_pending_events() {
-                                match &mut event {
-                                    TerminalMetadataEvent::ProgramStatus(status) => {
-                                        status.record.seq = seq;
-                                        blk.program_status.apply(status);
-                                        status_changed = true;
-                                    }
-                                    TerminalMetadataEvent::SemanticPrompt(sp) => {
-                                        if sp.kind == SemanticPromptKind::PromptStart
-                                            && !blk.program_status.records.is_empty()
-                                        {
-                                            let before = blk.program_status.clone();
-                                            blk.program_status.clear_working_on_prompt();
-                                            if blk.program_status != before {
-                                                status_changed = true;
+                                let c = blk.vt.cwd();
+                                if !c.is_empty() {
+                                    blk.info.cwd = c.to_string();
+                                }
+                                // Drain synthetic VT replies. While replaying historical shim ring
+                                // bytes before `ShimFrame::ReplayDone`, discard all replies so a
+                                // daemon restart never types stale query responses into the live
+                                // foreground process.
+                                let replies = blk.vt.take_pending_replies();
+                                if replay_done {
+                                    let detached = blk.tx.receiver_count() == 0;
+                                    for reply in replies {
+                                        let is_osc7501_reply = reply.starts_with(b"\x1b]7501;");
+                                        if is_osc7501_reply || detached {
+                                            if let Some(tx) = &blk.cmd_tx {
+                                                let _ = tx.send(ShimCmd::Input(Bytes::from(reply)));
                                             }
                                         }
                                     }
-                                    TerminalMetadataEvent::Notification(notif) => {
-                                        let _ = mgr.global_tx.send(GlobalBlockEvent::Notification {
-                                            block_id: block_id.clone(),
-                                            block_name: blk.info.name.clone(),
-                                            source: notif.source.clone(),
-                                            title: notif.title.clone(),
-                                            body: notif.body.clone(),
-                                        });
-                                    }
-                                    TerminalMetadataEvent::Progress(_) => {}
                                 }
-                                let _ = blk.tx.send(BlockEvent::Metadata { seq, event });
+                                let owner_pid = if blk.fg_pgid > 0 {
+                                    Some(blk.fg_pgid)
+                                } else {
+                                    blk.info.pid
+                                };
+                                let fg_owner = owner_pid.and_then(read_process_owner);
+                                if blk.osc7577.feed_with_context(
+                                    &bytes,
+                                    blk.info.pid,
+                                    fg_owner.clone(),
+                                ) {
+                                    let summaries = blk
+                                        .osc7577
+                                        .records()
+                                        .iter()
+                                        .map(|r| r.summary())
+                                        .collect();
+                                    let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramResumeChanged {
+                                        block_id: block_id.clone(),
+                                        block_name: blk.info.name.clone(),
+                                        records: summaries,
+                                    });
+                                    if !blk.info.ephemeral {
+                                        cp_out = Some(Self::build_checkpoint(blk));
+                                    }
+                                }
+                                let _ = blk.tx.send(BlockEvent::Data { seq, bytes });
+                                for mut event in blk.vt.take_pending_events() {
+                                    match &mut event {
+                                        TerminalMetadataEvent::ProgramStatus(status) => {
+                                            status.record.seq = seq;
+                                            let delta = blk
+                                                .program_status
+                                                .apply_with_owner(status, fg_owner.clone());
+                                            match delta {
+                                                ProgramStatusDelta::Changed {
+                                                    id,
+                                                    record,
+                                                    evicted_ids,
+                                                } => {
+                                                    if !evicted_ids.is_empty() {
+                                                        let _ = mgr.global_tx.send(
+                                                            GlobalBlockEvent::ProgramStatusRemoved {
+                                                                block_id: block_id.clone(),
+                                                                block_name: blk.info.name.clone(),
+                                                                ids: evicted_ids,
+                                                                reason: "evicted",
+                                                                state: blk.program_status.clone(),
+                                                            },
+                                                        );
+                                                    }
+                                                    let _ = mgr.global_tx.send(
+                                                        GlobalBlockEvent::ProgramStatusChanged {
+                                                            block_id: block_id.clone(),
+                                                            block_name: blk.info.name.clone(),
+                                                            id,
+                                                            record,
+                                                            reason: "report",
+                                                            state: blk.program_status.clone(),
+                                                        },
+                                                    );
+                                                }
+                                                ProgramStatusDelta::Removed { ids, reason } => {
+                                                    let _ = mgr.global_tx.send(
+                                                        GlobalBlockEvent::ProgramStatusRemoved {
+                                                            block_id: block_id.clone(),
+                                                            block_name: blk.info.name.clone(),
+                                                            ids,
+                                                            reason,
+                                                            state: blk.program_status.clone(),
+                                                        },
+                                                    );
+                                                }
+                                                ProgramStatusDelta::Unchanged => {}
+                                            }
+                                        }
+                                        TerminalMetadataEvent::SemanticPrompt(sp) => {
+                                            if sp.kind == SemanticPromptKind::PromptStart
+                                                && !blk.program_status.records.is_empty()
+                                            {
+                                                let removed =
+                                                    blk.program_status.clear_working_on_prompt_ids();
+                                                if !removed.is_empty() {
+                                                    let _ = mgr.global_tx.send(
+                                                        GlobalBlockEvent::ProgramStatusRemoved {
+                                                            block_id: block_id.clone(),
+                                                            block_name: blk.info.name.clone(),
+                                                            ids: removed,
+                                                            reason: "prompt",
+                                                            state: blk.program_status.clone(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        TerminalMetadataEvent::Notification(notif) => {
+                                            let _ = mgr.global_tx.send(GlobalBlockEvent::Notification {
+                                                block_id: block_id.clone(),
+                                                block_name: blk.info.name.clone(),
+                                                source: notif.source.clone(),
+                                                title: notif.title.clone(),
+                                                body: notif.body.clone(),
+                                            });
+                                        }
+                                        TerminalMetadataEvent::Progress(_) => {}
+                                    }
+                                    let _ = blk.tx.send(BlockEvent::Metadata { seq, event });
+                                }
                             }
-                            if status_changed {
-                                let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramStatusChanged {
-                                    block_id: block_id.clone(),
-                                    block_name: blk.info.name.clone(),
-                                    state: blk.program_status.clone(),
-                                });
-                            }
+                            cp_out
+                        };
+                        if let Some((meta, snap)) = checkpoint_to_save {
+                            mgr.save_checkpoint_pair(&meta, &snap);
                         }
                     }
                     Ok(Some(ShimFrame::Exited { exit_code, .. })) => {
                         clean_exit = true;
-                        let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(blk) = map.get_mut(&block_id) {
-                            blk.info.status = BlockStatus::Exited;
-                            blk.info.exit_code = Some(exit_code);
-                            blk.info.updated_at = unix_now();
-                            if !blk.program_status.records.is_empty()
-                                || blk.program_status.activity != "idle"
-                            {
-                                blk.program_status.clear();
-                                let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramStatusChanged {
-                                    block_id: block_id.clone(),
-                                    block_name: blk.info.name.clone(),
-                                    state: blk.program_status.clone(),
+                        {
+                            let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(blk) = map.get_mut(&block_id) {
+                                blk.info.status = BlockStatus::Exited;
+                                blk.info.exit_code = Some(exit_code);
+                                blk.info.updated_at = unix_now();
+                                let removed = blk.program_status.clear_with_ids();
+                                if !removed.is_empty() {
+                                    let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramStatusRemoved {
+                                        block_id: block_id.clone(),
+                                        block_name: blk.info.name.clone(),
+                                        ids: removed,
+                                        reason: "child_exited",
+                                        state: blk.program_status.clone(),
+                                    });
+                                }
+                                if let Some(tx) = blk.cmd_tx.take() {
+                                    let _ = tx.send(ShimCmd::AckExit);
+                                }
+                                let _ = blk.tx.send(BlockEvent::Exited {
+                                    exit_code,
+                                    seq: blk.info.seq,
                                 });
                             }
-                            if let Some(tx) = blk.cmd_tx.take() {
-                                let _ = tx.send(ShimCmd::AckExit);
-                            }
-                            let _ = blk.tx.send(BlockEvent::Exited {
-                                exit_code,
-                                seq: blk.info.seq,
-                            });
                         }
+                        // Cleanly exited blocks must not resurrect as Dormant on the next daemon boot.
+                        mgr.store.remove(&block_id);
                         break;
                     }
-                    Ok(Some(ShimFrame::ReplayDone { .. })) | Ok(Some(ShimFrame::Meta { .. })) => {}
+                    Ok(Some(ShimFrame::ReplayDone { .. })) => {
+                        replay_done = true;
+                    }
+                    Ok(Some(ShimFrame::Meta { .. })) => {}
                     Ok(Some(ShimFrame::Error(msg))) => {
                         warn!(%block_id, error = %msg, "shim error frame");
                     }
@@ -232,11 +303,13 @@ impl PtyManager {
                 blk.info.status = BlockStatus::Exited;
                 blk.cmd_tx = None;
                 blk.info.updated_at = unix_now();
-                if !blk.program_status.records.is_empty() || blk.program_status.activity != "idle" {
-                    blk.program_status.clear();
-                    let _ = self.global_tx.send(GlobalBlockEvent::ProgramStatusChanged {
+                let removed = blk.program_status.clear_with_ids();
+                if !removed.is_empty() {
+                    let _ = self.global_tx.send(GlobalBlockEvent::ProgramStatusRemoved {
                         block_id: block_id.to_string(),
                         block_name: blk.info.name.clone(),
+                        ids: removed,
+                        reason: "child_exited",
                         state: blk.program_status.clone(),
                     });
                 }
@@ -342,7 +415,7 @@ impl PtyManager {
         };
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
-        let info = {
+        let (info, checkpoint_to_save) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
                 .get_mut(block_id)
@@ -365,11 +438,19 @@ impl PtyManager {
             blk.info.seq = 0;
             blk.info.updated_at = unix_now();
             let info = blk.info.clone();
+            let cp = if !blk.info.ephemeral {
+                Some(Self::build_checkpoint(blk))
+            } else {
+                None
+            };
             let _ = blk.tx.send(BlockEvent::Woken {
                 block: Box::new(info.clone()),
             });
-            info
+            (info, cp)
         };
+        if let Some((meta, snap)) = checkpoint_to_save {
+            self.save_checkpoint_pair(&meta, &snap);
+        }
         self.spawn_shim_pump(block_id.to_string(), sock_path, 0, cmd_rx);
         Ok(info)
     }

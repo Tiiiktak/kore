@@ -47,9 +47,13 @@ impl PtyManager {
                         let mut since_seq = 0u64;
                         let mut custom_title = String::new();
                         let mut title_source = String::new();
+                        let mut resume_token = String::new();
+                        let mut resume_records = Vec::new();
                         if let Some((cp_meta, snap_opt)) = checkpoints.get(&meta.id) {
                             custom_title = cp_meta.custom_title.clone();
                             title_source = cp_meta.title_source.clone();
+                            resume_token = cp_meta.resume_token.clone();
+                            resume_records = cp_meta.resume_records.clone();
                             if let Some(snap) = snap_opt {
                                 vt.restore_snapshot(snap);
                                 since_seq = cp_meta.checkpoint_seq;
@@ -109,9 +113,9 @@ impl PtyManager {
                             shim_mode_bits: bin.mode_bits,
                             waking: false,
                             last_output_at: None,
-                            resume_token: String::new(),
+                            resume_token: resume_token.clone(),
                             program_status: ProgramStatusState::default(),
-                            osc7577: Osc7577Scanner::new(String::new()),
+                            osc7577: Osc7577Scanner::with_state(resume_token, resume_records),
                         };
                         // Insert BEFORE spawning pump so initial AttachAck/Data never race `None`!
                         self.blocks
@@ -197,9 +201,9 @@ impl PtyManager {
                 shim_mode_bits: 0,
                 waking: false,
                 last_output_at: None,
-                resume_token: String::new(),
+                resume_token: meta.resume_token.clone(),
                 program_status: ProgramStatusState::default(),
-                osc7577: Osc7577Scanner::new(String::new()),
+                osc7577: Osc7577Scanner::with_state(meta.resume_token, meta.resume_records),
             };
             self.blocks
                 .lock()
@@ -227,6 +231,8 @@ impl PtyManager {
             checkpoint_seq: blk.info.seq,
             created_at: blk.info.created_at,
             updated_at: blk.info.updated_at,
+            resume_token: blk.resume_token.clone(),
+            resume_records: blk.osc7577.records().to_vec(),
         };
         let mut snap = blk.vt.viewport_snapshot(blk.info.seq, true);
         apply_shim_canonical_echo(&mut snap, blk.shim_mode_bits);
@@ -300,7 +306,7 @@ mod tests {
             std::process::id(),
             &Uuid::new_v4().simple().to_string()[..8]
         ));
-        fs::create_dir_all(&dir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&dir).unwrap();
         let store = VtStore::open(&dir).unwrap();
         let (global_tx, _) = broadcast::channel(64);
         let mgr = PtyManager {

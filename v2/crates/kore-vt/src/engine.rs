@@ -17,12 +17,125 @@ use crate::format::{format_range_lines, format_restore_ansi, format_text_tail};
 use crate::sys::*;
 use crate::VtEngine;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecscusrScan {
+    Ground,
+    Esc,
+    CsiParam,
+    CsiSpace,
+    Osc,
+    OscEsc,
+}
+
+/// Tracks whether the running program has explicitly set a non-default DECSCUSR
+/// cursor style (`CSI Ps SP q`, `Ps` in `1..=6`) vs. default (`0` / unset / RIS).
+#[derive(Debug, Clone, Copy)]
+struct DecscusrTracker {
+    state: DecscusrScan,
+    param: u16,
+    has_digit: bool,
+    explicit: bool,
+}
+
+impl Default for DecscusrTracker {
+    fn default() -> Self {
+        Self {
+            state: DecscusrScan::Ground,
+            param: 0,
+            has_digit: false,
+            explicit: false,
+        }
+    }
+}
+
+impl DecscusrTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.state {
+                DecscusrScan::Ground => {
+                    if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    }
+                }
+                DecscusrScan::Esc => match b {
+                    b'[' => {
+                        self.param = 0;
+                        self.has_digit = false;
+                        self.state = DecscusrScan::CsiParam;
+                    }
+                    b']' => {
+                        self.state = DecscusrScan::Osc;
+                    }
+                    b'c' => {
+                        // RIS (Full Reset) clears explicit DECSCUSR back to user default.
+                        self.explicit = false;
+                        self.state = DecscusrScan::Ground;
+                    }
+                    0x1b => self.state = DecscusrScan::Esc,
+                    _ => self.state = DecscusrScan::Ground,
+                },
+                DecscusrScan::CsiParam => {
+                    if b.is_ascii_digit() {
+                        self.param = self
+                            .param
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(b - b'0'));
+                        self.has_digit = true;
+                    } else if b == b' ' {
+                        self.state = DecscusrScan::CsiSpace;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    } else {
+                        self.state = DecscusrScan::Ground;
+                    }
+                }
+                DecscusrScan::CsiSpace => {
+                    if b == b'q' {
+                        let ps = if self.has_digit { self.param } else { 0 };
+                        self.explicit = (1..=6).contains(&ps);
+                        self.state = DecscusrScan::Ground;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    } else {
+                        self.state = DecscusrScan::Ground;
+                    }
+                }
+                DecscusrScan::Osc => {
+                    if b == 0x07 {
+                        self.state = DecscusrScan::Ground;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::OscEsc;
+                    }
+                }
+                DecscusrScan::OscEsc => {
+                    if b == b'\\' {
+                        self.state = DecscusrScan::Ground;
+                    } else if b == b'[' {
+                        self.param = 0;
+                        self.has_digit = false;
+                        self.state = DecscusrScan::CsiParam;
+                    } else if b == b']' {
+                        self.state = DecscusrScan::Osc;
+                    } else {
+                        self.state = DecscusrScan::Osc;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Safe, `Send` wrapper over a `libghostty-vt` `GhosttyTerminal` instance.
 pub struct GhosttyVtEngine {
     raw: GhosttyTerminal,
     cb: Box<CallbackState>,
     size: PaneSize,
     max_scrollback: usize,
+    decscusr: DecscusrTracker,
 }
 
 // SAFETY: `GhosttyTerminal` and `Box<CallbackState>` are exclusively owned by
@@ -53,6 +166,7 @@ impl GhosttyVtEngine {
             cb: Box::new(CallbackState::new()),
             size: sz,
             max_scrollback,
+            decscusr: DecscusrTracker::default(),
         };
         engine.install_callbacks_and_limits();
         engine.apply_pixel_size(sz);
@@ -229,8 +343,12 @@ impl GhosttyVtEngine {
 
     /// Query the live cursor shape + blink state from `libghostty-vt` and map it
     /// to standard DECSCUSR parameter `1..=6` (1/2 block, 3/4 underline, 5/6 bar;
-    /// odd = blinking, even = steady). Returns `0` only if the FFI query fails.
+    /// odd = blinking, even = steady). Returns `0` (user default) when the
+    /// program has not explicitly selected a non-default DECSCUSR style.
     fn cursor_decscusr_style(&self) -> u8 {
+        if !self.decscusr.explicit {
+            return 0;
+        }
         let mut rs: GhosttyRenderState = ptr::null_mut();
         unsafe {
             if ghostty_render_state_new(ptr::null(), &mut rs) != GHOSTTY_SUCCESS || rs.is_null() {
@@ -303,6 +421,7 @@ impl Drop for GhosttyVtEngine {
 impl VtEngine for GhosttyVtEngine {
     fn feed(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
+            self.decscusr.feed(bytes);
             unsafe {
                 ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
@@ -572,6 +691,8 @@ impl VtEngine for GhosttyVtEngine {
         }
         if (1..=6).contains(&snap.cursor.style) {
             self.feed(format!("\x1b[{} q", snap.cursor.style).as_bytes());
+        } else {
+            self.decscusr.explicit = false;
         }
 
         if !snap.title.is_empty() {
@@ -611,6 +732,7 @@ impl VtEngine for GhosttyVtEngine {
             ghostty_terminal_reset(self.raw);
         }
         self.apply_scrollback_limits();
+        self.decscusr.reset();
         self.cb.title.clear();
         self.cb.cwd.clear();
         self.cb.replies.clear();
@@ -1011,5 +1133,36 @@ mod tests {
         engine.feed(b"\x1b]9;4;1;10\x1b\\");
         engine.reset();
         assert!(engine.take_pending_events().is_empty());
+    }
+
+    #[test]
+    fn cursor_style_reports_zero_when_default_and_resets_on_zero_or_ris() {
+        let mut engine = engine();
+        engine.feed(b"hello world");
+        assert_eq!(engine.cursor().style, 0, "fresh terminal must report default cursor style 0");
+
+        engine.feed(b"\x1b[5 q");
+        assert_eq!(engine.cursor().style, 5);
+
+        // DECSCUSR 0 resets back to user default (0), NOT steady block (2).
+        engine.feed(b"\x1b[0 q");
+        assert_eq!(engine.cursor().style, 0);
+
+        // Chunked DECSCUSR across feeds
+        engine.feed(b"\x1b[");
+        engine.feed(b"6 ");
+        engine.feed(b"q");
+        assert_eq!(engine.cursor().style, 6);
+
+        // RIS resets back to 0
+        engine.feed(b"\x1bc");
+        assert_eq!(engine.cursor().style, 0);
+
+        // Restoring a snapshot with style=0 must keep style=0
+        let snap = engine.viewport_snapshot(1, false);
+        assert_eq!(snap.cursor.style, 0);
+        let mut dst = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 200);
+        dst.restore_snapshot(&snap);
+        assert_eq!(dst.cursor().style, 0);
     }
 }

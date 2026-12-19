@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 fn temp_runtime_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("kore-v2-e2e-{tag}-{}", &Uuid::new_v4().simple().to_string()[..8]));
-    std::fs::create_dir_all(&dir).unwrap();
+    kore_proto::fs_sec::ensure_private_dir(&dir).unwrap();
     dir
 }
 
@@ -617,6 +617,8 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
             checkpoint_seq: 0,
             created_at: 1,
             updated_at: 1,
+            resume_token: String::new(),
+            resume_records: Vec::new(),
         };
         let snap = ViewportSnapshot {
             size: dormant_size,
@@ -1021,11 +1023,25 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
         "expected blocked activity in GET /api/v2/activity, got: {act_resp}"
     );
 
-    // 6. OSC 7577: unsigned/forged record is untrusted; HMAC-SHA256 signed record is trusted.
-    let signed_prefix = "id=agent-1:app=claude:cmd=WyIvYmluL3NoIiwiLWMiLCJlY2hvIHJlc3VtZWQiXQ==:cwd=/tmp";
+    // 6. OSC 7577: forged MAC is untrusted, arbitrary `/bin/sh` is untrusted (no_rule),
+    //    while HMAC-SHA256 signed + timely + allowlisted `claude --resume` is trusted & chosen.
+    use base64::Engine as _;
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let bad_rule_prefix = format!(
+        "id=sh-cmd:app=sh:time={now_ts}:cmd=WyIvYmluL3NoIiwiLWMiLCJlY2hvIHJlc3VtZWQiXQ==:cwd=/tmp"
+    );
+    let bad_rule_mac =
+        kore_pty::osc7577::hmac_sha256_hex(osc7577_token.as_bytes(), bad_rule_prefix.as_bytes());
+    let good_cmd_b64 = base64::engine::general_purpose::STANDARD
+        .encode(r#"["claude","--resume","11111111-2222-3333-4444-555555555555"]"#);
+    let signed_prefix =
+        format!("id=agent-1:app=claude:time={now_ts}:cmd={good_cmd_b64}:cwd=/tmp");
     let mac = kore_pty::osc7577::hmac_sha256_hex(osc7577_token.as_bytes(), signed_prefix.as_bytes());
     let osc7577_cmd = format!(
-        "printf '\\033]7577;id=forged:app=evil:cmd=L2Jpbi9zaA==:mac=deadbeef\\033\\\\\\033]7577;{signed_prefix}:mac={mac}\\033\\\\'\r"
+        "printf '\\033]7577;id=forged:app=evil:time={now_ts}:cmd=L2Jpbi9zaA==:mac=deadbeef\\033\\\\\\033]7577;{bad_rule_prefix}:mac={bad_rule_mac}\\033\\\\\\033]7577;{signed_prefix}:mac={mac}\\033\\\\'\r"
     );
     state
         .pty
@@ -1045,7 +1061,7 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
             .await
             .unwrap();
         if let Some(arr) = resp["records"].as_array() {
-            if arr.len() >= 2 {
+            if arr.len() >= 3 {
                 resume_records = arr.clone();
                 break;
             }
@@ -1057,14 +1073,284 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
         .find(|r| r["id"] == "forged")
         .expect("forged OSC 7577 record should be tracked as untrusted");
     assert_eq!(forged["trusted"], false);
+    assert_eq!(forged["untrusted_reason"], "invalid_mac");
+    let sh_rec = resume_records
+        .iter()
+        .find(|r| r["id"] == "sh-cmd")
+        .expect("non-allowlisted command should be recorded as untrusted");
+    assert_eq!(sh_rec["trusted"], false);
+    assert_eq!(sh_rec["untrusted_reason"], "no_rule");
     let trusted = resume_records
         .iter()
         .find(|r| r["id"] == "agent-1")
-        .expect("signed OSC 7577 record should be stored");
+        .expect("signed allowlisted OSC 7577 record should be stored");
     assert_eq!(trusted["trusted"], true);
+    assert_eq!(trusted["chosen"], true);
+    assert_eq!(trusted["rule"], "claude");
     assert_eq!(trusted["app"], "claude");
-    assert_eq!(trusted["command"], json!(["/bin/sh", "-c", "echo resumed"]));
+    assert_eq!(
+        trusted["command"],
+        json!(["claude", "--resume", "11111111-2222-3333-4444-555555555555"])
+    );
 
     let _ = state.pty.kill_block(&block_id);
     bridge.abort();
+}
+
+#[tokio::test]
+async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "kore-e2e-7577-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(tmp_root.clone());
+    let rdir = tmp_root.join("run");
+    // Create a fake executable named `claude` to test real wake execution under the `claude` rule.
+    let fake_bin = tmp_root.join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let marker_file = tmp_root.join("wake_marker.txt");
+    let claude_script = fake_bin.join("claude");
+    std::fs::write(
+        &claude_script,
+        format!(
+            "#!/bin/sh\necho \"RESUMED_ARGS:$*\" > \"{}\"\nsleep 5\n",
+            marker_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Boot first PtyManager, spawn a block, verify daemon secret env vars are stripped.
+    let mgr1 = kore_pty::PtyManager::boot("restart-host".into(), rdir.clone())
+        .await
+        .unwrap();
+    let blk = mgr1
+        .create_block(kore_pty::CreateBlockOpts {
+            name: Some("kore-persist".into()),
+            cwd: Some(tmp_root.to_string_lossy().to_string()),
+            command: Some(vec!["/bin/sh".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let block_id = blk.id.clone();
+
+    // Read OSC7577_TOKEN and verify KORE_TOKEN / KORE_RELAY_TOKEN are absent.
+    mgr1.write_input(
+        &block_id,
+        bytes::Bytes::from_static(
+            b"printf '%s:%s|%s|%s:END\\n' PCHK \"$OSC7577_TOKEN\" \"${KORE_TOKEN:-NONE}\" \"${KORE_RELAY_TOKEN:-NONE}\"\r",
+        ),
+    )
+    .unwrap();
+    let mut tok = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let cap = mgr1.capture(&block_id, 40, false, false).unwrap_or_default();
+        if let Some(s) = cap.find("PCHK:") {
+            if let Some(e) = cap[s..].find(":END") {
+                let inner = &cap[s + 5..s + e];
+                let parts: Vec<&str> = inner.split('|').collect();
+                if parts.len() == 3 && parts[0].len() == 32 {
+                    assert_eq!(parts[1], "NONE", "KORE_TOKEN must not leak to PTY child");
+                    assert_eq!(parts[2], "NONE", "KORE_RELAY_TOKEN must not leak to PTY child");
+                    tok = parts[0].to_string();
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(tok.len(), 32, "expected 32-char OSC7577_TOKEN");
+
+    // Emit first signed record before restart
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cmd1_b64 = base64::engine::general_purpose::STANDARD.encode(
+        serde_json::to_string(&vec![
+            claude_script.to_string_lossy().to_string(),
+            "--resume".into(),
+            "sess-before-restart".into(),
+        ])
+        .unwrap(),
+    );
+    let prefix1 = format!("id=r1:app=claude:time={now_ts}:cmd={cmd1_b64}:cwd={}", tmp_root.display());
+    let mac1 = kore_pty::osc7577::hmac_sha256_hex(tok.as_bytes(), prefix1.as_bytes());
+    mgr1.write_input(
+        &block_id,
+        bytes::Bytes::from(format!("printf '\\033]7577;{prefix1}:mac={mac1}\\033\\\\'\r")),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_r1 = false;
+    while Instant::now() < deadline {
+        if let Some(recs) = mgr1.program_resume_records(&block_id) {
+            if recs.iter().any(|r| r.id == "r1" && r.trusted) {
+                saw_r1 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_r1, "r1 must be trusted before restart");
+    mgr1.flush_checkpoints();
+    drop(mgr1);
+
+    // 2. Boot a fresh PtyManager on the same runtime_dir (simulates daemon SIGINT restart).
+    let mgr2 = kore_pty::PtyManager::boot("restart-host".into(), rdir.clone())
+        .await
+        .unwrap();
+    guard.track(mgr2.clone());
+    let recs_after = mgr2
+        .program_resume_records(&block_id)
+        .expect("block should recover after restart");
+    assert!(
+        recs_after.iter().any(|r| r.id == "r1" && r.trusted),
+        "r1 must survive daemon restart: {recs_after:?}"
+    );
+
+    // Emit a second signed record with the original child's OSC7577_TOKEN — must STILL be trusted!
+    let now_ts2 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cmd2_b64 = base64::engine::general_purpose::STANDARD.encode(
+        serde_json::to_string(&vec![
+            claude_script.to_string_lossy().to_string(),
+            "--resume".into(),
+            "sess-after-restart".into(),
+        ])
+        .unwrap(),
+    );
+    let prefix2 = format!("id=r2:app=claude:time={now_ts2}:cmd={cmd2_b64}:cwd={}", tmp_root.display());
+    let mac2 = kore_pty::osc7577::hmac_sha256_hex(tok.as_bytes(), prefix2.as_bytes());
+    mgr2.write_input(
+        &block_id,
+        bytes::Bytes::from(format!("printf '\\033]7577;{prefix2}:mac={mac2}\\033\\\\'\r")),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_r2 = false;
+    while Instant::now() < deadline {
+        if let Some(recs) = mgr2.program_resume_records(&block_id) {
+            if recs.iter().any(|r| r.id == "r2" && r.trusted && r.chosen) {
+                saw_r2 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_r2, "r2 emitted after daemon restart must be trusted and chosen");
+
+    // Exit the shell so the block becomes Exited, then wake_block and verify it runs r2!
+    mgr2.write_input(&block_id, bytes::Bytes::from_static(b"exit 0\r")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if mgr2.get_block(&block_id).map(|b| b.status) == Some(kore_proto::model::BlockStatus::Exited) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(
+        mgr2.get_block(&block_id).map(|b| b.status),
+        Some(kore_proto::model::BlockStatus::Exited)
+    );
+
+    mgr2.wake_block(&block_id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !marker_file.exists() {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(marker_file.exists(), "wake_block must execute chosen trusted resume command");
+    let marker = std::fs::read_to_string(&marker_file).unwrap();
+    assert!(
+        marker.contains("RESUMED_ARGS:--resume sess-after-restart"),
+        "expected r2 resume args, got {marker:?}"
+    );
+    let _ = mgr2.kill_block(&block_id);
+}
+
+#[tokio::test]
+async fn e2e_ambiguous_target_swap_same_and_single_instance_uds_lock() {
+    let rdir = std::env::temp_dir().join(format!(
+        "kore-e2e-amb-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let token = "test-amb-token";
+    let (addr, state) = spawn_test_daemon("host-amb", token, rdir.clone()).await;
+    guard.track(state.pty.clone());
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Spawn a real UDS listener and verify a second listener on the same runtime_dir is rejected.
+    let sock_path = rdir.join("daemon.sock");
+    let uds1 = kore_daemon::uds::spawn_uds_listener(state.clone(), sock_path.clone())
+        .await
+        .expect("first UDS listener should succeed");
+    let uds2 = kore_daemon::uds::spawn_uds_listener(state.clone(), sock_path.clone()).await;
+    assert!(
+        uds2.is_err(),
+        "second daemon binding the same runtime_dir must be rejected by flock"
+    );
+    uds1.abort();
+
+    // 2. Create two blocks with identical label `kore-dup` and verify ambiguity returns 409 code=ambiguous.
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let resp: Value = http
+            .post(format!("{base}/api/v2/blocks"))
+            .bearer_auth(token)
+            .json(&json!({ "name": "kore-dup", "command": ["/bin/sh", "-c", "sleep 30"] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(resp["block"]["id"].as_str().unwrap().to_string());
+    }
+
+    let get_resp = http
+        .get(format!("{base}/api/v2/blocks/dup"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::CONFLICT);
+    let get_body: Value = get_resp.json().await.unwrap();
+    assert_eq!(get_body["code"], "ambiguous");
+    assert_eq!(get_body["candidates"].as_array().unwrap().len(), 2);
+
+    let kill_resp = http
+        .post(format!("{base}/api/v2/blocks/kill"))
+        .bearer_auth(token)
+        .json(&json!({ "name": "dup" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill_resp.status(), reqwest::StatusCode::CONFLICT);
+    // Both blocks must STILL exist!
+    assert!(state.pty.get_block(&ids[0]).is_some());
+    assert!(state.pty.get_block(&ids[1]).is_some());
+
+    // 3. `swap A A` must return HTTP 400 (not 200 silent no-op).
+    let swap_resp = http
+        .post(format!("{base}/api/v2/layout/swap"))
+        .bearer_auth(token)
+        .json(&json!({ "block_a": ids[0], "block_b": ids[0] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(swap_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    for id in ids {
+        let _ = state.pty.kill_block(&id);
+    }
 }

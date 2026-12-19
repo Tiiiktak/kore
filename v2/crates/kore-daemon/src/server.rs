@@ -402,6 +402,9 @@ impl DaemonState {
                     Ok(kore_pty::GlobalBlockEvent::ProgramStatusChanged {
                         block_id,
                         block_name,
+                        id,
+                        record,
+                        reason,
                         state,
                     }) => {
                         let sess_name = if block_name.starts_with(crate::api::PREFIX) {
@@ -416,14 +419,17 @@ impl DaemonState {
                             "t": "activity",
                             "records": st.store.list_activities(),
                             "block_id": block_id,
-                            "program_status": state,
+                            "activity": state.activity,
                         })));
                         let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(serde_json::json!({
-                            "t": "program_status",
+                            "t": "program_status_changed",
                             "node_ip": st.self_ip,
                             "block_id": block_id,
                             "name": sess_name,
-                            "program_status": state,
+                            "id": id,
+                            "record": record,
+                            "reason": reason,
+                            "activity": state.activity,
                         })));
                         if let Some(rec) = updated {
                             let ev_kind = match rec.state.as_str() {
@@ -452,6 +458,38 @@ impl DaemonState {
                                 });
                             }
                         }
+                        st.notify_roster();
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::ProgramStatusRemoved {
+                        block_id,
+                        block_name,
+                        ids,
+                        reason,
+                        state,
+                    }) => {
+                        let sess_name = if block_name.starts_with(crate::api::PREFIX) {
+                            block_name.clone()
+                        } else {
+                            format!("{}{}", crate::api::PREFIX, block_name)
+                        };
+                        let _ = st
+                            .store
+                            .upsert_program_activity(&st.self_ip, &sess_name, &state);
+                        let _ = st.broadcast_tx.send(BroadcastEvent::Activity(serde_json::json!({
+                            "t": "activity",
+                            "records": st.store.list_activities(),
+                            "block_id": block_id,
+                            "activity": state.activity,
+                        })));
+                        let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(serde_json::json!({
+                            "t": "program_status_removed",
+                            "node_ip": st.self_ip,
+                            "block_id": block_id,
+                            "name": sess_name,
+                            "ids": ids,
+                            "reason": reason,
+                            "activity": state.activity,
+                        })));
                         st.notify_roster();
                     }
                     Ok(kore_pty::GlobalBlockEvent::Notification {
