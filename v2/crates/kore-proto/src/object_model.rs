@@ -330,11 +330,33 @@ impl From<&str> for AnyId {
 }
 
 /// Identifies the machine and account a server or block runs as: a bare UUID,
-/// no prefix (rex-api/session.view.txt `host_id`). Kore routes federated
-/// block traffic by this value.
+/// no prefix (rex-api/session.view.txt `host_id`). As in Rex, two daemons
+/// report the same value only when they see the same files, such as nodes
+/// sharing an NFS home, and it means nothing else (rex-api/server.status.txt).
+/// Kore never routes by it; see [`NodeId`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HostId(pub String);
+
+/// Kore-only: one daemon in a federation, a bare UUIDv7 kept in the
+/// daemon's local state directory. Federated block traffic is routed by
+/// `block_id -> node_id -> peer endpoint`. Unlike [`HostId`], no two
+/// daemons share one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NodeId(pub String);
+
+impl NodeId {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for NodeId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
 
 impl HostId {
     pub fn is_empty(&self) -> bool {
@@ -876,9 +898,15 @@ pub struct BlockEntity {
     pub label: String,
     pub creator_name: String,
     pub flavor: String,
-    /// Kore federation: the host running the block. Equal to the store's
-    /// `host_id` for local blocks.
+    /// Rex's meaning: whether the block sees the same files as a given
+    /// daemon. Empty for a migrated remote block whose node hasn't answered.
+    #[serde(default, skip_serializing_if = "HostId::is_empty")]
     pub host_id: HostId,
+    /// Kore federation: the node running the block, the routing key. `None`
+    /// only for a migrated v2.0 remote leaf whose node hasn't answered yet
+    /// ("Migration", step 3); such a block is unreachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
     #[serde(default)]
@@ -889,7 +917,10 @@ pub struct BlockEntity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectModelStore {
     pub schema: u32,
+    /// This daemon's Rex-style `host_id`.
     pub host_id: HostId,
+    /// This daemon's federation node.
+    pub node_id: NodeId,
     /// Sessions in `session.list` order.
     #[serde(default)]
     pub sessions: Vec<SessionEntity>,
@@ -899,8 +930,31 @@ pub struct ObjectModelStore {
 }
 
 impl ObjectModelStore {
-    pub fn new(host_id: HostId) -> Self {
-        Self { schema: STORE_SCHEMA_VERSION, host_id, sessions: Vec::new(), blocks: Vec::new() }
+    pub fn new(host_id: HostId, node_id: NodeId) -> Self {
+        Self { schema: STORE_SCHEMA_VERSION, host_id, node_id, sessions: Vec::new(), blocks: Vec::new() }
+    }
+
+    /// Whether this daemon runs the block.
+    pub fn is_local(&self, b: &BlockEntity) -> bool {
+        b.node_id.as_ref() == Some(&self.node_id)
+    }
+
+    /// A federated node's link went up or down. `reachable` is part of
+    /// `session.view`, so every session with a placed block on that node
+    /// gets a new revision; the daemon sends `session_view_changed` for each
+    /// and records each with [`FlushTracker::record`]. Returns the sessions
+    /// and their new revisions.
+    pub fn raise_revisions_for_node(&mut self, node: &NodeId) -> Vec<(SessionId, u64)> {
+        let on_node: BTreeSet<&BlockId> =
+            self.blocks.iter().filter(|b| b.node_id.as_ref() == Some(node)).map(|b| &b.block_id).collect();
+        let mut out = Vec::new();
+        for s in &mut self.sessions {
+            if s.windows.iter().any(|w| w.block_ids().iter().any(|id| on_node.contains(id))) {
+                s.revision += 1;
+                out.push((s.session_id.clone(), s.revision));
+            }
+        }
+        out
     }
 
     /// Every revision jumps ahead so clients see restored views as newer
@@ -1008,6 +1062,11 @@ impl ObjectModelStore {
                 if let Some(t) = &w.tiled_zoomed_block_id {
                     if !first.root.as_ref().is_some_and(|r| r.contains_block(t)) {
                         return Err(format!("{}: tiled_zoomed_block_id {t} is not in the tiled layer", w.window_id));
+                    }
+                    // The focused block, if zoomed, is zoomed_block_id; so
+                    // with focus on the tiled zoom the two are equal.
+                    if w.focused_block_id.as_ref() == Some(t) && w.zoomed_block_id.as_ref() != Some(t) {
+                        return Err(format!("{}: focus is on the tiled zoom {t}, so zoomed_block_id must equal it", w.window_id));
                     }
                 }
             }
@@ -1154,16 +1213,12 @@ impl ObjectModelStore {
     /// Boot reconciliation, run on every start after the store is loaded
     /// and before [`Self::restore`]'s write-back. `local` is what the PTY
     /// manager found: running shims and VT checkpoints, by block ID.
-    /// `is_local` tells this node's blocks from blocks on federated nodes,
-    /// which their own node reconciles. The store is the only record of
+    /// Blocks on other nodes ([`Self::is_local`] false) are reconciled when
+    /// their node answers. The store is the only record of
     /// which session a block belongs to; a shim's own metadata is ignored.
-    pub fn reconcile_boot(
-        &mut self,
-        local: &BTreeMap<BlockId, LocalPty>,
-        is_local: &dyn Fn(&BlockEntity) -> bool,
-    ) -> BootReconciliation {
+    pub fn reconcile_boot(&mut self, local: &BTreeMap<BlockId, LocalPty>) -> BootReconciliation {
         let mut out = BootReconciliation::default();
-        let ours: Vec<BlockId> = self.blocks.iter().filter(|b| is_local(b)).map(|b| b.block_id.clone()).collect();
+        let ours: Vec<BlockId> = self.blocks.iter().filter(|b| self.is_local(b)).map(|b| b.block_id.clone()).collect();
         for id in &ours {
             match local.get(id) {
                 Some(LocalPty::Live) => {}
@@ -1383,10 +1438,14 @@ pub struct BlockView {
     pub host_id: HostId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<ClientId>,
-    /// Kore-only: `false` while the block's federated host is unreachable.
-    /// Left out when the host is reachable.
+    /// Kore-only: `false` while the block's federated node is unreachable.
+    /// Left out when the node is reachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachable: Option<bool>,
+    /// Kore-only: the node running the block, left out when it is the
+    /// daemon serving the view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,6 +1478,9 @@ pub struct BlockListing {
     /// Kore-only, as in [`BlockView::reachable`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachable: Option<bool>,
+    /// Kore-only, as in [`BlockView::node_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
 }
 
 /// A block and its owner after an ownership call.
@@ -1627,6 +1689,9 @@ pub struct HostEntry {
     /// Kore-only: whether the federation link to this host is up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// Kore-only: the peer daemon's node, learned when the link first comes up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2463,9 +2528,12 @@ pub struct ServerStatus {
     /// Kore-only: the daemon version, such as `2.1.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Kore-only: the per-boot ID also sent in `hello`.
+    /// Kore-only: the per-boot ID also sent in `welcome`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
+    /// Kore-only: the daemon's federation node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2761,7 +2829,10 @@ pub struct ClientPromptEndedPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostReachabilityPayload {
-    pub host_id: HostId,
+    pub node_id: NodeId,
+    /// The node's Rex-style `host_id`, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -2940,6 +3011,9 @@ pub struct ControlWelcome {
     pub limits: Limits,
     pub client: WelcomeClient,
     pub host_id: HostId,
+    /// Kore-only: the daemon's federation node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
     pub boot_id: String,
     #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
     pub carriers: Vec<Carrier>,
@@ -3559,12 +3633,14 @@ pub fn rest_path(name: &str) -> Option<String> {
 // Migration from the v2.0 single global layout tree
 // ---------------------------------------------------------------------------
 
-/// A block the v2.0 daemon knows about, as the migration needs it.
+/// A block the v2.0 daemon knows about, as the migration needs it: every
+/// local block, and the remote blocks reachable peers reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyBlock {
     pub block_id: BlockId,
     pub label: String,
     pub host_id: HostId,
+    pub node_id: NodeId,
     pub created_at_ms: u64,
 }
 
@@ -3574,32 +3650,65 @@ pub enum MigrationError {
     Malformed(String),
 }
 
+/// The result of [`migrate_layout_tree`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Migration {
+    pub store: ObjectModelStore,
+    /// Leaves no known block matched, kept as unreachable remote blocks with
+    /// no node until a peer claims them. Empty when no peer was pending.
+    pub unresolved: Vec<BlockId>,
+    /// IDs two nodes both use (8-hex IDs were minted per node). The local
+    /// block keeps the ID in this store; the other stays in its own node's
+    /// store.
+    pub collisions: Vec<BlockId>,
+}
+
 /// Converts v2.0 `layout_tree.json` (`{revision, root, focused_block,
 /// zoomed_block}`, nodes `{"type":"leaf",block_id}` and
 /// `{"type":"split",id,dir:"row"|"col",ratio,a,b}`) into a store with one
-/// session holding one window. Blocks the tree doesn't place become detached.
-/// Leaves naming unknown blocks are dropped. `mint` returns fresh UUIDs.
+/// session holding one window. Local blocks the tree doesn't place become
+/// detached; remote blocks join only if the tree places them. A leaf naming
+/// no known block is kept as an unresolved remote block while
+/// `peers_pending` (some peer in the host list hasn't answered), and
+/// dropped otherwise. `mint` returns fresh UUIDs.
 pub fn migrate_layout_tree(
     old: Option<&Value>,
     host_id: HostId,
+    node_id: NodeId,
     blocks: &[LegacyBlock],
+    peers_pending: bool,
     session_label: &str,
     mint: &mut dyn FnMut() -> u128,
-) -> Result<ObjectModelStore, MigrationError> {
-    let mut store = ObjectModelStore::new(host_id);
+) -> Result<Migration, MigrationError> {
+    let mut store = ObjectModelStore::new(host_id, node_id.clone());
     let session_id = SessionId::from_uuid(mint());
-    let known: BTreeMap<&BlockId, &LegacyBlock> = blocks.iter().map(|b| (&b.block_id, b)).collect();
+    let mut known: BTreeMap<&BlockId, &LegacyBlock> = BTreeMap::new();
+    let mut collisions = BTreeSet::new();
+    for b in blocks {
+        match known.get(&b.block_id) {
+            Some(prev) if prev.node_id != b.node_id => {
+                collisions.insert(b.block_id.clone());
+                if b.node_id == node_id {
+                    known.insert(&b.block_id, b);
+                }
+            }
+            Some(_) => {}
+            None => {
+                known.insert(&b.block_id, b);
+            }
+        }
+    }
 
     fn convert(
         v: &Value,
-        known: &BTreeMap<&BlockId, &LegacyBlock>,
+        keep: &dyn Fn(&BlockId) -> bool,
         mint: &mut dyn FnMut() -> u128,
     ) -> Result<Option<TreeNode>, MigrationError> {
         match v.get("type").and_then(Value::as_str) {
             Some("leaf") => {
                 let id = v.get("block_id").and_then(Value::as_str).ok_or_else(|| MigrationError::Malformed("leaf without block_id".into()))?;
                 let id = BlockId::new(id);
-                Ok(known.contains_key(&id).then_some(TreeNode::Block { block_id: id }))
+                Ok(keep(&id).then_some(TreeNode::Block { block_id: id }))
             }
             Some("split") => {
                 let dir = match v.get("dir").and_then(Value::as_str) {
@@ -3607,8 +3716,8 @@ pub fn migrate_layout_tree(
                     _ => SplitDirection::Horizontal,
                 };
                 let ratio = v.get("ratio").and_then(Value::as_f64).filter(|r| ratio_is_valid(*r)).unwrap_or(0.5);
-                let a = convert(v.get("a").ok_or_else(|| MigrationError::Malformed("split without a".into()))?, known, mint)?;
-                let b = convert(v.get("b").ok_or_else(|| MigrationError::Malformed("split without b".into()))?, known, mint)?;
+                let a = convert(v.get("a").ok_or_else(|| MigrationError::Malformed("split without a".into()))?, keep, mint)?;
+                let b = convert(v.get("b").ok_or_else(|| MigrationError::Malformed("split without b".into()))?, keep, mint)?;
                 Ok(match (a, b) {
                     (Some(a), Some(b)) => Some(TreeNode::Split {
                         split_id: SplitId::from_uuid(mint()),
@@ -3624,25 +3733,29 @@ pub fn migrate_layout_tree(
         }
     }
 
+    let keep = |id: &BlockId| peers_pending || known.contains_key(id);
     let (root, old_revision, focused, zoomed) = match old {
         None | Some(Value::Null) => (None, 0, None, None),
         Some(v) => {
             let root = match v.get("root") {
                 None | Some(Value::Null) => None,
-                Some(r) => convert(r, &known, mint)?,
+                Some(r) => convert(r, &keep, mint)?,
             };
             let id_field = |k: &str| v.get(k).and_then(Value::as_str).map(BlockId::new);
             (root, v.get("revision").and_then(Value::as_u64).unwrap_or(0), id_field("focused_block"), id_field("zoomed_block"))
         }
     };
 
-    let placed: BTreeSet<BlockId> = root.as_ref().map(|r| r.block_ids().into_iter().cloned().collect()).unwrap_or_default();
+    let placed: Vec<BlockId> = root.as_ref().map(|r| r.block_ids().into_iter().cloned().collect()).unwrap_or_default();
     let mut windows = Vec::new();
     let mut active_window_id = None;
     if let Some(root) = root {
         let window_id = WindowId::from_uuid(mint());
-        let first = root.block_ids()[0].clone();
-        let focused_block_id = focused.filter(|f| placed.contains(f)).unwrap_or(first);
+        let focused_block_id = focused.filter(|f| placed.contains(f)).unwrap_or_else(|| placed[0].clone());
+        let tiled_zoomed_block_id = zoomed.filter(|z| placed.contains(z));
+        // v2.0 zooms only the focused block, and Rex's zoomed_block_id is
+        // "the focused block, if it is zoomed" (rex-api/session.view.txt).
+        let zoomed_block_id = tiled_zoomed_block_id.clone().filter(|z| *z == focused_block_id);
         windows.push(WindowEntity {
             label: default_label("Window", window_id.as_str()),
             window_id: window_id.clone(),
@@ -3654,29 +3767,38 @@ pub fn migrate_layout_tree(
                 root: Some(root),
                 last_focused_block_id: Some(focused_block_id.clone()),
             }],
-            tiled_zoomed_block_id: zoomed.filter(|z| placed.contains(z)),
-            zoomed_block_id: None,
+            tiled_zoomed_block_id,
+            zoomed_block_id,
             focused_block_id: Some(focused_block_id),
             layer_focus_order: Vec::new(),
         });
         active_window_id = Some(window_id);
     }
-    let mut entities: Vec<BlockEntity> = blocks
-        .iter()
-        .map(|b| BlockEntity {
-            block_id: b.block_id.clone(),
-            session_id: session_id.clone(),
-            label: b.label.clone(),
-            creator_name: TERMINAL_CREATOR.into(),
-            flavor: TERMINAL_SHELL_FLAVOR.into(),
-            host_id: b.host_id.clone(),
-            options: None,
-            created_at_ms: b.created_at_ms,
-        })
-        .collect();
-    entities.sort_by(|a, b| a.block_id.cmp(&b.block_id));
-    entities.dedup_by(|a, b| a.block_id == b.block_id);
-    let detached_block_ids = entities.iter().map(|b| b.block_id.clone()).filter(|id| !placed.contains(id)).collect();
+    let entity = |id: &BlockId, b: Option<&LegacyBlock>| BlockEntity {
+        block_id: id.clone(),
+        session_id: session_id.clone(),
+        label: b.map_or_else(|| default_label("Block", id.as_str()), |b| b.label.clone()),
+        creator_name: TERMINAL_CREATOR.into(),
+        flavor: TERMINAL_SHELL_FLAVOR.into(),
+        host_id: b.map(|b| b.host_id.clone()).unwrap_or_default(),
+        node_id: b.map(|b| b.node_id.clone()),
+        options: None,
+        created_at_ms: b.map_or(0, |b| b.created_at_ms),
+    };
+    let mut entities: BTreeMap<BlockId, BlockEntity> = BTreeMap::new();
+    for (id, b) in &known {
+        if b.node_id == node_id || placed.contains(id) {
+            entities.insert((*id).clone(), entity(id, Some(b)));
+        }
+    }
+    let mut unresolved = Vec::new();
+    for id in &placed {
+        if !entities.contains_key(id) {
+            unresolved.push(id.clone());
+            entities.insert(id.clone(), entity(id, None));
+        }
+    }
+    let detached_block_ids = entities.keys().filter(|id| !placed.contains(id)).cloned().collect();
 
     store.sessions.push(SessionEntity {
         session_id,
@@ -3687,8 +3809,8 @@ pub fn migrate_layout_tree(
         windows,
         detached_block_ids,
     });
-    store.blocks = entities;
-    Ok(store)
+    store.blocks = entities.into_values().collect();
+    Ok(Migration { store, unresolved, collisions: collisions.into_iter().collect() })
 }
 
 // ---------------------------------------------------------------------------
@@ -4282,6 +4404,7 @@ mod tests {
             window_id: Some(WindowId::from_uuid(9)),
             owner: None,
             reachable: Some(false),
+            node_id: Some("0199abcd-0000-7000-8000-000000000002".into()),
         }
     }
 
@@ -4361,7 +4484,12 @@ mod tests {
                 prompt: json!({"title": "Confirm", "message": "Close?", "kind": "confirm"}),
             }),
             Event::ClientPromptEnded(ClientPromptEndedPayload { call_id: "11".into(), reason: "answered".into() }),
-            Event::HostReachabilityChanged(HostReachabilityPayload { host_id: "h-2".into(), online: false, label: Some("gpu".into()) }),
+            Event::HostReachabilityChanged(HostReachabilityPayload {
+                node_id: "n-gpu".into(),
+                host_id: Some("h-2".into()),
+                online: false,
+                label: Some("gpu".into()),
+            }),
             Event::Unknown,
         ]);
         for (i, payload) in events.into_iter().enumerate() {
@@ -4408,6 +4536,7 @@ mod tests {
                 next_seq: Some(42),
             },
             host_id: "h-1".into(),
+            node_id: Some("n-1".into()),
             boot_id: "boot_0123456789ab".into(),
             carriers: vec![Carrier { carrier: "mosh-udp".into(), port: Some(60001), subprotocols: vec![SUBPROTOCOL_TERMINAL_SSP.into()] }],
             features: vec!["federation".into()],
@@ -4746,12 +4875,14 @@ mod tests {
             creator_name: TERMINAL_CREATOR.into(),
             flavor: TERMINAL_SHELL_FLAVOR.into(),
             host_id: host.into(),
+            node_id: Some(if host == "h-local" { "n-local" } else { "n-gpu" }.into()),
             options: None,
             created_at_ms: n as u64,
         };
         ObjectModelStore {
             schema: STORE_SCHEMA_VERSION,
             host_id: "h-local".into(),
+            node_id: "n-local".into(),
             sessions: vec![SessionEntity {
                 session_id: s.clone(),
                 label: "work".into(),
@@ -4900,7 +5031,7 @@ mod tests {
         let local: BTreeMap<BlockId, LocalPty> =
             [(b(1), LocalPty::Live), (b(3), LocalPty::Checkpoint), (b(9), LocalPty::Live), (b(8), LocalPty::Checkpoint)].into();
         let before = store.sessions[0].revision;
-        let r = store.reconcile_boot(&local, &|b| b.host_id.0 == "h-local");
+        let r = store.reconcile_boot(&local);
         store.check_invariants().unwrap();
         assert_eq!(r.dormant, [b(3)]);
         assert_eq!(r.reap, [b(9)], "an unknown live PTY is hung up; a stray checkpoint is just dropped");
@@ -4952,6 +5083,7 @@ mod tests {
                 host_id: e.host_id.clone(),
                 owner: None,
                 reachable: None,
+                node_id: None,
             }
         });
         roundtrip(&view);
@@ -4998,40 +5130,78 @@ mod tests {
                     "a": {"type": "leaf", "block_id": "block:aaaa0002"},
                     "b": {"type": "leaf", "block_id": "block:gone0000"}}},
             "focused_block": "block:aaaa0002",
-            "zoomed_block": null
+            "zoomed_block": "block:aaaa0002"
         });
-        let legacy = |id: &str, host: &str| LegacyBlock {
+        let legacy = |id: &str, node: &str| LegacyBlock {
             block_id: BlockId::new(id),
             label: id.trim_start_matches("block:").into(),
-            host_id: host.into(),
+            host_id: if node == "n-local" { "h-local" } else { "h-gpu" }.into(),
+            node_id: node.into(),
             created_at_ms: 1,
         };
-        let blocks = [legacy("block:aaaa0002", "h-gpu"), legacy("block:aaaa0001", "h-local"), legacy("block:aaaa0003", "h-local")];
+        let blocks = [
+            legacy("block:aaaa0002", "n-gpu"),
+            legacy("block:aaaa0001", "n-local"),
+            legacy("block:aaaa0003", "n-local"),
+            // A remote block the tree doesn't place stays with its own node.
+            legacy("block:bbbb0001", "n-gpu"),
+            // The same 8-hex ID on two nodes.
+            legacy("block:cccc0001", "n-gpu"),
+            legacy("block:cccc0001", "n-local"),
+        ];
         let mut n = 0u128;
         let mut mint = || {
             n += 1;
             uuid_v7(1_797_612_000_000, n)
         };
-        let store = migrate_layout_tree(Some(&old), "h-local".into(), &blocks, "default", &mut mint).unwrap();
+        let m = migrate_layout_tree(Some(&old), "h-local".into(), "n-local".into(), &blocks, false, "default", &mut mint).unwrap();
+        let store = &m.store;
         store.check_invariants().unwrap();
-        roundtrip(&store);
+        roundtrip(store);
         let s = &store.sessions[0];
         assert_eq!(s.revision, 17 + REVISION_RESTORE_JUMP);
         let w = &s.windows[0];
         assert_eq!(s.active_window_id.as_ref(), Some(&w.window_id));
         assert_eq!(w.focused_block_id, Some(BlockId::new("block:aaaa0002")));
-        // The unknown leaf is dropped and its parent split collapses.
+        assert_eq!(w.tiled_zoomed_block_id, w.zoomed_block_id, "focus is on the zoomed block");
+        // With every peer answered, the unknown leaf is dropped and its split collapses.
+        assert!(m.unresolved.is_empty());
         let TreeNode::Split { direction, ratio, before, after, .. } = w.layers[0].root.as_ref().unwrap() else { panic!() };
         assert_eq!((*direction, *ratio), (SplitDirection::Horizontal, 0.6));
         assert_eq!(**before, TreeNode::Block { block_id: BlockId::new("block:aaaa0001") });
         assert_eq!(**after, TreeNode::Block { block_id: BlockId::new("block:aaaa0002") });
-        assert_eq!(s.detached_block_ids, [BlockId::new("block:aaaa0003")]);
-        assert_eq!(store.block(&BlockId::new("block:aaaa0002")).unwrap().host_id, HostId::from("h-gpu"));
+        assert_eq!(s.detached_block_ids, [BlockId::new("block:aaaa0003"), BlockId::new("block:cccc0001")]);
+        let remote = store.block(&BlockId::new("block:aaaa0002")).unwrap();
+        assert_eq!((remote.host_id.0.as_str(), remote.node_id.clone()), ("h-gpu", Some(NodeId::from("n-gpu"))));
+        assert!(store.block(&BlockId::new("block:bbbb0001")).is_none());
+        assert_eq!(m.collisions, [BlockId::new("block:cccc0001")]);
+        assert!(store.is_local(store.block(&BlockId::new("block:cccc0001")).unwrap()), "the local block keeps a colliding ID");
 
-        let empty = migrate_layout_tree(None, "h-local".into(), &blocks[2..], "default", &mut mint).unwrap();
-        empty.check_invariants().unwrap();
-        assert!(empty.sessions[0].windows.is_empty());
-        assert_eq!(empty.sessions[0].revision, REVISION_RESTORE_JUMP);
-        assert!(migrate_layout_tree(Some(&json!({"root": {"type": "tab"}})), "h".into(), &[], "d", &mut mint).is_err());
+        // A peer that is down: its leaf is kept, unreachable, with no node.
+        let m = migrate_layout_tree(Some(&old), "h-local".into(), "n-local".into(), &blocks, true, "default", &mut mint).unwrap();
+        m.store.check_invariants().unwrap();
+        assert_eq!(m.unresolved, [BlockId::new("block:gone0000")]);
+        let kept = m.store.block(&BlockId::new("block:gone0000")).unwrap();
+        assert_eq!(kept.node_id, None);
+        assert!(kept.host_id.is_empty());
+        assert!(m.store.sessions[0].windows[0].block_ids().contains(&&kept.block_id));
+
+        let empty = migrate_layout_tree(None, "h-local".into(), "n-local".into(), &blocks[2..3], false, "default", &mut mint).unwrap();
+        empty.store.check_invariants().unwrap();
+        assert!(empty.store.sessions[0].windows.is_empty());
+        assert_eq!(empty.store.sessions[0].revision, REVISION_RESTORE_JUMP);
+        assert!(migrate_layout_tree(Some(&json!({"root": {"type": "tab"}})), "h".into(), "n".into(), &[], false, "d", &mut mint).is_err());
+    }
+
+    #[test]
+    fn reachability_changes_raise_revisions_of_sessions_showing_the_node() {
+        let mut store = sample_store();
+        let before = store.sessions[0].revision;
+        // b(2) runs on n-gpu and is placed.
+        assert_eq!(store.raise_revisions_for_node(&"n-gpu".into()), [(store.sessions[0].session_id.clone(), before + 1)]);
+        assert!(store.raise_revisions_for_node(&"n-other".into()).is_empty());
+        // A node whose blocks are only detached changes no view.
+        store.blocks.iter_mut().find(|e| e.block_id == b(5)).unwrap().node_id = Some("n-tape".into());
+        assert!(store.raise_revisions_for_node(&"n-tape".into()).is_empty());
     }
 }

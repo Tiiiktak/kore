@@ -223,7 +223,7 @@ Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same reque
 
 | Entity | ID | Label | Position | Holds |
 |---|---|---|---|---|
-| Host | `host_id`: a bare UUID naming a machine and account, no prefix (rex-api/session.view.txt `host_id`). Host-list entries have their own `host:<uuid>` ID (rex-api/hosts.list.txt). | host-list `label`, at most 64 chars, unique ignoring case (rex-api/hosts.list.txt) | host list sorted by label | blocks that run on it |
+| Host | `host_id`: a bare UUID naming a machine and account, no prefix (rex-api/session.view.txt `host_id`). Two servers share it only when they see the same files, and it means nothing else (rex-api/server.status.txt). Host-list entries have their own `host:<uuid>` ID (rex-api/hosts.list.txt). Kore adds `node_id`, a bare UUID per daemon, for routing ("Kore-only differences"). | host-list `label`, at most 64 chars, unique ignoring case (rex-api/hosts.list.txt) | host list sorted by label | blocks that run on it |
 | Session | `session:<uuid>` | at most 128 chars; server picks a unique one such as `quiet-meadow` if none (rex-api/session.create.txt) | order of `session.list`; new sessions go last; `session.move` reorders (rex-api/session.list.txt) | ordered windows, active window, detached blocks |
 | Window | `window:<uuid>` | at most 128 chars; default `Window 89abcdef` from its ID (rex-api/session.new_window.txt) | 1-based position in `windows` order, the tab order (rex-api/target.resolve.txt) | one tiled layer, then floating layers back to front |
 | Layer | `layer:<uuid>` | none | z-order in `layers` | one split tree; `kind` `tiled` or `floating`; `bounds`; `state` (rex-api/session.view.txt) |
@@ -249,7 +249,7 @@ ID rules:
 4. A window keeps at least one visible block, so minimizing the layer holding the last visible blocks fails with `bad_request` (rex-api/session.set_layer_state.txt).
 5. Floating bounds are fractions of the window, width and height greater than 0, inside the window (rex-api/session.new_layer.txt). Split ratios are strictly between 0 and 1 (rex-api/session.new_split.txt).
 6. A session with windows has an active window; a session without windows has none (rex-api/session.view.txt `active_window_id`).
-7. A window's `focused_block_id` is in the window. `zoomed_block_id`, when set, is the focused block. `tiled_zoomed_block_id`, when set, is in the tiled layer (rex-api/session.view.txt, rex-api/session.zoom_block.txt).
+7. A window's `focused_block_id` is in the window. `zoomed_block_id`, when set, is the focused block. `tiled_zoomed_block_id`, when set, is in the tiled layer. When the focused block is the tiled zoomed block, `zoomed_block_id` equals `tiled_zoomed_block_id`, since `zoomed_block_id` is "the focused block, if it is zoomed" and a client draws it "as that field says" when the two are equal (rex-api/session.view.txt, rex-api/session.zoom_block.txt).
 8. Session IDs, window IDs, layer IDs, and split IDs are unique; splits that already existed keep their IDs across `new_split` and `move_block` (rex-api/session.new_split.txt, rex-api/session.move_block.txt).
 9. Revisions only go up within a session, including across daemon restart (rex-api/session.view.txt).
 
@@ -332,7 +332,7 @@ Undo
         {"block_id": "block:...e1", "label": "shell", "creator_name": "kore.terminal",
          "flavor": "kore.terminal.shell", "host_id": "<uuid>", "owner": "client:<uuid>"},
         {"block_id": "block:...e2", "label": "logs", "creator_name": "kore.terminal",
-         "flavor": "kore.terminal.shell", "host_id": "<uuid of another node>", "reachable": false}
+         "flavor": "kore.terminal.shell", "host_id": "<uuid of another node>", "reachable": false, "node_id": "<uuid>"}
       ]
     }]
   }]
@@ -353,7 +353,7 @@ Rules (rex-api/session.view.txt unless noted):
 - Readers draw an unknown layer `kind` as floating, an unknown `direction` as horizontal, an unknown `state` as normal.
 - `rect` and `bounds` are `[x, y, w, h]` fractions of the window. Request `bounds` also accept `{"x","y","w","h"}`; responses always use the array (rex-api/session.new_layer.txt).
 - The view is structure only. Content comes from block methods such as `kore.terminal.format`.
-- Kore-only: `reachable: false` on a block whose federated host is down. Left out otherwise.
+- Kore-only: `reachable: false` on a block whose federated node is down, and `node_id` on a block that runs on another node than the daemon serving the view. Both are left out otherwise. Because `reachable` is part of the view, a node going down or coming back raises the revision of every session with a placed block on that node and sends `session_view_changed` in each (`ObjectModelStore::raise_revisions_for_node`). Those revisions are persisted like any other. Clients that follow the "re-fetch only on a higher revision" rule therefore see `reachable` flip without tracking `host_reachability_changed`.
 
 ### Control protocol and event stream
 
@@ -369,7 +369,7 @@ Handshake (within 5 seconds of opening, study):
 {"t":"welcome","protocol":"kore.control.v2","api_revision":1,"api_min_revision":1,
  "limits":{"max_message_bytes":1048576,"event_backlog_bytes":8388608},
  "client":{"id":"client:<uuid>","reconnect_token":"<new>","resumed":true,"replayed":true,"next_seq":42},
- "host_id":"<uuid>","boot_id":"boot_0123456789ab",
+ "host_id":"<uuid>","node_id":"<uuid>","boot_id":"boot_0123456789ab",
  "carriers":[{"carrier":"mosh-udp","port":60001,"subprotocols":["kore.data.terminal.ssp1"]}],
  "features":["federation"]}
 ```
@@ -451,7 +451,7 @@ Event catalog. Names are from the live frames (study, rex-cli-study/03 §4.3) an
 | `client_call_requested` | top, the client running the `client.action` | `{call_id, server, method, payload?}` | rex-api/client.action.txt; payload Kore |
 | `client_prompt_requested` | top, every connected app, one `call_id` each | `{call_id, prompt}` | rex-api/client.reply.txt; payload Kore |
 | `client_prompt_ended` | top, every other app that showed the prompt, with its own `call_id` | `{call_id, reason}` | rex-api/client.reply.txt |
-| `host_reachability_changed` | top | `{host_id, online, label?}` | Kore-only |
+| `host_reachability_changed` | top | `{node_id, host_id?, online, label?}`; the affected sessions also get `session_view_changed` | Kore-only |
 | `session_view_changed` | session | `{revision}` | rex-api/session.view.txt |
 | `session_label_changed` | session | `{label}` | rex-api/session.set_label.txt |
 | `window_created`, `window_label_changed` | session | `{window_id, label}` | rex-api/session.set_window_label.txt; payload Kore |
@@ -552,7 +552,7 @@ The CLI classifies a failed call by `error.code`, never by HTTP status alone: se
 | `conflict` | 409 | 1 | not attached; limits; session has no windows; wrong creator for a full-name block method |
 | `client_unavailable` | 409 | 4 | target client reconnecting, queue full, or gone |
 | `too_large` | 413 | 2 | message over the limit |
-| `host_unreachable` (Kore) | 502 | 4 | a federated block's host is down |
+| `host_unreachable` (Kore) | 502 | 4 | a federated block's node is down |
 | `timeout` | 504 | 4 | `client.perform` or Lua action timed out |
 | `internal` (and unknown codes) | 500 | 1 | server bug |
 
@@ -574,7 +574,7 @@ Session lifecycle and attachment
 | `session.move` | REST | `{session_id, before_session_id?}` -> `{}` | `bad_request` (2) before itself; `session_not_found` (3); `conflict` (1) | rex-api/session.move.txt |
 | `session.set_label` | REST | `{session_id, label?}` -> `{revision}` | `bad_request` (2) label rules | rex-api/session.set_label.txt |
 | `session.view` | REST | `{session_id}` -> `SessionView` | `session_not_found` (3); `conflict` (1) | rex-api/session.view.txt |
-| `session.list_blocks` | REST | `{session_id}` -> `{blocks: [{block_id, label, creator_name, flavor, host_id, placement, window_id?, owner?, reachable?}]}` sorted by `block_id` | `session_not_found` (3) | rex-api/session.list_blocks.txt |
+| `session.list_blocks` | REST | `{session_id}` -> `{blocks: [{block_id, label, creator_name, flavor, host_id, placement, window_id?, owner?, reachable?, node_id?}]}` sorted by `block_id` | `session_not_found` (3) | rex-api/session.list_blocks.txt |
 | `session.list_clients` | REST | `{session_id}` -> `{clients: [ClientInfo]}` in attach order | `session_not_found` (3) | rex-api/session.list_clients.txt |
 | `session.help` | REST | `{session_id}` -> `help.all` document with an `http` field, limited to the session | `session_not_found` (3) | rex-api/session.help.txt |
 | `session.attach` | WS | `{session_id}` -> `{client_id, view}` | `session_not_found` (3) | rex-api/session.attach.txt |
@@ -659,7 +659,7 @@ Targets, server, and hosts
 |---|---|---|---|---|
 | `target.resolve` | REST | `{kinds, queries, context?, scope?}` -> `{results: [{query, status, target?, candidates?, reason?}]}` | `bad_request` (2) | rex-api/target.resolve.txt |
 | `target.complete` | REST | `{kinds, prefix, context?, scope?}` -> `{completions: [{value, form, target}]}` | `bad_request` (2) | rex-api/target.complete.txt |
-| `server.status` | REST | `{}` -> `{pid, instance_id, host_id, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?}` | none | rex-api/server.status.txt |
+| `server.status` | REST | `{}` -> `{pid, instance_id, host_id?, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?, node_id?}` | none | rex-api/server.status.txt |
 | `server.version`, `server.whoami` | REST | as Rex | none | rex-api/server.version.txt, rex-api/server.whoami.txt |
 | `server.config_reload` | REST | `{}` -> `{generation, diagnostics?}`; sends `keymap_changed` to every client, and `hosts_changed` if the host list changed | none | rex-api/server.config_reload.txt |
 | `server.stop` | REST | `{if_idle?}` -> `{}` | `conflict` (1) busy with `if_idle` | study |
@@ -689,11 +689,12 @@ Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com
 ### Kore-only differences
 
 Multi-node federation. Rex has one server per machine; clients connect to each host separately, and a session's blocks all run on its server, while `host_id` only tells a client whether a block sees the same files (rex-api/session.view.txt, rex-api/hosts.list.txt). Kore keeps its hub federation:
+- Two IDs. `host_id` keeps Rex's meaning: a UUID kept in `$XDG_CONFIG_HOME/kore/host_id` (default `~/.config/kore/host_id`), created once with an exclusive create and read once at boot. Nodes that share a home directory, such as an NFS or GPFS cluster, therefore report the same `host_id`, exactly when they see the same files. `node_id` is Kore's routing key: a UUIDv7 in the daemon's local `<state_dir>/node_id`, unique per daemon (`NodeId`). `welcome`, `server.status`, and `hosts.list` entries carry both; `node_id` is Kore-only.
 - A session lives on exactly one daemon, its home. The home owns the session's structure, revision, events, focus, ownership, and undo. Other daemons never hold a copy.
-- A block may run on another node. `BlockSpec.host` and `NewBlockRequest.host` pick the node by host label, `host_id`, or node address. The home asks that node to start the PTY over the authenticated peer link and records the block with the node's `host_id`.
-- Block IDs are UUIDv7 minted by the home, globally unique, so no node prefix is needed. The home keeps `block_id -> host_id -> peer endpoint`. `block.method`, `block.event`, `data.connect` streams, and `kore.terminal.*` are routed by that table through the existing `RemoteBridge`. Clients never send `node_ip` in v2.1; the `node_ip` routing of section 1 is removed for object-model calls.
-- When a node is down: its blocks stay in the view with `reachable: false`, `host_reachability_changed` goes out, and calls routed to them fail with `host_unreachable`. Closing such a block removes it from the view at once and the node reaps the PTY when it returns.
-- The host list (`hosts.*`) is the federation peer list: each peer is a `HostEntry` with `endpoints` in dial order and Kore's `online`. `hosts_changed` replaces today's `roster` push for peer changes.
+- A block may run on another node. `BlockSpec.host` and `NewBlockRequest.host` pick the node by host-list label, `node_id`, or node address; a `host_id` is accepted only when exactly one node has it. The home asks that node to start the PTY over the authenticated peer link and records the block with the node's `node_id` and `host_id`.
+- Block IDs are UUIDv7 minted by the home, globally unique, so no node prefix is needed. The home keeps `block_id -> node_id -> peer endpoint`. `block.method`, `block.event`, `data.connect` streams, and `kore.terminal.*` are routed by that table through the existing `RemoteBridge`. Clients never send `node_ip` in v2.1; the `node_ip` routing of section 1 is removed for object-model calls.
+- When a node goes down: its blocks stay in the view with `reachable: false`, every session showing one gets a new revision and `session_view_changed`, `host_reachability_changed` goes out to `attach_all` connections, and calls routed to the blocks fail with `host_unreachable`. Closing such a block removes it from the view at once, and the node hangs up the PTY when it comes back (boot reconciliation, step 5). Coming back raises the revisions again.
+- The host list (`hosts.*`) is the federation peer list: each peer is a `HostEntry` with `endpoints` in dial order and Kore's `online` and `node_id` (learned when the link first comes up). `hosts_changed` replaces today's `roster` push for peer changes.
 - A client can still connect to any node directly and see that node's own sessions, as Rex clients do.
 
 Web client. The Web UI is a regular client: `kind: app`, `platform: web`. It bootstraps over `/ws` with a bearer token or share ticket instead of peer credentials. Its principal is `{kind: "token" | "share", transport: "tcp"}`. Share links get a client whose methods are limited to `session.view`, `session.list_blocks`, data on the shared block, and `kore.terminal.format` (open question 8). The opaque `layout_sync` profile blob is removed; tabs and panes render from `session.view`.
@@ -723,15 +724,20 @@ Environment of a new shell: `KORE_BLOCK=<block_id>`, `KORE_SESSION=<session_id>`
 
 Today the daemon has one global `LayoutTree` (`layout_tree.rs`), persisted to `<state_dir>/layout_tree.json`, plus flat blocks from `PtyManager` and the client-owned `layouts.json` profile blobs.
 
-What v2.1 persists: one document, `<state_dir>/object_model.json` (`ObjectModelStore`), written atomically like the other state files. It holds `schema`, the daemon's `host_id`, sessions in list order with windows, layers, split trees, focus and zoom, labels and `auto_label`, revisions, detached block IDs, and every block's identity (`block_id`, `session_id`, `label`, `creator_name`, `flavor`, `host_id`, `options`, `created_at_ms`). Runtime-only state is not persisted: clients, ownership, attachments, event rings, undo holds, focus history, idempotency keys. PTY content stays in the existing VT checkpoints.
+What v2.1 persists: one document, `<state_dir>/object_model.json` (`ObjectModelStore`), written atomically like the other state files. It holds `schema`, the daemon's `host_id` and `node_id`, sessions in list order with windows, layers, split trees, focus and zoom, labels and `auto_label`, revisions, detached block IDs, and every block's identity (`block_id`, `session_id`, `label`, `creator_name`, `flavor`, `host_id`, `node_id`, `options`, `created_at_ms`). Runtime-only state is not persisted: clients, ownership, attachments, event rings, undo holds, focus history, idempotency keys. PTY content stays in the existing VT checkpoints.
 
 First start of a v2.1 daemon (`migrate_layout_tree`):
 1. If `object_model.json` exists, load it, run `check_invariants`, add `REVISION_RESTORE_JUMP` to every revision, and write it back before serving (`ObjectModelStore::restore`, then `RestoredStore::persist`). This happens on every boot, not only the first.
-2. Otherwise read `layout_tree.json` and create one session labeled `default` with one window. Its tiled layer is the old tree: `leaf` becomes a block node, `split` keeps `ratio`, `dir: row` becomes `horizontal` and `col` becomes `vertical`, `a` becomes `before` and `b` becomes `after`, and every `sp-N` split gets a new `split:<uuid>`. `focused_block` becomes the window's focused block; `zoomed_block` becomes `tiled_zoomed_block_id`. The revision is the old revision plus the jump.
-3. Leaves naming blocks that no longer exist are dropped and their parent split collapses. Remote leaves the hub kept for peers become blocks with the peer's `host_id`.
-4. Every other known block, including ephemeral ones, becomes a detached block of `default`. v2.1 never auto-places blocks: the reconcile step of `server.rs` (`reconcile_layout_tree_for_blocks`), which re-inserts every running block into the tree and drops exited ones, is replaced by the boot reconciliation above, which runs on every boot.
+2. Otherwise read `layout_tree.json` and create one session labeled `default` with one window. Its tiled layer is the old tree: `leaf` becomes a block node, `split` keeps `ratio`, `dir: row` becomes `horizontal` and `col` becomes `vertical`, `a` becomes `before` and `b` becomes `after`, and every `sp-N` split gets a new `split:<uuid>`. `focused_block` becomes the window's focused block; `zoomed_block` becomes `tiled_zoomed_block_id`, and also `zoomed_block_id` when it is the focused block, as it always is in v2.0 (invariant 7). The revision is the old revision plus the jump.
+3. Remote leaves (`migrate_layout_tree` returns a `Migration` report):
+   - A leaf naming a block a reachable peer reports becomes a block with that peer's `node_id` and `host_id`. The peer migrated the same block into its own `default` session, so the hub asks it to give the block up: a peer that holds it detached removes it from its own store, and a peer whose own tree places it keeps it while the hub drops its leaf. Membership stays in one store.
+   - While a peer in the host list hasn't answered, a leaf naming no known block is kept as a block with no `node_id` and no `host_id`, shown with `reachable: false` (`Migration::unresolved`). When a peer later claims it, it gets that peer's IDs. Once every peer has answered without claiming it, it is removed as a closed block. With no pending peer, such a leaf is dropped at once and its parent split collapses. So a peer that is down at migration time loses nothing.
+   - v2.0 minted 8-hex IDs per node, so a local and a remote block can share one. The local block keeps the ID in the hub's store; the remote one stays in its own node's store (`Migration::collisions`), and the daemon logs the collision.
+   - Remote blocks the hub's tree doesn't place don't join the hub's session; they stay in their node's `default`.
+4. Every other local block, including ephemeral ones, becomes a detached block of `default`. v2.1 never auto-places blocks: the reconcile step of `server.rs` (`reconcile_layout_tree_for_blocks`), which re-inserts every running block into the tree and drops exited ones, is replaced by the boot reconciliation above, which runs on every boot.
 5. Block IDs are kept, including 8-hex ones, so `KORE_BLOCK` in running shells stays valid. Running shells keep their old `KORE_SESSION` (the block's name); new shells get `KORE_SESSION=<session_id>`.
-6. After `object_model.json` is written, `layout_tree.json` is renamed to `layout_tree.json.v2_0` and `layouts.json` is left untouched for rollback. Neither is read again.
+6. Host identity. v2.0's `host_id` is the hostname, or `--host-id` (`kore-cli/src/main.rs`). v2.1 mints `node_id` and reads or creates the `host_id` file on first boot, and the old value becomes the node's default host-list label. The daemon accepts the old value as an alias of its `node_id` wherever a node is named (`BlockSpec.host`, CLI targets, peer registration), so `KORE_HOST` in running shells, which holds the old value, keeps working. New shells get `KORE_HOST=<node_id>`. Peer tables keyed by `node_ip` or URL keep working; each entry learns the peer's `node_id` and `host_id` when its link first comes up.
+7. After `object_model.json` is written, `layout_tree.json` is renamed to `layout_tree.json.v2_0` and `layouts.json` is left untouched for rollback. Neither is read again.
 
 No backward-compatible API is kept. Removed in v2.1: `/api/v2/layout/*`, `GET/POST /api/v2/layout`, `/api/v2/undo-close`, `/api/v2/labels` for sessions, the `layout_sync`, `layout_tree`, `roster_sub`, `events_sub`, and `own_block` WS messages, and the `layout`/`name`/`node_ip` fields of `sub`. Terminal frames (section 2.1), input dedup (2.1.1), and the outbox tiers (2.4) stay. The outbox gets one more queue, the control lane, for `welcome`, every `response`, and every `event`. It is one FIFO: responses never go on a tier that can overtake events. The writer drains it after Tier 0 and before Tier 1. Unlike the other tiers, it never evicts: it is bounded by bytes, and when the queued control frames exceed `event_backlog_bytes` (8 MiB) the server closes the connection with 1008 `event backlog exceeded`, as the overflow rule says. `term_input_ack` and `pong` stay on Tier 0; they belong to the terminal frames and the control lane's order doesn't cover them.
 
