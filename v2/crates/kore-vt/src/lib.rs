@@ -11,8 +11,9 @@ mod format;
 pub mod sys;
 
 use kore_proto::model::{CursorState, PaneSize};
-use kore_proto::terminal_event::TerminalMetadataEvent;
 use kore_proto::snapshot::ViewportSnapshot;
+use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::wire::ScrollbackChunk;
 
 pub use engine::{libghostty_version, GhosttyVtEngine};
 
@@ -46,8 +47,16 @@ pub trait VtEngine: Send {
     /// Set `include_scrollback = true` only for durable disk checkpoints.
     fn viewport_snapshot(&self, seq: u64, include_scrollback: bool) -> ViewportSnapshot;
 
-    /// Return a lazy slice of ANSI-formatted scrollback lines `[start..end)` (0 = oldest).
-    fn scrollback_slice(&self, before_line: Option<usize>, count: usize) -> (usize, usize, Vec<String>);
+    /// Return a lazy slice of ANSI-formatted scrollback lines in monotonic coordinates
+    /// (`[base_line .. base_line + total_lines)` within `epoch`). When `req_epoch` is
+    /// `Some(e)` and differs from the current `scrollback_epoch`, returns empty `lines`
+    /// with the current `epoch`/`base_line`/`total_lines`.
+    fn scrollback_slice(
+        &self,
+        before_line: Option<usize>,
+        count: usize,
+        req_epoch: Option<u64>,
+    ) -> ScrollbackChunk;
 
     /// Render plain text tail (`lines` trailing lines from scrollback + viewport) for `kore capture`.
     fn plain_text_tail(&self, lines: usize, screen_only: bool) -> String;

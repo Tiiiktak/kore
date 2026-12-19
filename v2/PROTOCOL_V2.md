@@ -125,10 +125,12 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
 
 ### 2.4 4-Tier Priority Outbox (`ws/outbox.rs`)
 - **Tier 0 (Critical, capacity 256)**: `term_input_ack`, `pong`, `hello`, `err`, `ui_prompt`, `open_url`
-- **Tier 1 (Active Pane, capacity 256)**: `TERM_DATA`, `TERM_VIEWPORT`, `TERM_RESUME_ACK`, `TERM_EVENT` for currently focused `sub_id`
-- **Tier 2 (Background, capacity 256)**: `TERM_DATA` for unfocused panes, `roster`, `layout_sync`, `activity`, `undo_close`
+- **Tier 1 (Active Pane, capacity 256)**: `TERM_DATA`, `TERM_VIEWPORT`, `TERM_RESUME_ACK`, `TERM_EVENT`, `TERM_RESIZE`, `geom` for currently focused `sub_id`
+- **Tier 2 (Background, capacity 256)**: terminal frames for unfocused panes, `roster`, `layout_sync`, `activity`, `undo_close`
 - **Tier 3 (Bulk Scrollback, capacity 64)**: `TERM_SCROLLBACK` lazy history chunks
-- Single writer task drains strictly `Tier 0 -> Tier 1 -> Tier 2 -> Tier 3` using `tokio::sync::Notify` + `VecDeque` per tier so a flooding background pane NEVER delays keystroke ACKs or active pane rendering!
+- Single writer task drains strictly `Tier 0 -> Tier 1 -> Tier 2 -> Tier 3` using `tokio::sync::Notify` + `VecDeque` per tier so a flooding background pane NEVER delays keystroke ACKs or active pane rendering.
+- **Strict per-`sub_id` FIFO across `focus` Tier switches**: Every terminal frame queued in Tier 1 or Tier 2 is tagged with its `sub_id`, and `focus` changes run atomically under the outbox lock: queued frames for the newly focused `sub_id` migrate in FIFO order from Tier 2 → Tier 1, and queued frames for the previously focused `sub_id` migrate in FIFO order from Tier 1 → front of Tier 2. Consequently, all queued frames of a given `sub_id` always reside in a single tier, so live `TERM_DATA` can NEVER overtake an earlier `geom`, `seq_gap`, `TERM_VIEWPORT`, or `TERM_RESUME_ACK` + delta `TERM_DATA`.
+- **Explicit `seq_gap` on Outbox Overflow (No Silent Byte Loss)**: When Tier 1 or Tier 2 reaches its 256-frame cap and evicts a terminal frame tagged with `sub_id`, the outbox purges remaining stale queued frames for that `sub_id`, suppresses further `TERM_DATA` for `sub_id`, and wakes that subscription's pump to emit an explicit `TERM_EVENT {"type":"seq_gap","seq":vp.seq,"reason":"outbox_overflow"}` followed immediately by a fresh `TERM_VIEWPORT` (or, for a bridged remote pane, an explicit `seq_gap` + upstream `sub(since_seq: 0)` resync). Non-terminal snapshot broadcasts (`roster`, `activity`, `layout_tree`) still drop oldest on overflow.
 
 ### 2.5 Dual-Track Snapshot Protocol & Capability Negotiation (Draft — aligns with v2.1 `hello`/`welcome` & `sub`)
 
@@ -148,8 +150,20 @@ observation timestamp in Unix seconds, matching `record.updated_at` for
      - Clients MUST dispatch `TERM_VIEWPORT` (`0x02`) payloads by their **8-byte magic header** (`b"KORESNP1"` vs `b"GHOSTSNP"`), so the daemon can always fall back to `KORESNP1` (e.g., if a federated peer does not support `GHOSTSNP`, or if the encoded `GHOSTSNP` exceeds `MAX_GHOSTSNP_BYTES`).
    - **Wire framing (`GHOSTSNP`, draft)**:
      - `[8B magic "GHOSTSNP"][u8 flags: bit0=zlib][u32 crc32 BE][u32 meta_len BE][JSON meta][raw ghostty_snapshot_encode_alloc bytes]` (zlib, when set, wraps `[u32 meta_len BE][JSON meta][raw ghostty bytes]`).
-     - `JSON meta`: `{"seq":u64,"scrollback_lines":usize,"mode_bits":u32,"title":string,"cwd":string,"ghostty_vt_version":string}` (carries Kore-level metadata such as `CANONICAL_ECHO`, `seq`, and `scrollback_lines` that `ghostty_snapshot` does not model).
+     - `JSON meta`: `{"seq":u64,"scrollback_lines":usize,"scrollback_base_line":u64,"scrollback_epoch":u64,"mode_bits":u32,"title":string,"cwd":string,"ghostty_vt_version":string}` (carries Kore-level metadata such as `CANONICAL_ECHO`, `seq`, and monotonic scrollback coordinates that `ghostty_snapshot` does not model).
      - **Size budget & scrollback**: To preserve fast TTFF over WAN/mobile, `GHOSTSNP` is bounded by `MAX_GHOSTSNP_BYTES` (default `512 KiB` compressed); if a block's serialized `GHOSTSNP` exceeds that cap (e.g. huge scrollback with images), the daemon falls back to `KORESNP1` + lazy `TERM_SCROLLBACK` pagination automatically (unless a future `libghostty` viewport-only snapshot flag becomes available).
+
+### 2.6 Monotonic Scrollback Coordinates (`scrollback_base_line` & `scrollback_epoch`)
+
+Because the daemon's VT scrollback buffer is bounded (default `10,000` lines), raw 0-based ring indices shift whenever `libghostty-vt` prunes old pages or reflows wrapped lines on horizontal resize. To keep lazy scrollback pagination (`TERM_SCROLLBACK_REQ` / `TERM_SCROLLBACK`) aligned with client-side VT scrollback:
+
+- **`scrollback_epoch: u64`** (starts at `1` on engine creation): Incremented whenever existing line indices become invalid — specifically on horizontal resize (`cols` change causing reflow), `CSI 3 J` (clear scrollback), `RIS` / `reset()`, checkpoint `restore_snapshot()`, or a single burst exceeding `max_scrollback` that evicts the entire previous ring.
+- **`scrollback_base_line: u64`** (starts at `0`, resets to `0` when `scrollback_epoch` increments): The monotonic 0-based line index of the oldest scrollback line currently retained in the daemon's ring within `scrollback_epoch`. Tracked in O(1) via a single `GhosttyTrackedGridRef` anchored to the newest primary scrollback row: whenever `libghostty-vt` prunes `k` lines from the top of its page list, `scrollback_base_line` advances by exactly `k`.
+- **Coordinate invariant**: Within a given `scrollback_epoch`, every retained line lives at an immutable monotonic index in `[scrollback_base_line .. scrollback_base_line + scrollback_lines)`.
+  - **`ViewportSnapshot`** (`KORESNP1` JSON): carries `scrollback_lines`, `scrollback_base_line`, and `scrollback_epoch`.
+  - **`ScrollbackRequest`** (`0x07` JSON): `{"before_line": usize | null, "count": usize, "epoch"?: u64}`. `before_line` is a monotonic index (`null` = `base_line + total_lines`, i.e., newest tail). If `epoch` is provided and differs from the daemon's current `scrollback_epoch`, the daemon replies with `lines: []` and the current `epoch`/`base_line`/`total_lines` so the client immediately detects epoch drift and invalidates cached pages.
+  - **`ScrollbackChunk`** (`0x06` JSON): `{"start_line": usize, "total_lines": usize, "base_line": u64, "epoch": u64, "lines": string[]}` where `lines[i]` is monotonic line `start_line + i` (`base_line <= start_line <= base_line + total_lines`). When `start_line <= base_line`, the client has reached the oldest retained line in the daemon.
+  - **Backward compatibility**: All new fields default (`#[serde(default)]`) so legacy clients omitting `epoch` and reading only `start_line`/`total_lines` continue to work seamlessly while `base_line == 0`.
 
 ---
 
