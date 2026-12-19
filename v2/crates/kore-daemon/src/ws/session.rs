@@ -40,6 +40,7 @@ use crate::ws::{
 /// Mandatory client `hello` deadline after `/ws` upgrade (`PROTOCOL_V2.md` §Handshake).
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_UNORDERED_RPCS: usize = 64;
+const MAX_ORDERED_RPC_QUEUE: usize = 128;
 
 enum SubBackend {
     Local {
@@ -78,12 +79,13 @@ struct SessionCtx {
     client_id: ClientId,
     conn_id: u64,
     dedup_key: InputDedupKey,
+    client_supports_ghostsnp: bool,
     outbox: PriorityOutbox,
     focused: Arc<AtomicU16>,
     subs_by_id: HashMap<String, SubEntry>,
     num_to_id: HashMap<u16, String>,
     next_auto_sub: u16,
-    ordered_tx: Option<mpsc::UnboundedSender<OrderedRpcJob>>,
+    ordered_tx: Option<mpsc::Sender<OrderedRpcJob>>,
     unordered_sem: Arc<Semaphore>,
 }
 
@@ -144,8 +146,8 @@ pub async fn run_ws_session_with_hello_timeout(
         Err(_) => return, // outbox already closed with 1008
     };
 
-    // Dedicated sequential worker for `MethodSpec::ordered` requests (Ordering Rule 6).
-    let (ordered_tx, mut ordered_rx) = mpsc::unbounded_channel::<OrderedRpcJob>();
+    // Dedicated bounded sequential worker for `MethodSpec::ordered` requests (Ordering Rule 6).
+    let (ordered_tx, mut ordered_rx) = mpsc::channel::<OrderedRpcJob>(MAX_ORDERED_RPC_QUEUE);
     let ord_st = st.clone();
     let ord_auth = auth.clone();
     let ord_cid = hs.client_id.clone();
@@ -170,6 +172,7 @@ pub async fn run_ws_session_with_hello_timeout(
         client_id: hs.client_id.clone(),
         conn_id: hs.conn_id,
         dedup_key: hs.dedup_key,
+        client_supports_ghostsnp: hs.client_supports_ghostsnp,
         outbox: outbox.clone(),
         focused: Arc::new(AtomicU16::new(0)),
         subs_by_id: HashMap::new(),
@@ -200,13 +203,23 @@ pub async fn run_ws_session_with_hello_timeout(
 }
 
 /// Strictly parse the first WS text frame as a Kore `ControlHello`.
-/// Rejects non-JSON, Rex frames (`type` instead of `t`), and any `t != "hello"`.
+/// Rejects non-JSON, Rex frames (`type` instead of `t`), legacy v2.0 hellos
+/// (`client_id`/`protocol_version` without `api_revision`) with explicit
+/// `"legacy hello"`, unknown fields (`#[serde(deny_unknown_fields)]`), and any `t != "hello"`.
 fn parse_first_hello(txt: &str) -> Result<ControlHello, &'static str> {
     let v: Value = serde_json::from_str(txt).map_err(|_| "invalid hello JSON")?;
     if v.get("t").and_then(Value::as_str) != Some("hello") {
         return Err("expected hello");
     }
-    serde_json::from_value::<ControlHello>(v).map_err(|_| "malformed hello")
+    if (v.get("client_id").is_some() || v.get("protocol_version").is_some())
+        && v.get("api_revision").is_none()
+    {
+        return Err("legacy hello");
+    }
+    match serde_json::from_value::<kore_proto::object_model::ClientFrame>(v) {
+        Ok(kore_proto::object_model::ClientFrame::Hello(h)) => Ok(h),
+        _ => Err("malformed hello"),
+    }
 }
 
 impl SessionCtx {
@@ -482,33 +495,54 @@ impl SessionCtx {
         }
         match t {
             "request" => {
+                let raw_id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 let req: RequestFrame = match serde_json::from_value(v) {
                     Ok(r) => r,
                     Err(e) => {
-                        self.send_err(
-                            "",
-                            format!("invalid request frame: {e}"),
-                            Some(ErrorCode::BadRequest),
-                        );
+                        if let Some(id) = raw_id {
+                            let _ = self.st.event_bus.send_response(
+                                &self.client_id,
+                                self.conn_id,
+                                id,
+                                Err(kore_proto::object_model::RpcError::new(
+                                    ErrorCode::BadRequest,
+                                    format!("invalid request frame: {e}"),
+                                )),
+                            );
+                        } else {
+                            self.send_err(
+                                "",
+                                format!("invalid request frame: {e}"),
+                                Some(ErrorCode::BadRequest),
+                            );
+                        }
                         return;
                     }
                 };
                 if is_ordered_method(&req.method) {
                     if let Some(ref tx) = self.ordered_tx {
-                        let _ = tx.send(OrderedRpcJob {
-                            id: req.id,
-                            method: req.method,
-                            payload: req.payload,
-                        });
+                        let _ = tx
+                            .send(OrderedRpcJob {
+                                id: req.id,
+                                method: req.method,
+                                payload: req.payload,
+                            })
+                            .await;
                     }
                 } else {
-                    let sem = Arc::clone(&self.unordered_sem);
+                    let Ok(permit) = Arc::clone(&self.unordered_sem).acquire_owned().await else {
+                        return;
+                    };
                     let st = self.st.clone();
                     let auth = self.auth.clone();
                     let cid = self.client_id.clone();
                     let conn = self.conn_id;
                     tokio::spawn(async move {
-                        let _permit = sem.acquire_owned().await;
+                        let _permit = permit;
                         dispatch_ws_request(
                             &st,
                             &auth,
@@ -595,7 +629,8 @@ impl SessionCtx {
             .to_string();
         let since_seq = v["since_seq"].as_u64().unwrap_or(0);
         let want_sb = v["want_scrollback"].as_bool().unwrap_or(false);
-        let prefer_ghostsnp = v["snapshot_format"].as_str() == Some("ghostsnp");
+        let prefer_ghostsnp = self.client_supports_ghostsnp
+            && v["snapshot_format"].as_str() == Some("ghostsnp");
         let remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
 
         if name.is_empty() {
@@ -644,6 +679,7 @@ impl SessionCtx {
             }
             let bridge = RemoteBridge::spawn(
                 peer.ws_v2_url(),
+                self.st.identity.node_id.0.clone(),
                 self.dedup_key.forwarded_instance_id(),
                 id.clone(),
                 sub_id,
@@ -672,7 +708,7 @@ impl SessionCtx {
             );
             return;
         };
-        let attach = match self.st.pty.attach(&block_id, since_seq) {
+        let attach = match self.st.pty.attach_for_sub(&block_id, since_seq, prefer_ghostsnp) {
             Ok(a) => a,
             Err(e) => {
                 self.send_err(&id, e.to_string(), None);
@@ -759,7 +795,7 @@ impl SessionCtx {
                     // delta never duplicates queued-but-undelivered `TERM_DATA`.
                     explicit_since.max(queued_seq)
                 };
-                let Ok(att) = self.st.pty.attach(block_id, eff_since) else {
+                let Ok(att) = self.st.pty.attach_for_sub(block_id, eff_since, *prefer_ghostsnp) else {
                     return;
                 };
                 let new_seq = emit_attach_payload(

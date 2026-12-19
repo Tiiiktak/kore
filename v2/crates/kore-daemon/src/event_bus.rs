@@ -169,8 +169,62 @@ impl ClientRecord {
 struct EventBusInner {
     next_order: u64,
     clients: BTreeMap<kore_proto::object_model::ClientId, ClientRecord>,
+    /// Owned blocks from clients expired during in-band sweeps (`accept_hello`,
+    /// `list_clients`), preserved until the reaper drains `sweep_expired_clients`.
+    pending_disowns: Vec<(kore_proto::object_model::ClientId, BTreeSet<BlockId>)>,
     grace_period: Duration,
     max_message_bytes: usize,
+}
+
+/// Check whether an advertised client `vt_abi` string (e.g. `"libghostty-vt-1.1"`,
+/// `"1.1.0"`) matches this daemon's linked libghostty-vt major.minor version.
+/// `None` is treated as compatible (clients that omit `vt_abi` rely on `features`).
+fn vt_abi_compatible(client_abi: Option<&str>) -> bool {
+    let Some(raw) = client_abi.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let server_ver = kore_pty::vt_engine_version();
+    let major_minor = |s: &str| -> Option<(u32, u32)> {
+        let trimmed = s
+            .strip_prefix("libghostty-vt-")
+            .or_else(|| s.strip_prefix("ghostty-vt-"))
+            .or_else(|| s.strip_prefix('v'))
+            .unwrap_or(s);
+        let mut parts = trimmed.split('.');
+        let maj = parts.next()?.parse::<u32>().ok()?;
+        let min_str = parts.next()?.split(|c: char| !c.is_ascii_digit()).next()?;
+        let min = min_str.parse::<u32>().ok()?;
+        Some((maj, min))
+    };
+    match (major_minor(raw), major_minor(server_ver)) {
+        (Some(c), Some(s)) => c == s,
+        _ => raw == server_ver,
+    }
+}
+
+/// Append one event to a client's sliding-window replay ring (`EventRing`),
+/// popping oldest entries while `ring_bytes + wire_len > event_backlog_max_bytes`.
+/// Only marks `ring_discarded = true` if a single event alone exceeds the limit.
+fn push_ring_entry(rec: &mut ClientRecord, entry: RingEntry) {
+    if rec.ring_discarded {
+        return;
+    }
+    let wire_len = entry.wire.len();
+    if wire_len > rec.event_backlog_max_bytes {
+        rec.ring.clear();
+        rec.ring_bytes = 0;
+        rec.ring_discarded = true;
+        return;
+    }
+    while rec.ring_bytes.saturating_add(wire_len) > rec.event_backlog_max_bytes {
+        if let Some(old) = rec.ring.pop_front() {
+            rec.ring_bytes = rec.ring_bytes.saturating_sub(old.wire.len());
+        } else {
+            break;
+        }
+    }
+    rec.ring_bytes = rec.ring_bytes.saturating_add(wire_len);
+    rec.ring.push_back(entry);
 }
 
 /// Shared daemon-wide v2.1 client registry and ordered event bus.
@@ -195,6 +249,7 @@ impl EventBus {
             inner: Arc::new(Mutex::new(EventBusInner {
                 next_order: 1,
                 clients: BTreeMap::new(),
+                pending_disowns: Vec::new(),
                 grace_period,
                 max_message_bytes,
             })),
@@ -246,7 +301,8 @@ impl EventBus {
         let client_supports_ghostsnp = hello
             .features
             .iter()
-            .any(|f| f == FEATURE_SNAPSHOT_GHOSTTY_V1);
+            .any(|f| f == FEATURE_SNAPSHOT_GHOSTTY_V1)
+            && vt_abi_compatible(hello.vt_abi.as_deref());
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let expired = Self::sweep_expired_locked(&mut g);
@@ -341,17 +397,17 @@ impl EventBus {
                 features,
             };
 
-            let mut batch = Vec::with_capacity(1 + replay_frames.len());
-            if let Ok(wire) = serde_json::to_string(&ServerFrame::Welcome(welcome)) {
-                batch.push(WsFrame::Text(wire));
-            }
-            batch.extend(replay_frames);
+            let welcome_wire = serde_json::to_string(&ServerFrame::Welcome(welcome))
+                .unwrap_or_default();
 
             let joined_sessions: Vec<SessionId> = rec.joined.iter().cloned().collect();
             let client_info = rec.to_client_info(false);
             let conn_id = rec.active_conn_id;
 
-            if outbox.send_control_batch(batch).is_err() {
+            if outbox
+                .send_welcome_and_replay(WsFrame::Text(welcome_wire), replay_frames)
+                .is_err()
+            {
                 // Backlog exceeded even for replay batch: stay Lost with discarded ring.
                 let rec = g.clients.get_mut(&cid).expect("exists");
                 rec.active_outbox = None;
@@ -462,7 +518,10 @@ impl EventBus {
             features,
         };
         if let Ok(wire) = serde_json::to_string(&ServerFrame::Welcome(welcome)) {
-            if outbox.send_control(WsFrame::Text(wire)).is_err() {
+            if outbox
+                .send_welcome_and_replay(WsFrame::Text(wire), Vec::new())
+                .is_err()
+            {
                 g.clients.remove(&cid);
                 return Err(HandshakeRejected {
                     code: close_code::POLICY,
@@ -523,7 +582,7 @@ impl EventBus {
         let Some(rec) = g.clients.get_mut(client_id) else {
             return;
         };
-        if rec.active_conn_id != conn_id {
+        if rec.active_conn_id != conn_id || rec.connection_state == ConnectionState::Lost {
             return;
         }
         let now_str = rfc3339_now();
@@ -559,12 +618,31 @@ impl EventBus {
         );
     }
 
+    /// Track a block currently owned by `client_id` so grace-period expiry
+    /// disowns it cleanly even if expired via an in-band sweep.
+    pub fn record_owned_block(&self, client_id: &kore_proto::object_model::ClientId, block_id: BlockId) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = g.clients.get_mut(client_id) {
+            rec.owned_blocks.insert(block_id);
+        }
+    }
+
+    /// Stop tracking `block_id` as owned by `client_id`.
+    pub fn remove_owned_block(&self, client_id: &kore_proto::object_model::ClientId, block_id: &BlockId) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = g.clients.get_mut(client_id) {
+            rec.owned_blocks.remove(block_id);
+        }
+    }
+
     /// Expire `Lost` clients past the grace period, returning their `(client_id, owned_blocks)`
-    /// so the daemon can disown any blocks they still held.
+    /// (including any clients already removed by in-band sweeps) so the daemon can
+    /// disown every block they still held.
     pub fn sweep_expired_clients(
         &self,
     ) -> Vec<(kore_proto::object_model::ClientId, BTreeSet<BlockId>)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = std::mem::take(&mut g.pending_disowns);
         let now = Instant::now();
         let expired_ids: Vec<kore_proto::object_model::ClientId> = g
             .clients
@@ -577,7 +655,6 @@ impl EventBus {
                 .then(|| cid.clone())
             })
             .collect();
-        let mut out = Vec::with_capacity(expired_ids.len());
         for cid in expired_ids {
             if let Some(rec) = g.clients.remove(&cid) {
                 Self::emit_expired_events_locked(&mut g, &cid, &rec.principal, &rec.joined);
@@ -609,6 +686,9 @@ impl EventBus {
         let mut out = Vec::with_capacity(expired_ids.len());
         for cid in expired_ids {
             if let Some(rec) = g.clients.remove(&cid) {
+                if !rec.owned_blocks.is_empty() {
+                    g.pending_disowns.push((cid.clone(), rec.owned_blocks));
+                }
                 out.push((cid, rec.principal, rec.joined));
             }
         }
@@ -695,23 +775,16 @@ impl EventBus {
                 .unwrap_or_default();
             }
 
-            let wire_len = wire.len();
             if rec.connection_state == ConnectionState::Lost {
-                if !rec.ring_discarded {
-                    if rec.ring_bytes.saturating_add(wire_len) > rec.event_backlog_max_bytes {
-                        rec.ring.clear();
-                        rec.ring_bytes = 0;
-                        rec.ring_discarded = true;
-                    } else {
-                        rec.ring_bytes = rec.ring_bytes.saturating_add(wire_len);
-                        rec.ring.push_back(RingEntry {
-                            seq,
-                            wire,
-                            event: eff_event,
-                            call_id: call_id.clone(),
-                        });
-                    }
-                }
+                push_ring_entry(
+                    rec,
+                    RingEntry {
+                        seq,
+                        wire,
+                        event: eff_event,
+                        call_id: call_id.clone(),
+                    },
+                );
                 continue;
             }
 
@@ -721,22 +794,15 @@ impl EventBus {
             if let Some(ref outbox) = rec.active_outbox {
                 match outbox.send_control(WsFrame::Text(wire.clone())) {
                     Ok(()) => {
-                        if !rec.ring_discarded {
-                            rec.ring_bytes = rec.ring_bytes.saturating_add(wire_len);
-                            rec.ring.push_back(RingEntry {
+                        push_ring_entry(
+                            rec,
+                            RingEntry {
                                 seq,
                                 wire,
                                 event: eff_event,
                                 call_id: call_id.clone(),
-                            });
-                            while rec.ring_bytes > rec.event_backlog_max_bytes {
-                                if let Some(old) = rec.ring.pop_front() {
-                                    rec.ring_bytes = rec.ring_bytes.saturating_sub(old.wire.len());
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
+                            },
+                        );
                     }
                     Err(ControlSendError::BacklogExceeded) => {
                         let now_str = rfc3339_now();
@@ -755,24 +821,17 @@ impl EventBus {
                         ));
                     }
                     Err(ControlSendError::Closed) => {
-                        // Outbox already closed; still retain in ring up to limit while
+                        // Outbox already closed; keep sliding-window ring intact while
                         // waiting for on_disconnect.
-                        if !rec.ring_discarded {
-                            if rec.ring_bytes.saturating_add(wire_len) > rec.event_backlog_max_bytes
-                            {
-                                rec.ring.clear();
-                                rec.ring_bytes = 0;
-                                rec.ring_discarded = true;
-                            } else {
-                                rec.ring_bytes = rec.ring_bytes.saturating_add(wire_len);
-                                rec.ring.push_back(RingEntry {
-                                    seq,
-                                    wire,
-                                    event: eff_event,
-                                    call_id: call_id.clone(),
-                                });
-                            }
-                        }
+                        push_ring_entry(
+                            rec,
+                            RingEntry {
+                                seq,
+                                wire,
+                                event: eff_event,
+                                call_id: call_id.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -852,7 +911,7 @@ impl EventBus {
         let Some(rec) = g.clients.get_mut(client_id) else {
             return;
         };
-        if rec.active_conn_id != conn_id {
+        if rec.active_conn_id != conn_id || rec.connection_state == ConnectionState::Lost {
             return;
         }
         let seq = rec.last_seq();

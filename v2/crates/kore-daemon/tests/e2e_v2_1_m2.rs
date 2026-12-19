@@ -589,11 +589,21 @@ async fn e2e_m2_rpc_rest_aliases_access_levels_and_ghostsnp_negotiation() {
         "local UDS must pass Access::Local check, got: {uds_txt}"
     );
 
-    // 5. Access::Federated (`X-Kore-Node-Id`): server.status allowed, session.list refused
+    // 5. Access::Federated (`X-Kore-Node-Id`): valid UUID allowed for server.status, refused for session.list; invalid UUID -> 400 bad_request
+    let peer_uuid = "01960000-0000-7000-8000-000000000002";
+    let r_node_bad = http
+        .post(format!("{base}/api/v2/call/server.status"))
+        .bearer_auth(token)
+        .header("x-kore-node-id", "not-a-uuid")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_node_bad.status(), reqwest::StatusCode::BAD_REQUEST);
     let r_node_ok = http
         .post(format!("{base}/api/v2/call/server.status"))
         .bearer_auth(token)
-        .header("x-kore-node-id", "peer-node-1")
+        .header("x-kore-node-id", peer_uuid)
         .body("{}")
         .send()
         .await
@@ -602,7 +612,7 @@ async fn e2e_m2_rpc_rest_aliases_access_levels_and_ghostsnp_negotiation() {
     let r_node_no = http
         .post(format!("{base}/api/v2/call/session.list"))
         .bearer_auth(token)
-        .header("x-kore-node-id", "peer-node-1")
+        .header("x-kore-node-id", peer_uuid)
         .body("{}")
         .send()
         .await
@@ -790,4 +800,490 @@ async fn e2e_m2_input_dedup_in_flight_verdict_over_live_ws() {
     assert_eq!(ack_dup["t"], "term_input_ack");
     assert_eq!(ack_dup["ok"], true);
     assert_eq!(ack_dup["deduped"], true);
+}
+
+// =========================================================================
+// PR #15 M2 Round-1 Review Regression Tests (C1, H1–H3, M1, M3, L1–L5)
+// =========================================================================
+
+/// C1(d) + L5: legacy v2.0 hello closes 1008 "legacy hello"; unknown ControlHello
+/// field closes 1008 "malformed hello"; unparsable request with valid `id` replies
+/// with a `response` error carrying that `id`.
+#[tokio::test]
+async fn e2e_m2_r1_legacy_hello_deny_unknown_fields_and_malformed_request_id() {
+    let rdir = temp_dir("r1-c1-l5");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let token = "tok-r1-c1";
+    let (addr, st) = spawn_daemon(token, rdir.clone()).await;
+    guard.track(st.pty.clone());
+
+    // 1. Legacy v2.0 hello -> 1008 "legacy hello"
+    let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}"))
+        .await
+        .unwrap();
+    let (mut sink, mut stream) = ws.split();
+    sink.send(WsMsg::Text(
+        json!({ "t": "hello", "protocol_version": 2, "client_id": "legacy-mac", "client_kind": "app" }).to_string(),
+    ))
+    .await
+    .unwrap();
+    expect_close_1008(&mut stream, "legacy hello").await;
+
+    // 2. Unknown field on ControlHello -> 1008 "malformed hello"
+    let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}"))
+        .await
+        .unwrap();
+    let (mut sink, mut stream) = ws.split();
+    sink.send(WsMsg::Text(
+        json!({ "t": "hello", "api_revision": 1, "client_id": "sneaky" }).to_string(),
+    ))
+    .await
+    .unwrap();
+    expect_close_1008(&mut stream, "malformed hello").await;
+
+    // 3. Valid hello, then unparsable request with an explicit `id` -> response error matching `id`
+    let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}"))
+        .await
+        .unwrap();
+    let (mut sink, mut stream) = ws.split();
+    sink.send(WsMsg::Text(json!({ "t": "hello", "api_revision": 1 }).to_string()))
+        .await
+        .unwrap();
+    let w = next_text_json(&mut stream).await;
+    assert_eq!(w["t"], "welcome");
+
+    sink.send(WsMsg::Text(json!({ "t": "request", "id": "req-bad-42" }).to_string()))
+        .await
+        .unwrap();
+    let resp = next_text_json(&mut stream).await;
+    assert_eq!(resp["t"], "response");
+    assert_eq!(resp["id"], "req-bad-42");
+    assert!(resp.get("payload").is_none() || resp["payload"].is_null());
+    assert_eq!(resp["error"]["code"], "bad_request");
+}
+
+/// H1 + H1 minors (Probe P1): GHOSTSNP raw state is captured atomically under the
+/// same lock as `vp.seq`, and `sub.snapshot_format:"ghostsnp"` requires both
+/// `hello.features` containing `snapshot.ghostty.v1` and compatible `vt_abi`.
+#[tokio::test]
+async fn e2e_m2_r1_ghostsnp_atomic_seq_and_feature_abi_gating() {
+    let rdir = temp_dir("r1-h1");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let token = "tok-r1-h1";
+    let (addr, st) = spawn_daemon(token, rdir.clone()).await;
+    guard.track(st.pty.clone());
+
+    let blk = st
+        .pty
+        .create_block(CreateBlockOpts {
+            name: Some("p1".into()),
+            cwd: Some("/tmp".into()),
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "sleep 0.5; i=0; while [ $i -lt 300 ]; do echo LINE_$i; i=$((i+1)); done; sleep 60".into(),
+            ]),
+            size: Some(PaneSize::clamped(80, 24, 640, 384)),
+            ephemeral: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Capture BEFORE burst atomically with `attach_for_sub(..., true)`.
+    let att0 = st.pty.attach_for_sub(&blk.id, 0, true).unwrap();
+    let vp0 = att0.viewport.clone().expect("viewport");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // Encode OLD capture AFTER burst — must still hold seq-0 state, NOT seq-2890!
+    let b1 = PtyManager::encode_viewport_snapshot(&vp0, att0.ghostty_raw.as_deref()).unwrap();
+    assert_eq!(&b1[..8], MAGIC_GHOSTSNP);
+    let g1 = GhosttySnapshot::from_bytes(&b1).unwrap();
+
+    let att2 = st.pty.attach_for_sub(&blk.id, 0, true).unwrap();
+    let vp2 = att2.viewport.clone().expect("viewport2");
+    let b2 = PtyManager::encode_viewport_snapshot(&vp2, att2.ghostty_raw.as_deref()).unwrap();
+    let g2 = GhosttySnapshot::from_bytes(&b2).unwrap();
+
+    assert!(vp2.seq > vp0.seq, "burst should advance seq");
+    assert_eq!(g1.meta.seq, vp0.seq);
+    assert_ne!(
+        g1.raw_ghostty, g2.raw_ghostty,
+        "GHOSTSNP raw state must match vp0.seq, not later live VT state"
+    );
+
+    // Minor: client without `snapshot.ghostty.v1` feature OR with incompatible `vt_abi`
+    // gets KORESNP1 even if sub asks for `snapshot_format: "ghostsnp"`.
+    for hello_payload in [
+        json!({ "t": "hello", "api_revision": 1 }),
+        json!({
+            "t": "hello",
+            "api_revision": 1,
+            "features": [FEATURE_SNAPSHOT_GHOSTTY_V1],
+            "vt_abi": "libghostty-vt-9.9"
+        }),
+    ] {
+        let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}"))
+            .await
+            .unwrap();
+        let (mut sink, mut stream) = ws.split();
+        sink.send(WsMsg::Text(hello_payload.to_string())).await.unwrap();
+        let _w = next_text_json(&mut stream).await;
+        sink.send(WsMsg::Text(
+            json!({ "t": "sub", "id": "s1", "sub_id": 1, "name": blk.id, "snapshot_format": "ghostsnp" }).to_string(),
+        ))
+        .await
+        .unwrap();
+        let magic = loop {
+            if let WsMsg::Binary(raw) = tokio::time::timeout(Duration::from_secs(4), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                if let Some((FTYPE_TERM_VIEWPORT, 1, _, pl)) = unpack_frame(&raw) {
+                    break pl[..8].to_vec();
+                }
+            }
+        };
+        assert_eq!(magic.as_slice(), MAGIC_KORESNP1, "must fall back to KORESNP1 for {hello_payload}");
+    }
+}
+
+/// H2 (Probe P2): share link whose block is not in the object model fails closed (401)
+/// instead of falling back to an unrelated session; `POST /api/v2/shares` stores exact scope.
+#[tokio::test]
+async fn e2e_m2_r1_share_fails_closed_for_unmodeled_block() {
+    let rdir = temp_dir("r1-h2");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let token = "tok-r1-h2";
+    let (addr, st) = spawn_daemon(token, rdir.clone()).await;
+    guard.track(st.pty.clone());
+
+    let private_bid = BlockId::from_uuid(mint_uuid_v7());
+    let _private_sid = seed_session_with_block(&st, "private-work", private_bid.clone());
+
+    // Unmodeled PTY block shared via legacy `create_share` (no session_id/block_id):
+    let _blk = st
+        .pty
+        .create_block(CreateBlockOpts {
+            name: Some("shared-pane".into()),
+            cwd: Some("/tmp".into()),
+            command: Some(vec!["/bin/sh".into()]),
+            size: Some(PaneSize::clamped(80, 24, 640, 384)),
+            ephemeral: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (_rec, share_tok) = st.store.shares.create_share(
+        String::new(),
+        "shared-pane".into(),
+        "read".into(),
+        600,
+        "lbl".into(),
+        "terminal".into(),
+        "terminal".into(),
+    );
+
+    // WS upgrade with unresolvable share MUST fail closed (HTTP 401), never fall back to private_sid!
+    let err = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={share_tok}"))
+        .await
+        .expect_err("unresolvable share link must be rejected");
+    let msg = err.to_string();
+    assert!(msg.contains("401"), "expected 401 unauthorized, got: {msg}");
+
+    // POST /api/v2/shares for an unmodeled block returns 404; for a modeled block succeeds with scope.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let r_missing = http
+        .post(format!("http://{addr}/api/v2/shares"))
+        .bearer_auth(token)
+        .json(&json!({ "name": "shared-pane" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let r_ok = http
+        .post(format!("http://{addr}/api/v2/shares"))
+        .bearer_auth(token)
+        .json(&json!({ "block_id": private_bid.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+}
+
+/// H3 + L2 + L3 + L4 (Probes P3 & P8):
+/// - Sliding-window replay ring survives events while `Lost` (`replayed: Some(true)`).
+/// - Full ring resume is not rejected by `welcome` bytes pushing over `event_backlog_max_bytes`.
+/// - Backlog-exceeded close followed by `on_disconnect` does NOT emit duplicate Lost events.
+/// - In-band sweep preserves `owned_blocks` for `sweep_expired_clients()`.
+#[tokio::test]
+async fn e2e_m2_r1_replay_ring_welcome_exempt_no_dup_lost_and_sweep_disowns() {
+    use kore_daemon::auth::AuthContext;
+    use kore_daemon::event_bus::EventBus;
+    use kore_daemon::ws::outbox::{PriorityOutbox, WsFrame};
+    use kore_proto::object_model::{
+        ControlHello, Event, EventScope, HostId, HostsChangedPayload, NodeId, ServerFrame,
+    };
+
+    let hid = HostId("00000000-0000-4000-8000-000000000001".into());
+    let nid = NodeId("01960000-0000-7000-8000-000000000001".into());
+    let auth = AuthContext::local_current_user(None);
+
+    async fn drain(rx: &mut kore_daemon::ws::outbox::OutboxReceiver) -> Vec<WsFrame> {
+        let mut out = Vec::new();
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(30), rx.recv()).await {
+            out.push(f);
+        }
+        out
+    }
+
+    // --- Part A (H3 / Probe P8): sliding-window ring survives events while Lost ---
+    let bus = EventBus::new();
+    let limit = 3000usize;
+    let (tx1, mut rx1) = PriorityOutbox::with_backlog_limit(limit);
+    let hs1 = bus
+        .accept_hello(
+            ControlHello { api_revision: Some(1), ..Default::default() },
+            &auth,
+            &tx1,
+            &hid,
+            &nid,
+            "b",
+        )
+        .unwrap();
+    let tok1 = drain(&mut rx1)
+        .await
+        .into_iter()
+        .find_map(|f| match f {
+            WsFrame::Text(s) => match serde_json::from_str::<ServerFrame>(&s).ok()? {
+                ServerFrame::Welcome(w) => Some(w.client.reconnect_token),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    bus.set_event_scope(&hs1.client_id, EventScope::All);
+    let mut last = 0u64;
+    for i in 0..80 {
+        bus.publish(
+            Event::HostsChanged(HostsChangedPayload { hash: format!("h{i:0>150}") }),
+            None,
+            None,
+        );
+        for f in drain(&mut rx1).await {
+            if let WsFrame::Text(s) = f {
+                if let Ok(ServerFrame::Event(e)) = serde_json::from_str::<ServerFrame>(&s) {
+                    last = e.seq;
+                }
+            }
+        }
+    }
+    bus.on_disconnect(&hs1.client_id, hs1.conn_id);
+    bus.publish(
+        Event::HostsChanged(HostsChangedPayload { hash: "while-lost".into() }),
+        None,
+        None,
+    );
+    let (tx2, mut rx2) = PriorityOutbox::with_backlog_limit(limit);
+    let hs2 = bus
+        .accept_hello(
+            ControlHello {
+                api_revision: Some(1),
+                reconnect_token: Some(tok1),
+                last_seq: Some(last),
+                ..Default::default()
+            },
+            &auth,
+            &tx2,
+            &hid,
+            &nid,
+            "b",
+        )
+        .unwrap();
+    assert_eq!(hs2.replayed, Some(true), "H3: missed 2 small events while Lost must replay");
+    let replayed_frames = drain(&mut rx2).await;
+    assert!(replayed_frames.len() >= 2, "expected welcome + missed events");
+
+    // --- Part B (L4 / Probe P3): full-ring resume succeeds (welcome exempt from backlog budget) ---
+    let bus_b = EventBus::new();
+    let limit_b = 4000usize;
+    let (txb1, mut rxb1) = PriorityOutbox::with_backlog_limit(limit_b);
+    let hsb1 = bus_b
+        .accept_hello(
+            ControlHello { api_revision: Some(1), ..Default::default() },
+            &auth,
+            &txb1,
+            &hid,
+            &nid,
+            "b",
+        )
+        .unwrap();
+    let tok_b = drain(&mut rxb1)
+        .await
+        .into_iter()
+        .find_map(|f| match f {
+            WsFrame::Text(s) => match serde_json::from_str::<ServerFrame>(&s).ok()? {
+                ServerFrame::Welcome(w) => Some(w.client.reconnect_token),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    bus_b.set_event_scope(&hsb1.client_id, EventScope::All);
+    let mut seqs_b = Vec::new();
+    for i in 0..40 {
+        bus_b.publish(
+            Event::HostsChanged(HostsChangedPayload { hash: format!("{i:0>150}") }),
+            None,
+            None,
+        );
+        for f in drain(&mut rxb1).await {
+            if let WsFrame::Text(s) = f {
+                if let Ok(ServerFrame::Event(e)) = serde_json::from_str::<ServerFrame>(&s) {
+                    seqs_b.push(e.seq);
+                }
+            }
+        }
+    }
+    let ask_b = seqs_b.last().copied().unwrap() - 15;
+    let (txb2, mut rxb2) = PriorityOutbox::with_backlog_limit(limit_b);
+    let hsb2 = bus_b
+        .accept_hello(
+            ControlHello {
+                api_revision: Some(1),
+                reconnect_token: Some(tok_b),
+                last_seq: Some(ask_b),
+                ..Default::default()
+            },
+            &auth,
+            &txb2,
+            &hid,
+            &nid,
+            "b",
+        )
+        .expect("L4: fitting ring + welcome must not overflow backlog");
+    assert_eq!(hsb2.replayed, Some(true));
+    let _ = drain(&mut rxb2).await;
+
+    // --- Part C (L2): backlog close + on_disconnect emits only ONE Lost event ---
+    let bus_c = EventBus::new();
+    let (tx_w, mut rx_w) = PriorityOutbox::new();
+    let hsw = bus_c
+        .accept_hello(
+            ControlHello { api_revision: Some(1), ..Default::default() },
+            &auth,
+            &tx_w,
+            &hid,
+            &nid,
+            "b",
+        )
+        .unwrap();
+    bus_c.set_event_scope(&hsw.client_id, EventScope::All);
+    let _ = drain(&mut rx_w).await;
+
+    let (tx_slow, _rx_slow) = PriorityOutbox::with_backlog_limit(512);
+    let hs_slow = bus_c
+        .accept_hello(
+            ControlHello { api_revision: Some(1), ..Default::default() },
+            &auth,
+            &tx_slow,
+            &hid,
+            &nid,
+            "b",
+        )
+        .unwrap();
+    bus_c.set_event_scope(&hs_slow.client_id, EventScope::All);
+    let _ = drain(&mut rx_w).await;
+
+    // Overflow slow client (never draining _rx_slow) -> triggers backlog close -> Lost.
+    for i in 0..8 {
+        bus_c.publish(
+            Event::HostsChanged(HostsChangedPayload { hash: format!("ov{i:0>150}") }),
+            None,
+            None,
+        );
+    }
+    // Session task later calls on_disconnect -> must NOT publish a second Lost event!
+    bus_c.on_disconnect(&hs_slow.client_id, hs_slow.conn_id);
+    let watcher_frames = drain(&mut rx_w).await;
+    let lost_count = watcher_frames
+        .iter()
+        .filter(|f| match f {
+            WsFrame::Text(s) => match serde_json::from_str::<ServerFrame>(s).ok() {
+                Some(ServerFrame::Event(e)) => matches!(
+                    e.payload,
+                    Event::ClientChanged(ref p)
+                        if p.client.client_id == hs_slow.client_id
+                            && p.client.connection_state
+                                == Some(kore_proto::object_model::ConnectionState::Lost)
+                ),
+                _ => false,
+            },
+            _ => false,
+        })
+        .count();
+    assert_eq!(lost_count, 1, "L2: must emit Lost exactly once after backlog close");
+
+    // --- Part D (L3): in-band sweep preserves owned_blocks for sweep_expired_clients ---
+    let bus_d = EventBus::with_config(Duration::from_millis(20), 4 * 1024 * 1024);
+    let (tx_d, _rx_d) = PriorityOutbox::new();
+    let hs_d = bus_d
+        .accept_hello(
+            ControlHello { api_revision: Some(1), ..Default::default() },
+            &auth,
+            &tx_d,
+            &hid,
+            &nid,
+            "b",
+        )
+        .unwrap();
+    let owned_bid = BlockId::from_uuid(mint_uuid_v7());
+    bus_d.record_owned_block(&hs_d.client_id, owned_bid.clone());
+    bus_d.on_disconnect(&hs_d.client_id, hs_d.conn_id);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Trigger in-band sweep via list_clients() BEFORE background reaper runs!
+    let _ = bus_d.list_clients(&[], None);
+    let disowns = bus_d.sweep_expired_clients();
+    assert!(
+        disowns
+            .iter()
+            .any(|(cid, blks)| cid == &hs_d.client_id && blks.contains(&owned_bid)),
+        "L3: owned_blocks must still be returned by sweep_expired_clients after in-band sweep"
+    );
+}
+
+/// M3 (Probe P6): DRR negative deficit carry-over keeps oversized BYTES_DATA
+/// frames fair (~50/50) against Background terminal frames.
+#[tokio::test]
+async fn e2e_m2_r1_drr_large_bytes_frames_fair_share() {
+    use kore_daemon::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
+
+    let (tx, mut rx) = PriorityOutbox::new();
+    for _ in 0..16 {
+        tx.send_bytes_data(bytes::Bytes::from(vec![0u8; 256 * 1024]));
+    }
+    for _ in 0..400 {
+        tx.send(
+            OutboxTier::Background,
+            WsFrame::Binary(bytes::Bytes::from(vec![0x80u8; 4 * 1024])),
+        );
+    }
+    let (mut by, mut term) = (0usize, 0usize);
+    while by + term < 2 * 1024 * 1024 {
+        match rx.recv().await.unwrap() {
+            WsFrame::Binary(b) if b[0] == 0 => by += b.len(),
+            WsFrame::Binary(b) => term += b.len(),
+            _ => {}
+        }
+    }
+    assert!(
+        by <= term * 2 && term <= by * 2,
+        "DRR must split ~50/50 even for 256 KiB bytes frames (got bytes={}KiB term={}KiB)",
+        by / 1024,
+        term / 1024
+    );
 }

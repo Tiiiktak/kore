@@ -81,6 +81,10 @@ pub struct BlockAttach {
     pub block: BlockInfo,
     /// Present when client cannot delta-resume (`since_seq == 0` or evicted).
     pub viewport: Option<ViewportSnapshot>,
+    /// Optional raw libghostty-vt snapshot bytes captured atomically under the
+    /// exact same `blocks` lock as `viewport` so `GHOSTSNP` metadata `seq` and
+    /// raw VT bytes can never diverge.
+    pub ghostty_raw: Option<Vec<u8>>,
     /// Present when client delta-resumes cleanly from `since_seq` with zero wipe!
     pub resume_delta: Option<(u64, Bytes)>,
     /// True when `since_seq > 0` could not be resumed from the retained byte ring

@@ -169,9 +169,15 @@ pub fn authenticate_request(
             .get("x-kore-node-id")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+            .filter(|s| !s.is_empty())
         {
-            let node_id = NodeId(raw_node.to_string());
+            if uuid::Uuid::parse_str(raw_node).is_err() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    format!("invalid X-Kore-Node-Id UUID: {raw_node:?}"),
+                ));
+            }
+            let node_id = NodeId(raw_node.to_ascii_lowercase());
             return Ok(AuthContext {
                 caller: CallerKind::Node,
                 identity: PrincipalIdentity::Node {
@@ -206,20 +212,37 @@ pub fn authenticate_request(
     }
 
     if let Some(share) = st.store.shares.verify_share_token(tok) {
-        let (session_id, block_id) = resolve_share_target(st, &share);
+        let Some((session_id, block_id)) = resolve_share_target(st, &share) else {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "share target block is not resolvable in object model",
+            ));
+        };
         return Ok(AuthContext::share_for(share.id, session_id, block_id));
     }
 
     Err(RpcError::new(ErrorCode::Unauthorized, "unauthorized"))
 }
 
+/// Fail-closed share scope resolution: resolves ONLY by explicit `(session_id, block_id)`
+/// or exact `block_id` present in `object_model.json`. Never matches non-unique labels
+/// and never falls back to another session.
 fn resolve_share_target(
     st: &DaemonState,
     share: &crate::share_store::ShareRecord,
-) -> (SessionId, BlockId) {
+) -> Option<(SessionId, BlockId)> {
+    let snap = st.model_store.snapshot();
     if let (Some(sid), Some(bid)) = (share.session_id.as_deref(), share.block_id.as_deref()) {
         if !sid.is_empty() && !bid.is_empty() {
-            return (SessionId::new(sid), BlockId::new(bid));
+            // If the block is present in the store, ensure its session matches.
+            if let Some(blk) = snap.blocks.iter().find(|b| b.block_id.as_str() == bid) {
+                return Some((blk.session_id.clone(), blk.block_id.clone()));
+            }
+            // Explicit scoped share: accept only if the session itself still exists.
+            if snap.sessions.iter().any(|s| s.session_id.as_str() == sid) {
+                return Some((SessionId::new(sid), BlockId::new(bid)));
+            }
+            return None;
         }
     }
     let resolved_bid = share
@@ -228,19 +251,8 @@ fn resolve_share_target(
         .filter(|s| !s.is_empty())
         .or_else(|| st.pty.resolve_block_id(&share.name))
         .unwrap_or_else(|| share.name.clone());
-    let snap = st.model_store.snapshot();
-    if let Some(blk) = snap
-        .blocks
+    snap.blocks
         .iter()
-        .find(|b| b.block_id.as_str() == resolved_bid || b.label == share.name)
-    {
-        return (blk.session_id.clone(), blk.block_id.clone());
-    }
-    let sid = share
-        .session_id
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| snap.sessions.first().map(|s| s.session_id.0.clone()))
-        .unwrap_or_default();
-    (SessionId::new(sid), BlockId::new(resolved_bid))
+        .find(|b| b.block_id.as_str() == resolved_bid)
+        .map(|blk| (blk.session_id.clone(), blk.block_id.clone()))
 }

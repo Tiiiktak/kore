@@ -4556,6 +4556,7 @@ pub enum ServerFrame {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlHello {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_revision: Option<u32>,

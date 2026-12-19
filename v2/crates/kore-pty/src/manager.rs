@@ -577,6 +577,18 @@ impl PtyManager {
 
     /// Viewport-first attach: returns ONLY visible viewport (~2.6 KiB) or exact `since_seq` delta!
     pub fn attach(&self, block_id: &str, since_seq: u64) -> Result<BlockAttach> {
+        self.attach_for_sub(block_id, since_seq, false)
+    }
+
+    /// Attach to `block_id`, optionally capturing raw `libghostty-vt` snapshot
+    /// bytes atomically under the exact same `blocks` lock as `viewport_snapshot(head)`
+    /// so `GHOSTSNP` `meta.seq` and raw VT state are always at the identical seq.
+    pub fn attach_for_sub(
+        &self,
+        block_id: &str,
+        since_seq: u64,
+        capture_ghostty_raw: bool,
+    ) -> Result<BlockAttach> {
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let blk = map
             .get(block_id)
@@ -588,6 +600,7 @@ impl PtyManager {
             return Ok(BlockAttach {
                 block: blk.info.clone(),
                 viewport: None,
+                ghostty_raw: None,
                 resume_delta: Some((delta_head, delta)),
                 had_gap: false,
                 rx,
@@ -595,48 +608,49 @@ impl PtyManager {
         }
         let mut vp = blk.vt.viewport_snapshot(head, false);
         apply_shim_canonical_echo(&mut vp, blk.shim_mode_bits);
+        let ghostty_raw = if capture_ghostty_raw {
+            blk.vt.ghostty_snapshot_raw()
+        } else {
+            None
+        };
         Ok(BlockAttach {
             block: blk.info.clone(),
             viewport: Some(vp),
+            ghostty_raw,
             resume_delta: None,
             had_gap: resume.had_gap,
             rx,
         })
     }
 
-    /// Encode a `TERM_VIEWPORT` (`0x02`) payload for `block_id`, using native
-    /// `GHOSTSNP` when `prefer_ghostsnp` is true AND the compressed payload fits
-    /// within `MAX_GHOSTSNP_BYTES` (512 KiB), otherwise falling back seamlessly
-    /// to `KORESNP1` (`PROTOCOL_V2.md` §2.5).
-    pub fn encode_viewport_for_sub(
-        &self,
-        block_id: &str,
+    /// Encode a `TERM_VIEWPORT` (`0x02`) payload from an atomically captured
+    /// `(vp, ghostty_raw)` pair: uses native `GHOSTSNP` when `ghostty_raw` is
+    /// present AND the compressed payload fits within `MAX_GHOSTSNP_BYTES`
+    /// (512 KiB), otherwise falls back seamlessly to `KORESNP1` (`PROTOCOL_V2.md` §2.5).
+    ///
+    /// Never re-locks `self.blocks` or re-reads live VT state, guaranteeing
+    /// `meta.seq` and `raw_ghostty` are always from the exact same instant.
+    pub fn encode_viewport_snapshot(
         vp: &kore_proto::snapshot::ViewportSnapshot,
-        prefer_ghostsnp: bool,
+        ghostty_raw: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        if prefer_ghostsnp {
-            let raw_ghostty = {
-                let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(block_id).and_then(|blk| blk.vt.ghostty_snapshot_raw())
+        if let Some(raw) = ghostty_raw {
+            let gsnap = kore_proto::snapshot::GhosttySnapshot {
+                meta: kore_proto::snapshot::GhosttySnapshotMeta {
+                    seq: vp.seq,
+                    scrollback_lines: vp.scrollback_lines,
+                    scrollback_base_line: vp.scrollback_base_line,
+                    scrollback_epoch: vp.scrollback_epoch,
+                    mode_bits: vp.mode_bits,
+                    title: vp.title.clone(),
+                    cwd: vp.cwd.clone(),
+                    ghostty_vt_version: crate::vt_engine_version().to_string(),
+                },
+                raw_ghostty: raw.to_vec(),
             };
-            if let Some(raw_ghostty) = raw_ghostty {
-                let gsnap = kore_proto::snapshot::GhosttySnapshot {
-                    meta: kore_proto::snapshot::GhosttySnapshotMeta {
-                        seq: vp.seq,
-                        scrollback_lines: vp.scrollback_lines,
-                        scrollback_base_line: vp.scrollback_base_line,
-                        scrollback_epoch: vp.scrollback_epoch,
-                        mode_bits: vp.mode_bits,
-                        title: vp.title.clone(),
-                        cwd: vp.cwd.clone(),
-                        ghostty_vt_version: crate::vt_engine_version().to_string(),
-                    },
-                    raw_ghostty,
-                };
-                if let Ok(bytes) = gsnap.to_bytes(true) {
-                    if bytes.len() <= kore_proto::snapshot::MAX_GHOSTSNP_BYTES {
-                        return Ok(bytes);
-                    }
+            if let Ok(bytes) = gsnap.to_bytes(true) {
+                if bytes.len() <= kore_proto::snapshot::MAX_GHOSTSNP_BYTES {
+                    return Ok(bytes);
                 }
             }
         }

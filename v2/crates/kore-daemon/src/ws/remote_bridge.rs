@@ -57,6 +57,7 @@ impl RemoteBridge {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         ws_url: String,
+        self_node_id: String,
         client_id: String,
         local_id: String,
         local_sub_id: u16,
@@ -78,6 +79,7 @@ impl RemoteBridge {
         };
         let task = tokio::spawn(run_remote_bridge(
             ws_url,
+            self_node_id,
             client_id,
             node_ip,
             name,
@@ -209,6 +211,7 @@ struct BridgeProfile {
 #[allow(clippy::too_many_arguments)]
 async fn run_remote_bridge(
     ws_url: String,
+    self_node_id: String,
     client_id: String,
     node_ip: String,
     name: String,
@@ -219,7 +222,17 @@ async fn run_remote_bridge(
     profile: BridgeProfile,
 ) {
     let connect_fut = tokio::time::timeout(BRIDGE_CONNECT_TIMEOUT, async {
-        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("invalid remote ws url {ws_url}: {e}"))?;
+        if !self_node_id.is_empty() {
+            if let Ok(hv) = self_node_id.parse() {
+                req.headers_mut().insert("x-kore-node-id", hv);
+            }
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(req)
             .await
             .map_err(|e| format!("remote host {node_ip} unreachable: {e}"))?;
         let (mut sink, mut stream) = ws.split();

@@ -247,13 +247,23 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
         }
     }
 
-    // REST ui-prompt & open-url endpoints remain reachable until M3/M6 migration
-    http.post(format!("{base}/api/v2/ui-prompt")).bearer_auth(token)
+    // REST ui-prompt & open-url return explicit 501 not_supported in v2.1 M2 until M3/M4 control RPCs
+    let r_prompt = http
+        .post(format!("{base}/api/v2/ui-prompt"))
+        .bearer_auth(token)
         .json(&json!({ "title": "Confirm", "message": "Ship v2?", "kind": "confirm" }))
-        .send().await.unwrap().error_for_status().unwrap();
-    http.post(format!("{base}/api/v2/open-url")).bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_prompt.status().as_u16(), 501);
+    let r_open = http
+        .post(format!("{base}/api/v2/open-url"))
+        .bearer_auth(token)
         .json(&json!({ "url": "https://kore.local/report" }))
-        .send().await.unwrap().error_for_status().unwrap();
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_open.status().as_u16(), 501);
 
     let _ = state.pty.kill_block(&blk.id);
     let _ = std::fs::remove_dir_all(&rdir);

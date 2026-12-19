@@ -172,9 +172,10 @@ fn frame_kind_for(frame: &WsFrame) -> FrameKind {
 
 struct OutboxInner {
     queues: [VecDeque<QueuedFrame>; 4],
-    /// Non-evicting Control Lane FIFO carrying `welcome`, `response`, `event`,
-    /// `BYTES_CREDIT`, and `BYTES_END` strictly after Tier 0 and before Tier 1.
-    control_queue: VecDeque<WsFrame>,
+    /// Non-evicting Control Lane FIFO carrying `(frame, counted_backlog_bytes)`.
+    /// `welcome` carries `counted_backlog_bytes = 0` so it never causes a fitting
+    /// replay ring to exceed `event_backlog_max_bytes`.
+    control_queue: VecDeque<(WsFrame, usize)>,
     control_bytes: usize,
     event_backlog_max_bytes: usize,
     /// Non-evicting byte transfer queue carrying `0x0A BYTES_DATA`, scheduled
@@ -284,7 +285,7 @@ impl PriorityOutbox {
                 Err(ControlSendError::BacklogExceeded)
             } else {
                 g.control_bytes = g.control_bytes.saturating_add(sz);
-                g.control_queue.push_back(frame);
+                g.control_queue.push_back((frame, sz));
                 Ok(())
             }
         };
@@ -316,7 +317,54 @@ impl PriorityOutbox {
             } else {
                 g.control_bytes = g.control_bytes.saturating_add(total);
                 for frame in frames {
-                    g.control_queue.push_back(frame);
+                    let sz = frame.byte_len();
+                    g.control_queue.push_back((frame, sz));
+                }
+                Ok(())
+            }
+        };
+        self.shared.notify.notify_one();
+        if res.is_err() {
+            self.shared.notify.notify_waiters();
+            self.shared.resync_notify.notify_waiters();
+        }
+        res
+    }
+
+    /// Atomically enqueue a `ControlWelcome` followed by zero or more replayed
+    /// `Event` frames onto the Control Lane.
+    ///
+    /// Exempts the `welcome` frame's own bytes from the `event_backlog_max_bytes`
+    /// check so a replay ring that fits within `event_backlog_max_bytes` is never
+    /// spuriously rejected on reconnect because of the ~500-byte welcome envelope.
+    pub fn send_welcome_and_replay(
+        &self,
+        welcome: WsFrame,
+        replay: Vec<WsFrame>,
+    ) -> Result<(), ControlSendError> {
+        let res = {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Err(ControlSendError::Closed);
+            }
+            let replay_bytes: usize = replay
+                .iter()
+                .map(WsFrame::byte_len)
+                .fold(0usize, |a, b| a.saturating_add(b));
+            if g.control_bytes.saturating_add(replay_bytes) > g.event_backlog_max_bytes {
+                g.control_queue.clear();
+                g.control_bytes = 0;
+                g.closed = true;
+                g.aborted = true;
+                g.pending_close = Some((close_code::POLICY, "event backlog exceeded".into()));
+                Err(ControlSendError::BacklogExceeded)
+            } else {
+                // Track queued replay bytes; welcome is exempt from backlog budget.
+                g.control_bytes = g.control_bytes.saturating_add(replay_bytes);
+                g.control_queue.push_back((welcome, 0));
+                for frame in replay {
+                    let sz = frame.byte_len();
+                    g.control_queue.push_back((frame, sz));
                 }
                 Ok(())
             }
@@ -1077,8 +1125,8 @@ impl OutboxReceiver {
                     return Some(item.frame);
                 }
                 // 2. Control Lane (FIFO, never evicts): welcome, response, event, BYTES_CREDIT, BYTES_END.
-                if let Some(frame) = g.control_queue.pop_front() {
-                    g.control_bytes = g.control_bytes.saturating_sub(frame.byte_len());
+                if let Some((frame, counted)) = g.control_queue.pop_front() {
+                    g.control_bytes = g.control_bytes.saturating_sub(counted);
                     return Some(frame);
                 }
                 // 3. Tier 1 (Active focused pane).
@@ -1104,28 +1152,43 @@ impl OutboxReceiver {
                         }
                     }
                     (true, true) => {
-                        let frame = match g.drr_turn {
-                            DrrTurn::Bytes => {
-                                if g.drr_bytes_deficit <= 0 {
-                                    g.drr_bytes_deficit += DRR_QUANTUM_BYTES;
+                        // True Deficit Round Robin with negative-deficit carry-over:
+                        // if a queue sent an oversized frame on an earlier round, it
+                        // pays off its deficit (quantum per turn) without sending until
+                        // its deficit becomes positive again, preserving ~50/50 fairness.
+                        let frame = loop {
+                            match g.drr_turn {
+                                DrrTurn::Bytes => {
+                                    if g.drr_bytes_deficit <= 0 {
+                                        g.drr_bytes_deficit += DRR_QUANTUM_BYTES;
+                                        if g.drr_bytes_deficit <= 0 {
+                                            g.drr_turn = DrrTurn::TermBgBulk;
+                                            continue;
+                                        }
+                                    }
+                                    let f = g.bytes_queue.pop_front().expect("checked non-empty");
+                                    g.drr_bytes_deficit -= f.byte_len() as isize;
+                                    if g.drr_bytes_deficit <= 0 || g.bytes_queue.is_empty() {
+                                        g.drr_turn = DrrTurn::TermBgBulk;
+                                    }
+                                    break f;
                                 }
-                                let f = g.bytes_queue.pop_front().expect("checked non-empty");
-                                g.drr_bytes_deficit -= f.byte_len() as isize;
-                                if g.drr_bytes_deficit <= 0 || g.bytes_queue.is_empty() {
-                                    g.drr_turn = DrrTurn::TermBgBulk;
+                                DrrTurn::TermBgBulk => {
+                                    if g.drr_term_deficit <= 0 {
+                                        g.drr_term_deficit += DRR_QUANTUM_BYTES;
+                                        if g.drr_term_deficit <= 0 {
+                                            g.drr_turn = DrrTurn::Bytes;
+                                            continue;
+                                        }
+                                    }
+                                    let f = Self::pop_term_bg_or_bulk(&mut g)
+                                        .expect("checked non-empty");
+                                    g.drr_term_deficit -= f.byte_len() as isize;
+                                    if g.drr_term_deficit <= 0 || !Self::has_term_bg_or_bulk(&g) {
+                                        g.drr_turn = DrrTurn::Bytes;
+                                    }
+                                    break f;
                                 }
-                                f
-                            }
-                            DrrTurn::TermBgBulk => {
-                                if g.drr_term_deficit <= 0 {
-                                    g.drr_term_deficit += DRR_QUANTUM_BYTES;
-                                }
-                                let f = Self::pop_term_bg_or_bulk(&mut g).expect("checked non-empty");
-                                g.drr_term_deficit -= f.byte_len() as isize;
-                                if g.drr_term_deficit <= 0 || !Self::has_term_bg_or_bulk(&g) {
-                                    g.drr_turn = DrrTurn::Bytes;
-                                }
-                                f
                             }
                         };
                         return Some(frame);

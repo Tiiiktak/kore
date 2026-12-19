@@ -64,7 +64,7 @@ pub(crate) fn emit_attach_payload(
             return seq;
         }
         if !outbox.is_closed() {
-            if let Ok(full) = st.pty.attach(block_id, 0) {
+            if let Ok(full) = st.pty.attach_for_sub(block_id, 0, prefer_ghostsnp) {
                 if let Some(vp) = full.viewport {
                     let mut resync = Vec::with_capacity(2);
                     let ev = serde_json::to_vec(&json!({
@@ -79,9 +79,10 @@ pub(crate) fn emit_attach_payload(
                         vp.seq,
                         &ev,
                     )));
-                    if let Ok(snap_bytes) =
-                        st.pty.encode_viewport_for_sub(block_id, &vp, prefer_ghostsnp)
-                    {
+                    if let Ok(snap_bytes) = kore_pty::PtyManager::encode_viewport_snapshot(
+                        &vp,
+                        if prefer_ghostsnp { full.ghostty_raw.as_deref() } else { None },
+                    ) {
                         resync.push(WsFrame::Binary(pack_frame(
                             FTYPE_TERM_VIEWPORT,
                             sub_id,
@@ -112,7 +113,10 @@ pub(crate) fn emit_attach_payload(
             .unwrap_or_default();
             batch.push(WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev)));
         }
-        if let Ok(snap_bytes) = st.pty.encode_viewport_for_sub(block_id, vp, prefer_ghostsnp) {
+        if let Ok(snap_bytes) = kore_pty::PtyManager::encode_viewport_snapshot(
+            vp,
+            if prefer_ghostsnp { attach.ghostty_raw.as_deref() } else { None },
+        ) {
             batch.push(WsFrame::Binary(pack_frame(
                 FTYPE_TERM_VIEWPORT,
                 sub_id,
@@ -220,7 +224,7 @@ pub(crate) fn spawn_local_pump(
                         break;
                     }
                     if !paused.load(Ordering::Relaxed) {
-                        if let Ok(att) = pty.attach(&block_id, 0) {
+                        if let Ok(att) = pty.attach_for_sub(&block_id, 0, prefer_ghostsnp) {
                             if let Some(vp) = att.viewport {
                                 resync_floor_seq = vp.seq;
                                 last_sent_seq.store(vp.seq, Ordering::Relaxed);
@@ -237,9 +241,10 @@ pub(crate) fn spawn_local_pump(
                                     vp.seq,
                                     &ev,
                                 )));
-                                if let Ok(snap) =
-                                    pty.encode_viewport_for_sub(&block_id, &vp, prefer_ghostsnp)
-                                {
+                                if let Ok(snap) = kore_pty::PtyManager::encode_viewport_snapshot(
+                                    &vp,
+                                    if prefer_ghostsnp { att.ghostty_raw.as_deref() } else { None },
+                                ) {
                                     frames.push(WsFrame::Binary(pack_frame(
                                         FTYPE_TERM_VIEWPORT,
                                         sub_id,
@@ -375,7 +380,7 @@ pub(crate) fn spawn_local_pump(
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !paused.load(Ordering::Relaxed) {
-                            if let Ok(att) = pty.attach(&block_id, 0) {
+                            if let Ok(att) = pty.attach_for_sub(&block_id, 0, prefer_ghostsnp) {
                                 if let Some(vp) = att.viewport {
                                     resync_floor_seq = vp.seq;
                                     last_sent_seq.store(vp.seq, Ordering::Relaxed);
@@ -390,10 +395,13 @@ pub(crate) fn spawn_local_pump(
                                         vp.seq,
                                         &ev,
                                     )));
-                                    if let Ok(snap) = pty.encode_viewport_for_sub(
-                                        &block_id,
+                                    if let Ok(snap) = kore_pty::PtyManager::encode_viewport_snapshot(
                                         &vp,
-                                        prefer_ghostsnp,
+                                        if prefer_ghostsnp {
+                                            att.ghostty_raw.as_deref()
+                                        } else {
+                                            None
+                                        },
                                     ) {
                                         frames.push(WsFrame::Binary(pack_frame(
                                             FTYPE_TERM_VIEWPORT,

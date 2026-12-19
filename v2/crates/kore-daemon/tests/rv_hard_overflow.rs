@@ -652,7 +652,15 @@ async fn rv5_resume_explicit_since_with_queued_and_paused_output_no_dup() {
 
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let sess = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
     let _hello = out_rx.recv().await.unwrap();
 
     in_tx
@@ -775,7 +783,15 @@ async fn rv5_program_status_clear_survives_coalescing_with_later_set() {
 
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let sess = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
     let _hello = out_rx.recv().await.unwrap();
 
     in_tx
@@ -864,7 +880,15 @@ async fn rv5_program_status_64_records_no_livelock_and_overflow_emits_root_clear
 
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let sess = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
     let _hello = out_rx.recv().await.unwrap();
 
     in_tx

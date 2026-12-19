@@ -422,20 +422,81 @@ pub async fn cmd_api_call(
     Ok(())
 }
 
+fn format_api_list_human(resp: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(methods) = resp["methods"].as_object() {
+        let mut names: Vec<&String> = methods.keys().collect();
+        names.sort();
+        for name in names {
+            let spec = &methods[name];
+            let desc = spec["description"]
+                .as_str()
+                .or_else(|| spec["summary"].as_str())
+                .unwrap_or("");
+            if !desc.is_empty() {
+                lines.push(format!("{name:<28} {desc}"));
+            } else {
+                let surface = spec["surface"].as_str().unwrap_or("both");
+                let ordered = if spec["ordered"].as_bool().unwrap_or(false) {
+                    "ordered"
+                } else {
+                    "unordered"
+                };
+                lines.push(format!("{name:<28} ({surface}, {ordered})"));
+            }
+        }
+    } else if let Some(methods) = resp["methods"].as_array() {
+        for m in methods {
+            lines.push(format!(
+                "{:<28} {}",
+                m["name"].as_str().unwrap_or(""),
+                m["description"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn find_api_method(resp: &Value, method: &str) -> Option<Value> {
+    if let Some(methods) = resp["methods"].as_object() {
+        if let Some(spec) = methods.get(method) {
+            let mut entry = spec.clone();
+            if let Some(obj) = entry.as_object_mut() {
+                obj.entry("name".to_string()).or_insert_with(|| json!(method));
+            }
+            return Some(entry);
+        }
+    }
+    if let Some(block_types) = resp["block_types"].as_object() {
+        for (creator, bspec) in block_types {
+            if let Some(rest) = method.strip_prefix(&format!("{creator}.")) {
+                if let Some(ms) = bspec["methods"].as_object() {
+                    if let Some(spec) = ms.get(rest) {
+                        let mut entry = spec.clone();
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.entry("name".to_string()).or_insert_with(|| json!(method));
+                        }
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+    }
+    resp["methods"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["name"].as_str() == Some(method)))
+        .cloned()
+}
+
 pub async fn cmd_api_list(client: &KoreClient, json_out: bool) -> Result<()> {
     let resp = client.api("GET", "/api/v2/help", None).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
     }
-    if let Some(methods) = resp["methods"].as_array() {
-        for m in methods {
-            println!(
-                "{:<24} {}",
-                m["name"].as_str().unwrap_or(""),
-                m["description"].as_str().unwrap_or(""),
-            );
-        }
+    let text = format_api_list_human(&resp);
+    if !text.is_empty() {
+        println!("{text}");
     }
     Ok(())
 }
@@ -446,11 +507,7 @@ pub async fn cmd_api_describe(
     json_out: bool,
 ) -> Result<()> {
     let resp = client.api("GET", "/api/v2/help", None).await?;
-    let found = resp["methods"]
-        .as_array()
-        .and_then(|arr| arr.iter().find(|m| m["name"].as_str() == Some(method)))
-        .cloned();
-    let Some(entry) = found else {
+    let Some(entry) = find_api_method(&resp, method) else {
         return Err(
             crate::exit::CliExitError::not_found(format!("unknown method \"{method}\"")).into(),
         );
@@ -458,11 +515,18 @@ pub async fn cmd_api_describe(
     if json_out {
         println!("{}", serde_json::to_string_pretty(&entry)?);
     } else {
-        println!(
-            "{}\n  {}",
-            entry["name"].as_str().unwrap_or(method),
-            entry["description"].as_str().unwrap_or(""),
-        );
+        let name = entry["name"].as_str().unwrap_or(method);
+        let desc = entry["description"]
+            .as_str()
+            .or_else(|| entry["summary"].as_str())
+            .unwrap_or("");
+        if !desc.is_empty() {
+            println!("{name}\n  {desc}");
+        } else {
+            let surface = entry["surface"].as_str().unwrap_or("both");
+            let ordered = entry["ordered"].as_bool().unwrap_or(false);
+            println!("{name}\n  surface: {surface}\n  ordered: {ordered}");
+        }
     }
     Ok(())
 }
@@ -479,5 +543,37 @@ mod tests {
             crate::exit::classify_error(&parse_host_port("missing_port").unwrap_err()),
             crate::exit::EXIT_USAGE
         );
+    }
+
+    #[test]
+    fn api_list_and_describe_handle_v2_1_methods_map_and_block_types() {
+        let help = json!({
+            "methods": {
+                "server.whoami": { "ordered": false, "surface": "both" },
+                "session.attach": { "ordered": true, "surface": "ws_only" }
+            },
+            "block_types": {
+                "kore.terminal": {
+                    "methods": {
+                        "program_resume_records": {}
+                    },
+                    "events": {}
+                }
+            }
+        });
+        let list = format_api_list_human(&help);
+        assert!(list.contains("server.whoami"));
+        assert!(list.contains("session.attach"));
+        assert!(list.find("server.whoami").unwrap() < list.find("session.attach").unwrap());
+
+        let desc = find_api_method(&help, "server.whoami").expect("find method in map");
+        assert_eq!(desc["name"], "server.whoami");
+        assert_eq!(desc["surface"], "both");
+        assert_eq!(desc["ordered"], false);
+
+        let term_desc = find_api_method(&help, "kore.terminal.program_resume_records")
+            .expect("find block_type method");
+        assert_eq!(term_desc["name"], "kore.terminal.program_resume_records");
+        assert!(find_api_method(&help, "nonexistent.method").is_none());
     }
 }
