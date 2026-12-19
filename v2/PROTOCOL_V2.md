@@ -213,7 +213,7 @@ Server-owned binary split tree (`{ revision, root: Leaf{block_id} | Split{id, di
 
 Status: draft for the server team. Nothing in this section is implemented yet. The daemon still serves sections 1 to 3 above. The machine-checked shape of everything below is `kore_proto::object_model` (`crates/kore-proto/src/object_model.rs`). Its tests parse the Rex examples quoted here.
 
-Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same request and response JSON, same error codes, same ordering rules. Differences are listed explicitly under "Kore-only differences". Each Rex fact cites its source:
+Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same request and response JSON, same error codes, same ordering rules. Every difference is listed under "Kore-only differences"; the sections before it also mark each one where it applies. Each Rex fact cites its source:
 
 - `rex-api/<method>.txt` is the exact `rex api describe <method>` output of Rex. These are ground truth. The version, Rex 1.0.1 with API revision 31, comes from the study, not from the describe files.
 - `rex-cli-study/03` is `rex-cli-study/03-api-actions-lua-protocol.md`, an earlier study of the Rex binary and live frames. It is unverified. Facts that rest only on it are marked "(study)". `rex-cli-study/01` and `/02` are the same study's hook and CLI chapters.
@@ -229,7 +229,7 @@ Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same reque
 | Layer | `layer:<uuid>` | none | z-order in `layers` | one split tree; `kind` `tiled` or `floating`; `bounds`; `state` (rex-api/session.view.txt) |
 | Split | `split:<uuid>` | none | none | `direction`, `ratio`, `before`, `after`; ID stable while the split exists (rex-api/session.view.txt) |
 | Block | `block:<uuid>` | at most 128 chars; starts as the flavor's short name such as `shell`; an empty set restores `Block 89abcdef` (rex-api/session.new_block.txt, rex-api/session.set_block_label.txt) | layout order within a layer | one running program made by a creator and flavor |
-| Client | `client:<uuid>`, one per connection, the same for every session it attaches to (rex-api/session.attach.txt) | at most 64 bytes, not unique, removable (rex-api/client.set_label.txt) | connection order (rex-api/client.list.txt) | attachments, owned blocks, undo history, focus history |
+| Client | `client:<uuid>`, one per connection, the same for every session it attaches to (rex-api/session.attach.txt) | at most 64 bytes, not unique, removable (rex-api/client.set_label.txt) | connection order (rex-api/client.list.txt) | attachments, owned blocks, undo history. Focus history is held per principal, not per client (rex-api/focus_history.reverse.txt) |
 
 ID rules:
 
@@ -375,14 +375,14 @@ Removed (`REMOVED_V2_0_CLIENT_MESSAGES`, `REMOVED_V2_0_SERVER_MESSAGES`): the cl
 
 Size and ownership. Ownership is `session.own_block` and `session.disown_block` only. The `lease` field of binary `TERM_RESIZE` and the `own_block` message are removed; a `lease` value is ignored. `TERM_RESIZE` and `resize` stay as this client's size request for a block it streams, the same as `kore.terminal.resize` from this client: it applies at once if the client owns the block or no client does, and otherwise when the client becomes the owner (rex-api/api-list.txt `com.superlogical.terminal.resize`). The server answers a size change with `geom` on the data subscription and `size_changed` on the event stream.
 
-Handshake (within 5 seconds of opening, study):
+Handshake (within 5 seconds of opening, study). API revisions are Kore's own namespace, starting at 1 (`KORE_API_REVISION`); Rex's revision numbers (0 to 31) mean nothing to Kore. The server picks the lower of `hello.api_revision` and its own and closes with 1008 `no common API revision` if that is below either side's minimum (`negotiate_api_revision`). A client checks `welcome.protocol` is `kore.control.v2`. A Rex frame (`type` instead of `t`) is not a Kore `hello`, so the server closes the connection with 1008 when the first frame doesn't parse.
 
 ```json
 {"t":"hello","api_revision":1,"api_min_revision":1,"reconnect_token":"<optional>","last_seq":41,
  "client":{"kind":"app","platform":"web","name":"kore-web","version":"2.1.0","label":"studio","instance_id":"tab-7f3a"}}
 ```
 ```json
-{"t":"welcome","protocol":"kore.control.v2","api_revision":1,"api_min_revision":1,
+{"t":"welcome","protocol":"kore.control.v2","api_revision":1,"api_server_revision":1,"api_min_revision":1,
  "limits":{"max_message_bytes":1048576,"event_backlog_bytes":8388608},
  "client":{"id":"client:<uuid>","reconnect_token":"<new>","resumed":true,"replayed":true,"next_seq":42},
  "host_id":"<uuid>","node_id":"<uuid>","boot_id":"boot_0123456789ab",
@@ -703,6 +703,36 @@ Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com
 `DELETE /api/v2/blocks/:id` and `POST /api/v2/blocks/kill` become `block.close`. `POST /api/v2/blocks/title` becomes `session.set_block_label`. `POST /api/v2/blocks` becomes `session.new_block` or a layout method. `GET /api/v2/blocks` becomes `session.list_blocks`.
 
 ### Kore-only differences
+
+Every way Kore v2.1 differs from Rex, with where it is specified. Anything not listed here is meant to match Rex.
+
+Transport and handshake
+- One endpoint, `/ws`, replaces Rex's `/api/control` and `/api/data` (study). Control frames are text frames with `t` in place of Rex's `type`, so they share `/ws` with the binary terminal frames of section 2 and the retained v2.0 messages ("Control protocol and event stream").
+- `welcome.protocol` is `kore.control.v2` (Rex `rex.control.v1`), and API revisions are a separate namespace starting at 1 (Handshake).
+- `welcome` adds `host_id`, `node_id`, and `boot_id`; `welcome.client` adds `replayed` and `next_seq`; `welcome.carriers` offers `mosh-udp` where Rex offers `quic` (study). `hello` adds `last_seq` and `client.instance_id`.
+- Event replay on resume (`last_seq`, `replayed`) is Kore-only; identity on resume follows Rex (Resume).
+- Input dedup by `client.instance_id` and `client_seq`, including Kore's extra `client_seq` field on `block.event` and `kore.terminal.write` (section 2.1.1, "Input dedup identity").
+- The control lane: responses and events share one FIFO outbox queue (Migration, last paragraph).
+- Kore orders four more methods: `session.resize_pane`, `session.raise_layer`, `session.lower_layer`, `session.resize_layer` (ordering rule 6).
+- Data tickets go in the `/ws` `sub` message instead of Rex's binary HELLO on `/api/data`. Subprotocols are `kore.data.terminal.v2`, `kore.data.terminal.ssp1`, and `kore.data.bytes.v1` in place of `rex.data.terminal.v1` and `rex.data.bytes.v1`. Byte streams don't resume after a drop ("Byte transfer").
+
+Object model and events
+- The terminal creator is `kore.terminal`, flavor `kore.terminal.shell` (Rex `com.superlogical.terminal`, open question 11). Kore adds `kore.terminal.wake` and `kore.terminal.set_ephemeral`, and dormant blocks.
+- Pre-v2.1 8-hex block IDs (`block:abcd1234`) stay valid ("ID rules").
+- Federation: `node_id`, `BlockSpec.host` and `NewBlockRequest.host`, `reachable` and `node_id` on view and listing blocks, `node_id` on host-list entries, `online` on host-list entries, the `host_reachability_changed` event, and reachability raising revisions ("Multi-node federation").
+- The terminal block event `semantic_prompt` is Kore-only; `program_resume_changed`, `selection_copied`, and `url_clicked` are not sent ("Terminal block events"). `TERM_EVENT` also carries terminal metadata on data subscriptions.
+- Payloads marked "payload Kore" in the event catalog are Kore's proposal (open question 1). Kore never sends Rex's `tailscale_status_changed`.
+- Creation events follow one order for every creating method, an extension of Rex's documented order ("Creation events").
+- Program exit options use Kore's names until Rex's are known ("Program exit").
+
+Methods and errors
+- REST: `POST /api/v2/call/<method>` and the read-only aliases, with a REST call acting as a short-lived `attach_all` client ("Kore surface"). Rex's HTTP surface is its two WebSocket endpoints plus `/api/help` and `/llms.txt` (study).
+- Access: `server.stop`, `hosts.put`, and `hosts.remove` are owner-only, an added restriction; `server.config_reload` is local-only as in Rex.
+- Error codes `unauthorized` and `host_unreachable` are Kore-only. CLI exit levels follow `cli_exit_code`.
+- Not provided: `server.pairing.*`, `server.tailscale.*`, `server.apple.*`, and the `com.superlogical.fs`, `com.superlogical.tunnel`, and `com.superlogical.onboarding` creators ("Not provided by Kore").
+- `client.keymap`, `client.action`, `client.key`, and `client.set_script` return `not_supported` (open question 6).
+- `program_resume_records` always returns no records (no OSC 7577 yet).
+
 
 Multi-node federation. Rex has one server per machine; clients connect to each host separately, and a session's blocks all run on its server, while `host_id` only tells a client whether a block sees the same files (rex-api/session.view.txt, rex-api/hosts.list.txt). Kore keeps its hub federation:
 - Two IDs. `host_id` keeps Rex's meaning: a UUID kept in `$XDG_CONFIG_HOME/kore/host_id` (default `~/.config/kore/host_id`), created once with an exclusive create and read once at boot. Nodes that share a home directory, such as an NFS or GPFS cluster, therefore report the same `host_id`, exactly when they see the same files. `node_id` is Kore's routing key: a UUIDv7 in the daemon's local `<state_dir>/node_id`, unique per daemon (`NodeId`). `welcome`, `server.status`, and `hosts.list` entries carry both; `node_id` is Kore-only.

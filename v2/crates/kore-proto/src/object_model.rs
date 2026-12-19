@@ -101,6 +101,21 @@ pub const REVISION_RESTORE_JUMP: u64 = 1024;
 pub const REVISION_FLUSH_EVERY: u64 = 512;
 // A restart must land above every revision a client may hold.
 const _: () = assert!(REVISION_FLUSH_EVERY < REVISION_RESTORE_JUMP);
+/// `welcome.protocol` of Kore's control stream (Rex: `rex.control.v1`).
+pub const CONTROL_PROTOCOL: &str = "kore.control.v2";
+/// Kore's API revision. Kore's revisions are their own namespace, starting
+/// at 1; Rex's revision numbers (0 to 31) mean nothing to Kore. The server
+/// picks `min(hello.api_revision, KORE_API_REVISION)` and closes with 1008
+/// if that is below either side's minimum.
+pub const KORE_API_REVISION: u32 = 1;
+pub const KORE_API_MIN_REVISION: u32 = 1;
+
+/// The negotiated revision, or `None` for "no common API revision" (1008).
+pub fn negotiate_api_revision(client_revision: Option<u32>, client_min: Option<u32>) -> Option<u32> {
+    let picked = client_revision.unwrap_or(KORE_API_REVISION).min(KORE_API_REVISION);
+    (picked >= KORE_API_MIN_REVISION && picked >= client_min.unwrap_or(0)).then_some(picked)
+}
+
 /// Version of the persisted `object_model.json` document.
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 
@@ -3091,7 +3106,11 @@ pub struct ControlHello {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlWelcome {
     pub protocol: String,
+    /// The negotiated revision.
     pub api_revision: u32,
+    /// The newest revision the server speaks (Rex field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_server_revision: Option<u32>,
     pub api_min_revision: u32,
     pub limits: Limits,
     pub client: WelcomeClient,
@@ -4627,8 +4646,9 @@ mod tests {
             payload: Some(json!({"session_id": "session:<uuid>"})),
         }));
         let welcome = ServerFrame::Welcome(ControlWelcome {
-            protocol: "kore.control.v2".into(),
+            protocol: CONTROL_PROTOCOL.into(),
             api_revision: 1,
+            api_server_revision: Some(KORE_API_REVISION),
             api_min_revision: 1,
             limits: Limits::default(),
             client: WelcomeClient {
@@ -4731,6 +4751,17 @@ mod tests {
         assert_eq!(t.settle(2, Some(&SnapshotScope::Session(s.clone()))), SeqVerdict::Stale);
         assert_eq!(t.settle(3, Some(&SnapshotScope::Session(s))), SeqVerdict::Apply);
         assert!(PendingSnapshot::for_request("session.new_window", &json!({})).is_none());
+    }
+
+    #[test]
+    fn api_revisions_are_kore_numbers() {
+        assert_eq!(negotiate_api_revision(Some(1), Some(1)), Some(1));
+        assert_eq!(negotiate_api_revision(None, None), Some(KORE_API_REVISION));
+        assert_eq!(negotiate_api_revision(Some(31), Some(0)), Some(1), "a newer client speaks Kore's revision 1");
+        assert_eq!(negotiate_api_revision(Some(31), Some(5)), None, "no common revision: close with 1008");
+        assert_eq!(negotiate_api_revision(Some(0), None), None);
+        // A Rex frame uses `type`, not `t`, so it is never read as a Kore hello.
+        assert!(serde_json::from_str::<ClientFrame>(r#"{"type":"hello","api_revision":31}"#).is_err());
     }
 
     #[test]
