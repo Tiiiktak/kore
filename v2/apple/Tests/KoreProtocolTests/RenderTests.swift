@@ -549,7 +549,60 @@ private func writePNG(_ bgra: [UInt8], width: Int, height: Int, to url: URL) thr
     XCTAssertTrue(CGImageDestinationFinalize(destination))
 }
 
+/// Offscreen render target that reads back BGRA pixels on unified and
+/// discrete GPUs alike.
+private final class OffscreenTarget {
+    let width: Int
+    let height: Int
+    let texture: MTLTexture
+
+    init(device: MTLDevice, width: Int, height: Int) throws {
+        self.width = width
+        self.height = height
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: KoreMetalRenderer.colorPixelFormat,
+                                                                  width: width, height: height, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = KoreMetalRenderer.atlasStorageMode(for: device)
+        texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+    }
+
+    convenience init(renderer: KoreMetalRenderer, cols: Int, rows: Int) throws {
+        try self.init(device: renderer.device, width: Int(renderer.metrics.cellWidth) * cols,
+                      height: Int(renderer.metrics.cellHeight) * rows)
+    }
+
+    func render(_ renderer: KoreMetalRenderer) throws -> [UInt8] {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        let commandBuffer = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
+        renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(width), Float(height)))
+        #if os(macOS)
+        if texture.storageMode == .managed, let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.synchronize(resource: texture)
+            blit.endEncoding()
+        }
+        #endif
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertNil(commandBuffer.error)
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        texture.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        return pixels
+    }
+}
+
 final class MetalRendererTests: XCTestCase {
+    func testAtlasStorageModeMatchesMemoryArchitecture() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let mode = KoreMetalRenderer.atlasStorageMode(for: device)
+        #if os(macOS)
+        XCTAssertEqual(mode, device.hasUnifiedMemory ? .shared : .managed,
+                       "shared 2D textures are invalid on discrete-memory GPUs")
+        #else
+        XCTAssertEqual(mode, .shared)
+        #endif
+    }
+
     func testRendersSampleGridOffscreen() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
@@ -558,26 +611,10 @@ final class MetalRendererTests: XCTestCase {
         XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<14))
         renderer.selection = KoreGridSelection(start: KoreGridPoint(row: 0, col: 0), end: KoreGridPoint(row: 0, col: 5))
 
-        let width = Int(renderer.metrics.cellWidth) * 60
-        let height = Int(renderer.metrics.cellHeight) * 14
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: KoreMetalRenderer.colorPixelFormat,
-                                                                  width: width, height: height, mipmapped: false)
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
-        let target = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
-
-        func render() throws -> [UInt8] {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            let commandBuffer = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
-            renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(width), Float(height)))
-            commandBuffer.commit()
-            commandBuffer.waitUntilCompleted()
-            XCTAssertNil(commandBuffer.error)
-            var pixels = [UInt8](repeating: 0, count: width * height * 4)
-            target.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-            return pixels
-        }
+        let target = try OffscreenTarget(renderer: renderer, cols: 60, rows: 14)
+        let width = target.width
+        let height = target.height
+        func render() throws -> [UInt8] { try target.render(renderer) }
 
         let first = try render()
         XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<14))

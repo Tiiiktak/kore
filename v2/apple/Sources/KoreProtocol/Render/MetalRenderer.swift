@@ -292,8 +292,19 @@ public final class KoreMetalRenderer {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: bitmap.width,
                                                                   height: bitmap.height, mipmapped: false)
         descriptor.usage = .shaderRead
-        descriptor.storageMode = .shared
+        descriptor.storageMode = Self.atlasStorageMode(for: device)
         return device.makeTexture(descriptor: descriptor)
+    }
+
+    /// Storage for textures filled with `replace(region:)`. Shared textures
+    /// need unified memory; discrete GPUs (Intel/AMD Macs) need `.managed`,
+    /// which `replace(region:)` keeps in sync with the GPU copy.
+    static func atlasStorageMode(for device: MTLDevice) -> MTLStorageMode {
+        #if os(macOS)
+        return device.hasUnifiedMemory ? .shared : .managed
+        #else
+        return .shared
+        #endif
     }
 
     private func replace(_ texture: MTLTexture?, with bitmap: KoreAtlasBitmap, region: KoreAtlasBitmap.Region) {
