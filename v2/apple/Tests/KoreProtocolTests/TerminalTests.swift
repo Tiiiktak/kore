@@ -64,6 +64,62 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(state.needsFullSnapshot)
     }
 
+    func testResumeAckWithDeltaWaitsForTheDeltaData() {
+        var state = KoreTerminalSyncState()
+        state.observeViewport(seq: 100)
+        state.observeResumeAck(seq: 160, deltaBytes: 60)
+        XCTAssertEqual(state.lastAppliedSeq, 100, "the watermark must not pass the unapplied delta")
+        XCTAssertEqual(state.pendingResumeSeq, 160)
+        XCTAssertEqual(state.resumeSinceSeq, 100, "a reconnect now resumes from before the delta")
+
+        // The delta arrives with the ack's seq and is applied, not dropped.
+        XCTAssertTrue(state.observeData(seq: 160))
+        XCTAssertEqual(state.lastAppliedSeq, 160)
+        XCTAssertNil(state.pendingResumeSeq)
+        XCTAssertTrue(state.observeData(seq: 170))
+        XCTAssertEqual(state.resumeSinceSeq, 170)
+    }
+
+    func testResumeAckWithoutDeltaAdvancesAtOnce() {
+        var state = KoreTerminalSyncState()
+        state.observeViewport(seq: 100)
+        state.observeResumeAck(seq: 160, deltaBytes: 0)
+        XCTAssertEqual(state.lastAppliedSeq, 160)
+        XCTAssertNil(state.pendingResumeSeq)
+        XCTAssertFalse(state.observeData(seq: 160), "nothing at the watermark is still to come")
+        XCTAssertTrue(state.observeData(seq: 161))
+
+        // Older daemons omit delta_bytes: keep waiting for data.
+        state.observeResumeAck(seq: 200, deltaBytes: nil)
+        XCTAssertEqual(state.lastAppliedSeq, 161)
+        XCTAssertEqual(state.pendingResumeSeq, 200)
+        // A stale ack behind the watermark changes nothing.
+        state.observeData(seq: 200)
+        state.observeResumeAck(seq: 150, deltaBytes: 5)
+        XCTAssertEqual(state.lastAppliedSeq, 200)
+        XCTAssertNil(state.pendingResumeSeq)
+    }
+
+    func testDataAlreadyCoveredIsDropped() {
+        var state = KoreTerminalSyncState()
+        state.observeViewport(seq: 50)
+        XCTAssertFalse(state.observeData(seq: 40), "bytes inside the snapshot")
+        XCTAssertFalse(state.observeData(seq: 50))
+        XCTAssertTrue(state.observeData(seq: 60))
+        XCTAssertFalse(state.observeData(seq: 60), "a repeated frame")
+        XCTAssertTrue(state.observeData(seq: 0), "untracked data is always applied")
+        XCTAssertEqual(state.lastAppliedSeq, 60)
+    }
+
+    func testResumeAckPayloadDecoding() throws {
+        let ack = try JSONDecoder().decode(KoreResumeAck.self, from: Data(#"{"resumed":true,"cols":80,"rows":24,"delta_bytes":12}"#.utf8))
+        XCTAssertEqual(ack.cols, 80)
+        XCTAssertEqual(ack.rows, 24)
+        XCTAssertEqual(ack.deltaBytes, 12)
+        let old = try JSONDecoder().decode(KoreResumeAck.self, from: Data(#"{"resumed":true,"cols":80,"rows":24}"#.utf8))
+        XCTAssertNil(old.deltaBytes)
+    }
+
     func testScrollbackStateMergesPagesDeduplicatesAndPaginatesToOldestLine() {
         var state = KoreScrollbackState()
         XCTAssertTrue(state.isEmpty)

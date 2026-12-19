@@ -626,7 +626,9 @@ final class TerminalStreamModel: ObservableObject {
             )
         case .termData:
             guard let blockID = blockID(for: frame.subID) else { return }
-            syncStates[blockID]?.observeData(seq: frame.seq)
+            // Bytes already covered by a snapshot or earlier frame would be
+            // replayed twice; the engine must see each byte once.
+            guard syncStates[blockID]?.observeData(seq: frame.seq) != false else { return }
             if let state = renderStates[blockID] {
                 if state.feed(frame.payload) { frames.markDirty(blockID) }
             } else if let text = String(data: frame.payload, encoding: .utf8) {
@@ -634,7 +636,15 @@ final class TerminalStreamModel: ObservableObject {
             }
         case .termResumeAck:
             guard let blockID = blockID(for: frame.subID) else { return }
-            syncStates[blockID]?.observeViewport(seq: frame.seq)
+            // With delta_bytes > 0 the missed bytes follow as TERM_DATA at the
+            // same seq; the watermark advances when they are applied.
+            let ack = try? JSONDecoder().decode(KoreResumeAck.self, from: frame.payload)
+            syncStates[blockID]?.observeResumeAck(seq: frame.seq, deltaBytes: ack?.deltaBytes)
+            if let cols = ack?.cols, let rows = ack?.rows {
+                panes[blockID]?.viewport.cols = cols
+                panes[blockID]?.viewport.rows = rows
+                resizeEngine(blockID: blockID, cols: cols, rows: rows)
+            }
         case .termEvent:
             guard let decoded = try? KoreTerminalEvent(decoding: frame.payload),
                   let blockID = blockID(for: frame.subID) else { return }

@@ -115,6 +115,29 @@ public struct KoreInputTrackingState: Equatable, Sendable {
     }
 }
 
+/// JSON payload of `TERM_RESUME_ACK`. The resume watermark itself is the
+/// frame header's `seq`.
+public struct KoreResumeAck: Decodable, Equatable, Sendable {
+    public var resumed: Bool
+    public var cols: Int?
+    public var rows: Int?
+    /// Length of the delta `TERM_DATA` that follows; nil from daemons that
+    /// predate the field.
+    public var deltaBytes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case resumed, cols, rows, deltaBytes = "delta_bytes"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resumed = try c.decodeIfPresent(Bool.self, forKey: .resumed) ?? true
+        cols = try c.decodeIfPresent(Int.self, forKey: .cols)
+        rows = try c.decodeIfPresent(Int.self, forKey: .rows)
+        deltaBytes = try c.decodeIfPresent(Int.self, forKey: .deltaBytes)
+    }
+}
+
 /// Observed daemon lifecycle and output watermark for a terminal subscription.
 public struct KoreTerminalSyncState: Equatable, Sendable {
     public private(set) var bootID: String?
@@ -123,6 +146,10 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
     public private(set) var sawGap = false
     /// Stream position of the last full snapshot applied.
     public private(set) var snapshotSeq: UInt64?
+    /// Header `seq` of a `TERM_RESUME_ACK` whose delta `TERM_DATA` has not
+    /// been applied yet. `lastAppliedSeq` stays behind it until that frame
+    /// arrives, so a reconnect in between resumes from before the delta.
+    public private(set) var pendingResumeSeq: UInt64?
 
     public init() {}
 
@@ -137,6 +164,7 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
             snapshotSeq = nil
             needsFullSnapshot = true
             sawGap = false
+            pendingResumeSeq = nil
         }
         return restarted
     }
@@ -146,10 +174,38 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
         snapshotSeq = seq
         needsFullSnapshot = false
         sawGap = false
+        pendingResumeSeq = nil
     }
 
-    public mutating func observeData(seq: UInt64) {
-        if seq > lastAppliedSeq { lastAppliedSeq = seq }
+    /// Records a `TERM_DATA` frame whose header `seq` is the stream offset
+    /// after its payload. Returns `false` for a frame already covered by
+    /// `lastAppliedSeq` (a snapshot or earlier data); the caller must not
+    /// apply it. `seq == 0` is untracked and always applied.
+    @discardableResult
+    public mutating func observeData(seq: UInt64) -> Bool {
+        guard seq != 0 else { return true }
+        guard seq > lastAppliedSeq else { return false }
+        lastAppliedSeq = seq
+        if let pending = pendingResumeSeq, seq >= pending { pendingResumeSeq = nil }
+        return true
+    }
+
+    /// Records a `TERM_RESUME_ACK` (header `seq` = resume watermark).
+    ///
+    /// With `deltaBytes == 0` nothing follows and the watermark is applied
+    /// at once. With `deltaBytes > 0` one `TERM_DATA` frame with the same
+    /// `seq` follows, carrying the missed bytes; the watermark only advances
+    /// when `observeData` sees it. An ack without `delta_bytes` (older
+    /// daemons) is treated as "data may follow".
+    public mutating func observeResumeAck(seq: UInt64, deltaBytes: Int?) {
+        needsFullSnapshot = false
+        sawGap = false
+        if deltaBytes == 0 {
+            if seq > lastAppliedSeq { lastAppliedSeq = seq }
+            pendingResumeSeq = nil
+        } else if seq > lastAppliedSeq {
+            pendingResumeSeq = seq
+        }
     }
 
     /// Returns `true` when the caller must discard its screen. A gap that is
@@ -163,6 +219,7 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
         sawGap = true
         needsFullSnapshot = true
         lastAppliedSeq = seq
+        pendingResumeSeq = nil
         return true
     }
 
