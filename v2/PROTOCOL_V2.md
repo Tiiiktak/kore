@@ -411,10 +411,18 @@ Event scope (rex-api/session.attach_all.txt, rex-api/session.bootstrap.txt; `Eve
 
 | Connection state | Receives |
 |---|---|
-| `session.attach` / `bootstrap` to session S | every event of S, including `block_event` |
+| `session.attach` / `bootstrap` to session S | every event of S, including `block_event`, and `session_destroyed` for S (rex-api/session.destroy.txt: every client is detached and `session_destroyed` goes out) |
 | `attach_all` with `event_scope: session` | every session's events except `block_event`, plus `session_created`, `session_destroyed`, `session_moved` (and Kore's `host_reachability_changed`) |
 | `attach_all` with `event_scope: all` | the above plus `block_event` and the client events `client_joined`, `client_left`, `client_changed`, `client_performed`, `client_script_events_dropped` |
-| any connection | `hosts_changed`, `keymap_changed`, `event_dropped`, and the `client_*_requested` / `client_prompt_ended` events addressed to its own client |
+| any connection | `hosts_changed`, `keymap_changed`, `event_dropped` |
+| the addressed client only | `client_perform_requested`, `client_call_requested`, `client_prompt_requested`, `client_prompt_ended`. Each carries a `call_id` that belongs to one client, so the server builds the event for one addressee and sends it only there, whatever the scope. It never broadcasts them. |
+
+`Event::delivered_to(addressee, receiver)` encodes this table; `Receiver` holds the receiving connection's `client_id`, `kind`, scope, and joined sessions. A `session_created` sent by `client.undo_close` follows the same rule as any other: no client is attached to the restored session (rex-api/client.undo_close.txt), so only `attach_all` connections get it.
+
+Addressing per event:
+- `client_perform_requested` goes to the client named by `client.perform` (rex-api/client.perform.txt).
+- `client_call_requested` goes to the client whose `client.action` is still running (rex-api/client.reply.txt).
+- `client_prompt_requested` goes to every connected app that can show it, each copy with its own `call_id` (`prompt_recipients`: clients with `kind: app` whose connection isn't lost). The first answer or cancel ends the prompt on all of them; every other app then gets `client_prompt_ended` with its own `call_id`. Close the prompt whatever `reason` says. An app that can't show it replies `not_supported` (rex-api/client.reply.txt).
 
 Calling `attach_all` again replaces the scope. A value other than `session` or `all` fails with `bad_request`.
 
@@ -432,10 +440,10 @@ Event catalog. Names are from the live frames (study, rex-cli-study/03 §4.3) an
 | `client_left` | top, scope `all` | `{client_id}` | rex-api/client.list.txt; payload Kore |
 | `client_performed` | top, scope `all` | `{client_id, requested_by, action, error?}` | rex-api/client.perform.txt; payload Kore |
 | `client_script_events_dropped` | top, scope `all` | `{session_id?, count}` | rex-api/session.destroy.txt; payload Kore |
-| `client_perform_requested` | top, addressee | `{call_id, action, args?, origin?, session_id?, block_id?, requested_by, timeout_ms}` | rex-api/client.perform.txt, rex-api/client.reply.txt; payload Kore |
-| `client_call_requested` | top, addressee | `{call_id, server, method, payload?}` | rex-api/client.action.txt; payload Kore |
-| `client_prompt_requested` | top, addressee | `{call_id, prompt}` | rex-api/client.reply.txt; payload Kore |
-| `client_prompt_ended` | top, addressee | `{call_id, reason}` | rex-api/client.reply.txt |
+| `client_perform_requested` | top, the named client | `{call_id, action, args?, origin?, session_id?, block_id?, requested_by, timeout_ms}` | rex-api/client.perform.txt, rex-api/client.reply.txt; payload Kore |
+| `client_call_requested` | top, the client running the `client.action` | `{call_id, server, method, payload?}` | rex-api/client.action.txt; payload Kore |
+| `client_prompt_requested` | top, every connected app, one `call_id` each | `{call_id, prompt}` | rex-api/client.reply.txt; payload Kore |
+| `client_prompt_ended` | top, every other app that showed the prompt, with its own `call_id` | `{call_id, reason}` | rex-api/client.reply.txt |
 | `host_reachability_changed` | top | `{host_id, online, label?}` | Kore-only |
 | `session_view_changed` | session | `{revision}` | rex-api/session.view.txt |
 | `session_label_changed` | session | `{label}` | rex-api/session.set_label.txt |

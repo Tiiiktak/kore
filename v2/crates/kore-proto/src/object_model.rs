@@ -2652,41 +2652,72 @@ impl Event {
         }
     }
 
-    /// Whether a connection receives this event. `attached` lists the
-    /// sessions it joined with `session.attach` or `session.bootstrap`;
-    /// `scope` is its `session.attach_all` scope, if it called one
-    /// (rex-api/session.attach_all.txt). Requests addressed to the
-    /// connection's own client (`client_*_requested`) bypass this filter.
-    pub fn delivered_to(&self, scope: Option<EventScope>, attached: &BTreeSet<SessionId>) -> bool {
+    /// Whether a connection receives this event (rex-api/session.attach_all.txt,
+    /// rex-api/session.attach.txt, rex-api/session.destroy.txt,
+    /// rex-api/client.reply.txt).
+    ///
+    /// `addressee` is the client the server built the event for. The
+    /// `client_*_requested` events and `client_prompt_ended` carry a
+    /// `call_id` that belongs to one client, so they go only to their
+    /// addressee and never to anyone when it is `None`. The server makes one
+    /// `client_prompt_requested`, with its own `call_id`, for every connected
+    /// app ([`prompt_recipients`]). Other events are not addressed; pass `None`.
+    pub fn delivered_to(&self, addressee: Option<&ClientId>, rx: &Receiver<'_>) -> bool {
         match self {
+            Event::ClientPerformRequested(_) | Event::ClientCallRequested(_) | Event::ClientPromptEnded(_) => {
+                addressee == Some(rx.client_id)
+            }
+            Event::ClientPromptRequested(_) => addressee == Some(rx.client_id) && rx.kind == Some(ClientKind::App),
+            _ if addressee.is_some() => false,
             Event::SessionEvent(e) => {
-                if attached.contains(&e.session_id) {
+                if rx.joined.contains(&e.session_id) {
                     return true;
                 }
-                match scope {
+                match rx.scope {
                     Some(EventScope::All) => true,
                     Some(EventScope::Session) => !matches!(e.event, SessionEvent::BlockEvent(_)),
                     None => false,
                 }
             }
-            Event::SessionCreated(_)
-            | Event::SessionDestroyed(_)
-            | Event::SessionMoved(_)
-            | Event::HostReachabilityChanged(_) => scope.is_some(),
+            // Destroying a session detaches every client, and each one hears
+            // about it, including one joined only with `session.attach`.
+            Event::SessionDestroyed(r) => rx.scope.is_some() || rx.joined.contains(&r.session_id),
+            // An undone session comes back with no client attached.
+            Event::SessionCreated(_) | Event::SessionMoved(_) | Event::HostReachabilityChanged(_) => rx.scope.is_some(),
             Event::ClientJoined(_)
             | Event::ClientLeft(_)
             | Event::ClientChanged(_)
             | Event::ClientPerformed(_)
-            | Event::ClientScriptEventsDropped(_) => scope == Some(EventScope::All),
+            | Event::ClientScriptEventsDropped(_) => rx.scope == Some(EventScope::All),
             // Every connection hears these.
             Event::HostsChanged(_) | Event::KeymapChanged(_) | Event::EventDropped(_) => true,
-            Event::ClientPerformRequested(_)
-            | Event::ClientCallRequested(_)
-            | Event::ClientPromptRequested(_)
-            | Event::ClientPromptEnded(_) => true,
             Event::Unknown => false,
         }
     }
+}
+
+/// The receiving side of [`Event::delivered_to`]: one connection's client.
+#[derive(Debug, Clone, Copy)]
+pub struct Receiver<'a> {
+    pub client_id: &'a ClientId,
+    /// `hello.client.kind`; `None` if it sent none.
+    pub kind: Option<ClientKind>,
+    /// Its `session.attach_all` (or `session.bootstrap`) scope, if any.
+    pub scope: Option<EventScope>,
+    /// Sessions it joined with `session.attach` or `session.bootstrap`.
+    pub joined: &'a BTreeSet<SessionId>,
+}
+
+/// The clients a `client_prompt_requested` goes to: every connected app,
+/// each with its own `call_id` (rex-api/client.reply.txt). A client whose
+/// connection is lost is skipped.
+pub fn prompt_recipients<'a>(clients: impl IntoIterator<Item = &'a ClientInfo>) -> Vec<&'a ClientId> {
+    clients
+        .into_iter()
+        .filter(|c| c.info.as_ref().and_then(|i| i.kind) == Some(ClientKind::App))
+        .filter(|c| c.connection_state != Some(ConnectionState::Lost))
+        .map(|c| &c.client_id)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3931,11 +3962,79 @@ mod tests {
         assert_eq!(be.name, "process_changed");
         assert!(SessionId::parse(env.session_id.as_str()).is_ok());
         assert!(BlockId::parse(be.block_id.as_str()).is_ok());
-        let mut attached = BTreeSet::new();
-        assert!(!ev.delivered_to(Some(EventScope::Session), &attached));
-        assert!(ev.delivered_to(Some(EventScope::All), &attached));
-        attached.insert(env.session_id.clone());
-        assert!(ev.delivered_to(None, &attached));
+        let me = ClientId::from_uuid(1);
+        let rx = |scope, joined| Receiver { client_id: &me, kind: Some(ClientKind::App), scope, joined };
+        let none = BTreeSet::new();
+        assert!(!ev.delivered_to(None, &rx(Some(EventScope::Session), &none)));
+        assert!(ev.delivered_to(None, &rx(Some(EventScope::All), &none)));
+        let joined: BTreeSet<SessionId> = [env.session_id.clone()].into();
+        assert!(ev.delivered_to(None, &rx(None, &joined)));
+    }
+
+    #[test]
+    fn delivery_follows_scope_attachment_and_addressee() {
+        let (me, other) = (ClientId::from_uuid(1), ClientId::from_uuid(2));
+        let s = SessionId::from_uuid(10);
+        let none = BTreeSet::new();
+        let joined: BTreeSet<SessionId> = [s.clone()].into();
+        let rx = |kind, scope, joined| Receiver { client_id: &me, kind, scope, joined };
+        let app = Some(ClientKind::App);
+
+        // session_destroyed reaches a connection joined only with session.attach.
+        let destroyed = Event::SessionDestroyed(SessionRef { session_id: s.clone() });
+        assert!(destroyed.delivered_to(None, &rx(app, None, &joined)));
+        assert!(destroyed.delivered_to(None, &rx(app, Some(EventScope::Session), &none)));
+        assert!(!destroyed.delivered_to(None, &rx(app, None, &none)));
+        let other_destroyed = Event::SessionDestroyed(SessionRef { session_id: SessionId::from_uuid(11) });
+        assert!(!other_destroyed.delivered_to(None, &rx(app, None, &joined)));
+        // session_created (also after an undo) needs attach_all.
+        let created = Event::SessionCreated(SessionSummary { session_id: s.clone(), label: "w".into() });
+        assert!(!created.delivered_to(None, &rx(app, None, &joined)));
+        assert!(created.delivered_to(None, &rx(app, Some(EventScope::Session), &none)));
+
+        // Requests carry a call_id of one client: only the addressee gets them.
+        let perform = Event::ClientPerformRequested(ClientPerformRequestedPayload {
+            call_id: "9".into(),
+            action: "client.url.open".into(),
+            args: None,
+            origin: None,
+            session_id: None,
+            block_id: None,
+            requested_by: other.clone(),
+            timeout_ms: 1000,
+        });
+        let call = Event::ClientCallRequested(ClientCallRequestedPayload {
+            call_id: "10".into(),
+            server: "studio".into(),
+            method: "session.list".into(),
+            payload: None,
+        });
+        let ended = Event::ClientPromptEnded(ClientPromptEndedPayload { call_id: "11".into(), reason: "answered".into() });
+        for ev in [&perform, &call, &ended] {
+            let all = rx(Some(ClientKind::Cli), Some(EventScope::All), &joined);
+            assert!(ev.delivered_to(Some(&me), &all));
+            assert!(!ev.delivered_to(Some(&other), &all), "never another client's call_id");
+            assert!(!ev.delivered_to(None, &all), "never broadcast");
+        }
+        // Prompts go to apps.
+        let prompt = Event::ClientPromptRequested(ClientPromptRequestedPayload { call_id: "12".into(), prompt: json!({}) });
+        assert!(prompt.delivered_to(Some(&me), &rx(app, None, &none)));
+        assert!(!prompt.delivered_to(Some(&me), &rx(Some(ClientKind::Cli), None, &none)));
+        // A scoped event built for someone else isn't delivered.
+        assert!(!created.delivered_to(Some(&other), &rx(app, Some(EventScope::All), &none)));
+        // Everyone hears hosts_changed.
+        assert!(Event::HostsChanged(HostsChangedPayload { hash: "h".into() }).delivered_to(None, &rx(None, None, &none)));
+
+        let mut cli = client_info();
+        cli.client_id = other.clone();
+        let mut web = client_info();
+        web.client_id = me.clone();
+        web.connection_state = Some(ConnectionState::Connected);
+        web.info.as_mut().unwrap().kind = Some(ClientKind::App);
+        let mut lost_app = web.clone();
+        lost_app.client_id = ClientId::from_uuid(3);
+        lost_app.connection_state = Some(ConnectionState::Lost);
+        assert_eq!(prompt_recipients([&cli, &web, &lost_app]), [&me]);
     }
 
     // --- round trips of Kore-defined types ----------------------------------
