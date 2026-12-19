@@ -3335,6 +3335,42 @@ pub const TERMINAL_METHODS: &[&str] = &[
     "set_ephemeral",
 ];
 
+/// A `block_event` name of the `kore.terminal` creator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalEventSpec {
+    pub name: &'static str,
+    /// Kore v2.1 sends it. When false the event is never sent; follow the
+    /// matching method by polling, if there is one.
+    pub supported: bool,
+    /// Rex sends an event with this name (rex-cli-study/03 section 3.2).
+    pub rex: bool,
+}
+
+const fn te(name: &'static str, supported: bool, rex: bool) -> TerminalEventSpec {
+    TerminalEventSpec { name, supported, rex }
+}
+
+/// Every `block_event` name of `kore.terminal`, sorted. The payloads are
+/// in PROTOCOL_V2.md "Terminal block events".
+pub const TERMINAL_EVENTS: &[TerminalEventSpec] = &[
+    te("bell", true, true),
+    te("child_exited", true, true),
+    te("clipboard_written", true, true),
+    te("desktop_notification", true, true),
+    te("ports_changed", true, true),
+    te("process_changed", true, true),
+    te("program_resume_changed", false, true),
+    te("program_status_changed", true, true),
+    te("program_status_removed", true, true),
+    te("progress_report", true, true),
+    te("pwd_changed", true, true),
+    te("selection_copied", false, true),
+    te("semantic_prompt", true, false),
+    te("size_changed", true, true),
+    te("title_changed", true, true),
+    te("url_clicked", false, true),
+];
+
 /// Looks up a control method. Full block-method names (`kore.terminal.write`)
 /// are not in this table; see [`TERMINAL_METHODS`].
 pub fn method(name: &str) -> Option<&'static MethodSpec> {
@@ -4429,6 +4465,29 @@ mod tests {
         assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
         assert!(method("session.nope").is_none());
         assert!(TERMINAL_METHODS.contains(&"format"));
+    }
+
+    #[test]
+    fn terminal_event_catalog_covers_rex() {
+        // The 15 terminal events of rex-cli-study/03 section 3.2.
+        let rex = [
+            "bell", "child_exited", "clipboard_written", "desktop_notification", "ports_changed", "process_changed",
+            "program_resume_changed", "program_status_changed", "program_status_removed", "progress_report",
+            "pwd_changed", "selection_copied", "size_changed", "title_changed", "url_clicked",
+        ];
+        let names: Vec<_> = TERMINAL_EVENTS.iter().map(|e| e.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted);
+        for r in rex {
+            assert!(TERMINAL_EVENTS.iter().any(|e| e.name == r && e.rex), "{r}");
+        }
+        let kore_only: Vec<_> = TERMINAL_EVENTS.iter().filter(|e| !e.rex).map(|e| e.name).collect();
+        assert_eq!(kore_only, ["semantic_prompt"]);
+        // The methods the describe files say to follow with an event have it.
+        for followed in ["ports_changed", "clipboard_written"] {
+            assert!(TERMINAL_EVENTS.iter().any(|e| e.name == followed && e.supported), "{followed}");
+        }
     }
 
     // --- IDs ----------------------------------------------------------------

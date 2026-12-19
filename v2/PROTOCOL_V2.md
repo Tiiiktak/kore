@@ -461,7 +461,28 @@ Event catalog. Names are from the live frames (study, rex-cli-study/03 §4.3) an
 
 Readers skip event types they don't know; their `seq` still counts (`Event::Unknown`). Rex's `tailscale_status_changed` is never sent by Kore.
 
-Terminal metadata on the event stream. The `TERM_EVENT` (`0x08`) payloads of section 2.1.2 also go out as `block_event` with `creator_name: "kore.terminal"`: `program_status` as `program_status_changed` (a `clear` record as `program_status_removed`), `title` as `title_changed`, `notification` as `desktop_notification`, `progress` as `progress_report`, `child_exited` as `child_exited`, `resize` as `size_changed`. These are Rex's terminal event names (study, rex-cli-study/03 §3.2). `semantic_prompt` stays Kore-only (`semantic_prompt`); Rex doesn't expose OSC 133 (study). `TERM_EVENT` keeps carrying them on data subscriptions.
+Terminal block events. A `kore.terminal` block sends these as `block_event` with `creator_name: "kore.terminal"` and the event's `name`. `TERMINAL_EVENTS` lists them with their status; `session.describe_block` and `block_creator.list` list the supported ones under `api.events` (rex-api/block_creator.list.txt). Names are Rex's (study, rex-cli-study/03 §3.2, 15 events). Where a Rex method returns the same data, the payload is that method's result, so a client can call the method once and then follow the event, as the describe files say. Other payloads are Kore's proposal (open question 1). "Not in v2.1" events are never sent; poll the matching method instead.
+
+| Event | Status | Payload | Source and v2.0 equivalent |
+|---|---|---|---|
+| `bell` | supported | `{}` | rex-api/block_creator.list.txt `events.bell` |
+| `child_exited` | supported | `{exit_code, error?}`, the `process` method's `last_exit` | study §2.2 (`exit_code`); v2.0 `TERM_EVENT` `child_exited` |
+| `clipboard_written` | supported | `{id, total, text?}`: the copy's ID for `clipboard_read`, its length in bytes, and the text when it fits in one event | rex-api/com.superlogical.terminal.clipboard_read.txt ("from a clipboard_written event"); OSC 52 write |
+| `desktop_notification` | supported | `{title, body}` | study §3.2; v2.0 `notification` (OSC 9 / OSC 777) |
+| `ports_changed` | supported | the `ports` method's result: `{ports, processes?, status, truncated?, id?}` | rex-api/com.superlogical.terminal.ports.txt ("follow the ports_changed event"); Kore scans `/proc/net/tcp*` for the block's process tree, which replaces `GET /api/v2/ports` |
+| `process_changed` | supported | `{generation, foreground: {pid, user_id?, user?, name, path?, invoked_path?, argv0?, cwd?}}` | study §4.3 (live frame); Kore's foreground-process probe |
+| `program_resume_changed` | not in v2.1 | Rex: the records without `command` and `env` | rex-api/com.superlogical.terminal.program_resume_records.txt; Kore has no OSC 7577 support yet, so `program_resume_records` returns `{records: []}` |
+| `program_status_changed` | supported | `{id, record, reason: "report"}` | study (rex-cli-study/01); v2.0 `program_status` (OSC 7501) |
+| `program_status_removed` | supported | `{ids, reason}`, `reason` one of `clear`, `child_exited`, `reset`, `prompt`, `foreground`, `evicted` | study (rex-cli-study/01); v2.0 `program_status` with state `clear` |
+| `progress_report` | supported | `{state, progress}`, as section 2.1.2 `progress` | study §3.2; v2.0 `progress` (OSC 9;4) |
+| `pwd_changed` | supported | the `pwd` method's result: `{pwd, owner?}` | study §3.2 (OSC 7); v2.0 snapshot `cwd` |
+| `selection_copied` | not in v2.1 | Rex: `{id, ...}`, text left out when large, read with `blob_read` | rex-api/com.superlogical.terminal.blob_read.txt; Kore selections live in the clients, so the server never sees one (open question 12) |
+| `semantic_prompt` | supported, Kore-only | section 2.1.2 `semantic_prompt` | Rex doesn't expose OSC 133 (study) |
+| `size_changed` | supported | the `size` method's result: `{columns, rows, cell_width_px, cell_height_px, owner?}` | study §2.2 (`resize`); v2.0 `resize` |
+| `title_changed` | supported | the `title` method's result: `{title, owner?}` | rex-api/com.superlogical.terminal.title.txt ("as title_changed reported it"); v2.0 `title` |
+| `url_clicked` | not in v2.1 | Rex: `{url}` | study §3.2; Kore clients open links themselves (open question 12) |
+
+`TERM_EVENT` (`0x08`) keeps carrying the v2.0 metadata payloads of section 2.1.2 on data subscriptions (open question 10).
 
 ### Focus model and focus history
 
