@@ -1255,6 +1255,12 @@ impl LocalPty {
             LocalPty::Live { home } | LocalPty::Checkpoint { home } => home.as_ref(),
         }
     }
+
+    fn set_home(&mut self, to: &NodeId) {
+        match self {
+            LocalPty::Live { home } | LocalPty::Checkpoint { home } => *home = Some(to.clone()),
+        }
+    }
 }
 
 /// The result of [`ObjectModelStore::reconcile_boot`].
@@ -1448,20 +1454,68 @@ impl ObjectModelStore {
     fn places(&self, id: &BlockId) -> bool {
         self.sessions.iter().any(|s| s.windows.iter().any(|w| w.block_ids().contains(&id)))
     }
+}
+
+/// A store whose boot reconciliation ([`ObjectModelStore::reconcile_boot`],
+/// boot steps 3 and 4) is complete. Only [`BootReconciliation::applied`]
+/// makes one, and only a `BootedStore` can take a home's boot step 5 list
+/// ([`Self::reconcile_home_list`]), so no home list can be read before
+/// boot step 4. The type records that the caller acknowledged the reaps
+/// and checkpoint deletions of the plan; it can't prove the PTYs were
+/// actually hung up or the files deleted. The daemon must do that before
+/// calling `applied`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BootedStore(ObjectModelStore);
+
+impl BootReconciliation {
+    /// Acknowledges this plan for `store`, the store `reconcile_boot` ran
+    /// on: the daemon has hung up every PTY in [`Self::reap`] and deleted
+    /// every checkpoint in [`Self::delete_checkpoints`]. They are removed
+    /// from `local`, the PTY manager's current state, which the daemon
+    /// keeps passing to [`BootedStore::reconcile_home_list`].
+    pub fn applied(self, store: ObjectModelStore, local: &mut BTreeMap<BlockId, LocalPty>) -> BootedStore {
+        for id in self.reap.iter().chain(&self.delete_checkpoints) {
+            local.remove(id);
+        }
+        BootedStore(store)
+    }
+}
+
+impl BootedStore {
+    pub fn store(&self) -> &ObjectModelStore {
+        &self.0
+    }
+
+    pub fn store_mut(&mut self) -> &mut ObjectModelStore {
+        &mut self.0
+    }
+
+    /// Boot step 6: apply [`REVISION_RESTORE_JUMP`] and write the store,
+    /// keeping the booted state.
+    pub fn persist_restored<E>(self, write: impl FnOnce(&ObjectModelStore) -> Result<(), E>) -> Result<BootedStore, E> {
+        self.0.restore().persist(write).map(BootedStore)
+    }
 
     /// Node side of boot step 5: `home` sent `listed`
-    /// ([`Self::home_list_for`]). For each listed block the node runs whose
-    /// PTY is homed on `home` or has no home (a v2.0 shim):
+    /// ([`ObjectModelStore::home_list_for`]). `local` is the PTY manager's
+    /// current state, the same map every call gets, never a copy of the
+    /// boot scan: a give-up here rewrites the PTY's home in it, as the
+    /// daemon rewrites the shim and checkpoint, so the next list after a
+    /// link flap sees the block homed on `home`.
+    ///
+    /// For each listed block the node runs whose PTY is homed on `home` or
+    /// has no home (a v2.0 shim):
     /// - placed by this node's own tree: kept here, as in migration step 3;
-    ///   not running for `home`, which drops its leaf ([`HomeListReconciliation::kept_placed`]);
+    ///   not running for `home`, which drops its leaf ([`HomeListReconciliation::kept_placed`]).
+    ///   A PTY homed on `home` that this node's tree places is an 8-hex ID
+    ///   two nodes minted; it is also reported in `home_mismatch`;
     /// - held detached in this node's own store: running, and given up now.
     ///   This finishes a give-up a crash interrupted, whether before the
     ///   shim's home was rewritten (no home) or after it but before the
     ///   store write (homed on `home`); the rewrite is idempotent;
     /// - not in this store and homed on `home`: running;
     /// - not in this store and with no home: not running. Boot step 4
-    ///   reaps such a PTY before any home list is read, so one is only seen
-    ///   here if that order was broken, and no hub may claim it.
+    ///   reaped such a PTY before this type existed, so no hub may claim it.
     ///
     /// A listed block homed on another node is not running for `home`: an
     /// 8-hex ID minted on two hubs never lets one claim the other's PTY.
@@ -1473,32 +1527,40 @@ impl ObjectModelStore {
         &mut self,
         home: &NodeId,
         listed: &BTreeSet<BlockId>,
-        local: &BTreeMap<BlockId, LocalPty>,
+        local: &mut BTreeMap<BlockId, LocalPty>,
     ) -> HomeListReconciliation {
+        let store = &mut self.0;
         let mut out = HomeListReconciliation::default();
         for id in listed {
-            let Some(pty) = local.get(id) else { continue };
+            let Some(pty) = local.get_mut(id) else { continue };
             let homed_here = match pty.home() {
                 Some(h) if h == home => true,
                 Some(_) => continue,
                 None => false,
             };
-            if self.places(id) {
+            if store.places(id) {
                 out.kept_placed.push(id.clone());
-            } else if let Ok(g) = self.give_up_block(id, home) {
+                if homed_here {
+                    out.home_mismatch.push(id.clone());
+                }
+            } else if let Ok(g) = store.give_up_block(id, home) {
+                pty.set_home(home);
                 out.running.push(id.clone());
                 out.give_up.push(g);
             } else if homed_here {
                 out.running.push(id.clone());
             }
         }
-        for (id, pty) in local {
-            if pty.home() == Some(home) && !listed.contains(id) && self.block(id).is_none() {
+        for (id, pty) in local.iter() {
+            if pty.home() == Some(home) && !listed.contains(id) && store.block(id).is_none() {
                 match pty {
                     LocalPty::Live { .. } => out.reap.push(id.clone()),
                     LocalPty::Checkpoint { .. } => out.delete_checkpoints.push(id.clone()),
                 }
             }
+        }
+        for id in out.reap.iter().chain(&out.delete_checkpoints) {
+            local.remove(id);
         }
         out
     }
@@ -1535,7 +1597,12 @@ pub struct HomeListReconciliation {
     /// Listed blocks this node's own tree places: kept here; `home` drops
     /// them from its store, and its step 5 list stops naming them.
     pub kept_placed: Vec<BlockId>,
+    /// Kept-placed blocks whose PTY is nevertheless homed on `home`: an
+    /// 8-hex ID minted on two nodes, so the shim's stored home is wrong.
+    /// The daemon logs a warning per block for the operator.
+    pub home_mismatch: Vec<BlockId>,
     /// PTYs homed on that home that the list doesn't name: hang them up.
+    /// They are already removed from `local`.
     pub reap: Vec<BlockId>,
     /// Checkpoints homed on that home that the list doesn't name: delete.
     pub delete_checkpoints: Vec<BlockId>,
@@ -8360,6 +8427,12 @@ mod tests {
         assert!(m.store.is_local(m.store.block(&id).unwrap()) && m.renamed.is_empty());
     }
 
+    /// Boot steps 3 and 4, acknowledged: the only way to a [`BootedStore`].
+    fn boot(mut store: ObjectModelStore, local: &mut BTreeMap<BlockId, LocalPty>) -> (BootedStore, BootReconciliation) {
+        let plan = store.reconcile_boot(local);
+        (plan.clone().applied(store, local), plan)
+    }
+
     #[test]
     fn give_ups_and_flapping_links_never_reap_a_remote_pty() {
         let hub = NodeId::from("n-hub");
@@ -8371,13 +8444,12 @@ mod tests {
         let g = peer.give_up_block(&b(5), &hub).unwrap();
         assert_eq!(g.rewrite_home, hub);
         assert!(peer.block(&b(5)).is_none());
-        let rewritten: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: Some(hub.clone()) })].into();
-        let r = peer.clone().reconcile_boot(&rewritten);
+        let mut rewritten: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: Some(hub.clone()) })].into();
+        let (mut booted, r) = boot(peer.clone(), &mut rewritten);
         assert!(r.reap.is_empty() && r.foreign == [(b(5), hub.clone())], "{r:?}");
         let not_rewritten: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: None })].into();
         assert_eq!(peer.clone().reconcile_boot(&not_rewritten).reap, [b(5)], "why the rewrite must come first");
-        let listed: BTreeSet<BlockId> = [b(5)].into();
-        let h = peer.reconcile_home_list(&hub, &listed, &rewritten);
+        let h = booted.reconcile_home_list(&hub, &[b(5)].into(), &mut rewritten);
         assert_eq!((h.running.as_slice(), h.reap.len()), (std::slice::from_ref(&b(5)), 0));
 
         // agy round 3, High 3: a block the peer's own tree places is kept,
@@ -8390,46 +8462,52 @@ mod tests {
 
         // A peer that crashed before its give-up: the hub's list finishes it
         // for a detached block, and keeps a placed one here.
-        let mut crashed = sample_store();
-        let local: BTreeMap<BlockId, LocalPty> =
+        let mut local: BTreeMap<BlockId, LocalPty> =
             [(b(1), LocalPty::Live { home: None }), (b(5), LocalPty::Live { home: None })].into();
-        let listed: BTreeSet<BlockId> = [b(1), b(5)].into();
-        let h = crashed.reconcile_home_list(&hub, &listed, &local);
+        let (mut crashed, _) = boot(sample_store(), &mut local);
+        let h = crashed.reconcile_home_list(&hub, &[b(1), b(5)].into(), &mut local);
         assert_eq!(h.give_up.iter().map(|g| &g.block_id).collect::<Vec<_>>(), [&b(5)]);
         assert_eq!(h.running, [b(5)]);
         assert_eq!(h.kept_placed, [b(1)]);
-        assert!(crashed.block(&b(1)).is_some() && crashed.block(&b(5)).is_none() && h.reap.is_empty());
+        assert!(h.home_mismatch.is_empty(), "a homeless placed block is ordinary migration");
+        assert!(crashed.store().block(&b(1)).is_some() && crashed.store().block(&b(5)).is_none() && h.reap.is_empty());
+        assert_eq!(local[&b(5)].home(), Some(&hub), "the give-up rewrote the home in the PTY map");
+        assert_eq!(local[&b(1)].home(), None);
 
-        // The fix-first crash point: the peer gave b(5) up in memory and
-        // rewrote its shim's home to the hub, then crashed before writing
-        // its store. It reboots with b(5) still detached in its store and
-        // the shim homed on the hub. The hub's list finishes the give-up.
-        let mut rebooted = sample_store();
-        let homed_on_hub: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: Some(hub.clone()) })].into();
-        let boot = rebooted.reconcile_boot(&homed_on_hub);
-        assert!(boot.reap.is_empty() && rebooted.block(&b(5)).is_some(), "the store still names it: {boot:?}");
-        let h = rebooted.reconcile_home_list(&hub, &[b(5)].into(), &homed_on_hub);
+        // The crash point after the home rewrite but before the store write:
+        // b(5) still detached in the store, the shim homed on the hub.
+        let mut homed_on_hub: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: Some(hub.clone()) })].into();
+        let (mut rebooted, plan) = boot(sample_store(), &mut homed_on_hub);
+        assert!(plan.reap.is_empty() && rebooted.store().block(&b(5)).is_some(), "the store still names it: {plan:?}");
+        let h = rebooted.reconcile_home_list(&hub, &[b(5)].into(), &mut homed_on_hub);
         assert_eq!(h.give_up.iter().map(|g| (&g.block_id, &g.rewrite_home)).collect::<Vec<_>>(), [(&b(5), &hub)]);
         assert_eq!(h.running, [b(5)]);
-        assert!(rebooted.block(&b(5)).is_none(), "only the hub's store holds it now");
-        // A second list after the store write changes nothing more.
-        let h = rebooted.reconcile_home_list(&hub, &[b(5)].into(), &homed_on_hub);
-        assert!(h.give_up.is_empty() && h.running == [b(5)]);
+        assert!(rebooted.store().block(&b(5)).is_none(), "only the hub's store holds it now");
+        let h = rebooted.reconcile_home_list(&hub, &[b(5)].into(), &mut homed_on_hub);
+        assert!(h.give_up.is_empty() && h.running == [b(5)], "a second list changes nothing more");
 
-        // A homeless PTY the store doesn't name is never claimed: boot step
-        // 4 reaps it first, and no home list may count it as running.
-        let mut node = ObjectModelStore::new("h-local".into(), "n-local".into());
-        let stray: BTreeMap<BlockId, LocalPty> = [(b(13), LocalPty::Live { home: None })].into();
-        let h = node.reconcile_home_list(&hub, &[b(13)].into(), &stray);
+        // A homeless PTY the store doesn't name is reaped by boot step 4,
+        // which the BootedStore type puts before any home list.
+        let mut stray: BTreeMap<BlockId, LocalPty> = [(b(13), LocalPty::Live { home: None })].into();
+        let (mut node, plan) = boot(ObjectModelStore::new("h-local".into(), "n-local".into()), &mut stray);
+        assert_eq!(plan.reap, [b(13)]);
+        assert!(stray.is_empty(), "acknowledged reaps leave the PTY map");
+        let h = node.reconcile_home_list(&hub, &[b(13)].into(), &mut stray);
         assert!(h.running.is_empty() && h.reap.is_empty(), "{h:?}");
-        assert_eq!(node.clone().reconcile_boot(&stray).reap, [b(13)], "boot step 4 reaps it");
 
         // An 8-hex ID on two hubs: a PTY homed on another hub is never
         // claimed as running for this one, and never reaped by it.
-        let mut node = ObjectModelStore::new("h-gpu".into(), "n-gpu".into());
-        let other_hub: BTreeMap<BlockId, LocalPty> = [(b(6), LocalPty::Live { home: Some("n-hub-2".into()) })].into();
-        let h = node.reconcile_home_list(&hub, &[b(6)].into(), &other_hub);
+        let mut other_hub: BTreeMap<BlockId, LocalPty> = [(b(6), LocalPty::Live { home: Some("n-hub-2".into()) })].into();
+        let (mut node, _) = boot(ObjectModelStore::new("h-gpu".into(), "n-gpu".into()), &mut other_hub);
+        let h = node.reconcile_home_list(&hub, &[b(6)].into(), &mut other_hub);
         assert!(h.running.is_empty() && h.reap.is_empty() && h.give_up.is_empty() && h.kept_placed.is_empty(), "{h:?}");
+        // And a PTY homed on this hub whose ID this node's own tree places:
+        // kept here, with a warning that the shim's home is wrong.
+        let mut collided: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: Some(hub.clone()) })].into();
+        let (mut node, _) = boot(sample_store(), &mut collided);
+        let h = node.reconcile_home_list(&hub, &[b(1)].into(), &mut collided);
+        assert_eq!((h.kept_placed.as_slice(), h.home_mismatch.as_slice()), (std::slice::from_ref(&b(1)), std::slice::from_ref(&b(1))));
+        assert!(h.running.is_empty() && h.reap.is_empty());
 
         // Finding 7: the hub holds b(9) for undo on n-gpu, out of its
         // store. Its step 5 list names it, so the node keeps it running.
@@ -8439,7 +8517,7 @@ mod tests {
         assert!(list.contains(&held) && list.contains(&b(2)), "{list:?}");
         assert!(!home.home_list_for(&gpu, []).contains(&held), "without the holds it would be missing");
         let home_id = home.node_id.clone();
-        let on_gpu: BTreeMap<BlockId, LocalPty> = [
+        let mut on_gpu: BTreeMap<BlockId, LocalPty> = [
             (held.clone(), LocalPty::Live { home: Some(home_id.clone()) }),
             (b(2), LocalPty::Live { home: Some(home_id.clone()) }),
             (b(8), LocalPty::Live { home: Some(home_id.clone()) }),
@@ -8448,11 +8526,37 @@ mod tests {
             (b(12), LocalPty::Live { home: None }),
         ]
         .into();
-        let mut node = ObjectModelStore::new("h-gpu".into(), gpu.clone());
-        let h = node.reconcile_home_list(&home_id, &list, &on_gpu);
+        let (mut node, plan) = boot(ObjectModelStore::new("h-gpu".into(), gpu.clone()), &mut on_gpu);
+        assert_eq!(plan.reap, [b(12)], "the homeless stray goes at boot");
+        let h = node.reconcile_home_list(&home_id, &list, &mut on_gpu);
         assert_eq!(h.reap, [b(8)], "only the closed block is hung up");
         assert_eq!(h.delete_checkpoints, [b(10)]);
         assert!(h.running.contains(&held) && h.running.contains(&b(2)));
+        assert!(!on_gpu.contains_key(&b(8)) && !on_gpu.contains_key(&b(10)), "reaps leave the PTY map");
+    }
+
+    #[test]
+    fn a_link_flap_after_a_give_up_still_sees_the_block_running() {
+        // The fix-first scenario: the peer crashed before the home rewrite.
+        // List 1 gives the block up, rewriting its home in the PTY map;
+        // the link flaps and list 2 arrives with the same map object.
+        let hub = NodeId::from("n-hub");
+        let mut local: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: None })].into();
+        let (mut peer, plan) = boot(sample_store(), &mut local);
+        assert!(plan.reap.is_empty(), "b(5) is in the peer's store, so boot keeps it");
+        let listed: BTreeSet<BlockId> = [b(5)].into();
+        let first = peer.reconcile_home_list(&hub, &listed, &mut local);
+        assert_eq!((first.running.as_slice(), first.give_up.len()), (std::slice::from_ref(&b(5)), 1));
+        // The daemon writes the store here; then the link flaps.
+        let second = peer.reconcile_home_list(&hub, &listed, &mut local);
+        assert_eq!(second.running, [b(5)], "list 2 sees the rewritten home");
+        assert!(second.reap.is_empty() && second.give_up.is_empty() && second.kept_placed.is_empty());
+        // A third list that no longer names it (the hub closed it) reaps it.
+        let third = peer.reconcile_home_list(&hub, &BTreeSet::new(), &mut local);
+        assert_eq!(third.reap, [b(5)]);
+        // The booted state survives boot step 6.
+        let restored = peer.persist_restored(|s| s.check_invariants()).unwrap();
+        assert!(restored.store().block(&b(5)).is_none());
     }
 
     #[test]
