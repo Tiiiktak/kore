@@ -3691,8 +3691,9 @@ pub fn prompt_recipients<'a>(clients: impl IntoIterator<Item = &'a ClientInfo>) 
 pub const RETAINED_V2_0_CLIENT_MESSAGES: &[&str] =
     &["sub", "unsub", "focus", "term_pause", "term_resume", "term_input", "resize", "ping"];
 /// v2.0 server -> client text messages (`kore_proto::wire::ServerControl`)
-/// that v2.1 keeps. They stay on outbox Tier 0 and are not part of the
-/// control lane's `seq` order.
+/// that v2.1 keeps. `term_input_ack`, `pong`, and `err` stay on outbox
+/// Tier 0; `geom` stays on its subscription's tier, ordered with its
+/// `TERM_DATA`. None is part of the control lane's `seq` order.
 pub const RETAINED_V2_0_SERVER_MESSAGES: &[&str] = &["term_input_ack", "pong", "geom", "err"];
 /// v2.0 text messages v2.1 removes, client -> server and server -> client.
 /// The server `hello` is replaced by `welcome`, which only answers a client
