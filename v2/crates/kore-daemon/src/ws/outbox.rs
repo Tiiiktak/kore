@@ -28,16 +28,23 @@ pub const TIER_CAPS: [usize; 4] = [256, 256, 256, 64];
 /// Maximum queued `Lifecycle` (`TERM_EVENT` / `TERM_RESIZE` / `geom`) frames per
 /// subscription in `Active`/`Background` before oldest non-critical lifecycle
 /// frames for that subscription are evicted and a resync is flagged.
-pub const MAX_LIFECYCLE_PER_SUB: usize = 64;
+/// Sized above Rex's 64-record `program_status` cap + root clear + resize/progress
+/// events so a full status snapshot never self-triggers eviction.
+pub const MAX_LIFECYCLE_PER_SUB: usize = 96;
 
 /// Optional per-subscription coalescing key for state-snapshot lifecycle frames.
 /// Enqueuing a newer frame with the same `(sub_id, CoalesceKey)` replaces any
-/// older queued frame with that key in-place so rapid state updates never grow
-/// the outbox.
+/// older queued frame with that key subject to ordering barriers so rapid state
+/// updates never grow the outbox without losing clears or reordering resizes
+/// past terminal output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoalesceKey {
-    /// Latest OSC 7501 `program_status` for a specific record ID.
+    /// Latest OSC 7501 `program_status` (non-clear) for a specific record ID.
     ProgramStatus(String),
+    /// Non-coalescable OSC 7501 `program_status` clear: never coalesced away on
+    /// normal enqueue, acts as a coalescing barrier for `ProgramStatus`, and is
+    /// superseded atomically by `replace_sub_program_status` on overflow resync.
+    ProgramStatusClear,
     /// Latest OSC 9;4 `progress` state.
     Progress,
     /// Latest binary `FTYPE_TERM_RESIZE`.
@@ -46,6 +53,16 @@ pub enum CoalesceKey {
     ResizeEvent,
     /// Latest text `{"t":"geom"}`.
     Geom,
+}
+
+impl CoalesceKey {
+    fn is_program_status(&self) -> bool {
+        matches!(self, Self::ProgramStatus(_) | Self::ProgramStatusClear)
+    }
+
+    fn is_resize(&self) -> bool {
+        matches!(self, Self::TermResize | Self::ResizeEvent | Self::Geom)
+    }
 }
 
 #[repr(usize)]
@@ -449,6 +466,40 @@ impl PriorityOutbox {
         trig
     }
 
+    /// Remove older coalescable frames matching `(sid, key)` in `q` while respecting
+    /// ordering barriers:
+    /// - `ProgramStatusClear` is never coalesced away (appended in FIFO order).
+    /// - `ProgramStatus(id)` never coalesces across an intervening `ProgramStatusClear`
+    ///   for `sid`, so a later `set(p)` cannot erase or leap past `clear(p)`.
+    /// - Resize keys (`TermResize`, `ResizeEvent`, `Geom`) never coalesce across an
+    ///   intervening `Discardable`/`Resync` frame (`TERM_DATA`/`TERM_VIEWPORT`) for
+    ///   `sid`, so output drawn at an earlier geometry never precedes its resize.
+    fn coalesce_in_queue(q: &mut VecDeque<QueuedFrame>, sid: u16, key: &CoalesceKey) {
+        if matches!(key, CoalesceKey::ProgramStatusClear) {
+            return;
+        }
+        let mut remove_indices = Vec::new();
+        for (pos, item) in q.iter().enumerate().rev() {
+            if item.sub_id != Some(sid) {
+                continue;
+            }
+            if key.is_resize() && matches!(item.kind, FrameKind::Discardable | FrameKind::Resync) {
+                break;
+            }
+            if matches!(key, CoalesceKey::ProgramStatus(_))
+                && matches!(item.coalesce, Some(CoalesceKey::ProgramStatusClear))
+            {
+                break;
+            }
+            if item.coalesce.as_ref() == Some(key) {
+                remove_indices.push(pos);
+            }
+        }
+        for pos in remove_indices {
+            let _ = q.remove(pos);
+        }
+    }
+
     /// Returns `(enqueued, trigger_resync)`.
     fn push_locked(
         g: &mut OutboxInner,
@@ -463,12 +514,7 @@ impl PriorityOutbox {
         if kind == FrameKind::Lifecycle {
             if let Some(sid) = sub_id {
                 if let Some(ref key) = coalesce {
-                    g.queues[OutboxTier::Active as usize].retain(|item| {
-                        !(item.sub_id == Some(sid) && item.coalesce.as_ref() == Some(key))
-                    });
-                    g.queues[OutboxTier::Background as usize].retain(|item| {
-                        !(item.sub_id == Some(sid) && item.coalesce.as_ref() == Some(key))
-                    });
+                    Self::coalesce_in_queue(&mut g.queues[idx], sid, key);
                 }
                 trigger_resync |= Self::enforce_sub_lifecycle_cap(g, idx, sid);
             }
@@ -685,6 +731,88 @@ impl PriorityOutbox {
                     coalesce: None,
                     critical: false,
                     frame: f,
+                });
+            }
+            trig
+        };
+        self.shared.notify.notify_one();
+        if trigger_resync {
+            self.shared.resync_notify.notify_waiters();
+        }
+        true
+    }
+
+    /// Atomically replace all queued OSC 7501 `program_status` frames (including
+    /// prior clears) for `sub_id` with an authoritative resync snapshot (root
+    /// `clear("")` followed by all live records), without self-triggering a new
+    /// `pending_resync` cycle on `sub_id`.
+    pub fn replace_sub_program_status(
+        &self,
+        sub_id: u16,
+        frames: Vec<(Option<CoalesceKey>, WsFrame)>,
+    ) -> bool {
+        let trigger_resync = {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return false;
+            }
+            let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
+            for q_idx in [OutboxTier::Active as usize, OutboxTier::Background as usize] {
+                g.queues[q_idx].retain(|item| {
+                    !(item.sub_id == Some(sub_id)
+                        && item
+                            .coalesce
+                            .as_ref()
+                            .is_some_and(CoalesceKey::is_program_status))
+                });
+            }
+            let take_n = frames.len().min(MAX_LIFECYCLE_PER_SUB);
+            let max_existing = MAX_LIFECYCLE_PER_SUB.saturating_sub(take_n);
+            loop {
+                let mut count = 0usize;
+                let mut oldest_noncrit: Option<usize> = None;
+                let mut oldest_any: Option<usize> = None;
+                for (pos, item) in g.queues[idx].iter().enumerate() {
+                    if item.sub_id == Some(sub_id) && item.kind == FrameKind::Lifecycle {
+                        count += 1;
+                        if oldest_any.is_none() {
+                            oldest_any = Some(pos);
+                        }
+                        if !item.critical && oldest_noncrit.is_none() {
+                            oldest_noncrit = Some(pos);
+                        }
+                    }
+                }
+                if count <= max_existing {
+                    break;
+                }
+                let Some(evict_pos) = oldest_noncrit.or(oldest_any) else {
+                    break;
+                };
+                let _ = g.queues[idx].remove(evict_pos);
+                g.dropped[idx] = g.dropped[idx].saturating_add(1);
+            }
+            let mut trig = false;
+            let target_len = TIER_CAPS[idx].saturating_sub(take_n);
+            while g.queues[idx].len() > target_len {
+                let (ev_sub, t, evicted_any) = Self::evict_one_locked(&mut g, idx);
+                if ev_sub != Some(sub_id) {
+                    trig |= t;
+                } else {
+                    g.pending_resync.remove(&sub_id);
+                    g.resync_edge.remove(&sub_id);
+                }
+                if !evicted_any {
+                    break;
+                }
+            }
+            for (coalesce, frame) in frames.into_iter().take(take_n) {
+                g.queues[idx].push_back(QueuedFrame {
+                    sub_id: Some(sub_id),
+                    kind: FrameKind::Lifecycle,
+                    coalesce,
+                    critical: false,
+                    frame,
                 });
             }
             trig
@@ -1299,5 +1427,157 @@ mod rv_hard_tests {
                 (FTYPE_TERM_DATA, 25),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn rv5_resize_coalescing_never_reorders_past_term_data() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        tx.set_focused_sub(1);
+        // Rapid resizes with no output between them STILL coalesce (100x30 -> 90x28).
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::TermResize),
+            false,
+            WsFrame::Binary(pack_frame(
+                crate::ws::FTYPE_TERM_RESIZE,
+                1,
+                0,
+                br#"{"cols":100,"rows":30}"#,
+            )),
+        );
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::TermResize),
+            false,
+            WsFrame::Binary(pack_frame(
+                crate::ws::FTYPE_TERM_RESIZE,
+                1,
+                0,
+                br#"{"cols":90,"rows":28}"#,
+            )),
+        );
+        // Output drawn at 90x28 acts as an ordering barrier.
+        tx.send_binary_sub(1, pack_frame(FTYPE_TERM_DATA, 1, 10, b"drawn-at-90"));
+        // Subsequent resize to 80x24 MUST NOT coalesce away the earlier 90x28 resize.
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::TermResize),
+            false,
+            WsFrame::Binary(pack_frame(
+                crate::ws::FTYPE_TERM_RESIZE,
+                1,
+                0,
+                br#"{"cols":80,"rows":24}"#,
+            )),
+        );
+        tx.close();
+        let mut order = Vec::new();
+        while let Some(WsFrame::Binary(raw)) = rx.recv().await {
+            if let Some((ft, _, _, pl)) = unpack_frame(&raw) {
+                order.push(format!("{ft}:{}", String::from_utf8_lossy(pl)));
+            }
+        }
+        assert_eq!(
+            order,
+            vec![
+                format!("{}:{{\"cols\":90,\"rows\":28}}", crate::ws::FTYPE_TERM_RESIZE),
+                format!("{FTYPE_TERM_DATA}:drawn-at-90"),
+                format!("{}:{{\"cols\":80,\"rows\":24}}", crate::ws::FTYPE_TERM_RESIZE),
+            ],
+            "resize coalescing must respect intervening TERM_DATA barrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn rv5_program_status_clear_is_never_coalesced_away_and_acts_as_barrier() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        tx.set_focused_sub(1);
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::ProgramStatus("p".into())),
+            false,
+            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, 1, 1, b"set-p-1")),
+        );
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::ProgramStatusClear),
+            false,
+            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, 1, 2, b"clear-p")),
+        );
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::ProgramStatus("p".into())),
+            false,
+            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, 1, 3, b"set-p-2")),
+        );
+        tx.send_sub_lifecycle(
+            1,
+            Some(CoalesceKey::ProgramStatus("p".into())),
+            false,
+            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, 1, 4, b"set-p-3")),
+        );
+        tx.close();
+        let mut payloads = Vec::new();
+        while let Some(WsFrame::Binary(raw)) = rx.recv().await {
+            if let Some((_, _, _, pl)) = unpack_frame(&raw) {
+                payloads.push(String::from_utf8_lossy(pl).to_string());
+            }
+        }
+        assert_eq!(
+            payloads,
+            vec!["set-p-1", "clear-p", "set-p-3"],
+            "clear(p) must survive and prevent later set(p) from coalescing across it"
+        );
+    }
+
+    #[tokio::test]
+    async fn rv5_replace_sub_program_status_supersedes_stale_without_rearming_resync() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        tx.set_focused_sub(1);
+        for i in 0..64u64 {
+            tx.send_sub_lifecycle(
+                1,
+                Some(CoalesceKey::ProgramStatus(format!("old-{i}"))),
+                false,
+                WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_EVENT,
+                    1,
+                    i,
+                    format!("old-{i}").as_bytes(),
+                )),
+            );
+        }
+        // Replace with root clear + 64 fresh records: must replace atomically with 0 resync re-arm.
+        let mut snap = Vec::with_capacity(65);
+        snap.push((
+            Some(CoalesceKey::ProgramStatusClear),
+            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, 1, 0, b"root-clear")),
+        ));
+        for i in 0..64u64 {
+            snap.push((
+                Some(CoalesceKey::ProgramStatus(format!("new-{i}"))),
+                WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_EVENT,
+                    1,
+                    100 + i,
+                    format!("new-{i}").as_bytes(),
+                )),
+            ));
+        }
+        assert!(tx.replace_sub_program_status(1, snap));
+        assert!(
+            !tx.needs_resync(1),
+            "installing authoritative program_status snapshot must never self-trigger resync"
+        );
+        tx.close();
+        let mut payloads = Vec::new();
+        while let Some(WsFrame::Binary(raw)) = rx.recv().await {
+            if let Some((_, _, _, pl)) = unpack_frame(&raw) {
+                payloads.push(String::from_utf8_lossy(pl).to_string());
+            }
+        }
+        assert_eq!(payloads.len(), 65);
+        assert_eq!(payloads[0], "root-clear");
+        assert!(payloads.iter().all(|p| !p.starts_with("old-")));
     }
 }

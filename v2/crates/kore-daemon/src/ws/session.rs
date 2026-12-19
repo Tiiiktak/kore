@@ -878,12 +878,15 @@ impl SessionCtx {
                 task.abort();
                 paused.store(false, Ordering::Relaxed);
                 let overflowed = self.outbox.needs_resync(sub_id);
+                let queued_seq = last_sent_seq.load(Ordering::Relaxed);
                 let eff_since = if overflowed {
                     0
-                } else if explicit_since > 0 {
-                    explicit_since
                 } else {
-                    last_sent_seq.load(Ordering::Relaxed)
+                    // When `!overflowed`, all frames up to `queued_seq` are still
+                    // intact in FIFO order inside `self.outbox`. Advancing
+                    // `eff_since` to at least `queued_seq` guarantees the appended
+                    // delta never duplicates queued-but-undelivered `TERM_DATA`.
+                    explicit_since.max(queued_seq)
                 };
                 let Ok(att) = self.st.pty.attach(block_id, eff_since) else { return };
                 let new_seq = emit_attach_payload(&self.st, None, block_id, sub_id, false, overflowed, &att, &self.outbox);

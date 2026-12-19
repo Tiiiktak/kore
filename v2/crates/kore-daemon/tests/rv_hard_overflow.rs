@@ -579,3 +579,350 @@ async fn rv4_term_resume_since_seq_zero_preserves_queued_term_data_without_silen
         "delta TERM_DATA during pause was lost! got={text:?}"
     );
 }
+
+async fn wait_viewport_seq(
+    out_rx: &mut kore_daemon::ws::outbox::OutboxReceiver,
+    sub: u16,
+) -> u64 {
+    loop {
+        let f = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let WsFrame::Binary(raw) = f {
+            if let Some((FTYPE_TERM_VIEWPORT, s, seq, _)) = unpack_frame(&raw) {
+                if s == sub {
+                    return seq;
+                }
+            }
+        }
+    }
+}
+
+/// PR #10 R5 N1 (Probe A + Probe E): `term_resume` with explicit `since_seq > 0`
+/// (the web/engine.ts path) while earlier `TERM_DATA` is still queued in the
+/// outbox and additional output arrives while paused MUST deliver every byte
+/// exactly once with zero overlapping `TERM_DATA`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv5_resume_explicit_since_with_queued_and_paused_output_no_dup() {
+    let rd = std::env::temp_dir().join(format!(
+        "kore-r5-resume-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rd).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rd.clone());
+
+    let state = make_test_state("host-r5-resume", rd.clone()).await;
+    guard.track(state.pty.clone());
+    let blk = state.pty.create_block(sh("r5-resume")).await.unwrap();
+
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let _hello = out_rx.recv().await.unwrap();
+
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"sub","id":"e","sub_id":7,"name":blk.name,"since_seq":0}).to_string(),
+        ))
+        .unwrap();
+    let mut applied = wait_viewport_seq(&mut out_rx, 7).await;
+
+    state
+        .pty
+        .write_input(&blk.id, bytes::Bytes::from_static(b"printf 'W%s\\n' ARM\r"))
+        .unwrap();
+    let mut warm_buf = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && !String::from_utf8_lossy(&warm_buf).contains("WARM") {
+        if let Ok(Some(WsFrame::Binary(raw))) =
+            tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+        {
+            if let Some((FTYPE_TERM_DATA, 7, seq, pl)) = unpack_frame(&raw) {
+                warm_buf.extend_from_slice(pl);
+                applied = applied.max(seq);
+            }
+        }
+    }
+    while let Ok(Some(WsFrame::Binary(raw))) =
+        tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+    {
+        if let Some((FTYPE_TERM_DATA, 7, seq, _)) = unpack_frame(&raw) {
+            applied = applied.max(seq);
+        }
+    }
+    let client_applied = applied;
+    assert!(client_applied > 0);
+
+    // Slow link: stop reading so QUEUED stays in the outbox.
+    state
+        .pty
+        .write_input(&blk.id, bytes::Bytes::from_static(b"printf 'Q%s\\n' UEUED\r"))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    in_tx
+        .send(WsFrame::Text(json!({"t":"term_pause","id":"e"}).to_string()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    state
+        .pty
+        .write_input(&blk.id, bytes::Bytes::from_static(b"printf 'P%s\\n' AUSED\r"))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"term_resume","id":"e","since_seq":client_applied}).to_string(),
+        ))
+        .unwrap();
+
+    let mut collected = Vec::new();
+    let mut overlaps = 0usize;
+    let mut holes = 0usize;
+    let drain_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < drain_dl {
+        match tokio::time::timeout(Duration::from_millis(400), out_rx.recv()).await {
+            Ok(Some(WsFrame::Binary(raw))) => {
+                if let Some((FTYPE_TERM_DATA, 7, seq, pl)) = unpack_frame(&raw) {
+                    if seq <= applied {
+                        continue;
+                    }
+                    let start = seq - pl.len() as u64;
+                    if start < applied {
+                        overlaps += 1;
+                    } else if start > applied {
+                        holes += 1;
+                    }
+                    applied = seq;
+                    collected.extend_from_slice(pl);
+                }
+            }
+            Ok(Some(WsFrame::Text(_))) => {}
+            _ => {
+                let s = String::from_utf8_lossy(&collected);
+                if s.contains("QUEUED") && s.contains("PAUSED") {
+                    break;
+                }
+            }
+        }
+    }
+    drop(in_tx);
+    let _ = sess.await;
+    let text = String::from_utf8_lossy(&collected);
+    assert_eq!(overlaps, 0, "overlapping TERM_DATA delivered: {text:?}");
+    assert_eq!(holes, 0, "silent hole in TERM_DATA stream: {text:?}");
+    assert_eq!(
+        text.matches("QUEUED").count(),
+        1,
+        "QUEUED rendered {} times: {text:?}",
+        text.matches("QUEUED").count()
+    );
+    assert_eq!(
+        text.matches("PAUSED").count(),
+        1,
+        "PAUSED rendered {} times: {text:?}",
+        text.matches("PAUSED").count()
+    );
+}
+
+/// PR #10 R5 N2 (Probe B): hierarchical OSC 7501 `clear(p)` followed by `set(p)`
+/// while the WS reader is stalled MUST NOT be coalesced away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv5_program_status_clear_survives_coalescing_with_later_set() {
+    let rd = std::env::temp_dir().join(format!(
+        "kore-r5-clear-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rd).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rd.clone());
+
+    let state = make_test_state("host-r5-clear", rd.clone()).await;
+    guard.track(state.pty.clone());
+    let blk = state.pty.create_block(sh("r5-clear")).await.unwrap();
+
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let _hello = out_rx.recv().await.unwrap();
+
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"sub","id":"b","sub_id":6,"name":blk.name,"since_seq":0}).to_string(),
+        ))
+        .unwrap();
+    let _ = wait_viewport_seq(&mut out_rx, 6).await;
+
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(b"printf '\\033]7501;id=p/a:state=working\\033\\\\'\r"),
+        )
+        .unwrap();
+    let mut got_child = false;
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && !got_child {
+        if let Ok(Some(WsFrame::Binary(raw))) =
+            tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+        {
+            if let Some((FTYPE_TERM_EVENT, 6, _, pl)) = unpack_frame(&raw) {
+                if String::from_utf8_lossy(pl).contains("p/a") {
+                    got_child = true;
+                }
+            }
+        }
+    }
+    assert!(got_child, "child record p/a never delivered");
+    while tokio::time::timeout(Duration::from_millis(200), out_rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    // Reader stalls while shell clears parent `p` (removing `p/a`) then sets `p` again.
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(
+                b"printf '\\033]7501;id=p:state=clear\\033\\\\'; printf '\\033]7501;id=p:state=working\\033\\\\'\r",
+            ),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let mut events = Vec::new();
+    while let Ok(Some(WsFrame::Binary(raw))) =
+        tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+    {
+        if let Some((FTYPE_TERM_EVENT, 6, _, pl)) = unpack_frame(&raw) {
+            events.push(String::from_utf8_lossy(pl).to_string());
+        }
+    }
+    drop(in_tx);
+    let _ = sess.await;
+
+    let clear_pos = events.iter().position(|e| e.contains("\"clear\""));
+    let working_pos = events
+        .iter()
+        .rposition(|e| e.contains("\"id\":\"p\"") && e.contains("\"working\""));
+    assert!(
+        clear_pos.is_some(),
+        "clear(p) was coalesced away! events={events:?}"
+    );
+    assert!(
+        working_pos.is_some() && clear_pos.unwrap() < working_pos.unwrap(),
+        "clear(p) must arrive before working(p)! events={events:?}"
+    );
+}
+
+/// PR #10 R5 N2 (resync root clear) + Probe C (no livelock with 64 records + notification).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv5_program_status_64_records_no_livelock_and_overflow_emits_root_clear() {
+    let rd = std::env::temp_dir().join(format!(
+        "kore-r5-cap-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rd).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rd.clone());
+
+    let state = make_test_state("host-r5-cap", rd.clone()).await;
+    guard.track(state.pty.clone());
+    let blk = state.pty.create_block(sh("r5-cap")).await.unwrap();
+
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let _hello = out_rx.recv().await.unwrap();
+
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"sub","id":"c","sub_id":9,"name":blk.name,"since_seq":0}).to_string(),
+        ))
+        .unwrap();
+    let _ = wait_viewport_seq(&mut out_rx, 9).await;
+    while tokio::time::timeout(Duration::from_millis(200), out_rx.recv())
+        .await
+        .is_ok()
+    {}
+
+    // 1. Probe C: 64 program_status records + 1 OSC 9 notification with stalled reader
+    //    must NOT enter a resync/eviction livelock.
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(
+                b"i=0; while [ $i -lt 64 ]; do printf '\\033]7501;id=r%d:state=working\\033\\\\' $i; i=$((i+1)); done; printf '\\033]9;hello\\033\\\\'\r",
+            ),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let d0: u64 = outbox.dropped_counts().iter().sum();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let d1: u64 = outbox.dropped_counts().iter().sum();
+    assert_eq!(
+        d1 - d0,
+        0,
+        "outbox must not evict/resync while PTY is idle with 64 program_status records (delta={})",
+        d1 - d0
+    );
+
+    // Drain, then force a real outbox overflow while clearing all records and setting `only-new`,
+    // and assert the overflow resync emits a root clear (`id:""`, `state:"clear"`) BEFORE `only-new`.
+    while tokio::time::timeout(Duration::from_millis(150), out_rx.recv())
+        .await
+        .is_ok()
+    {}
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(
+                b"printf '\\033]7501;id=:state=clear\\033\\\\'; printf '\\033]7501;id=only-new:state=working\\033\\\\'; yes 'ROW-abcdefghijklmnopqrstuvwxyz0123456789-0123456789' | head -n 80000; echo OVERFLOW_DONE\r",
+            ),
+        )
+        .unwrap();
+    let overflow_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < overflow_deadline {
+        let d = outbox.dropped_counts();
+        if d[1] + d[2] > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut post_gap_events = Vec::new();
+    let mut saw_gap = false;
+    while let Ok(Some(WsFrame::Binary(raw))) =
+        tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+    {
+        if let Some((FTYPE_TERM_EVENT, 9, _, pl)) = unpack_frame(&raw) {
+            let s = String::from_utf8_lossy(pl).to_string();
+            if s.contains("\"outbox_overflow\"") {
+                saw_gap = true;
+                post_gap_events.clear();
+            } else if saw_gap {
+                post_gap_events.push(s);
+            }
+        }
+    }
+    outbox.close();
+    drop(in_tx);
+    let _ = sess.await;
+
+    assert!(saw_gap, "expected outbox_overflow resync during seq 1 4000 burst");
+    let root_clear_idx = post_gap_events
+        .iter()
+        .position(|e| e.contains("\"id\":\"\"") && e.contains("\"state\":\"clear\""));
+    let only_new_idx = post_gap_events
+        .iter()
+        .position(|e| e.contains("\"id\":\"only-new\""));
+    assert!(
+        root_clear_idx.is_some(),
+        "overflow resync must emit root clear before program_status snapshot! events={post_gap_events:?}"
+    );
+    assert!(
+        only_new_idx.is_some() && root_clear_idx.unwrap() < only_new_idx.unwrap(),
+        "root clear must precede live record `only-new` after overflow resync! events={post_gap_events:?}"
+    );
+}

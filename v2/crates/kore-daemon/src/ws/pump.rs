@@ -223,7 +223,8 @@ pub(crate) fn emit_attach_payload(
 }
 
 /// Re-emit the authoritative OSC 7501 `program_status` snapshot for `block_id`
-/// after an overflow resync so coalesced/evicted lifecycle metadata is refreshed.
+/// after an overflow resync: always leads with a root `clear("")` so removed
+/// records are wiped on the client, then re-emits all live records atomically.
 fn emit_fresh_program_status(
     pty: &kore_pty::PtyManager,
     block_id: &str,
@@ -233,12 +234,26 @@ fn emit_fresh_program_status(
     let Some(ps) = pty.program_status(block_id) else {
         return;
     };
+    let now = crate::share_store::unix_now();
+    let mut frames: Vec<(Option<CoalesceKey>, WsFrame)> =
+        Vec::with_capacity(ps.records.len().saturating_add(1));
+    if let Ok(clear_payload) = serde_json::to_vec(&TermEventPayload::Metadata {
+        event: TerminalMetadataEvent::ProgramStatus(ProgramStatusEvent::clear("", now)),
+        block_id: block_id.to_string(),
+        at: now,
+        seq: 0,
+    }) {
+        frames.push((
+            Some(CoalesceKey::ProgramStatusClear),
+            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &clear_payload)),
+        ));
+    }
     for rec in ps.records {
         let key = CoalesceKey::ProgramStatus(rec.id.clone());
         let at = if rec.updated_at > 0 {
             rec.updated_at
         } else {
-            crate::share_store::unix_now()
+            now
         };
         let seq = rec.seq;
         if let Ok(payload) = serde_json::to_vec(&TermEventPayload::Metadata {
@@ -247,14 +262,13 @@ fn emit_fresh_program_status(
             at,
             seq,
         }) {
-            outbox.send_sub_lifecycle(
-                sub_id,
+            frames.push((
                 Some(key),
-                false,
                 WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &payload)),
-            );
+            ));
         }
     }
+    outbox.replace_sub_program_status(sub_id, frames);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,7 +349,11 @@ pub(crate) fn spawn_local_pump(
                         }
                         let coalesce = match &event {
                             TerminalMetadataEvent::ProgramStatus(st) => {
-                                Some(CoalesceKey::ProgramStatus(st.record.id.clone()))
+                                if st.record.state == "clear" {
+                                    Some(CoalesceKey::ProgramStatusClear)
+                                } else {
+                                    Some(CoalesceKey::ProgramStatus(st.record.id.clone()))
+                                }
                             }
                             TerminalMetadataEvent::Progress(_) => Some(CoalesceKey::Progress),
                             _ => None,
