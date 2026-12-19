@@ -72,13 +72,19 @@ public final class KoreInstanceBuilder {
         }
 
         grid.cells.withUnsafeBufferPointer { cells in
+            // `cells` is public, so it may hold fewer than `cols * rows`
+            // entries; cells past its end draw as blanks.
+            let available = cells.count
             var col = 0
             while col < cols {
-                let cell = cells[base + col]
                 let slot = base + col
-                // Width-0 cells are the trailing half of a wide character;
-                // the leading cell already drew across both columns.
+                let cell = slot < available ? cells[slot] : KoreCell.blank
+                // A wide character skips its trailing width-0 spacer below,
+                // so a width-0 cell reached here is an orphan. Draw nothing
+                // and end the decoration run, so the next cell does not
+                // extend a run that started before the gap.
                 guard cell.width > 0 else {
+                    flushRun()
                     backgrounds[slot] = .empty
                     glyphs[slot] = .empty
                     col += 1

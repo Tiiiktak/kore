@@ -233,6 +233,39 @@ final class InstanceBuilderTests: XCTestCase {
         XCTAssertEqual(builder.totalDecorations, 8)
     }
 
+    /// A width-0 cell with no wide character before it ends the decoration
+    /// run, so the underline neither covers it nor shifts onto the next cell.
+    func testOrphanSpacerEndsDecorationRun() {
+        var grid = KoreTerminalGrid(cols: 3, rows: 1)
+        let underlined = KoreANSIStyle(underlineStyle: 1, underline: true)
+        grid[0, 0] = KoreCell(text: "a", style: underlined)
+        grid[0, 1] = KoreCell(text: "", width: 0, style: underlined)
+        grid[0, 2] = KoreCell(text: "b", style: underlined)
+        let builder = KoreInstanceBuilder(metrics: metrics)
+        builder.build(grid, glyphs: FakeGlyphs())
+        XCTAssertEqual(builder.decorationCounts[0], 2)
+        XCTAssertEqual(builder.decorations[0].origin.x, 0)
+        XCTAssertEqual(builder.decorations[0].size.x, 10)
+        XCTAssertEqual(builder.decorations[1].origin.x, 20)
+        XCTAssertEqual(builder.decorations[1].size.x, 10)
+    }
+
+    /// `cells` is a public array, so a producer can hand over fewer cells
+    /// than `cols * rows`. Missing cells draw as blanks instead of reading
+    /// past the end of the array.
+    func testShortCellArrayBuildsMissingCellsAsBlank() {
+        var grid = KoreTerminalGrid(cols: 4, rows: 2)
+        grid[0, 0] = KoreCell(text: "x", style: KoreANSIStyle(background: KoreANSIColor(red: 1, green: 0, blue: 0)))
+        grid.cells.removeLast(3)
+        let builder = KoreInstanceBuilder(metrics: metrics)
+        let source = FakeGlyphs()
+        builder.build(grid, glyphs: source)
+        XCTAssertEqual(builder.glyphs.count, 8)
+        XCTAssertFalse(builder.backgrounds[0].isEmpty)
+        XCTAssertFalse(builder.glyphs[0].isEmpty)
+        XCTAssertTrue((5..<8).allSatisfy { builder.glyphs[$0].isEmpty && builder.backgrounds[$0].isEmpty })
+    }
+
     func testDifferentUnderlineColorsSplitRuns() {
         var grid = KoreTerminalGrid(cols: 4, rows: 1)
         let red = KoreANSIColor(red: 1, green: 0, blue: 0)
@@ -437,6 +470,16 @@ final class SampleGridTests: XCTestCase {
         let grid = KoreSampleGrid.make(cols: 3, rows: 2)
         XCTAssertEqual(grid.cells.count, 6)
         XCTAssertEqual(KoreSampleGrid.make(cols: 0, rows: 0).cells.count, 0)
+    }
+
+    /// A wide character cannot fit in one column. It must not write its
+    /// spacer into the next row (or past the last cell).
+    func testSampleGridWithOneColumnHasNoWideCells() {
+        for rows in [200, 260, 400] {
+            let grid = KoreSampleGrid.make(cols: 1, rows: rows)
+            XCTAssertEqual(grid.cells.count, rows)
+            XCTAssertTrue(grid.cells.allSatisfy { $0.width == 1 }, "\(rows) rows")
+        }
     }
 }
 
@@ -803,6 +846,24 @@ final class MetalRendererTests: XCTestCase {
         fresh.update(grid: sessionB)
         let target = try OffscreenTarget(renderer: renderer, cols: 20, rows: 10)
         XCTAssertEqual(try target.render(renderer), try target.render(fresh), "no rows of session A remain")
+    }
+
+    func testMalformedCellCountIsNormalized() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        var grid = KoreTerminalGrid(cols: 6, rows: 3)
+        grid.cursor = KoreGridCursor(col: 5, row: 2)
+        renderer.update(grid: grid)
+        var short = grid
+        short.cells.removeLast(4)
+        renderer.selection = KoreGridSelection(start: KoreGridPoint(row: 0, col: 0), end: KoreGridPoint(row: 2, col: 5))
+        renderer.update(grid: short)
+        XCTAssertEqual(renderer.grid?.cells.count, 18)
+        var long = grid
+        long.cells.append(contentsOf: repeatElement(KoreCell(text: "z"), count: 5))
+        renderer.update(grid: long)
+        XCTAssertEqual(renderer.grid?.cells.count, 18)
+        _ = try OffscreenTarget(renderer: renderer, cols: 6, rows: 3).render(renderer)
     }
 
     func testSnapshotIdentityIsCheapForTrackedGrids() {

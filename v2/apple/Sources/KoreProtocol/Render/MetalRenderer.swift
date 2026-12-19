@@ -128,7 +128,18 @@ public final class KoreMetalRenderer {
     /// when the host skipped intermediate grids or switched to another
     /// session, the renderer diffs every row against the previous grid, so
     /// rows dirtied in a skipped grid are still rebuilt.
-    public func update(grid newGrid: KoreTerminalGrid) {
+    public func update(grid incoming: KoreTerminalGrid) {
+        var newGrid = incoming
+        // Row diffs and overlays index `cells` directly; pad a short array
+        // with blanks and drop extra cells so a malformed grid cannot trap.
+        let expected = newGrid.cols * newGrid.rows
+        if newGrid.cells.count != expected {
+            if newGrid.cells.count < expected {
+                newGrid.cells.append(contentsOf: repeatElement(.blank, count: expected - newGrid.cells.count))
+            } else {
+                newGrid.cells.removeLast(newGrid.cells.count - expected)
+            }
+        }
         let previous = grid
         grid = newGrid
         guard let previous, previous.cols == newGrid.cols, previous.rows == newGrid.rows,
