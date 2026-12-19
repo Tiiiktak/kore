@@ -110,6 +110,9 @@ public enum KoreSampleGrid {
                 // the parser's East Asian width table says otherwise.
                 let cells = character.unicodeScalars.first!.properties.isEmojiPresentation ? 2 : max(1, width)
                 guard row < grid.rows else { return }
+                // A wide character never fits a grid narrower than itself;
+                // its spacer would land in the next row or past the end.
+                guard cells <= grid.cols else { continue }
                 if col + cells > grid.cols { newline() }
                 guard row < grid.rows else { return }
                 grid[row, col] = KoreCell(text: String(character), width: UInt8(cells), style: style)
