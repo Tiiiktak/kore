@@ -9,10 +9,12 @@
 //! - `legacy_host_name`: the v2.0 `--host-id` / hostname value, preserved as the node's
 //!   default host-list label and accepted as an alias of `node_id` wherever a node is named.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +25,7 @@ use kore_proto::object_model::{format_uuid, uuid_v7, HostId, NodeId};
 use uuid::Uuid;
 
 static LAST_UUID_MS: AtomicU64 = AtomicU64::new(0);
+static ID_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Mint a fresh UUIDv7 `u128` suitable for `SessionId::from_uuid`, `WindowId`,
 /// `BlockId`, `SplitId`, `LayerId`, and `NodeId`.
@@ -60,6 +63,17 @@ pub struct NodeIdentity {
 }
 
 impl NodeIdentity {
+    /// Pure in-memory placeholder identity used by constructors before
+    /// `boot_v2_1` installs the authoritative persisted `NodeIdentity` via
+    /// `DaemonState::with_v2_1`. Creates zero files on disk.
+    pub fn ephemeral(legacy_host_name: String) -> Self {
+        Self {
+            host_id: HostId(Uuid::new_v4().hyphenated().to_string()),
+            node_id: NodeId(mint_uuid_v7_string()),
+            legacy_host_name,
+        }
+    }
+
     /// Load or create persistent `host_id` and `node_id`.
     ///
     /// When `host_config_dir` is `None`, resolves `$XDG_CONFIG_HOME/kore` →
@@ -156,15 +170,124 @@ fn ensure_owned_config_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write `content` to a private `0600` temp file in `path`'s parent directory,
+/// fsync it, and publish it into `path` atomically via `hard_link` so a crash
+/// can never leave a zero-byte identity file on disk.
+fn publish_private_file_atomic_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = ID_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{seq}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("id"),
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content)?;
+        f.sync_data()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let link_res = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::Unsupported => write_private_file_new(path, content),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically replace a verified empty identity file (left behind by an older
+/// binary crashing between `O_EXCL` create and write) under a short advisory
+/// lock so concurrent boots agree on one UUID. Tolerates pre-existing `0755`
+/// `~/.config/kore` directories (already verified by `ensure_owned_config_dir`).
+fn recover_empty_uuid_file(path: &Path, fresh: &str) -> Result<String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let lock_path = parent.join(format!(
+        ".{}.lock",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("id")
+    ));
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    lock_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let _guard = lock_opts
+        .open(&lock_path)
+        .with_context(|| format!("open identity recovery lock {}", lock_path.display()))?;
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::flock(_guard.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("flock identity recovery {}", lock_path.display()));
+        }
+    }
+    verify_private_file(path)
+        .with_context(|| format!("verify identity file {}", path.display()))?;
+    let existing = fs::read_to_string(path)
+        .with_context(|| format!("read identity file {}", path.display()))?;
+    let trimmed = existing.trim();
+    if !trimmed.is_empty() {
+        if Uuid::parse_str(trimmed).is_err() {
+            bail!(
+                "identity file {} contains invalid UUID {:?}",
+                path.display(),
+                trimmed
+            );
+        }
+        return Ok(trimmed.to_ascii_lowercase());
+    }
+    let seq = ID_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.recover.{}.{seq}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("id"),
+        std::process::id()
+    ));
+    let payload = format!("{fresh}\n");
+    let res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_data()?;
+        fs::rename(&tmp, path)?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
+    Ok(fresh.to_ascii_lowercase())
+}
+
 /// Race-safe exclusive-create (`0600`) loader for a single-line UUID identity file.
-fn load_or_create_uuid_file(path: &Path, make_uuid: impl FnOnce() -> String) -> Result<String> {
+fn load_or_create_uuid_file(path: &Path, make_uuid: impl Fn() -> String) -> Result<String> {
+    let mut cached_fresh: Option<String> = None;
     if !path.exists() {
         let fresh = make_uuid();
-        match write_private_file_new(path, format!("{fresh}\n").as_bytes()) {
+        match publish_private_file_atomic_new(path, format!("{fresh}\n").as_bytes()) {
             Ok(()) => return Ok(fresh),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 // Concurrent first boot on a shared filesystem (e.g. NFS/GPFS host_id):
-                // fall through and read the winner's value with brief empty-file retry.
+                // fall through and read the winner's value.
+                cached_fresh = Some(fresh);
             }
             Err(e) => {
                 return Err(anyhow::Error::new(e)
@@ -193,7 +316,8 @@ fn load_or_create_uuid_file(path: &Path, make_uuid: impl FnOnce() -> String) -> 
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    bail!("identity file {} is empty", path.display())
+    let fresh = cached_fresh.unwrap_or_else(make_uuid);
+    recover_empty_uuid_file(path, &fresh)
 }
 
 #[cfg(test)]

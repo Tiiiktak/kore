@@ -16,7 +16,11 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, parse_bearer};
-use kore_proto::model::{BlockStatus, HostInfo};
+use kore_proto::model::{BlockInfo, BlockStatus, HostInfo};
+use kore_proto::object_model::{
+    BlockEntity, BlockId, LocalPty, SessionEntity, SessionId, StoreChange, TERMINAL_CREATOR,
+    TERMINAL_SHELL_FLAVOR,
+};
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
 use serde::Deserialize;
@@ -303,12 +307,7 @@ impl DaemonState {
             crate::share_store::read_json::<LayoutTree>(&store.layout_tree_path())
                 .unwrap_or_default(),
         ));
-        let identity = NodeIdentity::load_or_init(runtime_dir, Some(runtime_dir), host_id.clone())
-            .unwrap_or_else(|_| NodeIdentity {
-                host_id: kore_proto::object_model::HostId(uuid::Uuid::new_v4().hyphenated().to_string()),
-                node_id: kore_proto::object_model::NodeId(crate::identity::mint_uuid_v7_string()),
-                legacy_host_name: host_id.clone(),
-            });
+        let identity = NodeIdentity::ephemeral(host_id.clone());
         let state = Self {
             host_id,
             label,
@@ -348,6 +347,119 @@ impl DaemonState {
         self
     }
 
+    /// Mint a v2.1 `block:<uuidv7>` and look up the real `default` session ID
+    /// (`session:<uuidv7>`) from `object_model.json` so every shell created via
+    /// the HTTP API gets a valid v2.1 block ID and real `KORE_SESSION`.
+    pub fn mint_local_block_ids(&self) -> (Option<String>, Option<String>) {
+        let Some(ref ms) = self.model_store else {
+            return (None, None);
+        };
+        let block_id = BlockId::from_uuid(crate::identity::mint_uuid_v7()).0;
+        let snap = ms.snapshot();
+        let session_id = snap
+            .sessions
+            .iter()
+            .find(|s| s.label == "default")
+            .or_else(|| snap.sessions.first())
+            .map(|s| s.session_id.0.clone())
+            .unwrap_or_else(|| SessionId::from_uuid(crate::identity::mint_uuid_v7()).0);
+        (Some(block_id), Some(session_id))
+    }
+
+    /// Durably record a newly created (or promoted) non-ephemeral local PTY
+    /// block in `object_model.json` BEFORE returning the HTTP response so it
+    /// survives daemon restarts (boot step 4) without being reaped as an orphan.
+    pub fn model_register_local_block(&self, blk: &BlockInfo) -> Result<()> {
+        if blk.ephemeral {
+            return Ok(());
+        }
+        let Some(ref ms) = self.model_store else {
+            return Ok(());
+        };
+        let bid = BlockId::new(&blk.id);
+        let target_sid = SessionId::parse(&blk.session_id)
+            .unwrap_or_else(|_| SessionId::from_uuid(crate::identity::mint_uuid_v7()));
+        let label = if !blk.custom_title.is_empty() {
+            blk.custom_title.clone()
+        } else if !blk.name.is_empty() {
+            blk.name.clone()
+        } else {
+            blk.id.clone()
+        };
+        let host_id = self.identity.host_id.clone();
+        let node_id = self.identity.node_id.clone();
+        let created_at_ms = blk.created_at.saturating_mul(1000);
+        ms.mutate_sync(StoreChange::SyncRevision, |s| {
+            let sess_idx = s
+                .sessions
+                .iter()
+                .position(|sess| sess.session_id == target_sid)
+                .or_else(|| s.sessions.iter().position(|sess| sess.label == "default"))
+                .or_else(|| (!s.sessions.is_empty()).then_some(0));
+            let sid = match sess_idx {
+                Some(idx) => s.sessions[idx].session_id.clone(),
+                None => {
+                    s.sessions.push(SessionEntity {
+                        session_id: target_sid.clone(),
+                        label: "default".into(),
+                        auto_label: "default".into(),
+                        revision: 1,
+                        active_window_id: None,
+                        windows: Vec::new(),
+                        detached_block_ids: Vec::new(),
+                    });
+                    target_sid.clone()
+                }
+            };
+            if s.block(&bid).is_none() {
+                s.blocks.push(BlockEntity {
+                    block_id: bid.clone(),
+                    session_id: sid.clone(),
+                    label,
+                    creator_name: TERMINAL_CREATOR.into(),
+                    flavor: TERMINAL_SHELL_FLAVOR.into(),
+                    host_id,
+                    node_id: Some(node_id.clone()),
+                    legacy_node_ip: None,
+                    options: None,
+                    created_at_ms,
+                    last_exit: None,
+                });
+                if let Some(sess) = s.sessions.iter_mut().find(|sess| sess.session_id == sid) {
+                    if !sess.detached_block_ids.contains(&bid) {
+                        sess.detached_block_ids.push(bid.clone());
+                        sess.detached_block_ids.sort();
+                    }
+                    sess.revision = sess.revision.saturating_add(1);
+                }
+            }
+            Ok(())
+        })?;
+        ms.set_local_pty(
+            bid,
+            Some(LocalPty::Live {
+                home: Some(self.identity.node_id.clone()),
+            }),
+        );
+        Ok(())
+    }
+
+    /// Durably remove a killed/closed block from `object_model.json` and local
+    /// PTY tracking while maintaining all store invariants.
+    pub fn model_remove_block(&self, block_id: &str) {
+        let Some(ref ms) = self.model_store else {
+            return;
+        };
+        let bid = BlockId::new(block_id);
+        ms.set_local_pty(bid.clone(), None);
+        if let Err(e) = ms.mutate_sync(StoreChange::SyncRevision, |s| {
+            let _ = s.remove_block(&bid);
+            Ok(())
+        }) {
+            tracing::warn!(block_id = %block_id, error = %e, "failed to remove block from object_model.json");
+        }
+    }
+
     pub fn notify_roster(&self) {
         let _ = self.roster_tx.send(());
     }
@@ -361,6 +473,9 @@ impl DaemonState {
     }
 
     pub fn persist_layout_tree(&self, tree: &LayoutTree) {
+        if self.model_store.is_some() {
+            return;
+        }
         self.store.save_layout_tree(tree);
     }
 
@@ -379,6 +494,7 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .purge_block(block_id);
+        self.model_remove_block(block_id);
         let snap = {
             let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
             tree.remove_leaf(block_id).then(|| tree.clone())

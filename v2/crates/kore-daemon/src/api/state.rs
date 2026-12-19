@@ -150,13 +150,14 @@ async fn api_undo_post(
             let Some(rec) = st.store.take_undo_close(undo_id) else {
                 return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "undo entry expired or not found" })));
             };
+            let (block_id, session_id) = st.mint_local_block_ids();
             match st
                 .pty
                 .create_block(CreateBlockOpts {
-                    block_id: None,
+                    block_id,
                     home_node_id: Some(st.identity.node_id.0.clone()),
                     name: Some(rec.name.clone()),
-                    session_id: None,
+                    session_id,
                     cwd: if rec.cwd.is_empty() { None } else { Some(rec.cwd) },
                     command: None,
                     size: None,
@@ -166,6 +167,13 @@ async fn api_undo_post(
                 .await
             {
                 Ok(blk) => {
+                    if let Err(e) = st.model_register_local_block(&blk) {
+                        let _ = st.pty.kill_block(&blk.id);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
+                        );
+                    }
                     st.layout_ensure_leaf(&blk.id);
                     st.notify_roster();
                     let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({

@@ -253,13 +253,14 @@ async fn api_create_block(
         Err(resp) => return resp,
     };
 
+    let (block_id, session_id) = st.mint_local_block_ids();
     match st
         .pty
         .create_block(CreateBlockOpts {
-            block_id: None,
+            block_id,
             home_node_id: Some(st.identity.node_id.0.clone()),
             name: Some(name),
-            session_id: None,
+            session_id,
             cwd,
             command,
             size,
@@ -269,6 +270,13 @@ async fn api_create_block(
         .await
     {
         Ok(blk) => {
+            if let Err(e) = st.model_register_local_block(&blk) {
+                let _ = st.pty.kill_block(&blk.id);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
+                );
+            }
             if !blk.ephemeral {
                 st.layout_ensure_leaf(&blk.id);
             }
@@ -459,6 +467,12 @@ async fn api_promote_block(
     };
     match st.pty.set_ephemeral(&bid, false) {
         Ok(blk) => {
+            if let Err(e) = st.model_register_local_block(&blk) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
+                );
+            }
             st.notify_roster();
             (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "name": blk.name, "ephemeral": blk.ephemeral, "block": blk })))
         }

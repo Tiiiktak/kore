@@ -205,3 +205,25 @@ pub(crate) fn bound_meta_command(cmd: &[String]) -> Vec<String> {
     }
     out
 }
+
+/// Truncate a string to at most `max_bytes` along a UTF-8 char boundary so
+/// serialized `ShimStoredMeta` JSON always fits well inside the shim's 4095-byte
+/// `meta_json` buffer even after JSON escaping and block-ID re-keying.
+pub(crate) fn bound_meta_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+pub(crate) fn bound_meta_cwd(cwd: &str) -> String {
+    bound_meta_str(cwd, 1500)
+}
+
+pub(crate) fn bound_meta_name(name: &str) -> String {
+    bound_meta_str(name, 256)
+}

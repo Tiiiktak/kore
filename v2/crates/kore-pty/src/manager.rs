@@ -1,7 +1,7 @@
 //! Authoritative PTY block manager backed by immortal C99 `kore-pty-shim` processes,
 //! native `kore-vt` engines, 4 MiB byte rings, and CRC32 `VtStore` checkpoints.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,9 +27,9 @@ use crate::shim::{
 use crate::store::VtStore;
 pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
 use crate::types::{
-    apply_shim_canonical_echo, bound_meta_command, default_shell_cmd, resolve_cwd, sock_path_for,
-    unix_now, ManagedBlock, ResizeLease, ServerEnv, ShimCmd, DEFAULT_RING_BYTES,
-    DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
+    apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
+    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, ManagedBlock, ResizeLease, ServerEnv,
+    ShimCmd, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
 };
 
 /// Typed error returned when resolving a user-supplied block target.
@@ -292,9 +292,9 @@ impl PtyManager {
 
         let meta = ShimStoredMeta {
             id: id.clone(),
-            name: name.clone(),
+            name: bound_meta_name(&name),
             session_id: session_id.clone(),
-            cwd: cwd.clone(),
+            cwd: bound_meta_cwd(&cwd),
             command: bound_meta_command(&command),
             provider: "shell".into(),
             created_at: now,
@@ -707,6 +707,7 @@ impl PtyManager {
             let _ = tx.send(ShimCmd::KillAndExit(350));
         }
         self.store.remove(block_id);
+        self.store.remove_rekey_aliases_for(block_id);
         Ok(())
     }
 
@@ -729,10 +730,12 @@ impl PtyManager {
     }
 
     /// Idempotently rewrite a block's `home_node_id` in memory, in its on-disk
-    /// checkpoint metadata, and on its live shim (`C2S_SET_META`).
-    /// Must complete BEFORE removing a given-up block from the peer's store.
+    /// checkpoint metadata (paired with a fresh snapshot for live blocks so
+    /// `checkpoint_seq` never advances past `.koresnp`), and on its live shim
+    /// (`C2S_SET_META`). Must complete BEFORE removing a given-up block from
+    /// the peer's store.
     pub async fn rewrite_home_node_id(&self, block_id: &str, home: &NodeId) -> Result<()> {
-        let (sock_path, is_running, shim_meta, cp_meta) = {
+        let (sock_path, is_running, shim_meta, cp_meta, snap) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
                 .get_mut(block_id)
@@ -740,9 +743,9 @@ impl PtyManager {
             blk.home_node_id = Some(home.0.clone());
             let shim_meta = ShimStoredMeta {
                 id: blk.info.id.clone(),
-                name: blk.info.name.clone(),
+                name: bound_meta_name(&blk.info.name),
                 session_id: blk.info.session_id.clone(),
-                cwd: blk.info.cwd.clone(),
+                cwd: bound_meta_cwd(&blk.info.cwd),
                 command: bound_meta_command(&blk.command),
                 provider: blk
                     .info
@@ -753,17 +756,20 @@ impl PtyManager {
                 created_at: blk.info.created_at,
                 home_node_id: blk.home_node_id.clone(),
             };
-            let (cp_meta, _) = Self::build_checkpoint(blk);
+            let (cp_meta, snap) = Self::build_checkpoint(blk);
             (
                 blk.sock_path.clone(),
                 blk.info.status == BlockStatus::Running,
                 shim_meta,
                 cp_meta,
+                snap,
             )
         };
-        self.store.save_meta_only(&cp_meta)?;
         if is_running {
+            self.store.save(&cp_meta, &snap)?;
             let _ = update_shim_meta(&sock_path, &shim_meta).await?;
+        } else {
+            self.store.save_meta_only(&cp_meta)?;
         }
         Ok(())
     }
@@ -771,6 +777,12 @@ impl PtyManager {
     /// Re-key a local block from `old_id` to `new_id` (used during v2.0→v2.1
     /// migration when a local 8-hex block collides with a remote leaf, BEFORE
     /// boot reconciliation so the renamed block is never reaped).
+    ///
+    /// Updates the live shim first (`C2S_SET_META`); if the live shim is a
+    /// pre-v2.1 shim without `C2S_SET_META` (`Ok(false)`) or rejects `SET_META`
+    /// (`Err`), falls back cleanly to persisting `old_id -> new_id` in
+    /// `<runtime_dir>/vt/rekeys.json` so subsequent restarts still attach the
+    /// live shell under `new_id` without failing boot or leaking checkpoints.
     pub async fn rekey_block_id(self: &Arc<Self>, old_id: &str, new_id: &str) -> Result<()> {
         if old_id == new_id {
             return Ok(());
@@ -779,23 +791,21 @@ impl PtyManager {
             Ok((IdKind::Block, _)) => {}
             _ => bail!("bad_request: invalid rekey target block_id {new_id:?}"),
         }
-        let (sock_path, is_running, since_seq, old_cmd_tx, shim_meta, cp_meta) = {
-            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Phase 1: validate and build bounded shim metadata WITHOUT mutating state yet.
+        let (sock_path, is_running, shim_meta) = {
+            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             if map.contains_key(new_id) {
                 bail!("conflict: rekey target block_id already exists: {new_id}");
             }
-            let mut blk = map
-                .remove(old_id)
+            let blk = map
+                .get(old_id)
                 .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
-            let old_tx = blk.cmd_tx.take();
-            let is_running = blk.info.status == BlockStatus::Running;
-            let since_seq = blk.ring.head_seq();
-            blk.info.id = new_id.to_string();
             let shim_meta = ShimStoredMeta {
-                id: blk.info.id.clone(),
-                name: blk.info.name.clone(),
+                id: new_id.to_string(),
+                name: bound_meta_name(&blk.info.name),
                 session_id: blk.info.session_id.clone(),
-                cwd: blk.info.cwd.clone(),
+                cwd: bound_meta_cwd(&blk.info.cwd),
                 command: bound_meta_command(&blk.command),
                 provider: blk
                     .info
@@ -806,18 +816,63 @@ impl PtyManager {
                 created_at: blk.info.created_at,
                 home_node_id: blk.home_node_id.clone(),
             };
-            let (cp_meta, _) = Self::build_checkpoint(&blk);
-            let sock_path = blk.sock_path.clone();
-            map.insert(new_id.to_string(), blk);
-            (sock_path, is_running, since_seq, old_tx, shim_meta, cp_meta)
+            (
+                blk.sock_path.clone(),
+                blk.info.status == BlockStatus::Running,
+                shim_meta,
+            )
         };
 
-        self.store.rekey(old_id, &cp_meta)?;
+        // Phase 2: persist the new ID on the live shim (or durable rekey alias table)
+        // BEFORE touching checkpoints so a shim rejection never leaves orphan files.
         if is_running {
+            match update_shim_meta(&sock_path, &shim_meta).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        old_block_id = %old_id,
+                        new_block_id = %new_id,
+                        "live shim lacks C2S_SET_META (v2.0 shim); recording durable rekey alias"
+                    );
+                    self.store.record_rekey_alias(old_id, new_id)?;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        old_block_id = %old_id,
+                        new_block_id = %new_id,
+                        error = %e,
+                        "live shim rejected C2S_SET_META; falling back to durable rekey alias"
+                    );
+                    self.store.record_rekey_alias(old_id, new_id)?;
+                }
+            }
+        }
+
+        // Phase 3: move in-memory entry to `new_id`, capture fresh checkpoint+snapshot
+        // pair (matching `blk.info.seq` so no output is skipped on restart), and
+        // re-attach the shim pump under `new_id`.
+        let (since_seq, old_cmd_tx, cp_meta, snap) = {
+            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(new_id) {
+                bail!("conflict: rekey target block_id already exists: {new_id}");
+            }
+            let mut blk = map
+                .remove(old_id)
+                .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
+            let old_tx = blk.cmd_tx.take();
+            let since_seq = blk.ring.head_seq();
+            blk.info.id = new_id.to_string();
+            let (cp_meta, snap) = Self::build_checkpoint(&blk);
+            map.insert(new_id.to_string(), blk);
+            (since_seq, old_tx, cp_meta, snap)
+        };
+
+        if is_running {
+            self.store.save(&cp_meta, &snap)?;
+            self.store.remove(old_id);
             if let Some(tx) = old_cmd_tx {
                 let _ = tx.send(ShimCmd::Detach);
             }
-            let _ = update_shim_meta(&sock_path, &shim_meta).await?;
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
             {
                 let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,6 +881,8 @@ impl PtyManager {
                 }
             }
             self.spawn_shim_pump(new_id.to_string(), sock_path, since_seq, cmd_rx);
+        } else {
+            self.store.rekey(old_id, &cp_meta)?;
         }
         Ok(())
     }
@@ -846,6 +903,7 @@ impl PtyManager {
             let _ = hangup_shim_socket(&sp).await;
         }
         self.store.remove(block_id);
+        self.store.remove_rekey_aliases_for(block_id);
         Ok(())
     }
 
@@ -858,17 +916,33 @@ impl PtyManager {
             }
         }
         self.store.remove(block_id);
+        self.store.remove_rekey_aliases_for(block_id);
     }
 
     /// Reap every live PTY and checkpoint homed on `home` (`kore daemon reap --home`).
+    /// Refuses invalid UUIDs, refuses this daemon's own `node_id`, and skips any
+    /// block ID present in `protected` (referenced by the local `object_model.json`).
     /// Returns `(reaped_ptys, deleted_checkpoints)`.
-    pub async fn reap_foreign_home(&self, home: &NodeId) -> Result<(usize, usize)> {
-        let target = home.0.as_str();
+    pub async fn reap_foreign_home(
+        &self,
+        home: &NodeId,
+        protected: &BTreeSet<String>,
+    ) -> Result<(usize, usize)> {
+        let target = home.0.trim();
+        if Uuid::parse_str(target).is_err() {
+            bail!("bad_request: invalid home_node_id UUID: {target:?}");
+        }
+        if target.eq_ignore_ascii_case(&self.host_id) {
+            bail!("bad_request: refusing to reap this daemon's own node_id ({target})");
+        }
         let (live_ids, cp_ids): (Vec<String>, Vec<String>) = {
             let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
             let mut cps = Vec::new();
             for blk in map.values() {
+                if protected.contains(&blk.info.id) {
+                    continue;
+                }
                 if blk.home_node_id.as_deref() == Some(target) {
                     match blk.info.status {
                         BlockStatus::Running => live.push(blk.info.id.clone()),
@@ -890,12 +964,18 @@ impl PtyManager {
 
     /// Offline reap of foreign PTYs and checkpoints homed on `home` in `runtime_dir`
     /// (called by `kore daemon reap --home` when no daemon is running locally, while
-    /// holding `daemon.lock`).
+    /// holding `daemon.lock`). Skips any block ID in `protected`.
     pub async fn reap_foreign_home_offline(
         runtime_dir: &Path,
         home: &NodeId,
+        protected: &BTreeSet<String>,
     ) -> Result<(usize, usize)> {
-        let target = home.0.as_str();
+        let target = home.0.trim();
+        if Uuid::parse_str(target).is_err() {
+            bail!("bad_request: invalid home_node_id UUID: {target:?}");
+        }
+        let store = VtStore::open(runtime_dir)?;
+        let rekey_aliases = store.load_rekey_aliases();
         let mut reaped_ptys = 0usize;
         let mut reaped_ids = std::collections::HashSet::new();
         let sock_dir = runtime_dir.join("s");
@@ -906,19 +986,30 @@ impl PtyManager {
                     continue;
                 }
                 if let Ok((bin, Some(meta))) = probe_shim_meta(&sp).await {
+                    let effective_id = rekey_aliases
+                        .get(&meta.id)
+                        .cloned()
+                        .unwrap_or_else(|| meta.id.clone());
+                    if protected.contains(&effective_id) {
+                        continue;
+                    }
                     if bin.child_alive && meta.home_node_id.as_deref() == Some(target) {
                         let _ = hangup_shim_socket(&sp).await;
-                        reaped_ids.insert(meta.id);
+                        store.remove_rekey_aliases_for(&effective_id);
+                        reaped_ids.insert(effective_id);
                         reaped_ptys += 1;
                     }
                 }
             }
         }
-        let store = VtStore::open(runtime_dir)?;
         let mut deleted_checkpoints = 0usize;
         for (meta, _) in store.load_all() {
+            if protected.contains(&meta.id) {
+                continue;
+            }
             if meta.home_node_id.as_deref() == Some(target) || reaped_ids.contains(&meta.id) {
                 store.remove(&meta.id);
+                store.remove_rekey_aliases_for(&meta.id);
                 if !reaped_ids.contains(&meta.id) {
                     deleted_checkpoints += 1;
                 }

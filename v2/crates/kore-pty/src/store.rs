@@ -1,5 +1,6 @@
 //! Host-local atomic `0600` VtStore checkpoints (`KORESNP1` + metadata JSON).
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -66,6 +67,62 @@ impl VtStore {
         self.dir.join(format!("{}.koresnp", Self::key_for(id)))
     }
 
+    fn rekeys_path(&self) -> PathBuf {
+        self.dir.join("rekeys.json")
+    }
+
+    /// Load persistent `old_block_id -> new_block_id` re-key aliases (used when
+    /// a running pre-v2.1 shim without `C2S_SET_META`, or a shim rejecting
+    /// `SET_META`, could not update its internal ID in place).
+    pub fn load_rekey_aliases(&self) -> BTreeMap<String, String> {
+        let p = self.rekeys_path();
+        if !p.exists() {
+            return BTreeMap::new();
+        }
+        if kore_proto::fs_sec::verify_private_file(&p).is_err() {
+            return BTreeMap::new();
+        }
+        fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persist `old_id -> new_id` atomically (`0600`), collapsing any transitive
+    /// chain (`a -> old_id` becomes `a -> new_id`).
+    pub fn record_rekey_alias(&self, old_id: &str, new_id: &str) -> Result<()> {
+        if old_id == new_id {
+            return Ok(());
+        }
+        let mut map = self.load_rekey_aliases();
+        for v in map.values_mut() {
+            if v == old_id {
+                *v = new_id.to_string();
+            }
+        }
+        map.insert(old_id.to_string(), new_id.to_string());
+        let bytes = serde_json::to_vec_pretty(&map)?;
+        Self::write_atomic_0600(&self.rekeys_path(), &bytes)
+    }
+
+    /// Remove any alias entries targeting or sourced from `id` when `id` is removed.
+    pub fn remove_rekey_aliases_for(&self, id: &str) {
+        let p = self.rekeys_path();
+        if !p.exists() {
+            return;
+        }
+        let mut map = self.load_rekey_aliases();
+        let before = map.len();
+        map.retain(|k, v| k != id && v != id);
+        if map.len() != before {
+            if map.is_empty() {
+                let _ = fs::remove_file(&p);
+            } else if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+                let _ = Self::write_atomic_0600(&p, &bytes);
+            }
+        }
+    }
+
     fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
@@ -124,7 +181,11 @@ impl VtStore {
         let mut out = Vec::new();
         for ent in entries.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            if !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".meta.json"))
+            {
                 continue;
             }
             let Ok(raw) = fs::read(&p) else { continue };

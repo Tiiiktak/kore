@@ -21,8 +21,8 @@ use crate::shim::{
     C2S_ACK_EXIT, C2S_ATTACH, C2S_DETACH, C2S_INPUT, C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::types::{
-    bound_meta_command, unix_now, BlockEvent, GlobalBlockEvent, ShimCmd, DEFAULT_RING_BYTES,
-    SHIM_INPUT_CHUNK,
+    bound_meta_command, bound_meta_cwd, bound_meta_name, unix_now, BlockEvent, GlobalBlockEvent,
+    ShimCmd, DEFAULT_RING_BYTES, SHIM_INPUT_CHUNK,
 };
 
 impl PtyManager {
@@ -386,9 +386,9 @@ impl PtyManager {
 
         let meta = ShimStoredMeta {
             id: block_id.to_string(),
-            name: name.clone(),
+            name: bound_meta_name(&name),
             session_id: session_id.clone(),
-            cwd: cwd.clone(),
+            cwd: bound_meta_cwd(&cwd),
             command: bound_meta_command(&command),
             provider: "shell".into(),
             created_at,

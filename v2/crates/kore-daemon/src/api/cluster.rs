@@ -81,8 +81,39 @@ async fn api_reap_foreign(
             Json(json!({ "ok": false, "code": "bad_request", "error": "home_node_id is required" })),
         );
     }
+    if uuid::Uuid::parse_str(home).is_err() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "bad_request",
+                "error": format!("invalid home_node_id UUID: {home:?}")
+            })),
+        );
+    }
+    if home.eq_ignore_ascii_case(&st.identity.node_id.0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "bad_request",
+                "error": format!("refusing to reap this daemon's own node_id ({home})")
+            })),
+        );
+    }
     let home_id = kore_proto::object_model::NodeId::from(home);
-    match st.pty.reap_foreign_home(&home_id).await {
+    let protected: std::collections::BTreeSet<String> = st
+        .model_store
+        .as_ref()
+        .map(|ms| {
+            ms.snapshot()
+                .blocks
+                .into_iter()
+                .map(|b| b.block_id.0)
+                .collect()
+        })
+        .unwrap_or_default();
+    match st.pty.reap_foreign_home(&home_id, &protected).await {
         Ok((reaped_ptys, deleted_checkpoints)) => {
             if let Some(ref ms) = st.model_store {
                 ms.clear_foreign_for_home(&home_id);

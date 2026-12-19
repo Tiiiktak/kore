@@ -15,7 +15,7 @@
 //! 10. If migrated from `layout_tree.json`, rename it to `layout_tree.json.v2_0`
 //!     (leaving `layouts.json` untouched for rollback).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -155,13 +155,35 @@ pub async fn boot_v2_1(
 
 /// Offline foreign-home reap helper (exposed to `kore daemon reap --home` when
 /// no daemon is currently running on `runtime_dir`).
+///
+/// Rejects invalid UUIDs, refuses this daemon's own persisted `node_id`, and
+/// skips any block still referenced in `object_model.json`.
 pub async fn reap_foreign_home_offline(
     runtime_dir: &Path,
     home: &NodeId,
 ) -> Result<(usize, usize)> {
+    let target = home.0.trim();
+    if uuid::Uuid::parse_str(target).is_err() {
+        bail!("bad_request: invalid home_node_id UUID: {target:?}");
+    }
     kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
     let lock_path = runtime_dir.join("daemon.lock");
     let _lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
         .with_context(|| format!("acquire daemon lock {}", lock_path.display()))?;
-    PtyManager::reap_foreign_home_offline(runtime_dir, home).await
+    let node_id_path = runtime_dir.join("node_id");
+    if node_id_path.exists() {
+        if let Ok(own) = std::fs::read_to_string(&node_id_path) {
+            if own.trim().eq_ignore_ascii_case(target) {
+                bail!("bad_request: refusing to reap this daemon's own node_id ({target})");
+            }
+        }
+    }
+    let mut protected = BTreeSet::new();
+    let om_path = object_model_path(runtime_dir);
+    if let Ok(Some(store)) = load_existing_store(&om_path) {
+        for b in store.blocks {
+            protected.insert(b.block_id.0);
+        }
+    }
+    PtyManager::reap_foreign_home_offline(runtime_dir, home, &protected).await
 }

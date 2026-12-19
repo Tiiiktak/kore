@@ -8,17 +8,21 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
 use kore_daemon::boot::{boot_v2_1, reap_foreign_home_offline};
 use kore_daemon::identity::{mint_uuid_v7, NodeIdentity};
-use kore_daemon::migrate::{LEGACY_LAYOUT_TREE_BACKUP, LEGACY_LAYOUT_TREE_FILE};
+use kore_daemon::migrate::{legacy_layout_tree_path, LEGACY_LAYOUT_TREE_BACKUP};
 use kore_daemon::model_store::{load_existing_store, object_model_path};
+use kore_daemon::server::{build_router, DaemonState};
 use kore_proto::fs_sec::{ensure_private_dir, write_private_file_new};
-use kore_proto::model::PaneSize;
+use kore_proto::model::{BlockStatus, PaneSize};
+use tower::ServiceExt;
 use kore_proto::object_model::{
     BlockEntity, BlockId, HostId, LayerEntity, LayerId, LayerKind, LegacyBlock, NodeId,
     ObjectModelStore, SessionEntity, SessionId, StoreChange, TreeNode, WindowEntity, WindowId,
@@ -342,8 +346,10 @@ async fn e2e_m1_v2_0_migration_rekeys_collision_preserves_zoom_remote_and_backup
             }
         }
     });
+    let tree_path = legacy_layout_tree_path(&rt);
+    fs::create_dir_all(tree_path.parent().unwrap()).unwrap();
     fs::write(
-        rt.join(LEGACY_LAYOUT_TREE_FILE),
+        &tree_path,
         serde_json::to_vec_pretty(&old_tree).unwrap(),
     )
     .unwrap();
@@ -375,9 +381,9 @@ async fn e2e_m1_v2_0_migration_rekeys_collision_preserves_zoom_remote_and_backup
     assert!(boot.plan.reap().is_empty(), "renamed local block must NOT be reaped: {:?}", boot.plan.reap());
     assert!(boot.plan.delete_checkpoints().is_empty());
 
-    // Backup file created; original layout_tree.json gone; layouts.json untouched!
-    assert!(!rt.join(LEGACY_LAYOUT_TREE_FILE).exists());
-    assert!(rt.join(LEGACY_LAYOUT_TREE_BACKUP).exists());
+    // Backup file created in state/; original layout_tree.json gone; layouts.json untouched!
+    assert!(!tree_path.exists());
+    assert!(tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP).exists());
     assert!(layouts_path.exists());
 
     let store = boot.model_store.snapshot();
@@ -570,4 +576,562 @@ async fn e2e_m1_orphan_reap_foreign_preservation_rewrite_home_and_reap_home() {
     assert!(boot3.pty.get_block(foreign_live_id.as_str()).is_none());
     assert!(boot3.pty.get_block(foreign_cp_id.as_str()).is_none());
     let _ = boot3.pty.reap_block(kept_id.as_str()).await;
+}
+
+/// Regression for C1 + M3 + M4 + Low (stray `<rt>/host_id`):
+/// Blocks created via HTTP API (`POST /api/v2/blocks`, `POST /api/v2/layout/split`)
+/// persist to `object_model.json`, receive the real `default` `KORE_SESSION`,
+/// survive daemon restart without being reaped, and never create `<rt>/host_id`
+/// or rewrite `state/layout_tree.json`.
+#[tokio::test]
+async fn e2e_m1_http_api_blocks_survive_restart_and_get_real_kore_session() {
+    let root = tmp_root("http-survive");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    let boot1 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(boot1.pty.clone());
+    let default_sid = boot1.model_store.snapshot().sessions[0].session_id.clone();
+
+    let st = DaemonState::new(
+        "box".into(),
+        "box".into(),
+        "box".into(),
+        "127.0.0.1".into(),
+        0,
+        "test-tok".into(),
+        None,
+        None,
+        boot1.pty.clone(),
+        &rt,
+    )
+    .with_v2_1(boot1.identity.clone(), boot1.model_store.clone());
+
+    // Low: DaemonState::new must NOT create a stray `<rt>/host_id` file!
+    assert!(
+        !rt.join("host_id").exists(),
+        "stray <runtime_dir>/host_id must not be created"
+    );
+
+    let app = build_router(st.clone());
+
+    // 1. POST /api/v2/blocks (non-ephemeral) -> prints KORE_SESSION & KORE_BLOCK.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/blocks")
+                .header("authorization", "Bearer test-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "name": "api-shell",
+                        "cwd": "/tmp",
+                        "command": ["/bin/sh", "-c", "printf 'KS=%s KB=%s\\n' \"$KORE_SESSION\" \"$KORE_BLOCK\"; sleep 30"]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let b1_id = body["entity_id"].as_str().unwrap().to_string();
+    assert!(
+        b1_id.starts_with("block:") && b1_id.len() > 20,
+        "HTTP create should mint full UUIDv7 block_id, got {b1_id}"
+    );
+
+    // 2. POST /api/v2/layout/split -> creates a second local block & registers it.
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/layout/split")
+                .header("authorization", "Bearer test-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "anchor": b1_id,
+                        "dir": "row",
+                        "name": "split-shell",
+                        "cwd": "/tmp"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let b2_id = body2["block_id"].as_str().unwrap().to_string();
+
+    // 3. Create a third block and DELETE it -> must be removed from object_model.json.
+    let resp3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/blocks")
+                .header("authorization", "Bearer test-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "name": "temp-del",
+                        "cwd": "/tmp",
+                        "command": ["/bin/sh", "-c", "sleep 30"]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    let body3: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp3.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let b3_id = body3["entity_id"].as_str().unwrap().to_string();
+
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v2/blocks/{b3_id}"))
+                .header("authorization", "Bearer test-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    // M3: Verify shell in b1 got the real `default` session ID in KORE_SESSION!
+    let expected_ks = format!("KS={}", default_sid.as_str());
+    let mut saw_ks = false;
+    for _ in 0..50 {
+        let cap = boot1.pty.capture(&b1_id, 40, false, false).unwrap_or_default();
+        if cap.contains(&expected_ks) {
+            saw_ks = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_ks, "shell did not receive real KORE_SESSION={default_sid}");
+
+    // M4: v2.0 `state/layout_tree.json` must NOT be recreated once v2.1 is active.
+    assert!(
+        !legacy_layout_tree_path(&rt).exists(),
+        "state/layout_tree.json must not be written when model_store is active"
+    );
+
+    // Verify object_model.json on disk already has b1 and b2, and NOT b3.
+    let on_disk = load_existing_store(&object_model_path(&rt)).unwrap().unwrap();
+    assert!(on_disk.block(&BlockId::new(&b1_id)).is_some());
+    assert!(on_disk.block(&BlockId::new(&b2_id)).is_some());
+    assert!(on_disk.block(&BlockId::new(&b3_id)).is_none());
+
+    // Restart daemon: BOTH b1 and b2 MUST survive (0 reaps)!
+    boot1.pty.flush_checkpoints();
+    drop(st);
+    drop(boot1);
+
+    let boot2 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(boot2.pty.clone());
+    assert!(boot2.plan.reap().is_empty(), "reaped={:?}", boot2.plan.reap());
+    assert_eq!(
+        boot2.pty.get_block(&b1_id).map(|b| b.status),
+        Some(BlockStatus::Running)
+    );
+    assert_eq!(
+        boot2.pty.get_block(&b2_id).map(|b| b.status),
+        Some(BlockStatus::Running)
+    );
+    let _ = boot2.pty.reap_block(&b1_id).await;
+    let _ = boot2.pty.reap_block(&b2_id).await;
+}
+
+/// Regression for H2: durable `vt/rekeys.json` alias table preserves a re-keyed
+/// live shell across restarts even when the shim still reports its old 8-hex ID
+/// (e.g. a live pre-v2.1 shim lacking `C2S_SET_META`).
+#[tokio::test]
+async fn e2e_m1_rekey_alias_survives_restart_without_set_meta() {
+    let root = tmp_root("h2-alias");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    // Create a live shim whose internal shim meta stays `block:aaaa1111`.
+    let pty1 = PtyManager::boot("v20-host".into(), rt.clone()).await.unwrap();
+    guard.track(pty1.clone());
+    pty1.create_block(CreateBlockOpts {
+        block_id: Some("block:aaaa1111".into()),
+        command: Some(vec!["/bin/sh".into(), "-c".into(), "echo H2-ALIVE; sleep 60".into()]),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pty1.flush_checkpoints();
+    drop(pty1);
+
+    // Record durable rekey alias (exact fallback path taken when C2S_SET_META returns Ok(false)/Err)
+    // WITHOUT modifying the running shim's internal meta.
+    let new_id = BlockId::from_uuid(mint_uuid_v7());
+    let vt_store = kore_pty::store::VtStore::open(&rt).unwrap();
+    vt_store.record_rekey_alias("block:aaaa1111", new_id.as_str()).unwrap();
+
+    // Boot v2.1: recover_on_startup MUST map the live shim to `new_id` BEFORE inventory!
+    let pty2 = PtyManager::boot("v21-host".into(), rt.clone()).await.unwrap();
+    guard.track(pty2.clone());
+    assert_eq!(
+        pty2.get_block(new_id.as_str()).map(|b| b.status),
+        Some(BlockStatus::Running),
+        "live shim must attach under rekeyed UUIDv7 ID via rekeys.json"
+    );
+    assert!(
+        pty2.get_block("block:aaaa1111").is_none(),
+        "old 8-hex ID must not appear as a separate local block"
+    );
+    drop(pty2);
+
+    // Also verify full boot_v2_1 preserves the aliased live shell across restarts!
+    let boot = boot_v2_1(&rt, Some(&cfg), "v21-host".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(boot.pty.clone());
+    assert!(boot.plan.reap().is_empty());
+    assert_eq!(
+        boot.pty.get_block(new_id.as_str()).map(|b| b.status),
+        Some(BlockStatus::Running)
+    );
+    let _ = boot.pty.reap_block(new_id.as_str()).await;
+}
+
+/// Regression for H3 (probe P7): `rewrite_home_node_id` pairs updated metadata
+/// with a fresh snapshot so terminal output produced after the prior checkpoint
+/// (`LINE-B`) is never skipped on re-attach.
+#[tokio::test]
+async fn e2e_m1_rewrite_home_node_id_preserves_output_after_checkpoint() {
+    let root = tmp_root("h3-rewrite");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let rt = root.join("rt");
+
+    let pty = PtyManager::boot("n".into(), rt.clone()).await.unwrap();
+    guard.track(pty.clone());
+    let id = BlockId::from_uuid(mint_uuid_v7());
+    pty.create_block(CreateBlockOpts {
+        block_id: Some(id.as_str().into()),
+        home_node_id: Some("01900000-0000-7000-8000-00000000aaaa".into()),
+        command: Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo LINE-A; sleep 1; echo LINE-B; sleep 60".into(),
+        ]),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for _ in 0..50 {
+        if pty.capture(id.as_str(), 40, false, false).unwrap_or_default().contains("LINE-A") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pty.flush_checkpoints(); // snapshot holds LINE-A only
+    for _ in 0..100 {
+        if pty.capture(id.as_str(), 40, false, false).unwrap_or_default().contains("LINE-B") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    pty.rewrite_home_node_id(id.as_str(), &NodeId::from("01900000-0000-7000-8000-00000000bbbb"))
+        .await
+        .unwrap();
+    drop(pty);
+
+    let pty2 = PtyManager::boot("n".into(), rt.clone()).await.unwrap();
+    guard.track(pty2.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cap = pty2.capture(id.as_str(), 40, false, false).unwrap_or_default();
+    assert!(cap.contains("LINE-A"), "expected LINE-A in capture: {cap:?}");
+    assert!(cap.contains("LINE-B"), "expected LINE-B in capture (H3): {cap:?}");
+    let _ = pty2.reap_block(id.as_str()).await;
+}
+
+/// Regression for M1 (probe P10): re-keying a block with a near-4 KiB cwd
+/// succeeds on the first boot without failing `SET_META` or leaking checkpoints.
+#[tokio::test]
+async fn e2e_m1_rekey_long_cwd_succeeds_and_leaves_no_orphans() {
+    let root = tmp_root("m1-longcwd");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    let mut deep = root.join("d");
+    while deep.to_string_lossy().len() + 201 < 3920 {
+        deep = deep.join("x".repeat(200));
+    }
+    fs::create_dir_all(&deep).unwrap();
+
+    let pre = PtyManager::boot("v20-host".into(), rt.clone()).await.unwrap();
+    guard.track(pre.clone());
+    pre.create_block(CreateBlockOpts {
+        block_id: Some("block:aaaa1111".into()),
+        cwd: Some(deep.to_string_lossy().to_string()),
+        command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    pre.flush_checkpoints();
+    drop(pre);
+
+    let tree = json!({
+        "revision": 3,
+        "focused_block": "block:aaaa1111",
+        "remote_blocks": { "block:aaaa1111": "198.51.100.2" },
+        "root": { "type": "leaf", "block_id": "block:aaaa1111" }
+    });
+    let tree_path = legacy_layout_tree_path(&rt);
+    fs::create_dir_all(tree_path.parent().unwrap()).unwrap();
+    fs::write(&tree_path, serde_json::to_vec(&tree).unwrap()).unwrap();
+
+    let peer = NodeId::from("01900000-0000-7000-8000-000000000002");
+    let mut peers = BTreeMap::new();
+    peers.insert("198.51.100.2".to_string(), peer.clone());
+    let extra = vec![LegacyBlock {
+        block_id: BlockId::new("block:aaaa1111"),
+        label: "remote-a".into(),
+        host_id: HostId::from("00000000-0000-4000-8000-000000000099"),
+        node_id: peer,
+        created_at_ms: 1,
+    }];
+
+    let b = boot_v2_1(&rt, Some(&cfg), "h".into(), &peers, true, &extra)
+        .await
+        .expect("long-cwd rekey must succeed on first boot");
+    guard.track(b.pty.clone());
+    assert!(b.plan.reap().is_empty());
+    assert_eq!(b.pty.list_blocks().len(), 1);
+    let meta_files: Vec<_> = fs::read_dir(rt.join("vt"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".meta.json"))
+        .collect();
+    assert_eq!(meta_files.len(), 1, "must not leave orphan checkpoint files");
+    let live_id = b.pty.list_blocks()[0].id.clone();
+    let _ = b.pty.reap_block(&live_id).await;
+}
+
+/// Regression for M2 (probe P3): `reap --home` rejects invalid UUIDs, refuses
+/// this daemon's own `node_id`, and never reaps blocks referenced in `object_model.json`.
+#[tokio::test]
+async fn e2e_m1_reap_home_rejects_self_invalid_uuid_and_protects_store_blocks() {
+    let root = tmp_root("m2-reap");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    let b1 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b1.pty.clone());
+    let me = b1.identity.node_id.clone();
+    let sid = b1.model_store.snapshot().sessions[0].session_id.clone();
+    let kept = BlockId::from_uuid(mint_uuid_v7());
+    b1.pty
+        .create_block(CreateBlockOpts {
+            block_id: Some(kept.as_str().into()),
+            home_node_id: Some(me.0.clone()),
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    b1.model_store
+        .mutate_sync(StoreChange::Unrevisioned, |s| {
+            s.blocks.push(BlockEntity {
+                block_id: kept.clone(),
+                session_id: sid.clone(),
+                label: "kept".into(),
+                creator_name: TERMINAL_CREATOR.into(),
+                flavor: TERMINAL_SHELL_FLAVOR.into(),
+                host_id: s.host_id.clone(),
+                node_id: Some(s.node_id.clone()),
+                legacy_node_ip: None,
+                options: None,
+                created_at_ms: 1,
+                last_exit: None,
+            });
+            s.sessions[0].detached_block_ids.push(kept.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    // Direct manager call rejects own node_id and invalid UUID.
+    assert!(b1.pty.reap_foreign_home(&me, &BTreeSet::new()).await.is_err());
+    assert!(b1
+        .pty
+        .reap_foreign_home(&NodeId::from("not-a-uuid"), &BTreeSet::new())
+        .await
+        .is_err());
+
+    // HTTP endpoint returns 400 bad_request for own node_id and invalid UUID.
+    let st = DaemonState::new(
+        "box".into(),
+        "box".into(),
+        "box".into(),
+        "127.0.0.1".into(),
+        0,
+        "tok".into(),
+        None,
+        None,
+        b1.pty.clone(),
+        &rt,
+    )
+    .with_v2_1(b1.identity.clone(), b1.model_store.clone());
+    let app = build_router(st);
+
+    for bad_home in [me.0.as_str(), "not-a-uuid"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/daemon/reap-foreign")
+                    .header("authorization", "Bearer tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "home_node_id": bad_home })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "home={bad_home}");
+    }
+
+    assert!(b1.pty.get_block(kept.as_str()).is_some(), "kept block must still be alive");
+    drop(b1);
+
+    // Offline reap also rejects own node_id and invalid UUID!
+    assert!(reap_foreign_home_offline(&rt, &me).await.is_err());
+    assert!(reap_foreign_home_offline(&rt, &NodeId::from("bad-uuid")).await.is_err());
+
+    let b2 = boot_v2_1(&rt, Some(&cfg), "box".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b2.pty.clone());
+    assert!(b2.pty.get_block(kept.as_str()).is_some());
+    let _ = b2.pty.reap_block(kept.as_str()).await;
+}
+
+/// Regression for M4 (probe P9): a second migration after moving
+/// `object_model.json` aside never overwrites the original `layout_tree.json.v2_0`.
+#[tokio::test]
+async fn e2e_m1_remigration_preserves_original_v2_0_backup() {
+    let root = tmp_root("m4-backup");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+
+    let pre = PtyManager::boot("h".into(), rt.clone()).await.unwrap();
+    guard.track(pre.clone());
+    pre.create_block(CreateBlockOpts {
+        block_id: Some("block:aaaa1111".into()),
+        command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    pre.flush_checkpoints();
+    drop(pre);
+
+    let tree_path = legacy_layout_tree_path(&rt);
+    fs::create_dir_all(tree_path.parent().unwrap()).unwrap();
+    let orig = json!({
+        "revision": 9,
+        "focused_block": "block:aaaa1111",
+        "root": { "type": "leaf", "block_id": "block:aaaa1111" },
+        "ORIGINAL": true
+    });
+    fs::write(&tree_path, serde_json::to_vec(&orig).unwrap()).unwrap();
+
+    let b1 = boot_v2_1(&rt, Some(&cfg), "h".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b1.pty.clone());
+    drop(b1);
+
+    // Operator moves object_model.json aside and a second tree appears at state/layout_tree.json.
+    fs::write(&tree_path, br#"{"revision":1,"root":null}"#).unwrap();
+    fs::rename(object_model_path(&rt), rt.join("object_model.json.aside")).unwrap();
+
+    let b2 = boot_v2_1(&rt, Some(&cfg), "h".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(b2.pty.clone());
+    let orig_bak = fs::read_to_string(tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP)).unwrap();
+    assert!(
+        orig_bak.contains("ORIGINAL"),
+        "original .v2_0 rollback backup must never be overwritten"
+    );
+    assert!(
+        tree_path.with_file_name("layout_tree.json.v2_0.1").exists(),
+        "second migration backup should be written to .v2_0.1"
+    );
+    let _ = b2.pty.reap_block("block:aaaa1111").await;
+}
+
+/// Regression for Low (probe P6): 16 concurrent identity boots converge to one
+/// `host_id` and a pre-existing zero-byte `host_id` recovers cleanly.
+#[test]
+fn e2e_m1_identity_race_and_empty_file_recovery() {
+    let root = tmp_root("id-race");
+    let cfg = root.join("cfg");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let hs: Vec<_> = (0..16)
+        .map(|i| {
+            let cfg = cfg.clone();
+            let rt = root.join(format!("rt{i}"));
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                NodeIdentity::load_or_init(&rt, Some(&cfg), format!("n{i}"))
+            })
+        })
+        .collect();
+    let results: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(results.iter().all(|r| r.is_ok()), "concurrent boots failed: {results:?}");
+    let hosts: BTreeSet<_> = results
+        .iter()
+        .map(|r| r.as_ref().unwrap().host_id.0.clone())
+        .collect();
+    let nodes: BTreeSet<_> = results
+        .iter()
+        .map(|r| r.as_ref().unwrap().node_id.0.clone())
+        .collect();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(nodes.len(), 16);
+
+    // Pre-existing 0-byte host_id file (from an old crash) recovers cleanly instead of blocking boot.
+    let cfg2 = root.join("cfg2");
+    fs::create_dir_all(&cfg2).unwrap();
+    write_private_file_new(&cfg2.join("host_id"), b"").unwrap();
+    let recovered = NodeIdentity::load_or_init(&root.join("rtx"), Some(&cfg2), "x".into())
+        .expect("empty host_id file should recover cleanly");
+    assert!(Uuid::parse_str(&recovered.host_id.0).is_ok());
+    let _ = fs::remove_dir_all(&root);
 }

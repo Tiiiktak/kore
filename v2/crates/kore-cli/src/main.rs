@@ -794,8 +794,11 @@ async fn run_main(cli: Cli) -> Result<()> {
             ..
         } => {
             let home_trimmed = home.trim();
-            if home_trimmed.is_empty() {
-                return Err(CliExitError::usage("--home <node_id> must not be empty").into());
+            if home_trimmed.is_empty() || uuid::Uuid::parse_str(home_trimmed).is_err() {
+                return Err(CliExitError::usage(format!(
+                    "--home must be a valid node UUID (got {home_trimmed:?})"
+                ))
+                .into());
             }
             let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
             let sock_path = rdir.join("daemon.sock");
@@ -821,11 +824,12 @@ async fn run_main(cli: Cli) -> Result<()> {
                         v["deleted_checkpoints"].as_u64().unwrap_or(0) as usize,
                         true,
                     ),
-                    Err(_) => {
+                    Err(e) if crate::exit::classify_error(&e) == crate::exit::EXIT_UNREACHABLE => {
                         let home_id = kore_proto::object_model::NodeId::from(home_trimmed);
                         let (p, cp) = kore_daemon::boot::reap_foreign_home_offline(&rdir, &home_id).await?;
                         (p, cp, false)
                     }
+                    Err(e) => return Err(e),
                 }
             } else {
                 let home_id = kore_proto::object_model::NodeId::from(home_trimmed);

@@ -30,6 +30,7 @@ impl PtyManager {
             checkpoints.insert(meta.id.clone(), (meta, snap));
         }
 
+        let rekey_aliases = self.store.load_rekey_aliases();
         let mut live_ids = HashSet::new();
         let sock_dir = self.runtime_dir.join("s");
         if let Ok(entries) = fs::read_dir(&sock_dir) {
@@ -40,7 +41,13 @@ impl PtyManager {
                 }
                 match probe_shim_meta(&sp).await {
                     Ok((bin, Some(meta))) if bin.child_alive => {
-                        live_ids.insert(meta.id.clone());
+                        // Apply durable re-key alias table (for v2.0 shims without C2S_SET_META
+                        // or shims that rejected SET_META) BEFORE building inventory.
+                        let effective_id = rekey_aliases
+                            .get(&meta.id)
+                            .cloned()
+                            .unwrap_or_else(|| meta.id.clone());
+                        live_ids.insert(effective_id.clone());
                         let size = PaneSize::clamped(bin.cols, bin.rows, 0, 0);
                         let mut vt = create_engine(size, DEFAULT_SCROLLBACK_LINES);
                         let mut ring = ByteRing::new(DEFAULT_RING_BYTES);
@@ -50,7 +57,7 @@ impl PtyManager {
                         let mut resume_token = String::new();
                         let mut resume_records = Vec::new();
                         let mut home_node_id = meta.home_node_id.clone();
-                        if let Some((cp_meta, snap_opt)) = checkpoints.get(&meta.id) {
+                        if let Some((cp_meta, snap_opt)) = checkpoints.get(&effective_id) {
                             custom_title = cp_meta.custom_title.clone();
                             title_source = cp_meta.title_source.clone();
                             resume_token = cp_meta.resume_token.clone();
@@ -78,7 +85,7 @@ impl PtyManager {
                             meta.name.clone()
                         };
                         let info = BlockInfo {
-                            id: meta.id.clone(),
+                            id: effective_id.clone(),
                             name: meta.name.clone(),
                             session_id: meta.session_id.clone(),
                             host_id: self.host_id.clone(),
@@ -126,9 +133,14 @@ impl PtyManager {
                         self.blocks
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(meta.id.clone(), blk);
-                        self.spawn_shim_pump(meta.id.clone(), sp, since_seq, cmd_rx);
-                        info!(block_id = %meta.id, pid = bin.child_pid, "re-attached live immortal shim");
+                            .insert(effective_id.clone(), blk);
+                        self.spawn_shim_pump(effective_id.clone(), sp, since_seq, cmd_rx);
+                        info!(
+                            block_id = %effective_id,
+                            shim_meta_id = %meta.id,
+                            pid = bin.child_pid,
+                            "re-attached live immortal shim"
+                        );
                     }
                     Ok((bin, _)) if !bin.child_alive => {
                         let _ = fs::remove_file(&sp);
@@ -146,9 +158,10 @@ impl PtyManager {
             }
         }
 
-        // Hydrate remaining checkpoints as dormant blocks
+        // Hydrate remaining checkpoints as dormant blocks (skipping any ID
+        // already re-attached live or superseded by a durable rekey alias).
         for (id, (meta, snap_opt)) in checkpoints {
-            if live_ids.contains(&id) {
+            if live_ids.contains(&id) || rekey_aliases.contains_key(&id) {
                 continue;
             }
             let size = meta.size;

@@ -26,12 +26,18 @@ use crate::identity::{mint_uuid_v7, NodeIdentity};
 pub const LEGACY_LAYOUT_TREE_FILE: &str = "layout_tree.json";
 pub const LEGACY_LAYOUT_TREE_BACKUP: &str = "layout_tree.json.v2_0";
 
+/// Authoritative v2.0 layout tree path (`<runtime_dir>/state/layout_tree.json`,
+/// matching `WorkbenchStore::layout_tree_path()`).
+pub fn legacy_layout_tree_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("state").join(LEGACY_LAYOUT_TREE_FILE)
+}
+
 pub struct MigratedStore {
     pub migration: Migration,
     pub layout_tree_path: Option<PathBuf>,
 }
 
-/// Run v2.0 → v2.1 migration from `<runtime_dir>/layout_tree.json` (if present)
+/// Run v2.0 → v2.1 migration from `<runtime_dir>/state/layout_tree.json` (if present)
 /// and local PTY inventory. Re-keys collided local blocks BEFORE returning so
 /// boot reconciliation (`reconcile_boot`) matches them cleanly.
 pub async fn migrate_from_v2_0(
@@ -42,7 +48,7 @@ pub async fn migrate_from_v2_0(
     peers_pending: bool,
     extra_remote_blocks: &[LegacyBlock],
 ) -> Result<MigratedStore> {
-    let layout_path = runtime_dir.join(LEGACY_LAYOUT_TREE_FILE);
+    let layout_path = legacy_layout_tree_path(runtime_dir);
     let (old_tree, has_layout_file) = if layout_path.exists() {
         let raw = fs::read_to_string(&layout_path)
             .with_context(|| format!("read legacy layout tree {}", layout_path.display()))?;
@@ -121,13 +127,25 @@ pub async fn migrate_from_v2_0(
     })
 }
 
-/// Rename `<runtime_dir>/layout_tree.json` → `layout_tree.json.v2_0` after
-/// `object_model.json` has been durably written (leaving `layouts.json` untouched).
+/// Rename `<runtime_dir>/state/layout_tree.json` → `layout_tree.json.v2_0`
+/// after `object_model.json` has been durably written (leaving `layouts.json`
+/// untouched). Never overwrites an existing `.v2_0` rollback copy — subsequent
+/// migrations archive to `.v2_0.1`, `.v2_0.2`, etc.
 pub fn backup_legacy_layout_tree(layout_tree_path: &Path) -> Result<()> {
     if !layout_tree_path.exists() {
         return Ok(());
     }
-    let backup_path = layout_tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP);
+    let mut backup_path = layout_tree_path.with_file_name(LEGACY_LAYOUT_TREE_BACKUP);
+    if backup_path.exists() {
+        for n in 1u64.. {
+            let cand =
+                layout_tree_path.with_file_name(format!("{LEGACY_LAYOUT_TREE_BACKUP}.{n}"));
+            if !cand.exists() {
+                backup_path = cand;
+                break;
+            }
+        }
+    }
     fs::rename(layout_tree_path, &backup_path).with_context(|| {
         format!(
             "rename {} -> {}",
