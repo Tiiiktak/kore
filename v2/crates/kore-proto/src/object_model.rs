@@ -1344,24 +1344,45 @@ impl RestoredStore {
 /// A change to the persisted object model, for [`FlushTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreChange {
-    /// One session's revision went up by one.
+    /// One session's revision went up by one, and only layout state
+    /// changed: a crash may lose it.
     Revision,
+    /// One session's revision went up by one, and the change also adds
+    /// blocks to the store, takes them out without closing their PTYs, or
+    /// moves them between sessions: creating placed blocks, starting an
+    /// undo hold (`block.close` or `session.close_window` with
+    /// `undoable`), `client.undo_close` of a block or window, and
+    /// `session.transfer_window` (record it once per session). Always
+    /// written synchronously, so a crash can't bring a held block back as
+    /// placed, or lose a reopened one whose PTY is running.
+    SyncRevision,
     /// A persisted change that raises no revision: `session.create`,
-    /// `session.destroy`, `session.move`, a detached block created by
-    /// `session.new_block`, relabeled, or closed, a held block freed, a
-    /// program exit, and boot reconciliation.
+    /// `session.destroy` (also with `undoable`, which hides the session),
+    /// `client.undo_close` of a session, `session.move`, a detached block
+    /// created by `session.new_block`, relabeled, or closed, a program exit,
+    /// and boot reconciliation. Always written synchronously.
     Unrevisioned,
 }
 
 /// What the daemon must do after recording a change.
+///
+/// The daemon applies each change, records it, and queues its events under
+/// one lock, the store lock ("Persistence", "Ordering contract" rule 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushAction {
     /// Nothing yet.
     None,
     /// Start a background write; requests keep being served.
     Background,
-    /// Write, and wait for the write, before queuing this change's
-    /// response or events.
+    /// Write while still holding the store lock, before this change's
+    /// response or events are queued. No other change applies and no read
+    /// sees the change until it is on disk. Apply the change to a copy of
+    /// the store, and of the tracker (it is `Copy`), and swap both in only
+    /// once the write succeeded. If the write fails, the change never
+    /// happened: a call fails with `internal` and sends no events, and any
+    /// PTY it started is hung up; a change no call made (a program exit, a
+    /// node's reachability) makes the daemon stop serving, as a failed boot
+    /// write does.
     Sync,
 }
 
@@ -1394,6 +1415,10 @@ impl FlushTracker {
     pub fn record(&mut self, change: StoreChange) -> FlushAction {
         match change {
             StoreChange::Unrevisioned => FlushAction::Sync,
+            StoreChange::SyncRevision => {
+                self.raised += 1;
+                FlushAction::Sync
+            }
             StoreChange::Revision => {
                 self.raised += 1;
                 if self.unwritten() >= REVISION_RESTORE_JUMP - 1 {
@@ -3302,9 +3327,11 @@ pub struct RequestFrame {
 pub struct ResponseFrame {
     pub id: String,
     /// The `seq` of the last event queued to this connection before the
-    /// server read the state the response describes. The response is queued
-    /// behind every event at or below it. For a snapshot response, drop the
-    /// events of the covered state at or below it ([`SeqTracker`]).
+    /// server read the state the response describes, captured under the
+    /// store lock that also covers applying a change and queuing its events
+    /// (ordering rule 2), so the read and the events agree. The response is
+    /// queued behind every event at or below it. For a snapshot response,
+    /// drop the events of the covered state at or below it ([`SeqTracker`]).
     pub seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
@@ -5530,6 +5557,39 @@ mod tests {
         }
         assert_eq!(last, FlushAction::Sync);
         assert!(f.unwritten() < REVISION_RESTORE_JUMP);
+    }
+
+    #[test]
+    fn undo_holds_are_written_synchronously_and_a_failed_sync_write_rolls_back() {
+        // block.close with undoable on a placed block: the held block leaves
+        // the store and the revision rises, and the write is synchronous.
+        let mut store = sample_store();
+        let mut flush = FlushTracker::default();
+        assert_eq!(flush.record(StoreChange::Revision), FlushAction::None);
+        let (store_before, flush_before) = (store.clone(), flush);
+        let mut next = store.clone();
+        let mut next_flush = flush;
+        next.remove_block(&b(3)).unwrap();
+        assert_eq!(next_flush.record(StoreChange::SyncRevision), FlushAction::Sync);
+        assert_eq!(next_flush.unwritten(), 2);
+        // The write succeeds: swap both in.
+        let t = next_flush.begin_write();
+        next_flush.finish_write(t);
+        (store, flush) = (next, next_flush);
+        assert!(store.block(&b(3)).is_none(), "a crash now can't bring the held block back");
+        assert_eq!(flush.unwritten(), 0);
+        // A failed sync write: the copy is dropped, the old state stays.
+        let mut next = store.clone();
+        let mut next_flush = flush;
+        next.remove_block(&b(1)).unwrap();
+        assert_eq!(next_flush.record(StoreChange::SyncRevision), FlushAction::Sync);
+        let t = next_flush.begin_write();
+        next_flush.abandon_write(t);
+        drop(next);
+        assert!(store.block(&b(1)).is_some(), "the change never happened");
+        assert_eq!(flush.unwritten(), 0);
+        assert_ne!(store, store_before);
+        assert_ne!(flush, flush_before);
     }
 
     #[test]
