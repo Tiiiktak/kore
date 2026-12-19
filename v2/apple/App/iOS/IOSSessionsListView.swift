@@ -24,6 +24,7 @@ struct IOSSessionsListView: View {
     }
 
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject private var unreadTracker = IOSUnreadTracker.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.koreTheme) private var theme
 
@@ -156,7 +157,7 @@ struct IOSSessionsListView: View {
             case .all:
                 break
             case .attention:
-                if state?.needsAttention != true { return false }
+                if !unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[id]) { return false }
             case .working:
                 if state != .working { return false }
             }
@@ -234,6 +235,7 @@ struct IOSSessionsListView: View {
 
                 if model.connected {
                     Button(role: .destructive) {
+                        IOSConnectionKeychain.clear()
                         model.disconnect()
                     } label: {
                         Label("Disconnect", systemImage: "eject")
@@ -294,14 +296,15 @@ struct IOSSessionsListView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    Task { await model.createBlock() }
+                    let sessionCwd = model.tabs(in: session).first.flatMap { model.block($0)?.cwd }
+                    Task { await model.createBlock(cwd: sessionCwd) }
                 } label: {
                     Image(systemName: "plus.circle")
                         .font(.system(size: 18, weight: .regular))
                         .foregroundStyle(colorScheme == .dark ? Color(koreHex: KorePalette.textSecondaryDark) : Color(koreHex: KorePalette.textSecondaryLight))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("New Tab")
+                .accessibilityLabel("New Tab in Session")
 
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
@@ -343,6 +346,9 @@ struct IOSSessionsListView: View {
                 model.select(session: session)
             }
             model.select(block: blockID)
+            if let block {
+                unreadTracker.markViewed(block: block)
+            }
             onSelectBlock(blockID)
         } label: {
             Group {
@@ -379,8 +385,17 @@ struct IOSSessionsListView: View {
                       systemImage: model.effectiveZoomedBlock == blockID ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
             }
             Divider()
+            if let block {
+                let unread = unreadTracker.hasUnreadAttention(block: block, pane: pane)
+                Button {
+                    unreadTracker.toggleUnread(block: block)
+                } label: {
+                    Label(unread ? "Mark as Read" : "Mark as Unread",
+                          systemImage: unread ? "envelope.open" : "envelope.badge")
+                }
+            }
             Button {
-                UIPasteboard.general.string = "kore://session/\(block?.sessionID ?? "")?block=\(blockID)"
+                UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID, blockID: blockID)
             } label: {
                 Label("Copy Tab Link", systemImage: "link")
             }
@@ -406,6 +421,8 @@ struct IOSSessionsListView: View {
         let cwd = IOSBlockPresentation.abbreviatedCwd(block)
         let approvalOverride = IOSBlockPresentation.approvalOverride(block: block, state: state)
 
+        let hasUnread = unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[blockID])
+
         return HStack(spacing: 12) {
             IOSTabIconView(
                 kind: kind,
@@ -414,7 +431,7 @@ struct IOSSessionsListView: View {
                 cornerRadius: 7,
                 agentFocusStyle: false,
                 orientation: .vertical,
-                hasUnreadDot: state?.needsAttention == true,
+                hasUnreadDot: hasUnread,
                 haloColor: halo
             )
 
@@ -424,14 +441,7 @@ struct IOSSessionsListView: View {
                         .font(.system(size: style == .iphoneCard ? 16 : 14, weight: .medium))
                         .foregroundStyle(primaryColor)
                 } else if let cwd {
-                    (
-                        Text(title)
-                            .font(.system(size: style == .iphoneCard ? 16 : 14, weight: .medium))
-                            .foregroundColor(primaryColor)
-                        + Text(" " + cwd)
-                            .font(.system(size: style == .iphoneCard ? 15 : 13, weight: .regular))
-                            .foregroundColor(tertiaryColor)
-                    )
+                    Text("\(Text(title).font(.system(size: style == .iphoneCard ? 16 : 14, weight: .medium)).foregroundStyle(primaryColor)) \(Text(cwd).font(.system(size: style == .iphoneCard ? 15 : 13, weight: .regular)).foregroundStyle(tertiaryColor))")
                 } else {
                     Text(title)
                         .font(.system(size: style == .iphoneCard ? 16 : 14, weight: .medium))
@@ -474,6 +484,8 @@ struct IOSSessionsListView: View {
         let summary = IOSBlockPresentation.taskSummary(block: block, state: state)
         let elapsed = IOSBlockPresentation.elapsedText(for: block)
 
+        let hasUnread = unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[blockID])
+
         return HStack(spacing: 12) {
             IOSTabIconView(
                 kind: kind,
@@ -482,21 +494,14 @@ struct IOSSessionsListView: View {
                 cornerRadius: 8,
                 agentFocusStyle: true,
                 orientation: .vertical,
-                hasUnreadDot: state?.needsAttention == true,
+                hasUnreadDot: hasUnread,
                 haloColor: halo
             )
 
             VStack(alignment: .leading, spacing: 2) {
                 Group {
                     if let cwd {
-                        (
-                            Text(title)
-                                .font(.system(size: style == .iphoneCard ? 16 : 14, weight: .semibold))
-                                .foregroundColor(primaryColor)
-                            + Text(" " + cwd)
-                                .font(.system(size: style == .iphoneCard ? 15 : 13, weight: .regular))
-                                .foregroundColor(tertiaryColor)
-                        )
+                        Text("\(Text(title).font(.system(size: style == .iphoneCard ? 16 : 14, weight: .semibold)).foregroundStyle(primaryColor)) \(Text(cwd).font(.system(size: style == .iphoneCard ? 15 : 13, weight: .regular)).foregroundStyle(tertiaryColor))")
                     } else {
                         Text(title)
                             .font(.system(size: style == .iphoneCard ? 16 : 14, weight: .semibold))

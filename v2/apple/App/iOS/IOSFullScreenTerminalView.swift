@@ -8,22 +8,33 @@ import KoreTerminalCore
 /// - Top floating header bar: circular dark Liquid Glass Back button (tap pops, long-press shows
 ///   "Sessions" history), active tab icon + title + `~/cwd` + session subtitle, circular dark
 ///   Liquid Glass `...` menu (split, zoom, new tab, copy link, close).
-/// - Horizontal paged swipe between panes (`TabView(.page)`) without mutating desktop layout.
-/// - Bottom floating dark Liquid Glass Pane-Switcher Dock + circular `+` button when keyboard is hidden.
+/// - Horizontal paged swipe between panes (`TabView(.page)`) without mutating desktop layout,
+///   with bottom safe area respected so bottom rows stay visible above the dock and home indicator.
+/// - Bottom floating dark Liquid Glass Pane-Switcher Dock, Key Row, or expandable Composer Bar.
 struct IOSFullScreenTerminalView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject var shell: IOSSceneShellState
+    @ObservedObject private var keyboardObserver = IOSKeyboardObserver.shared
+    @ObservedObject private var unreadTracker = IOSUnreadTracker.shared
     @Namespace private var headerNS
     @Namespace private var dockNS
 
-    @State private var activeBlockID: String
-    @State private var isKeyboardVisible = false
-    @State private var showKeyRowBar: Bool
+    let initialBlockID: String
     let onBack: () -> Void
 
-    init(initialBlockID: String, initialKeyRowVisible: Bool = false, onBack: @escaping () -> Void) {
-        self._activeBlockID = State(initialValue: initialBlockID)
-        self._showKeyRowBar = State(initialValue: initialKeyRowVisible)
-        self.onBack = onBack
+    private var activeBlockID: String {
+        shell.activeBlockID ?? initialBlockID
+    }
+
+    private var activeBlockBinding: Binding<String> {
+        Binding(
+            get: { shell.activeBlockID ?? initialBlockID },
+            set: { newValue in
+                if shell.activeBlockID != newValue {
+                    shell.activeBlockID = newValue
+                }
+            }
+        )
     }
 
     /// Panes to swipe between in layout order.
@@ -85,24 +96,38 @@ struct IOSFullScreenTerminalView: View {
                 .background(.orange.opacity(0.20))
             }
 
+            IOSConnectionStatusBanner()
+                .padding(.horizontal, 12)
+                .padding(.bottom, 4)
+
             panePager
         }
         .background(IOSBlockPresentation.terminalSurfaceColor.ignoresSafeArea())
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .toolbar(.hidden, for: .navigationBar)
         .koreSafeAreaBar(edge: .bottom) {
-            if !isKeyboardVisible && !paneIDs.isEmpty {
-                if showKeyRowBar {
+            if shell.composerExpanded && !paneIDs.isEmpty {
+                IOSComposerBar(
+                    onSubmitPaste: { payload in
+                        shell.submitComposerPaste(payload, blockID: activeBlockID, model: model)
+                    },
+                    onClose: {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            shell.composerExpanded = false
+                        }
+                        IOSTerminalFocusCoordinator.shared.restoreFocusToActivePane(in: shell.window)
+                    }
+                )
+            } else if !keyboardObserver.isVisible && !paneIDs.isEmpty {
+                if shell.showKeyRowBar {
                     IOSKeyboardKeyRowBar(
+                        composerExpanded: $shell.composerExpanded,
                         onKey: { event in
                             model.sendTerminalKey(blockID: activeBlockID, event)
                         },
-                        onSendText: { text in
-                            model.sendTerminalText(blockID: activeBlockID, text)
-                        },
                         onDismiss: {
                             withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                showKeyRowBar = false
+                                shell.showKeyRowBar = false
                             }
                         }
                     )
@@ -112,39 +137,32 @@ struct IOSFullScreenTerminalView: View {
                 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .koreIOSOpenComposer)) { _ in
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                showKeyRowBar = true
-            }
-        }
         .onAppear {
+            if shell.activeBlockID == nil {
+                shell.activeBlockID = initialBlockID
+            }
             syncSelectionToModel(activeBlockID)
         }
-        .onChange(of: activeBlockID) { _, newValue in
+        .onChange(of: shell.activeBlockID) { _, newValue in
+            guard let newValue else { return }
             syncSelectionToModel(newValue)
         }
         .onChange(of: model.selectedBlock) { _, newValue in
             if let newValue, newValue != activeBlockID, paneIDs.contains(newValue) {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    activeBlockID = newValue
+                    shell.activeBlockID = newValue
                 }
             }
         }
         .onChange(of: model.blocks.map(\.id)) { _, ids in
             guard !ids.contains(activeBlockID) else { return }
             if let fallback = model.selectedBlock, ids.contains(fallback) {
-                activeBlockID = fallback
+                shell.activeBlockID = fallback
             } else if let first = ids.first {
-                activeBlockID = first
+                shell.activeBlockID = first
             } else {
                 onBack()
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-            isKeyboardVisible = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            isKeyboardVisible = false
         }
     }
 
@@ -155,6 +173,7 @@ struct IOSFullScreenTerminalView: View {
         let cwd = IOSBlockPresentation.abbreviatedCwd(activeBlock)
         let kind = IOSProgramKind(block: activeBlock)
         let state = IOSActivityState(block: activeBlock, pane: model.terminalPanes[activeBlockID])
+        let hasUnread = unreadTracker.hasUnreadAttention(block: activeBlock, pane: model.terminalPanes[activeBlockID])
 
         return KoreGlassContainer(spacing: 10) {
             HStack(spacing: 12) {
@@ -186,7 +205,7 @@ struct IOSFullScreenTerminalView: View {
                         cornerRadius: 7,
                         agentFocusStyle: false,
                         orientation: .vertical,
-                        hasUnreadDot: state?.needsAttention == true,
+                        hasUnreadDot: hasUnread,
                         haloColor: IOSBlockPresentation.terminalSurfaceColor
                     )
 
@@ -194,14 +213,7 @@ struct IOSFullScreenTerminalView: View {
                         HStack(spacing: 4) {
                             Group {
                                 if let cwd {
-                                    (
-                                        Text(title)
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundColor(.white)
-                                        + Text(" " + cwd)
-                                            .font(.system(size: 14, weight: .regular))
-                                            .foregroundColor(Color(koreHex: 0x6E737D))
-                                    )
+                                    Text("\(Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)) \(Text(cwd).font(.system(size: 14, weight: .regular)).foregroundStyle(Color(koreHex: 0x6E737D)))")
                                 } else {
                                     Text(title)
                                         .font(.system(size: 15, weight: .semibold))
@@ -265,16 +277,23 @@ struct IOSFullScreenTerminalView: View {
                     } label: {
                         Label("New Tab", systemImage: "plus.square")
                     }
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            shell.composerExpanded.toggle()
+                        }
+                    } label: {
+                        Label(shell.composerExpanded ? "Hide Composer" : "Open Composer", systemImage: "text.bubble")
+                    }
 
                     Divider()
 
                     Button {
-                        UIPasteboard.general.string = "kore://session/\(activeBlock?.sessionID ?? "")?block=\(activeBlockID)"
+                        UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: activeBlock?.sessionID, blockID: activeBlockID)
                     } label: {
                         Label("Copy Tab Link", systemImage: "link")
                     }
                     Button {
-                        UIPasteboard.general.string = "kore://session/\(activeBlock?.sessionID ?? "")"
+                        UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: activeBlock?.sessionID)
                     } label: {
                         Label("Copy Session Link", systemImage: "doc.on.doc")
                     }
@@ -309,14 +328,13 @@ struct IOSFullScreenTerminalView: View {
     // MARK: - Swipeable Paged Terminal Viewport (Spec §2.3 / ios.terminal.swipe_between_panes)
 
     private var panePager: some View {
-        TabView(selection: $activeBlockID) {
+        TabView(selection: activeBlockBinding) {
             ForEach(paneIDs, id: \.self) { id in
                 terminalPane(for: id)
                     .tag(id)
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
-        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     @ViewBuilder
@@ -350,7 +368,7 @@ struct IOSFullScreenTerminalView: View {
                         let kind = IOSProgramKind(block: model.block(id))
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                activeBlockID = id
+                                shell.activeBlockID = id
                             }
                         } label: {
                             Image(systemName: kind.dockSymbolName)
@@ -392,7 +410,7 @@ struct IOSFullScreenTerminalView: View {
 
                 Button {
                     withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                        showKeyRowBar = true
+                        shell.showKeyRowBar = true
                     }
                 } label: {
                     Image(systemName: "keyboard")
@@ -418,13 +436,17 @@ struct IOSFullScreenTerminalView: View {
         if model.selectedBlock != id {
             model.select(block: id)
         }
+        if let block = model.block(id) {
+            unreadTracker.markViewed(block: block)
+        }
+        IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell.window)
     }
 
     private func splitPane(direction: String) async {
         await model.split(block: activeBlockID, direction: direction)
         if let created = model.selectedBlock {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                activeBlockID = created
+                shell.activeBlockID = created
             }
         }
     }
@@ -433,7 +455,7 @@ struct IOSFullScreenTerminalView: View {
         await model.createBlock()
         if let created = model.selectedBlock {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                activeBlockID = created
+                shell.activeBlockID = created
             }
         }
     }

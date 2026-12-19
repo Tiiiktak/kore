@@ -8,18 +8,20 @@ import KoreTerminalCore
 /// - Collapsible `284pt` sidebar reusing `IOSSessionsListView(style: .ipadSidebar)`.
 /// - Multi-pane split detail driven directly by `KoreWindowLayout` (`Sources/KoreProtocol/LayoutGeometry.swift`).
 /// - Rounded `18pt` pane cards over `6pt` gutters, draggable split dividers, per-pane top-right `...` menu.
-/// - Floating top-left `KoreGlassContainer` header bar: circular `sidebar.left` toggle +
-///   Liquid Glass Title Pill (stacked icon, bold title + dim cwd + spinner, session subtitle) +
-///   circular `ellipsis` tab menu.
+/// - Floating top-left `KoreGlassContainer` header bar whose measured frame reserves top clearance
+///   on every intersecting pane so neighbouring panes are never covered.
 struct IPadWorkspaceView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject var shell: IOSSceneShellState
+    @ObservedObject private var unreadTracker = IOSUnreadTracker.shared
     @Environment(\.colorScheme) private var colorScheme
 
     let onOpenSettings: () -> Void
     let onOpenConnect: () -> Void
 
-    @State private var sidebarVisible = true
     @Namespace private var headerNS
+    @State private var headerSize = CGSize(width: 360, height: 36)
+    @State private var detailWidth: CGFloat = 700
 
     private var gutterColor: Color {
         colorScheme == .dark ? Color.black : Color(koreHex: 0xEBEBF0)
@@ -33,16 +35,27 @@ struct IPadWorkspaceView: View {
         focusedBlockID.flatMap(model.block(_:))
     }
 
+    private var hasActiveTerminal: Bool {
+        model.connected && focusedBlockID != nil
+    }
+
+    /// Occupied rect of the floating header in `detailWorkspace`'s inner coordinate space.
+    private var headerOcclusionRect: CGRect {
+        CGRect(
+            x: 12,
+            y: 0,
+            width: max(headerSize.width, 140) + 12,
+            height: 12 + max(headerSize.height, 36) + 8
+        )
+    }
+
     var body: some View {
         HStack(spacing: 0) {
-            if sidebarVisible {
+            if shell.sidebarVisible {
                 IOSSessionsListView(
                     style: .ipadSidebar,
                     onSelectBlock: { id in
-                        if let sid = model.block(id)?.sessionID, sid != model.selectedSession {
-                            model.select(session: sid)
-                        }
-                        model.select(block: id)
+                        selectPane(id)
                     },
                     onOpenSettings: onOpenSettings,
                     onOpenConnect: onOpenConnect
@@ -60,17 +73,33 @@ struct IPadWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(gutterColor.ignoresSafeArea())
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: sidebarVisible)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: shell.sidebarVisible)
         .onAppear {
-            IOSWorkspaceActions.shared.toggleSidebar = {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                    sidebarVisible.toggle()
+            if let block = focusedBlock {
+                shell.activeBlockID = block.id
+                unreadTracker.markViewed(block: block)
+            }
+        }
+        .onChange(of: model.selectedBlock) { _, newID in
+            if let newID {
+                shell.activeBlockID = newID
+                if let block = model.block(newID) {
+                    unreadTracker.markViewed(block: block)
                 }
             }
         }
-        .onDisappear {
-            IOSWorkspaceActions.shared.toggleSidebar = nil
+    }
+
+    private func selectPane(_ id: String) {
+        if let sid = model.block(id)?.sessionID, sid != model.selectedSession {
+            model.select(session: sid)
         }
+        model.select(block: id)
+        shell.activeBlockID = id
+        if let block = model.block(id) {
+            unreadTracker.markViewed(block: block)
+        }
+        IOSTerminalFocusCoordinator.shared.requestFocusOnActivePane(in: shell.window)
     }
 
     // MARK: - Detail Multi-Pane Workspace
@@ -81,18 +110,64 @@ struct IPadWorkspaceView: View {
             if !model.connected {
                 disconnectedDetail
             } else if let window = model.objectModel?.view.windows.first, !window.blockIDs.isEmpty {
-                IPadWindowLayoutView(window: window, gutterColor: gutterColor)
+                IPadWindowLayoutView(
+                    window: window,
+                    gutterColor: gutterColor,
+                    headerOcclusionRect: headerOcclusionRect,
+                    onSelectPane: { selectPane($0) }
+                )
             } else if let id = focusedBlockID {
-                IPadPaneCardView(id: id, reserveTitlePillSpace: true)
+                IPadPaneCardView(
+                    id: id,
+                    headerClearance: headerOcclusionRect.maxY,
+                    menuTopInset: 10,
+                    onSelectPane: { selectPane($0) }
+                )
             } else {
                 emptyDetail
             }
 
             floatingDetailHeaderBar
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { newSize in
+                    if newSize.width > 0 && newSize.height > 0 {
+                        headerSize = newSize
+                    }
+                }
                 .padding(.top, 12)
                 .padding(.leading, 12)
+
+            VStack(spacing: 6) {
+                IOSConnectionStatusBanner()
+            }
+            .padding(.top, headerOcclusionRect.maxY + 4)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 { detailWidth = newWidth }
         }
         .padding(6)
+        .koreSafeAreaBar(edge: .bottom) {
+            if shell.composerExpanded, let activeID = focusedBlockID, model.connected {
+                IOSComposerBar(
+                    onSubmitPaste: { payload in
+                        shell.submitComposerPaste(payload, blockID: activeID, model: model)
+                    },
+                    onClose: {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                            shell.composerExpanded = false
+                        }
+                        IOSTerminalFocusCoordinator.shared.restoreFocusToActivePane(in: shell.window)
+                    }
+                )
+                .padding(.bottom, 6)
+            }
+        }
     }
 
     // MARK: - Floating Detail Header Bar + Liquid Glass Title Pill (Spec §1.3 & §2.4 / S6, S8)
@@ -104,28 +179,31 @@ struct IPadWorkspaceView: View {
         let cwd = IOSBlockPresentation.abbreviatedCwd(block)
         let kind = IOSProgramKind(block: block)
         let state = IOSActivityState(block: block, pane: model.terminalPanes[id])
+        let hasUnread = unreadTracker.hasUnreadAttention(block: block, pane: model.terminalPanes[id])
         let paneCount = model.objectModel?.view.windows.first?.blockIDs.count ?? max(1, model.blocks.count)
         let sessionSubtitle = (block?.sessionID ?? model.selectedSession)
             .map(IOSBlockPresentation.sessionDisplayName)
             ?? IOSBlockPresentation.hostDisplayName(model.host)
+        let usesDarkChrome = hasActiveTerminal || colorScheme == .dark
+        let primaryForeground: Color = usesDarkChrome ? .white : Color(koreHex: KorePalette.textPrimaryLight)
+        let secondaryForeground: Color = usesDarkChrome ? Color(koreHex: 0x8E8E93) : Color(koreHex: KorePalette.textSecondaryLight)
+        let pillMaxWidth = min(340, max(120, detailWidth - 116))
 
         return KoreGlassContainer(spacing: 8) {
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                        sidebarVisible.toggle()
-                    }
+                    shell.toggleSidebar()
                 } label: {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(primaryForeground)
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .koreGlassSurface(.interactive(), in: .circle)
                 .koreGlassID("ipad-sidebar-toggle", in: headerNS)
-                .accessibilityLabel(sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+                .accessibilityLabel(shell.sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
 
                 // Liquid Glass Title Pill (height 36pt, capsule, spec §2.4)
                 HStack(spacing: 8) {
@@ -136,26 +214,19 @@ struct IPadWorkspaceView: View {
                         cornerRadius: 6,
                         agentFocusStyle: false,
                         orientation: .vertical,
-                        hasUnreadDot: state?.needsAttention == true,
-                        haloColor: IOSBlockPresentation.terminalSurfaceColor
+                        hasUnreadDot: hasUnread,
+                        haloColor: usesDarkChrome ? IOSBlockPresentation.terminalSurfaceColor : Color(koreHex: KorePalette.cardLight)
                     )
 
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 4) {
                             Group {
                                 if let cwd {
-                                    (
-                                        Text(title)
-                                            .font(.system(size: 13.5, weight: .semibold))
-                                            .foregroundColor(.white)
-                                        + Text(" " + cwd)
-                                            .font(.system(size: 13, weight: .regular))
-                                            .foregroundColor(Color(koreHex: 0x8E8E93))
-                                    )
+                                    Text("\(Text(title).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(primaryForeground)) \(Text(cwd).font(.system(size: 13, weight: .regular)).foregroundStyle(secondaryForeground))")
                                 } else {
                                     Text(title)
                                         .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(primaryForeground)
                                 }
                             }
                             .lineLimit(1)
@@ -171,13 +242,13 @@ struct IPadWorkspaceView: View {
 
                         Text(sessionSubtitle)
                             .font(.system(size: 10.5, weight: .regular))
-                            .foregroundStyle(Color(koreHex: 0x8E8E93))
+                            .foregroundStyle(secondaryForeground)
                             .lineLimit(1)
                     }
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 36)
-                .frame(maxWidth: 340, alignment: .leading)
+                .frame(maxWidth: pillMaxWidth, alignment: .leading)
                 .koreGlassSurface(.interactive(), in: .capsule)
                 .koreGlassID("ipad-title-pill", in: headerNS)
 
@@ -207,16 +278,23 @@ struct IPadWorkspaceView: View {
                         } label: {
                             Label("New Tab", systemImage: "plus.square")
                         }
+                        Button {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                shell.composerExpanded.toggle()
+                            }
+                        } label: {
+                            Label(shell.composerExpanded ? "Hide Composer" : "Open Composer", systemImage: "text.bubble")
+                        }
 
                         Divider()
 
                         Button {
-                            UIPasteboard.general.string = "kore://session/\(block?.sessionID ?? "")?block=\(activeID)"
+                            UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID, blockID: activeID)
                         } label: {
                             Label("Copy Tab Link", systemImage: "link")
                         }
                         Button {
-                            UIPasteboard.general.string = "kore://session/\(block?.sessionID ?? "")"
+                            UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID)
                         } label: {
                             Label("Copy Session Link", systemImage: "doc.on.doc")
                         }
@@ -236,7 +314,7 @@ struct IPadWorkspaceView: View {
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(primaryForeground)
                             .frame(width: 34, height: 34)
                             .contentShape(Circle())
                     }
@@ -246,7 +324,7 @@ struct IPadWorkspaceView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, usesDarkChrome ? .dark : colorScheme)
     }
 
     private var disconnectedDetail: some View {
@@ -294,6 +372,8 @@ struct IPadWindowLayoutView: View {
 
     let window: KoreWindowView
     let gutterColor: Color
+    let headerOcclusionRect: CGRect
+    let onSelectPane: (String) -> Void
 
     @State private var drag: (splitID: String, ratio: Double)?
 
@@ -305,16 +385,39 @@ struct IPadWindowLayoutView: View {
             let shown = drag.map { IOSWindowRatio.apply($0.ratio, toSplit: $0.splitID, in: window) } ?? window
             let layout = KoreWindowLayout(window: shown, size: canvas, dividerThickness: gutter + 10, scale: displayScale)
 
-            // Reserve top clearance for the floating header bar only on panes touching the top-left corner.
+            // Reserve top clearance on every pane whose frame intersects the floating header bar.
             ZStack(alignment: .topLeading) {
                 ForEach(layout.blocks, id: \.blockID) { item in
                     let frame = item.frame.insetBy(dx: gutter / 2, dy: gutter / 2)
-                    let isTopLeft = item.isZoomed || (item.rect.x < 0.01 && item.rect.y < 0.01)
-                    IPadPaneCardView(id: item.blockID, reserveTitlePillSpace: isTopLeft)
-                        .frame(width: max(0, frame.width), height: max(0, frame.height))
-                        .shadow(color: item.layerKind == .floating ? .black.opacity(0.24) : .clear, radius: 14, y: 4)
-                        .position(x: frame.midX - gutter / 2, y: frame.midY - gutter / 2)
-                        .zIndex(Double(item.layerIndex) + (item.isZoomed ? 1000 : 0))
+                    let cardFrame = CGRect(
+                        x: frame.minX - gutter / 2,
+                        y: frame.minY - gutter / 2,
+                        width: max(0, frame.width),
+                        height: max(0, frame.height)
+                    )
+                    let headerClearance: CGFloat = (item.isZoomed || cardFrame.intersects(headerOcclusionRect))
+                        ? max(0, headerOcclusionRect.maxY - cardFrame.minY)
+                        : 0
+                    let topRightButtonRect = CGRect(
+                        x: cardFrame.maxX - 44,
+                        y: cardFrame.minY + 10,
+                        width: 34,
+                        height: 34
+                    )
+                    let menuTopInset: CGFloat = topRightButtonRect.intersects(headerOcclusionRect)
+                        ? max(10, headerClearance + 2)
+                        : 10
+
+                    IPadPaneCardView(
+                        id: item.blockID,
+                        headerClearance: headerClearance,
+                        menuTopInset: menuTopInset,
+                        onSelectPane: onSelectPane
+                    )
+                    .frame(width: cardFrame.width, height: cardFrame.height)
+                    .shadow(color: item.layerKind == .floating ? .black.opacity(0.24) : .clear, radius: 14, y: 4)
+                    .position(x: cardFrame.midX, y: cardFrame.midY)
+                    .zIndex(Double(item.layerIndex) + (item.isZoomed ? 1000 : 0))
                 }
 
                 ForEach(layout.dividers, id: \.splitID) { divider in
@@ -355,7 +458,9 @@ struct IPadWindowLayoutView: View {
 private struct IPadPaneCardView: View {
     @EnvironmentObject private var model: WorkspaceModel
     let id: String
-    let reserveTitlePillSpace: Bool
+    let headerClearance: CGFloat
+    let menuTopInset: CGFloat
+    let onSelectPane: (String) -> Void
 
     private var isFocused: Bool { model.selectedBlock == id }
     private var block: KoreBlock? { model.block(id) }
@@ -363,8 +468,8 @@ private struct IPadPaneCardView: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
-                if reserveTitlePillSpace {
-                    Color.clear.frame(height: 50)
+                if headerClearance > 0 {
+                    Color.clear.frame(height: headerClearance)
                 }
 
                 Group {
@@ -382,11 +487,11 @@ private struct IPadPaneCardView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
-                .padding(.top, reserveTitlePillSpace ? 0 : 10)
+                .padding(.top, headerClearance > 0 ? 4 : 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            // Per-pane overflow button anchored top-right (spec §2.4 / S6, S8).
+            // Per-pane overflow button anchored top-right, pushed below the header when overlapping.
             Menu {
                 Button {
                     Task { await model.split(block: id, direction: "right") }
@@ -409,7 +514,7 @@ private struct IPadPaneCardView: View {
                 }
                 Divider()
                 Button {
-                    UIPasteboard.general.string = "kore://session/\(block?.sessionID ?? "")?block=\(id)"
+                    UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID, blockID: id)
                 } label: {
                     Label("Copy Tab Link", systemImage: "link")
                 }
@@ -425,7 +530,7 @@ private struct IPadPaneCardView: View {
                     .frame(width: 32, height: 32)
                     .contentShape(Rectangle())
             }
-            .padding(.top, 10)
+            .padding(.top, menuTopInset)
             .padding(.trailing, 10)
             .accessibilityLabel("Pane Actions")
         }
@@ -438,11 +543,9 @@ private struct IPadPaneCardView: View {
                     lineWidth: isFocused ? 1.5 : 0.5
                 )
         )
+        .environment(\.colorScheme, .dark)
         .simultaneousGesture(TapGesture().onEnded {
-            if let sid = block?.sessionID, sid != model.selectedSession {
-                model.select(session: sid)
-            }
-            model.select(block: id)
+            onSelectPane(id)
         })
     }
 }

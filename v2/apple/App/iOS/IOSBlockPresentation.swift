@@ -63,6 +63,53 @@ enum IOSActivityState: Int, Comparable, CaseIterable, Sendable {
     }
 }
 
+/// Tracks per-block viewed state so attention dots clear as soon as a pane is opened or focused,
+/// and reappear only when newer activity arrives or the user explicitly toggles unread (`client.tab.unread`).
+@MainActor
+final class IOSUnreadTracker: ObservableObject {
+    static let shared = IOSUnreadTracker()
+
+    private struct Snapshot: Equatable {
+        let updatedAt: UInt64
+        let status: String
+        let activity: String?
+    }
+
+    @Published private var viewed: [String: Snapshot] = [:]
+    @Published private var manualUnread: Set<String> = []
+
+    func markViewed(block: KoreBlock) {
+        manualUnread.remove(block.id)
+        let snap = Snapshot(updatedAt: block.updatedAt, status: block.status, activity: block.agent?.activity)
+        if viewed[block.id] != snap {
+            viewed[block.id] = snap
+        }
+    }
+
+    func toggleUnread(block: KoreBlock) {
+        if hasUnreadAttention(block: block, pane: nil) {
+            markViewed(block: block)
+        } else {
+            manualUnread.insert(block.id)
+        }
+    }
+
+    func hasUnreadAttention(block: KoreBlock?, pane: KoreTerminalPaneState? = nil) -> Bool {
+        guard let block else { return false }
+        if manualUnread.contains(block.id) { return true }
+        guard let state = IOSActivityState(block: block, pane: pane), state.needsAttention else {
+            return false
+        }
+        if let seen = viewed[block.id],
+           block.updatedAt <= seen.updatedAt,
+           block.status == seen.status,
+           block.agent?.activity == seen.activity {
+            return false
+        }
+        return true
+    }
+}
+
 /// Visual identity of an agent or terminal app badge matching rex-ios-ui-spec §1.1.
 enum IOSProgramKind: Equatable, Sendable {
     case claude
@@ -77,36 +124,74 @@ enum IOSProgramKind: Equatable, Sendable {
     case terminal
 
     init(block: KoreBlock?) {
-        let candidates = [
-            block?.agent?.provider,
-            block?.fgProcess,
-            block?.customTitle,
-            block?.title,
-            block?.name,
-        ]
-        .compactMap { $0?.lowercased() }
-        .joined(separator: " ")
+        // 1. Authoritative provider field (exact token match).
+        if let provider = block?.agent?.provider, let kind = Self.classifyExecutableToken(provider, allowGenericTop: false) {
+            self = kind
+            return
+        }
+        // 2. Foreground process executable basename (exact token match).
+        if let fg = block?.fgProcess, let kind = Self.classifyProcess(fg) {
+            self = kind
+            return
+        }
+        // 3. Last resort: title/name word-boundary tokens (skipping path segments and generic words like "top").
+        for text in [block?.customTitle, block?.title, block?.name].compactMap({ $0 }) {
+            if let kind = Self.classifyTitleFallback(text) {
+                self = kind
+                return
+            }
+        }
+        self = .terminal
+    }
 
-        if candidates.contains("claude") {
-            self = .claude
-        } else if candidates.contains("codex") || candidates.contains("openai") {
-            self = .codex
-        } else if candidates.contains("gemini") || candidates.contains("agy") {
-            self = .gemini
-        } else if candidates.contains("git") || candidates.contains("lazygit") || candidates.contains("diff") {
-            self = .git
-        } else if candidates.contains("nvim") || candidates.contains("neovim") || candidates.contains("vim") {
-            self = .neovim
-        } else if candidates.contains("turbo") {
-            self = .turborepo
-        } else if candidates.contains("docker") {
-            self = .docker
-        } else if candidates.contains("btop") || candidates.contains("htop") || candidates.contains("top") {
-            self = .btop
-        } else if candidates.contains("k9s") || candidates.contains("kubectl") {
-            self = .k9s
-        } else {
-            self = .terminal
+    private static func classifyProcess(_ raw: String) -> IOSProgramKind? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let firstWord = trimmed.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? trimmed
+        let basename = (firstWord as NSString).lastPathComponent
+        let cleaned = basename.hasPrefix("-") ? String(basename.dropFirst()) : basename
+        return classifyExecutableToken(cleaned, allowGenericTop: true)
+    }
+
+    private static func classifyTitleFallback(_ text: String) -> IOSProgramKind? {
+        // Skip whitespace-separated tokens that look like file paths (e.g. "~/claude-notes", "./Desktop").
+        for rawWord in text.split(whereSeparator: \.isWhitespace) {
+            let word = String(rawWord)
+            if word.contains("/") || word.hasPrefix("~") { continue }
+            let token = word.trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_")).inverted)
+            if let kind = classifyExecutableToken(token, allowGenericTop: false) {
+                return kind
+            }
+        }
+        return nil
+    }
+
+    private static func classifyExecutableToken(_ raw: String, allowGenericTop: Bool) -> IOSProgramKind? {
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !token.isEmpty else { return nil }
+        switch token {
+        case "claude", "claude-code", "claude_code":
+            return .claude
+        case "codex", "openai":
+            return .codex
+        case "gemini", "gemini-cli", "agy":
+            return .gemini
+        case "git", "lazygit", "tig", "gitui":
+            return .git
+        case "nvim", "neovim", "vim", "vi":
+            return .neovim
+        case "turbo", "turborepo":
+            return .turborepo
+        case "docker", "lazydocker", "podman":
+            return .docker
+        case "btop", "htop", "btm", "glances":
+            return .btop
+        case "top":
+            return allowGenericTop ? .btop : nil
+        case "k9s", "kubectl":
+            return .k9s
+        default:
+            return nil
         }
     }
 
@@ -277,19 +362,40 @@ enum IOSBlockPresentation {
     }
 
     static func hostDeviceSymbol(_ host: KoreHost?) -> String {
-        let text = [host?.label, host?.hostname]
-            .compactMap { $0?.lowercased() }
-            .joined(separator: " ")
-        if text.contains("studio") || text.contains("mini") {
+        let tokens = Set(
+            [host?.label, host?.hostname]
+                .compactMap { $0?.lowercased() }
+                .flatMap { $0.components(separatedBy: CharacterSet.alphanumerics.inverted) }
+                .filter { !$0.isEmpty }
+        )
+        if tokens.contains("macstudio") || tokens.contains("studio")
+            || tokens.contains("macmini") || (tokens.contains("mac") && tokens.contains("mini")) {
             return "macstudio"
         }
-        if text.contains("book") || text.contains("laptop") || text.contains("air") {
+        if tokens.contains("macbook") || tokens.contains("macbookpro") || tokens.contains("macbookair")
+            || tokens.contains("laptop") || (tokens.contains("mac") && tokens.contains("book")) {
             return "laptopcomputer"
         }
-        if text.contains("mac") || text.contains("desktop") {
+        if tokens.contains("imac") || tokens.contains("macpro") || tokens.contains("desktop") || tokens.contains("mac") {
             return "desktopcomputer"
         }
         return "server.rack"
+    }
+
+    /// Builds a properly percent-encoded `kore://` deep link for a session or tab.
+    static func koreLink(sessionID: String?, blockID: String? = nil) -> String {
+        var components = URLComponents()
+        components.scheme = "kore"
+        components.host = "open"
+        var queryItems: [URLQueryItem] = []
+        if let sessionID, !sessionID.isEmpty {
+            queryItems.append(URLQueryItem(name: "session", value: sessionID))
+        }
+        if let blockID, !blockID.isEmpty {
+            queryItems.append(URLQueryItem(name: "block", value: blockID))
+        }
+        components.queryItems = queryItems.isEmpty ? nil : queryItems
+        return components.string ?? "kore://open"
     }
 }
 

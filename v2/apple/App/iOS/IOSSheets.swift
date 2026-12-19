@@ -2,6 +2,7 @@
 import SwiftUI
 import KoreDesign
 import KoreProtocol
+import KoreTerminalCore
 
 /// Detached "Connect to Remote Host" bottom sheet matching rex-ios-ui-spec §2.6 / S1.
 struct IOSConnectHostSheet: View {
@@ -21,6 +22,12 @@ struct IOSConnectHostSheet: View {
         .presentationDetents(showManualSetup ? [.medium, .large] : [.height(290), .medium])
         .presentationDragIndicator(.hidden)
         .presentationCornerRadius(38)
+        .onAppear {
+            if model.address.isEmpty, let saved = IOSConnectionKeychain.load() {
+                model.address = saved.url
+                model.token = saved.token
+            }
+        }
     }
 
     private var landingSheet: some View {
@@ -103,6 +110,7 @@ struct IOSConnectHostSheet: View {
                     Task {
                         await model.connect()
                         if model.connected && model.error == nil {
+                            IOSConnectionKeychain.save(url: model.address, token: model.token)
                             dismiss()
                         }
                     }
@@ -122,6 +130,7 @@ struct IOSConnectHostSheet: View {
 
                 if model.connected {
                     Button("Disconnect", role: .destructive) {
+                        IOSConnectionKeychain.clear()
                         model.disconnect()
                         dismiss()
                     }
@@ -144,9 +153,10 @@ struct IOSConnectHostSheet: View {
 /// Settings modal sheet matching rex-ios-ui-spec §2.7 / S4.
 struct IOSSettingsSheet: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject private var preferences = IOSPreferences.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    let onOpenConnect: () -> Void
+    let onRequestConnect: () -> Void
 
     @State private var searchText = ""
 
@@ -161,16 +171,22 @@ struct IOSSettingsSheet: View {
         let section: Int
     }
 
+    private var optionAsAltLabel: String {
+        switch preferences.optionAsAlt {
+        case .automatic: return "Auto"
+        case .both, .left, .right: return "Alt"
+        case .none: return "Off"
+        }
+    }
+
     private var items: [SettingsItem] {
         let hostCount = model.host == nil ? "0" : "1"
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         return [
-            SettingsItem(id: "general", title: "General", icon: "gear", iconColors: [Color(koreHex: 0x8E8E93), Color(koreHex: 0x636366)], iconForeground: .white, trailingText: nil, countBadge: nil, section: 1),
             SettingsItem(id: "hosts", title: "Remote Hosts", icon: "globe", iconColors: [Color(koreHex: 0xAF52DE)], iconForeground: .white, trailingText: nil, countBadge: hostCount, section: 1),
-            SettingsItem(id: "interface", title: "Interface", icon: "switch.2", iconColors: [Color(koreHex: 0xE5E5EA)], iconForeground: Color(koreHex: KorePalette.accent), trailingText: "Auto", countBadge: nil, section: 2),
-            SettingsItem(id: "themes", title: "Themes", icon: "paintpalette.fill", iconColors: [Color(koreHex: 0xFF3B30), Color(koreHex: 0xFFCC00), Color(koreHex: 0x34C759), Color(koreHex: 0x007AFF)], iconForeground: .white, trailingText: colorScheme == .dark ? "Kore Dark" : "Merino Light", countBadge: nil, section: 2),
-            SettingsItem(id: "terminal", title: "Terminal", icon: "terminal.fill", iconColors: [Color(koreHex: 0x1C1C1E)], iconForeground: Color(koreHex: 0x34C759), trailingText: nil, countBadge: nil, section: 3),
-            SettingsItem(id: "keyboard", title: "Keyboard", icon: "keyboard", iconColors: [Color(koreHex: 0xE5E5EA)], iconForeground: Color(koreHex: 0x636366), trailingText: nil, countBadge: nil, section: 3),
+            SettingsItem(id: "interface", title: "Interface", icon: "switch.2", iconColors: [Color(koreHex: 0xE5E5EA)], iconForeground: Color(koreHex: KorePalette.accent), trailingText: preferences.appearance.rawValue, countBadge: nil, section: 2),
+            SettingsItem(id: "terminal", title: "Terminal", icon: "terminal.fill", iconColors: [Color(koreHex: 0x1C1C1E)], iconForeground: Color(koreHex: 0x34C759), trailingText: "\(Int(preferences.baseFontSize)) pt", countBadge: nil, section: 3),
+            SettingsItem(id: "keyboard", title: "Keyboard", icon: "keyboard", iconColors: [Color(koreHex: 0xE5E5EA)], iconForeground: Color(koreHex: 0x636366), trailingText: optionAsAltLabel, countBadge: nil, section: 3),
             SettingsItem(id: "developer", title: "Developer", icon: "hammer.fill", iconColors: [Color(koreHex: 0x8E9BAE)], iconForeground: .white, trailingText: nil, countBadge: nil, section: 4),
             SettingsItem(id: "about", title: "About", icon: "sparkles", iconColors: [Color(koreHex: 0xFF2D55), Color(koreHex: 0xAF52DE), Color(koreHex: 0xFF9500)], iconForeground: .white, trailingText: version, countBadge: nil, section: 5),
         ]
@@ -249,10 +265,7 @@ struct IOSSettingsSheet: View {
     private func settingsRow(_ item: SettingsItem) -> some View {
         if item.id == "hosts" {
             Button {
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    onOpenConnect()
-                }
+                onRequestConnect()
             } label: {
                 rowContent(item)
             }
@@ -313,9 +326,52 @@ struct IOSSettingsSheet: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder
     private func settingsDetail(_ item: SettingsItem) -> some View {
         List {
-            if item.id == "developer" {
+            switch item.id {
+            case "interface":
+                Section("Appearance") {
+                    Picker("Color Scheme", selection: $preferences.appearance) {
+                        ForEach(IOSPreferences.Appearance.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                }
+                Section {
+                    Text("Terminal panes always keep a dark canvas while sidebars, lists, and sheets follow your chosen appearance.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+            case "terminal":
+                Section("Typography") {
+                    Stepper(value: $preferences.baseFontSize, in: 8...32, step: 1) {
+                        LabeledContent("Font Size", value: "\(Int(preferences.baseFontSize)) pt")
+                    }
+                    Button("Reset to Default (13 pt)") {
+                        preferences.baseFontSize = 13
+                    }
+                    .disabled(preferences.baseFontSize == 13)
+                }
+
+            case "keyboard":
+                Section("Hardware Keyboard") {
+                    Picker("Option Key as Alt", selection: $preferences.optionAsAlt) {
+                        Text("Automatic").tag(KoreOptionAsAlt.automatic)
+                        Text("Treat Option as Alt").tag(KoreOptionAsAlt.both)
+                        Text("Compose Characters (Off)").tag(KoreOptionAsAlt.none)
+                    }
+                    .pickerStyle(.inline)
+                }
+                Section {
+                    Text("Shell word-navigation shortcuts (Option+Left/Right, Cmd+Left/Right, Cmd+Backspace) work via Rex's keymap regardless of this setting.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+            case "developer":
                 Section("Connection Diagnostics") {
                     LabeledContent("Connected", value: model.connected ? "Yes" : "No")
                     LabeledContent("Host", value: IOSBlockPresentation.hostDisplayName(model.host))
@@ -324,10 +380,26 @@ struct IOSSettingsSheet: View {
                         LabeledContent("RTT", value: "\(rtt) ms")
                     }
                 }
-            } else {
-                Section(item.title) {
-                    Text("\(item.title) preferences follow your connected Kore host configuration.")
-                        .foregroundStyle(.secondary)
+                Section("Recovery") {
+                    Button("Reconnect Terminal Stream") {
+                        model.reconnectTerminal()
+                        Task { await model.refresh() }
+                    }
+                    .disabled(!model.connected)
+
+                    Button("Clear Saved Host Credentials", role: .destructive) {
+                        IOSConnectionKeychain.clear()
+                    }
+                }
+
+            default:
+                Section("Kore for iOS & iPadOS") {
+                    let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+                    let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+                    LabeledContent("Version", value: "\(short) (\(build))")
+                    Button("Copy Version") {
+                        UIPasteboard.general.string = "Kore \(short) (\(build))"
+                    }
                 }
             }
         }
