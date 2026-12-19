@@ -1878,12 +1878,60 @@ pub struct HostEntry {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
-    /// Kore-only: whether the federation link to this host is up.
+    /// Kore-only, server-owned runtime state: whether the federation link
+    /// to this host is up. `hosts.put` drops it, and the list `hash` doesn't
+    /// cover it ([`Self::as_stored`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
-    /// Kore-only: the peer daemon's node, learned when the link first comes up.
+    /// Kore-only, server-owned runtime state: the peer daemon's node,
+    /// learned when the link first comes up. Dropped and unhashed like `online`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
+    /// Fields this build doesn't know. Rex stores them as sent and returns
+    /// them, and a client that sends a host back must keep them
+    /// (rex-api/hosts.put.txt, rex-api/hosts.list.txt).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl HostEntry {
+    /// What `hosts.put` stores from a request's `host`: every field as sent,
+    /// including unknown ones, except `updated_at` (the server sets it),
+    /// `source` (dropped, as in Rex), and Kore's server-owned `online` and
+    /// `node_id`, which a client can't set. The same shape is what the list
+    /// `hash` covers and what "matches the stored host" compares, so a
+    /// reachability change never changes the hash or sends `hosts_changed`.
+    pub fn as_stored(&self) -> HostEntry {
+        HostEntry { source: None, updated_at: None, online: None, node_id: None, ..self.clone() }
+    }
+}
+
+/// `hosts.put` request (rex-api/hosts.put.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsPutRequest {
+    pub host: HostEntry,
+}
+
+/// `hosts.put` result: the stored host and the list's new hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostsPutResponse {
+    pub host: HostEntry,
+    pub hash: String,
+}
+
+/// `hosts.remove` request. Leaving `id` out removes nothing (rex-api/hosts.remove.txt).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsRemoveRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<HostEntryId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostsRemoveResponse {
+    pub removed: bool,
+    pub hash: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -4802,6 +4850,35 @@ mod tests {
               "diagnostics": [{"severity": "warning", "source": "init.lua:9", "message": "label already used"}]}"#,
         );
         assert!(h.hosts[0].id.as_ref().unwrap().is_well_formed());
+
+        let put: HostsPutRequest = golden(
+            r#"{"host": {"id": "host:0199abcd-1234-7abc-8def-0123456789ab", "label": "studio",
+              "endpoints": ["studio.tail1234.ts.net"], "added_from": "laptop"}}"#,
+        );
+        let _: HostsPutResponse = golden(
+            r#"{"host": {"id": "host:0199abcd-1234-7abc-8def-0123456789ab", "label": "studio",
+              "endpoints": ["studio.tail1234.ts.net"], "added_from": "laptop", "updated_at": "2026-10-03T12:00:00Z"},
+              "hash": "9f2c4e1a0b3d5f7e9a1c3e5f7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3f5b"}"#,
+        );
+        let _: HostsRemoveRequest = golden(r#"{"id": "host:0199abcd-1234-7abc-8def-0123456789ab"}"#);
+        let _: HostsRemoveResponse =
+            golden(r#"{"removed": true, "hash": "4b8d0f2a6c8e0a2c4e6a8c0e2a4c6e8a0c2e4a6c8e0a2c4e6a8c0e2a4c6e8a0c"}"#);
+        assert_eq!(serde_json::from_str::<HostsRemoveRequest>("{}").unwrap().id, None, "no id removes nothing");
+
+        // A field another device added survives a list -> edit -> put round trip.
+        let mut listed: HostEntry = golden(
+            r#"{"id": "host:0199abcd-1234-7abc-8def-0123456789ab", "label": "studio", "endpoints": ["studio.lan:7297"],
+              "color": "teal", "pinned": {"order": 3}, "updated_at": "2026-10-03T12:00:00Z"}"#,
+        );
+        assert_eq!(listed.extra["color"], "teal");
+        listed.label = "studio-2".into();
+        let sent = serde_json::to_value(HostsPutRequest { host: listed }).unwrap();
+        assert_eq!(sent["host"]["pinned"]["order"], 3);
+        // The server strips what it owns; reachability never enters the stored host.
+        let mut claimed = put.host.clone();
+        (claimed.online, claimed.node_id, claimed.source) = (Some(true), Some("n-x".into()), Some("init.lua:1".into()));
+        assert_eq!(claimed.as_stored(), put.host.as_stored());
+        assert_eq!(put.host.as_stored().added_from.as_deref(), Some("laptop"));
     }
 
     // --- golden: live event frame (rex-cli-study/03 section 4.3) ------------
