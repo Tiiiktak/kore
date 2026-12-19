@@ -29,9 +29,15 @@ pub struct GhosttySnapshotDecoderImpl {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+pub struct GhosttyTrackedGridRefImpl {
+    _opaque: [u8; 0],
+}
+
 pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
 pub type GhosttyFormatter = *mut GhosttyFormatterImpl;
 pub type GhosttySnapshotDecoder = *mut GhosttySnapshotDecoderImpl;
+pub type GhosttyTrackedGridRef = *mut GhosttyTrackedGridRefImpl;
 pub type GhosttyAllocator = c_void;
 
 #[repr(C)]
@@ -377,6 +383,23 @@ extern "C" {
         terminal: GhosttyTerminal,
         point: GhosttyPoint,
         out_ref: *mut GhosttyGridRef,
+    ) -> GhosttyResult;
+    pub fn ghostty_terminal_grid_ref_track(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyTrackedGridRef,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_free(ref_handle: GhosttyTrackedGridRef);
+    pub fn ghostty_tracked_grid_ref_has_value(ref_handle: GhosttyTrackedGridRef) -> bool;
+    pub fn ghostty_tracked_grid_ref_point(
+        ref_handle: GhosttyTrackedGridRef,
+        tag: GhosttyPointTag,
+        out_point: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_set(
+        ref_handle: GhosttyTrackedGridRef,
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
     ) -> GhosttyResult;
 
     pub fn ghostty_formatter_terminal_new(

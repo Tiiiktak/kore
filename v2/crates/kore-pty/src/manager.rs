@@ -565,12 +565,13 @@ impl PtyManager {
         block_id: &str,
         before_line: Option<usize>,
         count: usize,
-    ) -> Result<(usize, usize, Vec<String>)> {
+        req_epoch: Option<u64>,
+    ) -> Result<kore_proto::wire::ScrollbackChunk> {
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let blk = map
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        Ok(blk.vt.scrollback_slice(before_line, count))
+        Ok(blk.vt.scrollback_slice(before_line, count, req_epoch))
     }
 
     pub fn capture(&self, block_id: &str, lines: usize, ansi: bool, screen_only: bool) -> Result<String> {
