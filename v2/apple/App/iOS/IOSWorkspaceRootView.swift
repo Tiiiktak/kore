@@ -37,6 +37,11 @@ struct IOSWorkspaceRootView: View {
             }
         }
         .environment(\.koreTheme, theme)
+        .onAppear {
+            IOSWorkspaceActions.shared.install(model: model)
+            IOSWorkspaceActions.shared.openSettings = { showSettingsSheet = true }
+            IOSWorkspaceActions.shared.openConnect = { showConnectSheet = true }
+        }
         .sheet(isPresented: $showConnectSheet) {
             IOSConnectHostSheet()
         }

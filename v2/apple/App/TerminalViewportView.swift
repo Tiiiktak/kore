@@ -746,6 +746,33 @@ final class TerminalInputUIView: UIView, UITextInput {
     private var lastPanY: CGFloat = 0
     /// Presses the encoder handled, so their releases go to it too.
     private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
+    /// Sticky Ctrl latch controlled by the Liquid Glass keyboard accessory row.
+    private var isCtrlLatched = false
+    private lazy var glassAccessoryView: IOSTerminalInputAccessoryView = {
+        let bar = IOSTerminalInputAccessoryView()
+        bar.onKey = { [weak self] event in
+            guard let self, self.isActive else { return }
+            self.keyboard?.onKey(event)
+        }
+        bar.onText = { [weak self] text in
+            guard let self, self.isActive else { return }
+            self.keyboard?.onText(text)
+        }
+        bar.onPaste = { [weak self] in
+            self?.paste(nil)
+        }
+        bar.onDismissKeyboard = { [weak self] in
+            self?.resignFirstResponder()
+        }
+        bar.onSwipeUpComposer = {
+            NotificationCenter.default.post(name: .koreIOSOpenComposer, object: nil)
+        }
+        bar.onCtrlToggle = { [weak self] latched in
+            self?.isCtrlLatched = latched
+        }
+        return bar
+    }()
+    override var inputAccessoryView: UIView? { glassAccessoryView }
     override var canBecomeFirstResponder: Bool { true }
 
     private(set) lazy var composer = KoreTextInputComposer { [weak self] output in
@@ -892,6 +919,9 @@ final class TerminalInputUIView: UIView, UITextInput {
         guard isActive, let keyboard else { super.pressesBegan(presses, with: event); return }
         var passOn = Set<UIPress>()
         for press in presses {
+            if let key = press.key, IOSWorkspaceActions.shared.handleHardwareKey(key) {
+                continue
+            }
             guard let key = press.key, case let .encode(keyEvent) = route(key, action: .press) else {
                 passOn.insert(press)
                 continue
@@ -960,6 +990,15 @@ final class TerminalInputUIView: UIView, UITextInput {
                 }
             }
         }
+        // Sticky Ctrl from the software keyboard accessory row turns the next
+        // single ASCII character into a Ctrl-modified KoreKeyEvent.
+        if !wasMarked, isCtrlLatched, text.count == 1, let ch = text.lowercased().first,
+           let physical = Self.physicalKey(forASCIICharacter: ch) {
+            isCtrlLatched = false
+            glassAccessoryView.setCtrlLatched(false)
+            keyboard?.onKey(KoreKeyEvent(key: physical, modifiers: .control, text: String(ch)))
+            return
+        }
         // Return and Tab from the software keyboard are keys, so kitty
         // modes and the encoder see them.
         if !wasMarked, text == "\n" || text == "\r" {
@@ -971,6 +1010,15 @@ final class TerminalInputUIView: UIView, UITextInput {
             return
         }
         composer.insertText(text)
+    }
+
+    private static func physicalKey(forASCIICharacter ch: Character) -> KorePhysicalKey? {
+        for key in KorePhysicalKey.allCases {
+            if let scalar = key.usCharacter, Character(scalar) == ch {
+                return key
+            }
+        }
+        return nil
     }
 
     func deleteBackward() {

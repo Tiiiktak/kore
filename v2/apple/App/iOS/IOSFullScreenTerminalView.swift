@@ -17,10 +17,12 @@ struct IOSFullScreenTerminalView: View {
 
     @State private var activeBlockID: String
     @State private var isKeyboardVisible = false
+    @State private var showKeyRowBar: Bool
     let onBack: () -> Void
 
-    init(initialBlockID: String, onBack: @escaping () -> Void) {
+    init(initialBlockID: String, initialKeyRowVisible: Bool = false, onBack: @escaping () -> Void) {
         self._activeBlockID = State(initialValue: initialBlockID)
+        self._showKeyRowBar = State(initialValue: initialKeyRowVisible)
         self.onBack = onBack
     }
 
@@ -90,8 +92,29 @@ struct IOSFullScreenTerminalView: View {
         .toolbar(.hidden, for: .navigationBar)
         .koreSafeAreaBar(edge: .bottom) {
             if !isKeyboardVisible && !paneIDs.isEmpty {
-                paneSwitcherDock
-                    .padding(.bottom, 12)
+                if showKeyRowBar {
+                    IOSKeyboardKeyRowBar(
+                        onKey: { event in
+                            model.sendTerminalKey(blockID: activeBlockID, event)
+                        },
+                        onSendText: { text in
+                            model.sendTerminalText(blockID: activeBlockID, text)
+                        },
+                        onDismiss: {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                showKeyRowBar = false
+                            }
+                        }
+                    )
+                } else {
+                    paneSwitcherDock
+                        .padding(.bottom, 12)
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .koreIOSOpenComposer)) { _ in
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                showKeyRowBar = true
             }
         }
         .onAppear {
@@ -366,6 +389,22 @@ struct IOSFullScreenTerminalView: View {
                 .koreGlassID("add-pane", in: dockNS)
                 .disabled(model.busy)
                 .accessibilityLabel("Add Pane")
+
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                        showKeyRowBar = true
+                    }
+                } label: {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .koreGlassSurface(.interactive(), in: .circle)
+                .koreGlassID("key-row", in: dockNS)
+                .accessibilityLabel("Show Key Row")
             }
         }
     }
