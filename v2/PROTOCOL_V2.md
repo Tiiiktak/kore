@@ -217,6 +217,7 @@ Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same reque
 
 - `rex-api/<method>.txt` is the exact `rex api describe <method>` output of Rex. These are ground truth. The version, Rex 1.0.1 with API revision 31, comes from the study, not from the describe files.
 - `rex-cli-study/03` is `rex-cli-study/03-api-actions-lua-protocol.md`, an earlier study of the Rex binary and live frames. It is unverified. Facts that rest only on it are marked "(study)". `rex-cli-study/01` and `/02` are the same study's hook and CLI chapters.
+- `rex-probe` is a measurement of an isolated Rex 1.0.1 (API revision 31) instance: `rex events --json` lines for the event types marked "measured" below, the terminal creator's `api.events` schemas as `rex block inspect --json` prints them, the server limits and their errors, and CLI exit codes. It is ground truth for what it shows. IDs, pids, and paths quoted from it are redacted.
 - `rex-agent-guide` is `specs/rex-mac-src/rex-agent-guide.md`, the agent guide shipped with Rex, and `rex-cli-help/<command>.txt` is `rex <command> --help`. Both are secondary sources.
 
 ### Entities and IDs
@@ -236,7 +237,7 @@ ID rules:
 - Rex IDs are `<kind>:<uuid>`. Rex mints UUIDv7, so IDs sort by creation time (study: live IDs such as `block:01a282c8-f4f3-71a5-...`). Kore mints lowercase hyphenated UUIDv7 bodies (`object_model::uuid_v7`). Kore also accepts its pre-v2.1 8-hex bodies (`block:abcd1234`) so existing `KORE_BLOCK` values keep working.
 - The short ID is the last six hex digits of an ID, such as `12bef5` (rex-api/target.complete.txt).
 - An ID-suffix query is 4 to 32 hex digits matched against the end of an ID (rex-api/target.resolve.txt).
-- Blocks are typed by creator and flavor. Rex's terminal is creator `com.superlogical.terminal`, flavor `com.superlogical.terminal.shell` (rex-api/block_creator.list.txt). Kore's are `kore.terminal` and `kore.terminal.shell`. The terminal's data source is `data_ref_id` `terminal` in both.
+- Blocks are typed by creator and flavor. Rex's terminal is creator `com.superlogical.terminal`, flavor `com.superlogical.terminal.shell` (rex-api/block_creator.list.txt). Kore's are `kore.terminal` and `kore.terminal.shell`. Kore accepts Rex's names as aliases wherever a request names a creator, flavor, or block method (`com.superlogical.terminal`, `com.superlogical.terminal.shell`, `com.superlogical.terminal.<method>`; `canonical_terminal_name`), and always answers with its own. The terminal's data source is `data_ref_id` `terminal` in both.
 - Label rules for sessions, windows, and blocks: whitespace trimmed at both ends, at most 128 characters, no control characters, else `bad_request` (rex-api/session.set_label.txt, rex-api/session.set_window_label.txt, rex-api/session.set_block_label.txt).
 
 ### Invariants
@@ -264,12 +265,12 @@ Session
 Window
 - Create: `session.new_window` with a layout of new blocks, created atomically. It becomes active unless `focus: false`; a session with no active window always activates it. The first new block has focus (rex-api/session.new_window.txt).
 - Creation events. Rex documents the order only for `session.transfer_window` (a `block_created` per block, then `window_created`; rex-api/session.transfer_window.txt) and the rule that `window_*` and `active_window_changed` events precede the `session_view_changed` of the same change (rex-api/session.view.txt). Kore applies the same order to every creating method, in one burst before the response:
-  1. `block_created` for each new block, in layout order, with its `BlockListing` (`placement` `placed` or `detached`).
+  1. `block_created` `{block_id}` for each new block, in layout order. The event carries only the ID (rex-probe); a client reads the block with `session.describe_block` or `session.list_blocks`.
   2. `window_created` for each new window (`session.new_window`).
   3. `active_window_changed`, if the active window changed.
   4. `session_view_changed` with the new revision, if the view changed.
 
-  `session.new_block` sends only `block_created` (with `placement: detached`): the revision doesn't change, so `block_created` is how a client following `session.list_blocks` learns of it. `session.new_split` and `session.new_layer` send steps 1 and 4. `session.create` sends only `session_created`, once every initial window is ready, so that "no client sees a half-built session" (rex-api/session.create.txt); the initial windows and blocks are part of the session's first view, which a client reads with `session.attach` or `session.view`. A placed block moved by `session.move_block` from the detached set sends no `block_created`; it already exists.
+  `session.new_block` sends only `block_created` (with `placement: detached`): the revision doesn't change, so `block_created` is how a client following `session.list_blocks` learns to re-read it. `session.new_split` and `session.new_layer` send steps 1 and 4. `session.create` sends only `session_created`, once every initial window is ready, so that "no client sees a half-built session" (rex-api/session.create.txt); the initial windows and blocks are part of the session's first view, which a client reads with `session.attach` or `session.view`. A placed block moved by `session.move_block` from the detached set sends no `block_created`; it already exists.
 - Close: `session.close_window`, the active window if `window_id` is left out. If it was active, the next window becomes active, or the previous one if it was last. The window leaves the session as soon as the close starts, so a second close fails with `not_found` (rex-api/session.close_window.txt).
 - Undoable close: with `undoable: true` from an attached client, the window's blocks keep running out of every window for about a minute; `block_closed` arrives for each block only once it is freed (rex-api/session.close_window.txt).
 - Move: `session.move_window` reorders without changing focus (rex-api/session.move_window.txt). `session.transfer_window` re-parents to another session, keeping window, block, and split IDs, programs, and scrollback. The source sends `window_closed` and a `block_closed` per block; the destination sends a `block_created` per block and then `window_created`. Data streams opened through the source end (rex-api/session.transfer_window.txt).
@@ -420,12 +421,12 @@ Requests and responses (study, rex-cli-study/03 §2.1):
 Events:
 
 ```json
-{"t":"event","seq":42,"payload":{"type":"session_created","payload":{"session_id":"session:<uuid>","label":"work"}}}
+{"t":"event","seq":42,"payload":{"type":"session_created","payload":{"session":{"session_id":"session:<uuid>","label":"work"}}}}
 {"t":"event","seq":43,"payload":{"type":"session_event","payload":{"session_id":"session:<uuid>",
   "event":{"type":"block_event","payload":{"block_id":"block:<uuid>","creator_name":"kore.terminal","name":"title_changed","payload":{"title":"vim"}}}}}}
 ```
 
-The inner `session_event` wrapper is copied from live Rex frames (study, rex-cli-study/03 §4.3).
+Envelope and `seq`. An event is `{type, payload}`, and a session's event is wrapped as `{"type":"session_event","payload":{"session_id","event":{type, payload}}}` (rex-probe: every `rex events --json` line has this shape, and none has a `seq`). That object is the `payload` of the stream message. `seq` is not part of the event: it belongs to the message that carries it, as Rex's own describe files say of both kinds of message: "each event whose `seq` is higher than the response's `seq`" (rex-api/session.attach.txt), "Events arrive in order, and their `seq` has no gaps" and "the response message's `seq`" (rex-api/session.attach_all.txt), and the same rule in rex-api/session.bootstrap.txt. `rex events` prints events, not messages, so its output can't show a `seq`, and the measurement doesn't contradict the describe files. Kore therefore keeps `seq` on the frame, `{"t":"event","seq","payload"}` and `{"t":"response","id","seq",...}`, and no event payload carries one. Only the frame's spelling is Kore's (`t` for Rex's `type`, "Kore-only differences"); the exact layout of Rex's raw `/api/control` message comes from the study (rex-cli-study/03 §2.1) and wasn't captured.
 
 Ordering contract:
 1. `seq` starts at 1 and goes up by one per event delivered to the client, with no gaps (rex-api/session.attach_all.txt; study for the start value).
@@ -474,18 +475,19 @@ Addressing per event:
 
 Calling `attach_all` again replaces the scope. A value other than `session` or `all` fails with `bad_request`.
 
-Event catalog. Names are from the live frames (study, rex-cli-study/03 §4.3) and the describe files. The describe files give few payload fields, so the payloads marked "Kore" are Kore's proposal (open question 1).
+Event catalog. Names are from the describe files and live frames. Payloads marked "measured" are exactly Rex 1.0.1's (rex-probe), and the Rust types write them back byte for byte (`measured_rex_event_frames_parse_and_write_back_exactly`). Payloads marked "Kore" are Kore's proposal for events the probe didn't produce (open question 1).
 
 | Event | Where | Payload | Source |
 |---|---|---|---|
-| `session_created` | top | `{session_id, label}` | rex-api/session.create.txt; payload Kore |
-| `session_destroyed` | top | `{session_id}` | rex-api/session.destroy.txt; payload Kore |
+| `session_created` | top | `{session: {session_id, label}}`, the session as `session.list` lists it | rex-api/session.create.txt; payload measured |
+| `session_destroyed` | top | `{session_id}` | rex-api/session.destroy.txt; payload measured |
 | `session_moved` | top | `{session_id, before_session_id?}` | rex-api/session.move.txt |
 | `hosts_changed` | top | `{hash}` | rex-api/hosts.list.txt |
 | `keymap_changed` | top | `{generation, hash}` | rex-api/server.config_reload.txt |
 | `event_dropped` | where the replaced event would have gone | `{event_type, session_id?, block_id?, size_bytes, reason?}`; `reason` left out (too large) or `call_ended` (a replayed call that already failed: don't act on it) | study; payload Kore |
-| `client_joined`, `client_changed` | top, scope `all` | `{client: ClientInfo}` | rex-api/client.list.txt; payload Kore |
-| `client_left` | top, scope `all` | `{client_id}` | rex-api/client.list.txt; payload Kore |
+| `client_joined` | top, scope `all` | `{client: ClientInfo}` | rex-api/client.list.txt; payload measured |
+| `client_changed` | top, scope `all` | `{client: ClientInfo}` | rex-api/client.list.txt; payload Kore |
+| `client_left` | top, scope `all` | `{client_id}` | rex-api/client.list.txt; payload measured |
 | `client_performed` | top, scope `all` | `{client_id, requested_by, action, error?}` | rex-api/client.perform.txt; payload Kore |
 | `client_script_events_dropped` | top, scope `all` | `{session_id?, count}` | rex-api/session.destroy.txt; payload Kore |
 | `client_perform_requested` | top, the named client | `{call_id, action, args?, origin?, session_id?, block_id?, requested_by, timeout_ms}` | rex-api/client.perform.txt, rex-api/client.reply.txt; payload Kore |
@@ -493,42 +495,42 @@ Event catalog. Names are from the live frames (study, rex-cli-study/03 §4.3) an
 | `client_prompt_requested` | top, every connected app, one `call_id` each | `{call_id, prompt}` | rex-api/client.reply.txt; payload Kore |
 | `client_prompt_ended` | top, every other app that showed the prompt, with its own `call_id` | `{call_id, reason}` | rex-api/client.reply.txt |
 | `host_reachability_changed` | top, any attached connection | `{node_id, host_id?, online, label?}`; the affected sessions also get `session_view_changed` | Kore-only |
-| `session_view_changed` | session | `{revision}` | rex-api/session.view.txt |
-| `session_label_changed` | session | `{label}` | rex-api/session.set_label.txt |
-| `window_created`, `window_label_changed` | session | `{window_id, label}` | rex-api/session.set_window_label.txt; payload Kore |
-| `window_closed` | session | `{window_id}` | rex-api/block.close.txt; payload Kore |
-| `active_window_changed` | session | `{window_id?}` | rex-api/session.view.txt; payload Kore |
-| `block_created` | session | `BlockListing` | rex-api/session.transfer_window.txt; payload Kore |
-| `block_closed` | session | `{block_id}` | rex-api/block.close.txt; payload Kore |
-| `block_owner_changed` | session | `{block_id, owner?}` | rex-api/session.own_block.txt |
-| `block_event` | session | `{block_id, creator_name, name, payload}` | study (live frame) |
-| `client_connected` | session | `{client: ClientInfo}` | rex-api/session.attach.txt; payload Kore |
-| `client_disconnected` | session | `{client_id}` | rex-api/session.detach.txt; payload Kore |
+| `session_view_changed` | session | `{revision}` | rex-api/session.view.txt; payload measured |
+| `session_label_changed` | session | `{label}` | rex-api/session.set_label.txt; payload measured |
+| `window_created`, `window_label_changed` | session | `{window_id, label}` | rex-api/session.set_window_label.txt; payload measured |
+| `window_closed` | session | `{window_id}` | rex-api/block.close.txt; payload measured |
+| `active_window_changed` | session | `{window_id?}`; `window_id` left out when the session has no window left | rex-api/session.view.txt; payload measured with a window, Kore without one |
+| `block_created` | session | `{block_id}` only | rex-api/session.transfer_window.txt; payload measured |
+| `block_closed` | session | `{block_id}` | rex-api/block.close.txt; payload measured |
+| `block_owner_changed` | session | `{block_id, owner?, previous?, reason}`: `owner` left out when the block has no owner after the change, `previous` when it had none before; `reason` such as `create` or `disconnect`, applied whatever it says | rex-api/session.own_block.txt; payload measured |
+| `block_event` | session | `{block_id, creator_name, name, payload}`: the event's name is `name`, not `type` | payload measured |
+| `client_connected` | session | `{client_id, principal, connected_at}`, flat, not a `ClientInfo` | rex-api/session.attach.txt; payload measured |
+| `client_disconnected` | session | `{client_id, principal}` | rex-api/session.detach.txt; payload measured |
 | `client_connection_changed` | session | `{client_id, connection_state, connection_lost_at?}` | study; payload Kore |
 | `creator_changed` | session | `{creator_name}` | study; payload Kore |
 
 Readers skip event types they don't know; their `seq` still counts (`Event::Unknown`). Rex's `tailscale_status_changed` is never sent by Kore.
 
-Terminal block events. A `kore.terminal` block sends these as `block_event` with `creator_name: "kore.terminal"` and the event's `name`. `TERMINAL_EVENTS` lists them with their status; `session.describe_block` and `block_creator.list` list the supported ones under `api.events` (rex-api/block_creator.list.txt). Names are Rex's (study, rex-cli-study/03 §3.2, 15 events). Where a Rex method returns the same data, the payload is that method's result, so a client can call the method once and then follow the event, as the describe files say. Other payloads are Kore's proposal (open question 1). "Not in v2.1" events are never sent; poll the matching method instead.
+Terminal block events. A `kore.terminal` block sends these as `block_event` with `creator_name: "kore.terminal"` and the event's `name`. `TERMINAL_EVENTS` lists them with their status; `session.describe_block` and `block_creator.list` list the supported ones under `api.events` (rex-api/block_creator.list.txt). Names are Rex's (study, rex-cli-study/03 §3.2, 15 events). Every payload is the schema Rex 1.0.1 lists for its terminal creator under `api.events` (rex-probe, `rex block inspect --json`); "measured" marks the ones also captured as live frames. `BlockEventPayload::terminal` parses a terminal event into `TerminalEvent`. "Not in v2.1" events are never sent; poll the matching method instead.
 
 | Event | Status | Payload | Source and v2.0 equivalent |
 |---|---|---|---|
-| `bell` | supported | `{}` | rex-api/block_creator.list.txt `events.bell` |
-| `child_exited` | supported | `{exit_code, error?}`, the `process` method's `last_exit` | study §2.2 (`exit_code`); v2.0 `TERM_EVENT` `child_exited` |
-| `clipboard_written` | supported | `{id, total, text?}`: the copy's ID for `clipboard_read`, its length in bytes, and the text when it fits in one event | rex-api/com.superlogical.terminal.clipboard_read.txt ("from a clipboard_written event"); OSC 52 write |
-| `desktop_notification` | supported | `{title, body}` | study §3.2; v2.0 `notification` (OSC 9 / OSC 777) |
-| `ports_changed` | supported | exactly the `ports` method's result (`TerminalPortsResult`): `{status, ports, processes, truncated?, id?}`, `processes` required | rex-api/com.superlogical.terminal.ports.txt ("follow the ports_changed event"); Kore scans `/proc/net/tcp*` for the block's process tree, which replaces `GET /api/v2/ports` |
-| `process_changed` | supported | `{generation, foreground}` (`ProcessChangedPayload`), `foreground` a process as the `process` method reports it: `{pid, user_id, name, user?, path?, invoked_path?, argv0?, cwd?, script?}`, `user_id` required | study §4.3 (live frame); Kore's foreground-process probe |
-| `program_resume_changed` | not in v2.1 | Rex: the records without `command` and `env` | rex-api/com.superlogical.terminal.program_resume_records.txt; Kore has no OSC 7577 support yet, so `program_resume_records` returns `{records: []}` |
-| `program_status_changed` | supported | `{id, record, reason: "report"}` | study (rex-cli-study/01); v2.0 `program_status` (OSC 7501) |
-| `program_status_removed` | supported | `{ids, reason}`, `reason` one of `clear`, `child_exited`, `reset`, `prompt`, `foreground`, `evicted` | study (rex-cli-study/01); v2.0 `program_status` with state `clear` |
-| `progress_report` | supported | `{state, progress}`, as section 2.1.2 `progress` | study §3.2; v2.0 `progress` (OSC 9;4) |
-| `pwd_changed` | supported | exactly the `pwd` method's result (`TerminalPwdResult`): `{pwd?, owner?: {pid, name}}` | study §3.2 (OSC 7); v2.0 snapshot `cwd` |
-| `selection_copied` | not in v2.1 | Rex: `{id, ...}`, text left out when large, read with `blob_read` | rex-api/com.superlogical.terminal.blob_read.txt; Kore selections live in the clients, so the server never sees one (open question 12) |
+| `bell` | supported | `{}` | measured; v2.0 `bell` |
+| `child_exited` | supported | `{exit_code, error?}` (`LastExit`): `exit_code` is -1 when there is none, as when a signal ended the program; `error` left out on success | measured; v2.0 `TERM_EVENT` `child_exited` |
+| `clipboard_written` | supported | `{text?, id?, bytes?}` (`ClipboardWrittenPayload`): `text` left out when empty or too large for the event, then read it with `clipboard_read` and `id`; `bytes` is the text's length whether or not `text` is included | rex-probe `api.events`; OSC 52 write |
+| `desktop_notification` | supported | `{title, body}`; `title` is empty for OSC 9 | rex-probe `api.events`; v2.0 `notification` (OSC 9 / OSC 777) |
+| `ports_changed` | supported | exactly the `ports` method's result (`TerminalPortsResult`): `{status, ports, processes, truncated?, id?}`, `processes` required | rex-probe `api.events`; rex-api/com.superlogical.terminal.ports.txt; Kore scans `/proc/net/tcp*` for the block's process tree, which replaces `GET /api/v2/ports` |
+| `process_changed` | supported | `{generation, foreground, ancestors?}` (`ProcessChangedPayload`): `foreground` is required and `null` when there is none, as after the program exits, otherwise a process as the `process` method reports it; also sent when the program starts and each time a client starts receiving the terminal's output | measured; Kore's foreground-process probe |
+| `program_resume_changed` | not in v2.1 | Rex: `{records, reason}`, the records without `command` | rex-probe `api.events`; Kore has no OSC 7577 support yet, so `program_resume_records` returns `{records: []}` |
+| `program_status_changed` | supported | `{id, record, reason}`: `id` always present, `""` for the root record; `reason` `report`; `record` is `ProgramStatusRecord` `{id?, state, kind?, progress?, app?, effective_app?, title?, msg?, updated_at, owner?}`, closed (`additionalProperties: false`). Its text is `msg` and it has no `seq`, unlike v2.0's `TERM_EVENT` `program_status` (`message`, `seq`) | measured; v2.0 `program_status` (OSC 7501) |
+| `program_status_removed` | supported | `{ids, reason}`, `ids` never empty, `reason` one of `clear`, `child_exited`, `reset`, `prompt`, `foreground`, `evicted` | measured; v2.0 `program_status` with state `clear` |
+| `progress_report` | supported | `{state, progress?}` (`ProgressReportPayload`), `progress` 0 to 100, left out when the program didn't say | measured; v2.0 `progress` (OSC 9;4) |
+| `pwd_changed` | supported | `{pwd, owner?: {pid, name}}` (`PwdChangedPayload`); unlike the `pwd` method's result, `pwd` is always present | measured; v2.0 snapshot `cwd` |
+| `selection_copied` | not in v2.1 | Rex: `{text?, id?, bytes?}`, text left out when large, read with `blob_read` | rex-probe `api.events`; Kore selections live in the clients, so the server never sees one (open question 12) |
 | `semantic_prompt` | supported, Kore-only | section 2.1.2 `semantic_prompt` | Rex doesn't expose OSC 133 (study) |
-| `size_changed` | supported | exactly the `size` method's result (`TerminalSizeResult`): `{columns, rows, cell_width_px, cell_height_px, owner, desired: [{client_id, columns, rows, updated_at}]}`, `owner` required and `null` when unowned | study §2.2 (`resize`); v2.0 `resize` |
-| `title_changed` | supported | exactly the `title` method's result (`TerminalTitleResult`): `{title, owner?: {pid, name}}` | rex-api/com.superlogical.terminal.title.txt ("as title_changed reported it"); v2.0 `title` |
-| `url_clicked` | not in v2.1 | Rex: `{url}` | study §3.2; Kore clients open links themselves (open question 12) |
+| `size_changed` | supported | `{columns, rows, cell_width_px, cell_height_px, owner, principal?}` (`SizeChangedPayload`). It is not the `size` method's result: it has no `desired`; `owner` is required, the client whose size was applied (usually the caller of `resize`, not always the block's owner), `null` when the server made the change; `principal` is who called `resize`, left out when no call caused the change. Rex's schema types `owner` as an object with no properties, so Kore sends the `client_id` string its description names (open question 1) | rex-probe `api.events`; v2.0 `resize` |
+| `title_changed` | supported | exactly the `title` method's result (`TerminalTitleResult`): `{title, owner?: {pid, name}}` | measured; rex-api/com.superlogical.terminal.title.txt; v2.0 `title` |
+| `url_clicked` | not in v2.1 | Rex: `{url}` | rex-probe `api.events`; Kore clients open links themselves (open question 12) |
 
 `TERM_EVENT` (`0x08`) keeps carrying the v2.0 metadata payloads of section 2.1.2 on data subscriptions (open question 10).
 
@@ -735,7 +737,7 @@ Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com
 | `kore.terminal.write` | `POST /api/v2/blocks/input` | `args` is Rex's `{data}` exactly (`TerminalWriteArgs`) -> `{bytes_written}`. Kore's dedup `client_seq` is a top-level field of the call, beside `args`, never inside it: `{session_id, block_id, args: {data}, client_seq?}` (`NamedBlockMethodRequest`). `block.method` with `method: "write"` takes the same top-level `client_seq` and deduplicates the same way. `client_seq` with any other block method fails with `bad_request` |
 | `kore.terminal.format` | `GET /api/v2/blocks/capture` | `{format?: text\|html\|vt, trim?, unwrap?, max_bytes?, extra_charsets?, extra_cursor?, extra_hyperlink?, extra_keyboard?, extra_kitty_keyboard?, extra_modes?, extra_palette?, extra_protection?, extra_pwd?, extra_scrolling_region?, extra_style?, extra_tabstops?}` -> `{content, eof?, id?, total?}` (`TerminalFormatArgs`, `TerminalFormatResult`). `format` defaults to `text`; the `extra_*` flags apply to `vt` only. With `max_bytes` (capped at 983040), a longer output returns its first part with `id`, read on with `blob_read`; without it, output that doesn't fit one reply fails with `too_large` (rex-api/com.superlogical.terminal.format.txt) |
 | `kore.terminal.resize` | `POST /api/v2/blocks/resize`, `own_block` WS lease | applies at once only for the owner or an unowned block |
-| `kore.terminal.size`, `title`, `pwd`, `process`, `ports` | `GET /api/v2/ports` | same arguments and results as Rex (`TerminalSizeResult`, `TerminalTitleResult`, `TerminalPwdResult`, `TerminalProcessResult`, `TerminalPortsResult`); each is also its event's payload |
+| `kore.terminal.size`, `title`, `pwd`, `process`, `ports` | `GET /api/v2/ports` | same arguments and results as Rex (`TerminalSizeResult`, `TerminalTitleResult`, `TerminalPwdResult`, `TerminalProcessResult`, `TerminalPortsResult`). `title` and `ports` results are also their events' payloads; `size_changed`, `pwd_changed`, and `process_changed` have their own shapes ("Terminal block events") |
 | `kore.terminal.modes`, `input_mode`, `clear`, `reset`, `set_theme`, `program_status`, `program_resume_records`, `list_dir`, `clipboard_read`, `blob_read`, `upload_begin`, `download_begin` | `/api/v2/fs/*` for terminal-relative paths, `/api/v2/upload` | same arguments and results as Rex, taken verbatim from the describe files; their Rust types are not written yet (open question 14) |
 | `kore.terminal.wake` (Kore) | `POST /api/v2/blocks/wake` | `{}` -> `{woken}` (`TerminalWakeResult`); wakes a dormant block, `woken: false` if it wasn't dormant |
 | `kore.terminal.set_ephemeral` (Kore) | `POST /api/v2/blocks/promote` | `{ephemeral}` -> `{}` (`TerminalSetEphemeralArgs`) |
@@ -757,7 +759,7 @@ Transport and handshake
 - Data tickets go in the `/ws` `sub` message instead of Rex's binary HELLO on `/api/data`. Subprotocols are `kore.data.terminal.v2`, `kore.data.terminal.ssp1`, and `kore.data.bytes.v1` in place of `rex.data.terminal.v1` and `rex.data.bytes.v1`. Byte streams don't resume after a drop ("Byte transfer").
 
 Object model and events
-- The terminal creator is `kore.terminal`, flavor `kore.terminal.shell` (Rex `com.superlogical.terminal`, open question 11). Kore adds `kore.terminal.wake` and `kore.terminal.set_ephemeral`, and dormant blocks.
+- The terminal creator is `kore.terminal`, flavor `kore.terminal.shell`, with Rex's `com.superlogical.terminal*` names accepted as aliases in requests ("ID rules", open question 11). Kore adds `kore.terminal.wake` and `kore.terminal.set_ephemeral`, and dormant blocks.
 - Pre-v2.1 8-hex block IDs (`block:abcd1234`) stay valid ("ID rules").
 - Federation: `node_id`, `BlockSpec.host` and `NewBlockRequest.host`, `reachable` and `node_id` on view and listing blocks, server-owned `node_id` and `online` on host-list entries (dropped on put, not hashed), peer credentials outside the host list, the `host_reachability_changed` event, and reachability raising revisions ("Multi-node federation").
 - The terminal block event `semantic_prompt` is Kore-only; `program_resume_changed`, `selection_copied`, and `url_clicked` are not sent ("Terminal block events"). `TERM_EVENT` also carries terminal metadata on data subscriptions.

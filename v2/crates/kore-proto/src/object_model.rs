@@ -34,6 +34,27 @@ use thiserror::Error;
 pub const TERMINAL_CREATOR: &str = "kore.terminal";
 /// The default terminal flavor (Rex: `com.superlogical.terminal.shell`).
 pub const TERMINAL_SHELL_FLAVOR: &str = "kore.terminal.shell";
+/// Rex's terminal creator. Kore accepts it, and every
+/// `com.superlogical.terminal.*` name, as an alias of [`TERMINAL_CREATOR`]
+/// (open question 11, resolved): requests may use either, and Kore always
+/// answers with its own names.
+pub const REX_TERMINAL_CREATOR: &str = "com.superlogical.terminal";
+
+/// Whether `name` is the terminal creator, by Kore's name or Rex's alias.
+pub fn is_terminal_creator(name: &str) -> bool {
+    name == TERMINAL_CREATOR || name == REX_TERMINAL_CREATOR
+}
+
+/// Maps Rex's terminal names (the creator, `com.superlogical.terminal.shell`,
+/// and `com.superlogical.terminal.<method>`) to Kore's. Every other name is
+/// returned unchanged.
+pub fn canonical_terminal_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix(REX_TERMINAL_CREATOR) {
+        Some("") => TERMINAL_CREATOR.into(),
+        Some(rest) if rest.starts_with('.') => format!("{TERMINAL_CREATOR}{rest}").into(),
+        _ => name.into(),
+    }
+}
 /// `data_ref_id` of a terminal's output stream (same as Rex).
 pub const DATA_REF_TERMINAL: &str = "terminal";
 /// Subprotocol for terminal data multiplexed on `/ws` binary frames.
@@ -3098,11 +3119,156 @@ pub struct TerminalProcessResult {
 }
 
 /// The `process_changed` block event's payload: a generation counter and
-/// the foreground process as `process` reports it (study, live frame).
+/// the foreground process as `process` reports it (measured: Rex 1.0.1
+/// frames and `api.events.process_changed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessChangedPayload {
+    /// Counts the block's `process_changed` events, from 1.
     pub generation: u64,
-    pub foreground: ProcessInfo,
+    /// Required, `null` when there is no foreground process or it can't be
+    /// read, as after the program exits.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub foreground: Option<ProcessInfo>,
+    /// The processes between `foreground` and the terminal's program. Left
+    /// out when `foreground` is null or is the program itself.
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<ProcessInfo>,
+}
+
+/// The `bell` block event's payload: always `{}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BellPayload {}
+
+/// The `clipboard_written` block event's payload (OSC 52). Every field is
+/// optional: `text` is left out when empty or too large, then read it with
+/// `clipboard_read` and `id`; `bytes` is its length whether or not `text`
+/// is included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardWrittenPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
+/// The `desktop_notification` block event's payload (OSC 9 or OSC 777).
+/// `title` is empty for OSC 9, which sends only a body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopNotificationPayload {
+    pub title: String,
+    pub body: String,
+}
+
+/// One program status record (OSC 7501), as `program_status` lists it and
+/// `program_status_changed` carries it. Rex's record is closed
+/// (`additionalProperties: false`): its one-line text is `msg`, and it has
+/// no `seq` (v2.0 `TERM_EVENT` `program_status` sends `message` and `seq`,
+/// which v2.1 never puts here).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusRecord {
+    /// Left out for the root record. A slash separates parent and child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// `idle`, `working`, `done`, `blocked`, or `error`; read an unknown
+    /// value as `idle`.
+    pub state: String,
+    /// What a blocked program waits for: `permission`, `question`, `auth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 0 to 100, only on working and blocked records that reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProgramOwner>,
+}
+
+/// The `program_status_changed` block event's payload. `id` is always
+/// present, `""` for the root record; `reason` is `report` today, and a
+/// reader applies the record whatever it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusChangedPayload {
+    pub id: String,
+    pub record: ProgramStatusRecord,
+    pub reason: String,
+}
+
+/// The `program_status_removed` block event's payload. `ids` is never
+/// empty; `reason` is `clear`, `child_exited`, `reset`, `prompt`,
+/// `foreground`, or `evicted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusRemovedPayload {
+    pub ids: Vec<String>,
+    pub reason: String,
+}
+
+/// The `progress_report` block event's payload (OSC 9;4). `state` is
+/// `set`, `indeterminate`, `pause`, `error`, or the like; `progress` is
+/// left out when the program didn't say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressReportPayload {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+}
+
+/// The `pwd_changed` block event's payload. Unlike the `pwd` method's
+/// result ([`TerminalPwdResult`]), `pwd` is required: the event is only
+/// sent when a program reported a directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PwdChangedPayload {
+    pub pwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProgramOwner>,
+}
+
+/// The `size_changed` block event's payload. It is not the `size`
+/// method's result: it has no `desired`, its `owner` is the client whose
+/// size was applied (usually the caller of `resize`, not always the
+/// block's owner), `null` when the server made the change, and
+/// `principal` names who called `resize`, left out when no call caused it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeChangedPayload {
+    pub columns: u32,
+    pub rows: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub owner: Option<ClientId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
+}
+
+/// A `kore.terminal` `block_event`, typed by its `name`
+/// ([`BlockEventPayload::terminal`]). The shapes are Rex 1.0.1's, measured
+/// from live frames and the terminal creator's `api.events` schemas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "name", content = "payload", rename_all = "snake_case")]
+pub enum TerminalEvent {
+    Bell(BellPayload),
+    ChildExited(LastExit),
+    ClipboardWritten(ClipboardWrittenPayload),
+    DesktopNotification(DesktopNotificationPayload),
+    PortsChanged(TerminalPortsResult),
+    ProcessChanged(ProcessChangedPayload),
+    ProgramStatusChanged(ProgramStatusChangedPayload),
+    ProgramStatusRemoved(ProgramStatusRemovedPayload),
+    ProgressReport(ProgressReportPayload),
+    PwdChanged(PwdChangedPayload),
+    /// Kore-only: section 2.1.2 `semantic_prompt`.
+    SemanticPrompt(Value),
+    SizeChanged(SizeChangedPayload),
+    TitleChanged(TerminalTitleResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3223,7 +3389,7 @@ pub struct HostsListResponse {
 #[serde(remote = "Self", tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum Event {
     SessionEvent(SessionEventEnvelope),
-    SessionCreated(SessionSummary),
+    SessionCreated(SessionCreatedPayload),
     SessionDestroyed(SessionRef),
     SessionMoved(SessionMovedPayload),
     HostsChanged(HostsChangedPayload),
@@ -3268,14 +3434,16 @@ pub enum SessionEvent {
     WindowClosed(WindowRef),
     WindowLabelChanged(WindowLabelPayload),
     ActiveWindowChanged(ActiveWindowPayload),
-    BlockCreated(BlockListing),
+    /// Only the block's ID (measured); read the rest with
+    /// `session.list_blocks` or `session.describe_block`.
+    BlockCreated(BlockRef),
     BlockClosed(BlockRef),
-    BlockOwnerChanged(BlockOwner),
+    BlockOwnerChanged(BlockOwnerChangedPayload),
     /// An event a block emitted, such as `kore.terminal` `title_changed`.
     /// Sent only with `event_scope: all` or a `session.attach` attachment.
     BlockEvent(BlockEventPayload),
-    ClientConnected(ClientPayload),
-    ClientDisconnected(ClientRef),
+    ClientConnected(ClientConnectedPayload),
+    ClientDisconnected(ClientDisconnectedPayload),
     ClientConnectionChanged(ClientConnectionPayload),
     CreatorChanged(CreatorChangedPayload),
     Unknown,
@@ -3367,6 +3535,43 @@ impl<'de> Deserialize<'de> for SessionEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRef {
     pub session_id: SessionId,
+}
+
+/// `session_created` (measured: Rex 1.0.1 frames): the session as
+/// `session.list` lists it, under `session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreatedPayload {
+    pub session: SessionSummary,
+}
+
+/// `block_owner_changed` (measured). `owner` is left out when the block
+/// has no owner after the change, `previous` when it had none before.
+/// `reason` says why, such as `create` or `disconnect`; a reader applies
+/// the change whatever it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockOwnerChangedPayload {
+    pub block_id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ClientId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<ClientId>,
+    pub reason: String,
+}
+
+/// `client_connected`, a session event (measured): the client that joined
+/// the session, flat, not a [`ClientInfo`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientConnectedPayload {
+    pub client_id: ClientId,
+    pub principal: Principal,
+    pub connected_at: String,
+}
+
+/// `client_disconnected`, a session event (measured).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientDisconnectedPayload {
+    pub client_id: ClientId,
+    pub principal: Principal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3527,6 +3732,8 @@ pub struct BlockRef {
     pub block_id: BlockId,
 }
 
+/// `block_event` (measured: Rex 1.0.1 frames). The event's name is `name`,
+/// not `type`, beside the block's `creator_name`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockEventPayload {
     pub block_id: BlockId,
@@ -3534,6 +3741,20 @@ pub struct BlockEventPayload {
     pub name: String,
     #[serde(default)]
     pub payload: Value,
+}
+
+impl BlockEventPayload {
+    /// The typed payload of a terminal block's event. `None` for another
+    /// creator or a name [`TerminalEvent`] doesn't know, which a reader
+    /// skips; `Some(Err)` for a known name whose payload doesn't fit.
+    /// Rex's `com.superlogical.terminal` counts as the terminal creator.
+    pub fn terminal(&self) -> Option<Result<TerminalEvent, serde_json::Error>> {
+        let known = TERMINAL_EVENTS.iter().any(|e| e.name == self.name && e.supported);
+        if !(is_terminal_creator(&self.creator_name) && known) {
+            return None;
+        }
+        Some(serde_json::from_value(serde_json::json!({"name": self.name, "payload": self.payload})))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3630,7 +3851,9 @@ impl Event {
         let str_at = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).map(str::to_owned);
         Event::EventDropped(EventDroppedPayload {
             event_type: str_at(inner, "type").unwrap_or_default(),
-            session_id: str_at(&v["payload"], "session_id").map(SessionId::new),
+            session_id: str_at(&v["payload"], "session_id")
+                .or_else(|| str_at(&v["payload"]["session"], "session_id"))
+                .map(SessionId::new),
             block_id: str_at(&inner["payload"], "block_id").map(BlockId::new),
             size_bytes,
             reason: None,
@@ -5260,6 +5483,171 @@ mod tests {
         assert!(ev.delivered_to(None, &rx(None, &joined)));
     }
 
+    // --- golden: measured Rex 1.0.1 frames ----------------------------------
+    //
+    // `rex events --json` lines from an isolated Rex 1.0.1 (API revision 31)
+    // instance, one per event type the probe saw, with IDs, pids, and paths
+    // redacted. Each line is the `payload` of a Kore `{"t":"event"}` frame:
+    // `{type, payload}`, session events wrapped in `session_event`, and no
+    // `seq` (the CLI prints the event, not the stream message carrying it).
+
+    const MEASURED_SID: &str = "session:01a20000-0000-7000-8000-000000000001";
+    const MEASURED_BID: &str = "block:01a20000-0000-7000-8000-000000000002";
+    const MEASURED_WID: &str = "window:01a20000-0000-7000-8000-000000000003";
+    const MEASURED_CID: &str = "client:01a20000-0000-7000-8000-000000000004";
+    const MEASURED_PRINCIPAL: &str =
+        r#"{"kind":"peer","transport":"unix","display":"uid 0","remote_addr":"@","uid":0,"gid":0,"pid":100}"#;
+
+    fn measured_session_event(ty: &str, payload: &str) -> String {
+        format!(r#"{{"type":"session_event","payload":{{"session_id":"{MEASURED_SID}","event":{{"type":"{ty}","payload":{payload}}}}}}}"#)
+    }
+
+    fn measured_block_event(name: &str, payload: &str) -> String {
+        measured_session_event(
+            "block_event",
+            &format!(r#"{{"block_id":"{MEASURED_BID}","creator_name":"com.superlogical.terminal","name":"{name}","payload":{payload}}}"#),
+        )
+    }
+
+    /// Parses a measured line and checks that Kore writes it back exactly.
+    fn measured(line: &str) -> Event {
+        let ev: Event = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_ne!(ev, Event::Unknown, "{line}");
+        let want: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_value(&ev).unwrap(), want, "Kore writes the frame Rex sends");
+        ev
+    }
+
+    fn measured_inner(line: &str) -> SessionEvent {
+        let Event::SessionEvent(env) = measured(line) else { panic!("not a session event: {line}") };
+        assert_eq!(env.session_id.as_str(), MEASURED_SID);
+        assert_ne!(env.event, SessionEvent::Unknown, "{line}");
+        env.event
+    }
+
+    #[test]
+    fn measured_rex_event_frames_parse_and_write_back_exactly() {
+        let (sid, bid, wid, cid, pr) = (MEASURED_SID, MEASURED_BID, MEASURED_WID, MEASURED_CID, MEASURED_PRINCIPAL);
+        let top = [
+            format!(r#"{{"type":"client_joined","payload":{{"client":{{"client_id":"{cid}","principal":{pr},"connected_at":"2026-12-19T00:00:01.000000001Z","connection_state":"connected"}}}}}}"#),
+            format!(r#"{{"type":"client_left","payload":{{"client_id":"{cid}"}}}}"#),
+            format!(r#"{{"type":"session_created","payload":{{"session":{{"session_id":"{sid}","label":"alpha"}}}}}}"#),
+            format!(r#"{{"type":"session_destroyed","payload":{{"session_id":"{sid}"}}}}"#),
+        ];
+        for line in &top {
+            measured(line);
+        }
+        let Event::SessionCreated(c) = measured(&top[2]) else { panic!() };
+        assert_eq!(c.session.label, "alpha", "session_created nests the session");
+
+        let session = [
+            ("session_view_changed", r#"{"revision":2}"#.to_string()),
+            ("session_label_changed", r#"{"label":"alpha-renamed"}"#.to_string()),
+            ("window_created", format!(r#"{{"window_id":"{wid}","label":"win-two"}}"#)),
+            ("window_label_changed", format!(r#"{{"window_id":"{wid}","label":"win-two-renamed"}}"#)),
+            ("window_closed", format!(r#"{{"window_id":"{wid}"}}"#)),
+            ("active_window_changed", format!(r#"{{"window_id":"{wid}"}}"#)),
+            ("block_created", format!(r#"{{"block_id":"{bid}"}}"#)),
+            ("block_closed", format!(r#"{{"block_id":"{bid}"}}"#)),
+            ("block_owner_changed", format!(r#"{{"block_id":"{bid}","owner":"{cid}","reason":"create"}}"#)),
+            ("block_owner_changed", format!(r#"{{"block_id":"{bid}","previous":"{cid}","reason":"disconnect"}}"#)),
+            ("client_connected", format!(r#"{{"client_id":"{cid}","principal":{pr},"connected_at":"2026-12-19T00:00:02.000000002Z"}}"#)),
+            ("client_disconnected", format!(r#"{{"client_id":"{cid}","principal":{pr}}}"#)),
+        ];
+        for (ty, payload) in &session {
+            measured_inner(&measured_session_event(ty, payload));
+        }
+        let SessionEvent::BlockOwnerChanged(o) = measured_inner(&measured_session_event(session[9].0, &session[9].1)) else { panic!() };
+        assert_eq!((o.owner, o.previous.as_ref().map(ClientId::as_str), o.reason.as_str()), (None, Some(cid), "disconnect"));
+
+        let block = [
+            ("bell", "{}".to_string()),
+            ("child_exited", r#"{"exit_code":0}"#.to_string()),
+            (
+                "process_changed",
+                r#"{"generation":2,"foreground":{"pid":100,"user_id":0,"user":"root","name":"bash","path":"/usr/bin/bash","invoked_path":"/bin/bash","argv0":"-bash","cwd":"/home/u"}}"#.to_string(),
+            ),
+            ("title_changed", r#"{"title":"ProbeTitle","owner":{"pid":100,"name":"bash"}}"#.to_string()),
+            ("pwd_changed", r#"{"pwd":"file://host/tmp","owner":{"pid":100,"name":"bash"}}"#.to_string()),
+            ("progress_report", r#"{"state":"set","progress":55}"#.to_string()),
+            (
+                "program_status_changed",
+                r#"{"id":"p1","record":{"id":"p1","state":"working","progress":55,"app":"probe","effective_app":"probe","title":"Probe","updated_at":"2026-12-19T00:00:03.000000003Z","owner":{"pid":100,"name":"bash"}},"reason":"report"}"#.to_string(),
+            ),
+            ("program_status_removed", r#"{"ids":["p1"],"reason":"prompt"}"#.to_string()),
+        ];
+        for (name, payload) in &block {
+            let SessionEvent::BlockEvent(be) = measured_inner(&measured_block_event(name, payload)) else { panic!() };
+            assert_eq!(be.name, *name, "a block event's name is `name`, not `type`");
+            let typed = be.terminal().unwrap_or_else(|| panic!("{name} is a supported terminal event")).unwrap();
+            let want: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(serde_json::to_value(&typed).unwrap()["payload"], want, "{name}: the typed payload writes back exactly");
+        }
+    }
+
+    #[test]
+    fn terminal_event_payloads_follow_rex_api_events() {
+        // Rex 1.0.1's `block inspect --json` lists the terminal creator's
+        // `api.events` schemas; these follow them where no frame was captured.
+        let parse = |name: &str, payload: Value| {
+            BlockEventPayload { block_id: b(1), creator_name: TERMINAL_CREATOR.into(), name: name.into(), payload }.terminal().unwrap()
+        };
+        let Ok(TerminalEvent::ProcessChanged(p)) = parse("process_changed", json!({"generation": 9, "foreground": null})) else { panic!() };
+        assert_eq!((p.foreground, p.ancestors.len()), (None, 0), "foreground is null after the program exits");
+        assert!(parse("process_changed", json!({"generation": 9})).is_err(), "foreground is required, even when null");
+        let Ok(TerminalEvent::SizeChanged(s)) = parse(
+            "size_changed",
+            json!({"columns": 80, "rows": 24, "cell_width_px": 9, "cell_height_px": 18, "owner": null}),
+        ) else {
+            panic!()
+        };
+        assert_eq!(s.owner, None);
+        assert!(parse("size_changed", json!({"columns": 80, "rows": 24, "cell_width_px": 9, "cell_height_px": 18})).is_err(), "owner is required");
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("desired").is_none() && v["owner"].is_null(), "not the size method's result; owner is required");
+        let Ok(TerminalEvent::ClipboardWritten(c)) = parse("clipboard_written", json!({"id": 3, "bytes": 2_000_000})) else { panic!() };
+        assert_eq!((c.text, c.id, c.bytes), (None, Some(3), Some(2_000_000)), "`bytes`, not `total`; text left out when large");
+        assert!(matches!(parse("desktop_notification", json!({"title": "", "body": "done"})), Ok(TerminalEvent::DesktopNotification(_))));
+        assert!(parse("pwd_changed", json!({})).is_err(), "pwd_changed always carries pwd");
+        // v2.0's TERM_EVENT program_status record has `message` and `seq`;
+        // Rex's has `msg` and no `seq`, and Kore writes Rex's.
+        let Ok(TerminalEvent::ProgramStatusChanged(ps)) = parse(
+            "program_status_changed",
+            json!({"id": "", "record": {"state": "blocked", "kind": "permission", "msg": "approve?", "updated_at": "t"}, "reason": "report"}),
+        ) else {
+            panic!()
+        };
+        let rec = serde_json::to_value(&ps.record).unwrap();
+        assert_eq!(rec, json!({"state": "blocked", "kind": "permission", "msg": "approve?", "updated_at": "t"}));
+        let rex_record_fields = ["id", "state", "kind", "progress", "app", "effective_app", "title", "msg", "updated_at", "owner"];
+        let full = ProgramStatusRecord {
+            id: Some("a/b".into()),
+            state: "working".into(),
+            kind: Some("question".into()),
+            progress: Some(40),
+            app: Some("cargo".into()),
+            effective_app: Some("cargo".into()),
+            title: Some("t".into()),
+            msg: Some("m".into()),
+            updated_at: "t".into(),
+            owner: Some(ProgramOwner { pid: 1, name: "sh".into() }),
+        };
+        let keys: Vec<String> = serde_json::to_value(&full).unwrap().as_object().unwrap().keys().cloned().collect();
+        assert!(keys.iter().all(|k| rex_record_fields.contains(&k.as_str())), "{keys:?}");
+        // Other creators, and names Kore doesn't send, aren't typed.
+        let other = BlockEventPayload { block_id: b(1), creator_name: "x.y".into(), name: "bell".into(), payload: json!({}) };
+        assert!(other.terminal().is_none());
+        let unsent = BlockEventPayload { block_id: b(1), creator_name: TERMINAL_CREATOR.into(), name: "url_clicked".into(), payload: json!({}) };
+        assert!(unsent.terminal().is_none());
+        // Rex's terminal names are aliases of Kore's (open question 11).
+        assert!(is_terminal_creator(REX_TERMINAL_CREATOR) && is_terminal_creator(TERMINAL_CREATOR));
+        assert_eq!(canonical_terminal_name("com.superlogical.terminal.write"), "kore.terminal.write");
+        assert_eq!(canonical_terminal_name("com.superlogical.terminal.shell"), TERMINAL_SHELL_FLAVOR);
+        assert_eq!(canonical_terminal_name("com.superlogical.terminal"), TERMINAL_CREATOR);
+        assert_eq!(canonical_terminal_name("com.superlogical.terminals"), "com.superlogical.terminals");
+        assert_eq!(canonical_terminal_name("com.superlogical.fs.upload_begin"), "com.superlogical.fs.upload_begin");
+    }
+
     #[test]
     fn delivery_follows_scope_attachment_and_addressee() {
         let (me, other) = (ClientId::from_uuid(1), ClientId::from_uuid(2));
@@ -5277,7 +5665,7 @@ mod tests {
         let other_destroyed = Event::SessionDestroyed(SessionRef { session_id: SessionId::from_uuid(11) });
         assert!(!other_destroyed.delivered_to(None, &rx(app, None, &joined)));
         // session_created (also after an undo) needs attach_all.
-        let created = Event::SessionCreated(SessionSummary { session_id: s.clone(), label: "w".into() });
+        let created = Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: s.clone(), label: "w".into() } });
         assert!(!created.delivered_to(None, &rx(app, None, &joined)));
         assert!(created.delivered_to(None, &rx(app, Some(EventScope::Session), &none)));
 
@@ -5391,21 +5779,6 @@ mod tests {
         }
     }
 
-    fn listing() -> BlockListing {
-        BlockListing {
-            block_id: b(1),
-            label: "shell".into(),
-            creator_name: TERMINAL_CREATOR.into(),
-            flavor: TERMINAL_SHELL_FLAVOR.into(),
-            host_id: "h-1".into(),
-            placement: Placement::Placed,
-            window_id: Some(WindowId::from_uuid(9)),
-            owner: None,
-            reachable: Some(false),
-            node_id: Some("0199abcd-0000-7000-8000-000000000002".into()),
-        }
-    }
-
     #[test]
     fn every_event_variant_roundtrips() {
         let s = SessionId::from_uuid(1);
@@ -5416,17 +5789,17 @@ mod tests {
             SessionEvent::WindowClosed(WindowRef { window_id: WindowId::from_uuid(2) }),
             SessionEvent::WindowLabelChanged(WindowLabelPayload { window_id: WindowId::from_uuid(2), label: "x".into() }),
             SessionEvent::ActiveWindowChanged(ActiveWindowPayload { window_id: None }),
-            SessionEvent::BlockCreated(listing()),
+            SessionEvent::BlockCreated(BlockRef { block_id: b(1) }),
             SessionEvent::BlockClosed(BlockRef { block_id: b(1) }),
-            SessionEvent::BlockOwnerChanged(BlockOwner { block_id: b(1), owner: Some(ClientId::from_uuid(3)) }),
+            SessionEvent::BlockOwnerChanged(BlockOwnerChangedPayload { block_id: b(1), owner: Some(ClientId::from_uuid(3)), previous: None, reason: "create".into() }),
             SessionEvent::BlockEvent(BlockEventPayload {
                 block_id: b(1),
                 creator_name: TERMINAL_CREATOR.into(),
                 name: "title_changed".into(),
                 payload: json!({"title": "vim"}),
             }),
-            SessionEvent::ClientConnected(ClientPayload { client: client_info() }),
-            SessionEvent::ClientDisconnected(ClientRef { client_id: ClientId::from_uuid(3) }),
+            SessionEvent::ClientConnected(ClientConnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal, connected_at: "t".into() }),
+            SessionEvent::ClientDisconnected(ClientDisconnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal }),
             SessionEvent::ClientConnectionChanged(ClientConnectionPayload {
                 client_id: ClientId::from_uuid(3),
                 connection_state: ConnectionState::Lost,
@@ -5440,7 +5813,7 @@ mod tests {
             .map(|event| Event::SessionEvent(SessionEventEnvelope { session_id: s.clone(), event }))
             .collect();
         events.extend([
-            Event::SessionCreated(SessionSummary { session_id: s.clone(), label: "work".into() }),
+            Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: s.clone(), label: "work".into() } }),
             Event::SessionDestroyed(SessionRef { session_id: s.clone() }),
             Event::SessionMoved(SessionMovedPayload { session_id: s.clone(), before_session_id: None }),
             Event::HostsChanged(HostsChangedPayload { hash: "ab".into() }),
@@ -5616,7 +5989,7 @@ mod tests {
         let mut t = SeqTracker::default();
         let p = PendingSnapshot::for_request("session.bootstrap", &json!({"event_scope": "session"})).unwrap();
         t.begin_snapshot(&p);
-        let created = Event::SessionCreated(SessionSummary { session_id: s.clone(), label: "work".into() });
+        let created = Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: s.clone(), label: "work".into() } });
         assert_eq!(t.observe(1, created.snapshot_scope().as_ref()), SeqVerdict::Defer);
         assert_eq!(t.observe(2, view_changed(&s, 1).snapshot_scope().as_ref()), SeqVerdict::Defer);
         assert_eq!(t.observe(3, view_changed(&s, 2).snapshot_scope().as_ref()), SeqVerdict::Defer);
@@ -5649,11 +6022,11 @@ mod tests {
         }));
         let not_in_view = [
             child_exited.clone(),
-            in_session(SessionEvent::BlockCreated(listing())),
+            in_session(SessionEvent::BlockCreated(BlockRef { block_id: b(1) })),
             in_session(SessionEvent::BlockClosed(BlockRef { block_id: b(1) })),
-            in_session(SessionEvent::BlockOwnerChanged(BlockOwner { block_id: b(1), owner: None })),
-            in_session(SessionEvent::ClientConnected(ClientPayload { client: client_info() })),
-            in_session(SessionEvent::ClientDisconnected(ClientRef { client_id: ClientId::from_uuid(3) })),
+            in_session(SessionEvent::BlockOwnerChanged(BlockOwnerChangedPayload { block_id: b(1), owner: None, previous: None, reason: "create".into() })),
+            in_session(SessionEvent::ClientConnected(ClientConnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal, connected_at: "t".into() })),
+            in_session(SessionEvent::ClientDisconnected(ClientDisconnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal })),
             in_session(SessionEvent::CreatorChanged(CreatorChangedPayload { creator_name: TERMINAL_CREATOR.into() })),
         ];
         for e in &not_in_view {
@@ -5693,7 +6066,7 @@ mod tests {
         // Two attach_all calls in flight; B (seq 15) is answered before A (seq 10).
         t.begin_snapshot(&p);
         t.begin_snapshot(&p);
-        let created = Event::SessionCreated(SessionSummary { session_id: s, label: "work".into() });
+        let created = Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: s, label: "work".into() } });
         for seq in 1..=15 {
             assert_eq!(t.observe(seq, created.snapshot_scope().as_ref()), SeqVerdict::Defer);
         }
