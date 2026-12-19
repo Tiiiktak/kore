@@ -1450,15 +1450,21 @@ impl ObjectModelStore {
     }
 
     /// Node side of boot step 5: `home` sent `listed`
-    /// ([`Self::home_list_for`]). For each listed block the node runs:
-    /// - homed on `home`: running;
-    /// - with no home (a v2.0 shim) and detached in this node's own store:
-    ///   running, and given up now (a give-up the node didn't finish before
-    ///   a crash);
-    /// - with no home and placed by this node's own tree: kept here, as in
-    ///   migration step 3; not running for `home`, which drops its leaf;
-    /// - homed on another node: not running for `home`. An 8-hex ID minted
-    ///   on two nodes never lets one hub claim the other's PTY.
+    /// ([`Self::home_list_for`]). For each listed block the node runs whose
+    /// PTY is homed on `home` or has no home (a v2.0 shim):
+    /// - placed by this node's own tree: kept here, as in migration step 3;
+    ///   not running for `home`, which drops its leaf ([`HomeListReconciliation::kept_placed`]);
+    /// - held detached in this node's own store: running, and given up now.
+    ///   This finishes a give-up a crash interrupted, whether before the
+    ///   shim's home was rewritten (no home) or after it but before the
+    ///   store write (homed on `home`); the rewrite is idempotent;
+    /// - not in this store and homed on `home`: running;
+    /// - not in this store and with no home: not running. Boot step 4
+    ///   reaps such a PTY before any home list is read, so one is only seen
+    ///   here if that order was broken, and no hub may claim it.
+    ///
+    /// A listed block homed on another node is not running for `home`: an
+    /// 8-hex ID minted on two hubs never lets one claim the other's PTY.
     ///
     /// The node also hangs up every PTY, and deletes every checkpoint,
     /// homed on `home` that the list doesn't name. A PTY whose home is
@@ -1472,16 +1478,18 @@ impl ObjectModelStore {
         let mut out = HomeListReconciliation::default();
         for id in listed {
             let Some(pty) = local.get(id) else { continue };
-            match pty.home() {
-                Some(h) if h == home => out.running.push(id.clone()),
-                Some(_) => {}
-                None if self.places(id) => out.kept_placed.push(id.clone()),
-                None => {
-                    out.running.push(id.clone());
-                    if let Ok(g) = self.give_up_block(id, home) {
-                        out.give_up.push(g);
-                    }
-                }
+            let homed_here = match pty.home() {
+                Some(h) if h == home => true,
+                Some(_) => continue,
+                None => false,
+            };
+            if self.places(id) {
+                out.kept_placed.push(id.clone());
+            } else if let Ok(g) = self.give_up_block(id, home) {
+                out.running.push(id.clone());
+                out.give_up.push(g);
+            } else if homed_here {
+                out.running.push(id.clone());
             }
         }
         for (id, pty) in local {
@@ -5639,15 +5647,20 @@ pub fn migrate_layout_tree(
     let mut active_window_id = None;
     if let Some(root) = root {
         let window_id = WindowId::from_uuid(mint());
-        let focused_block_id = focused.filter(|f| placed.contains(f)).unwrap_or_else(|| placed[0].clone());
         // v2.0 lets focus and zoom differ: `focus()` doesn't clear the zoom,
         // `zoom(Some(id))` doesn't move focus, and a focused leaf that goes
-        // away falls back to the first leaf. In Rex, focus on a different
-        // tiled block ends the tiled zoom (rex-api/session.zoom_block.txt),
-        // so the zoom migrates only when it is on the focused block, and
-        // then zoomed_block_id, "the focused block, if it is zoomed", is it
-        // too (invariant 7).
-        let tiled_zoomed_block_id = zoomed.filter(|z| *z == focused_block_id);
+        // away falls back to the first leaf. Its Web UI shows the zoomed
+        // block full-screen wherever focus is. In Rex, focus on a different
+        // tiled block ends the tiled zoom (rex-api/session.zoom_block.txt).
+        // So a zoom on a placed block wins: focus moves to it, and it is
+        // both tiled_zoomed_block_id and zoomed_block_id, "the focused
+        // block, if it is zoomed", which keeps what the user saw. A zoom on
+        // a block the tree no longer places is dropped.
+        let tiled_zoomed_block_id = zoomed.filter(|z| placed.contains(z));
+        let focused_block_id = tiled_zoomed_block_id
+            .clone()
+            .or_else(|| focused.filter(|f| placed.contains(f)))
+            .unwrap_or_else(|| placed[0].clone());
         let zoomed_block_id = tiled_zoomed_block_id.clone();
         windows.push(WindowEntity {
             label: default_label("Window", window_id.as_str()),
@@ -8387,6 +8400,30 @@ mod tests {
         assert_eq!(h.kept_placed, [b(1)]);
         assert!(crashed.block(&b(1)).is_some() && crashed.block(&b(5)).is_none() && h.reap.is_empty());
 
+        // The fix-first crash point: the peer gave b(5) up in memory and
+        // rewrote its shim's home to the hub, then crashed before writing
+        // its store. It reboots with b(5) still detached in its store and
+        // the shim homed on the hub. The hub's list finishes the give-up.
+        let mut rebooted = sample_store();
+        let homed_on_hub: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: Some(hub.clone()) })].into();
+        let boot = rebooted.reconcile_boot(&homed_on_hub);
+        assert!(boot.reap.is_empty() && rebooted.block(&b(5)).is_some(), "the store still names it: {boot:?}");
+        let h = rebooted.reconcile_home_list(&hub, &[b(5)].into(), &homed_on_hub);
+        assert_eq!(h.give_up.iter().map(|g| (&g.block_id, &g.rewrite_home)).collect::<Vec<_>>(), [(&b(5), &hub)]);
+        assert_eq!(h.running, [b(5)]);
+        assert!(rebooted.block(&b(5)).is_none(), "only the hub's store holds it now");
+        // A second list after the store write changes nothing more.
+        let h = rebooted.reconcile_home_list(&hub, &[b(5)].into(), &homed_on_hub);
+        assert!(h.give_up.is_empty() && h.running == [b(5)]);
+
+        // A homeless PTY the store doesn't name is never claimed: boot step
+        // 4 reaps it first, and no home list may count it as running.
+        let mut node = ObjectModelStore::new("h-local".into(), "n-local".into());
+        let stray: BTreeMap<BlockId, LocalPty> = [(b(13), LocalPty::Live { home: None })].into();
+        let h = node.reconcile_home_list(&hub, &[b(13)].into(), &stray);
+        assert!(h.running.is_empty() && h.reap.is_empty(), "{h:?}");
+        assert_eq!(node.clone().reconcile_boot(&stray).reap, [b(13)], "boot step 4 reaps it");
+
         // An 8-hex ID on two hubs: a PTY homed on another hub is never
         // claimed as running for this one, and never reaped by it.
         let mut node = ObjectModelStore::new("h-gpu".into(), "n-gpu".into());
@@ -8419,9 +8456,11 @@ mod tests {
     }
 
     #[test]
-    fn migration_drops_a_zoom_that_isnt_on_the_focused_block() {
-        // agy round 3, High 1: v2.0 lets focus and zoom differ; migration
-        // must still produce a store that boots.
+    fn migration_keeps_a_live_zoom_by_moving_focus_to_it() {
+        // agy round 3, High 1, and the upgrade decision: v2.0 lets focus and
+        // zoom differ, and its Web UI shows the zoomed block wherever focus
+        // is. Migration moves focus to a live zoomed block and keeps the
+        // zoom, and drops a zoom whose block is gone; the store must boot.
         let leaf = |id: &str| json!({"type": "leaf", "block_id": id});
         let root = json!({"type": "split", "id": "sp-1", "dir": "row", "ratio": 0.5,
             "a": leaf("block:aaaa0001"), "b": leaf("block:aaaa0002")});
@@ -8434,20 +8473,27 @@ mod tests {
         };
         let shapes = [
             // focus() moved focus without clearing the zoom.
-            ("focus moved after zoom", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0001", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0001"), None),
+            ("focus moved after zoom", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0001", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0002"), Some("block:aaaa0002")),
             // zoom(Some(other)) zoomed a block without moving focus.
-            ("zoom of another block", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0002", "zoomed_block": "block:aaaa0001"}), Some("block:aaaa0002"), None),
-            // The focused leaf died; focus fell back to the first leaf.
-            ("dead focused leaf", json!({"revision": 4, "root": root, "focused_block": "block:dead0001", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0001"), None),
+            ("zoom of another block", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0002", "zoomed_block": "block:aaaa0001"}), Some("block:aaaa0001"), Some("block:aaaa0001")),
+            // The focused leaf died; focus fell back, the zoom stayed live.
+            ("dead focused leaf", json!({"revision": 4, "root": root, "focused_block": "block:dead0001", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0002"), Some("block:aaaa0002")),
             // No focus recorded at all.
-            ("no focus", json!({"revision": 4, "root": root, "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0001"), None),
+            ("no focus", json!({"revision": 4, "root": root, "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0002"), Some("block:aaaa0002")),
+            // Both focus and zoom name dead leaves.
+            ("both dead", json!({"revision": 4, "root": root, "focused_block": "block:dead0001", "zoomed_block": "block:dead0002"}), Some("block:aaaa0001"), None),
+            // No zoom.
+            ("no zoom", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0002"}), Some("block:aaaa0002"), None),
             // The ordinary shape: zoom on the focused block migrates.
             ("zoom on focus", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0002", "zoomed_block": "block:aaaa0002"}), Some("block:aaaa0002"), Some("block:aaaa0002")),
-            // A zoom on a leaf the tree no longer has.
+            // A zoom on a leaf the tree no longer has: dropped, focus kept.
             ("zoom on a dead leaf", json!({"revision": 4, "root": root, "focused_block": "block:aaaa0001", "zoomed_block": "block:dead0002"}), Some("block:aaaa0001"), None),
+            // A zoom on a remote leaf whose peer is pending is kept too.
+            ("zoom on an unresolved leaf", json!({"revision": 4, "root": {"type": "split", "id": "sp-1", "dir": "row", "ratio": 0.5,
+                "a": leaf("block:aaaa0001"), "b": leaf("block:feed0001")}, "focused_block": "block:aaaa0001", "zoomed_block": "block:feed0001"}), Some("block:feed0001"), Some("block:feed0001")),
         ];
         for (what, old, focus, zoom) in shapes {
-            let m = migrate(Some(&old), &blocks, &BTreeMap::new(), false, &mut mint).unwrap();
+            let m = migrate(Some(&old), &blocks, &BTreeMap::new(), what == "zoom on an unresolved leaf", &mut mint).unwrap();
             m.store.check_invariants().unwrap_or_else(|e| panic!("{what}: {e}"));
             let w = &m.store.sessions[0].windows[0];
             assert_eq!(w.focused_block_id.as_ref().map(BlockId::as_str), focus, "{what}");
