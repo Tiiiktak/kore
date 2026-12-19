@@ -1,6 +1,9 @@
 import XCTest
 import KoreProtocol
 @testable import KoreTerminalCore
+#if canImport(Metal)
+import Metal
+#endif
 
 final class KoreTerminalPaneRenderStateTests: XCTestCase {
     private let esc = "\u{1B}"
@@ -333,6 +336,34 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
         XCTAssertNil(state.selection)
         state.apply(try snapshot(["viewport_ansi": "text"]))
         XCTAssertNil(state.selectedText())
+    }
+
+    // MARK: - Renderer handoff
+
+    func testMetalRendererRebuildsExactlyThePublishedDirtyRows() throws {
+        #if canImport(Metal) && canImport(CoreText)
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        let state = KoreTerminalPaneRenderState()
+        state.apply(try snapshot(["viewport_ansi": "one\r\ntwo\r\nthree", "cursor": ["x": 5, "y": 2, "visible": true, "style": 0]]))
+        renderer.update(grid: try XCTUnwrap(state.publish()))
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<4), "the first grid is built in full")
+
+        state.feed(Data("\r\n\(esc)[1;32mfour\(esc)[0m".utf8))
+        let grid = try XCTUnwrap(state.publish())
+        XCTAssertEqual(grid.dirtyRows, IndexSet([3]))
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([3]), "consecutive generations use dirtyRows")
+
+        // A skipped grid makes the renderer diff instead, with the same result.
+        state.feed(Data("\(esc)[1;1Hx".utf8))
+        _ = try XCTUnwrap(state.publish())
+        state.feed(Data("\(esc)[2;1Hy".utf8))
+        renderer.update(grid: try XCTUnwrap(state.publish()))
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([0, 1]))
+        #else
+        throw XCTSkip("Metal unavailable")
+        #endif
     }
 
     // MARK: - Frame coalescing
