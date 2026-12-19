@@ -289,6 +289,40 @@ final class LiveDaemonE2ETests: XCTestCase {
             .map { controller.encodeKey(blockID: id, $0).map { String(format: "%02x", $0) }.joined() }
         XCTAssertEqual(awkward, ["1b", "09", "0d"])
         log("(k6) ok: Ctrl+[ Ctrl+I Ctrl+M sent \(awkward.joined(separator: " ")); cat -v printed \(catLines().last?.debugDescription ?? "?")")
+
+        // (k7) A 10 MiB paste goes out in chunks of at most 64 KiB, paced
+        // by the daemon's acks, and every byte reaches the PTY. The tty is
+        // raw and silent so neither the 4 KiB canonical line limit nor
+        // echo is involved; the text has no line breaks or control bytes.
+        let pasteSize = 10 * 1024 * 1024
+        type("stty -echo -icanon min 1; echo kore-ready-$((40+3)); head -c \(pasteSize) | wc -c | sed 's/^ */WC:/'; stty sane\r")
+        try await live.wait("wc reader", timeout: 10) {
+            count("kore-ready-43") == 1 && live.render.engine.modeBits & KoreTerminalMode.bracketedPaste == 0
+        }
+        let unit = "kore-paste-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ!"
+        let big = String(String(repeating: unit, count: pasteSize / unit.utf8.count + 1).utf8.prefix(pasteSize))!
+        XCTAssertEqual(big.utf8.count, pasteSize)
+        let hellosBefore = live.boundHellos.count
+        let acksBefore = Set(live.acks.keys)
+        let pasteStart = Date()
+        XCTAssertTrue(controller.sendPaste(blockID: id, big), "10 MiB paste accepted")
+        var peakInFlight = 0, peakInFlightBytes = 0, peakQueued = 0
+        try await live.wait("paste drained", timeout: 180) {
+            peakInFlight = max(peakInFlight, controller.inFlightInputCount(blockID: id))
+            peakInFlightBytes = max(peakInFlightBytes, controller.inFlightInputBytes(blockID: id))
+            peakQueued = max(peakQueued, controller.queuedInputCount(blockID: id))
+            return controller.queuedInputCount(blockID: id) == 0 && controller.inFlightInputCount(blockID: id) == 0
+        }
+        try await live.wait("wc count", timeout: 60) { live.allLines().contains { $0.hasPrefix("WC:") } }
+        let pasteSeconds = Date().timeIntervalSince(pasteStart)
+        XCTAssertEqual(live.allLines().last { $0.hasPrefix("WC:") }, "WC:\(pasteSize)", "every pasted byte arrived")
+        XCTAssertLessThanOrEqual(peakInFlight, KoreTerminalStreamController.maxInFlightBulkInputs)
+        XCTAssertLessThanOrEqual(peakInFlightBytes, KoreTerminalStreamController.maxInFlightInputBytes)
+        XCTAssertEqual(live.boundHellos.count, hellosBefore, "the connection survived the paste (no reconnect)")
+        let pasteAcks = live.acks.filter { !acksBefore.contains($0.key) }.map(\.value)
+        XCTAssertGreaterThanOrEqual(pasteAcks.count, pasteSize / KoreTerminalStreamController.maxInputChunkBytes)
+        XCTAssertTrue(pasteAcks.allSatisfy(\.ok), "every chunk was accepted")
+        log("(k7) ok: 10 MiB paste -> \(live.allLines().last { $0.hasPrefix("WC:") } ?? "?") in \(String(format: "%.1f", pasteSeconds))s; peak in flight \(peakInFlight) chunks / \(peakInFlightBytes) bytes, peak queued \(peakQueued), \(pasteAcks.count) acks")
         XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
     }
 
