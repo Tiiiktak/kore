@@ -926,6 +926,20 @@ pub struct BlockEntity {
     pub options: Option<Value>,
     #[serde(default)]
     pub created_at_ms: u64,
+    /// Set once the block's program exited and the block was kept open
+    /// ("Program exit", Kept). Written synchronously with the exit, so a
+    /// restart keeps the block exited instead of making it dormant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<LastExit>,
+}
+
+/// A kept block's exit, as `kore.terminal.process` reports it in `last_exit`
+/// (rex-api/com.superlogical.terminal.process.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastExit {
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The daemon's persisted object model (`<state_dir>/object_model.json`).
@@ -1121,14 +1135,27 @@ pub struct RemovedBlock {
     pub revision: Option<u64>,
 }
 
-/// What the boot scan found for one local block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the boot scan found for one block whose PTY or checkpoint is on
+/// this node. `home` is the `node_id` of the daemon whose store holds the
+/// block, read from the shim's stored metadata (`ShimStoredMeta.home_node_id`)
+/// or the checkpoint's, where the node wrote it when the home asked it to
+/// start the PTY. `None` for a shim or checkpoint written before v2.1,
+/// which counts as this node's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalPty {
     /// A shim with a running program.
-    Live,
+    Live { home: Option<NodeId> },
     /// No running program, but a VT checkpoint: the block stays as a
     /// dormant block that `kore.terminal.wake` (or input) restarts.
-    Checkpoint,
+    Checkpoint { home: Option<NodeId> },
+}
+
+impl LocalPty {
+    pub fn home(&self) -> Option<&NodeId> {
+        match self {
+            LocalPty::Live { home } | LocalPty::Checkpoint { home } => home.as_ref(),
+        }
+    }
 }
 
 /// The result of [`ObjectModelStore::reconcile_boot`].
@@ -1138,8 +1165,18 @@ pub struct BootReconciliation {
     pub removed: Vec<RemovedBlock>,
     /// Local blocks that stay dormant.
     pub dormant: Vec<BlockId>,
-    /// Running PTYs the store doesn't name. The daemon hangs them up.
+    /// Local blocks kept open after their program exited
+    /// ([`BlockEntity::last_exit`]). They stay exited, never dormant.
+    pub exited: Vec<BlockId>,
+    /// Running PTYs homed on this node that the store doesn't name. The
+    /// daemon hangs them up and removes their sockets.
     pub reap: Vec<BlockId>,
+    /// Checkpoints homed on this node that the store doesn't name. The
+    /// daemon deletes them.
+    pub delete_checkpoints: Vec<BlockId>,
+    /// PTYs and checkpoints homed on another daemon. They are left as they
+    /// are until that home's ID list arrives over the peer link (boot step 5).
+    pub foreign: Vec<(BlockId, NodeId)>,
 }
 
 fn remove_leaf(node: TreeNode, id: &BlockId) -> Option<TreeNode> {
@@ -1227,25 +1264,41 @@ impl ObjectModelStore {
 
     /// Boot reconciliation, run on every start after the store is loaded
     /// and before [`Self::restore`]'s write-back. `local` is what the PTY
-    /// manager found: running shims and VT checkpoints, by block ID.
-    /// Blocks on other nodes ([`Self::is_local`] false) are reconciled when
-    /// their node answers. The store is the only record of
-    /// which session a block belongs to; a shim's own metadata is ignored.
+    /// manager found on this node: running shims and VT checkpoints, by
+    /// block ID, each with its home. Blocks this store places on other
+    /// nodes ([`Self::is_local`] false) are reconciled when their node
+    /// answers. The store is the only record of which session a block
+    /// belongs to; the shim's `session_id` is ignored. Its `home_node_id`
+    /// is read only to decide whose store may claim the PTY: one homed on
+    /// another daemon is never reaped here.
     pub fn reconcile_boot(&mut self, local: &BTreeMap<BlockId, LocalPty>) -> BootReconciliation {
         let mut out = BootReconciliation::default();
-        let ours: Vec<BlockId> = self.blocks.iter().filter(|b| self.is_local(b)).map(|b| b.block_id.clone()).collect();
-        for id in &ours {
+        let ours: Vec<(BlockId, bool)> = self
+            .blocks
+            .iter()
+            .filter(|b| self.is_local(b))
+            .map(|b| (b.block_id.clone(), b.last_exit.is_some()))
+            .collect();
+        for (id, exited) in &ours {
             match local.get(id) {
-                Some(LocalPty::Live) => {}
-                Some(LocalPty::Checkpoint) => out.dormant.push(id.clone()),
+                _ if *exited => out.exited.push(id.clone()),
+                Some(LocalPty::Live { .. }) => {}
+                Some(LocalPty::Checkpoint { .. }) => out.dormant.push(id.clone()),
                 None => out.removed.extend(self.remove_block(id)),
             }
         }
-        out.reap = local
-            .iter()
-            .filter(|(id, kind)| **kind == LocalPty::Live && self.block(id).is_none())
-            .map(|(id, _)| id.clone())
-            .collect();
+        for (id, pty) in local {
+            if self.block(id).is_some() {
+                continue;
+            }
+            match pty.home() {
+                Some(home) if *home != self.node_id => out.foreign.push((id.clone(), home.clone())),
+                _ => match pty {
+                    LocalPty::Live { .. } => out.reap.push(id.clone()),
+                    LocalPty::Checkpoint { .. } => out.delete_checkpoints.push(id.clone()),
+                },
+            }
+        }
         out
     }
 }
@@ -3938,6 +3991,7 @@ pub fn migrate_layout_tree(
         node_id: b.map(|b| b.node_id.clone()),
         options: None,
         created_at_ms: b.map_or(0, |b| b.created_at_ms),
+        last_exit: None,
     };
     let mut entities: BTreeMap<BlockId, BlockEntity> = BTreeMap::new();
     for (id, b) in &known {
@@ -5177,6 +5231,7 @@ mod tests {
             node_id: Some(if host == "h-local" { "n-local" } else { "n-gpu" }.into()),
             options: None,
             created_at_ms: n as u64,
+            last_exit: None,
         };
         ObjectModelStore {
             schema: STORE_SCHEMA_VERSION,
@@ -5325,15 +5380,31 @@ mod tests {
     #[test]
     fn boot_reconciliation_keeps_live_dormant_and_reaps_unknown() {
         let mut store = sample_store();
+        let here = Some(NodeId::from("n-local"));
+        let hub = Some(NodeId::from("n-hub"));
         // b(2) runs on another node; b(1) is live, b(3) has a checkpoint, b(4)
-        // and b(5) are gone, b(9) is a live shim the store doesn't name.
-        let local: BTreeMap<BlockId, LocalPty> =
-            [(b(1), LocalPty::Live), (b(3), LocalPty::Checkpoint), (b(9), LocalPty::Live), (b(8), LocalPty::Checkpoint)].into();
+        // and b(5) are gone, b(9) is a live shim the store doesn't name and
+        // b(8) a stray checkpoint, both homed here. b(10) (pre-v2.1, no home)
+        // counts as this node's. b(11) and b(12) run here for blocks whose
+        // home is another daemon, the hub.
+        let local: BTreeMap<BlockId, LocalPty> = [
+            (b(1), LocalPty::Live { home: here.clone() }),
+            (b(3), LocalPty::Checkpoint { home: here.clone() }),
+            (b(9), LocalPty::Live { home: here.clone() }),
+            (b(8), LocalPty::Checkpoint { home: here }),
+            (b(10), LocalPty::Live { home: None }),
+            (b(11), LocalPty::Live { home: hub.clone() }),
+            (b(12), LocalPty::Checkpoint { home: hub.clone() }),
+        ]
+        .into();
         let before = store.sessions[0].revision;
         let r = store.reconcile_boot(&local);
         store.check_invariants().unwrap();
         assert_eq!(r.dormant, [b(3)]);
-        assert_eq!(r.reap, [b(9)], "an unknown live PTY is hung up; a stray checkpoint is just dropped");
+        assert_eq!(r.reap, [b(9), b(10)], "an unknown live PTY homed here is hung up");
+        assert_eq!(r.delete_checkpoints, [b(8)], "an unknown checkpoint homed here is deleted");
+        let hub = hub.unwrap();
+        assert_eq!(r.foreign, [(b(11), hub.clone()), (b(12), hub)], "PTYs homed elsewhere wait for their home's list");
         let removed: Vec<_> = r.removed.iter().map(|x| x.window_id.is_some()).collect();
         assert_eq!(removed, [true, false], "b(4) was placed, b(5) detached");
         assert!(store.block(&b(2)).is_some(), "remote blocks are left to their node");
@@ -5341,6 +5412,31 @@ mod tests {
         // Then restore and write back once.
         let live = store.restore().persist(|_| Ok::<_, ()>(())).unwrap();
         assert_eq!(live.sessions[0].revision, before + 1 + REVISION_RESTORE_JUMP);
+    }
+
+    #[test]
+    fn a_kept_exited_block_stays_exited_across_a_restart() {
+        let mut store = sample_store();
+        store.blocks.iter_mut().find(|e| e.block_id == b(1)).unwrap().last_exit = Some(LastExit { exit_code: 2, error: None });
+        roundtrip(&store);
+        // Its shim's child is dead, so the scan finds only the checkpoint.
+        let local: BTreeMap<BlockId, LocalPty> = [
+            (b(1), LocalPty::Checkpoint { home: None }),
+            (b(3), LocalPty::Live { home: None }),
+            (b(4), LocalPty::Live { home: None }),
+            (b(5), LocalPty::Live { home: None }),
+        ]
+        .into();
+        let r = store.reconcile_boot(&local);
+        assert_eq!(r.exited, [b(1)]);
+        assert!(r.dormant.is_empty(), "never dormant: input to it is still discarded");
+        assert!(r.removed.is_empty());
+        // Even with the checkpoint gone it stays, exited, in its place.
+        let mut store = sample_store();
+        store.blocks.iter_mut().find(|e| e.block_id == b(1)).unwrap().last_exit = Some(LastExit { exit_code: 0, error: None });
+        let r = store.reconcile_boot(&BTreeMap::new());
+        assert_eq!(r.exited, [b(1)]);
+        assert!(store.block(&b(1)).is_some());
     }
 
     #[test]
