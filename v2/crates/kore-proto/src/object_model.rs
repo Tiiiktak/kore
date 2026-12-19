@@ -1035,6 +1035,151 @@ impl ObjectModelStore {
     }
 }
 
+/// What [`ObjectModelStore::remove_block`] changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedBlock {
+    pub session_id: SessionId,
+    /// The window the block was in, if it was placed.
+    pub window_id: Option<WindowId>,
+    /// True if that window closed because it had no blocks left.
+    pub window_closed: bool,
+    /// The session's new revision if the view changed (a placed block).
+    pub revision: Option<u64>,
+}
+
+/// What the boot scan found for one local block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPty {
+    /// A shim with a running program.
+    Live,
+    /// No running program, but a VT checkpoint: the block stays as a
+    /// dormant block that `kore.terminal.wake` (or input) restarts.
+    Checkpoint,
+}
+
+/// The result of [`ObjectModelStore::reconcile_boot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootReconciliation {
+    /// Store blocks with no PTY and no checkpoint, removed from the store.
+    pub removed: Vec<RemovedBlock>,
+    /// Local blocks that stay dormant.
+    pub dormant: Vec<BlockId>,
+    /// Running PTYs the store doesn't name. The daemon hangs them up.
+    pub reap: Vec<BlockId>,
+}
+
+fn remove_leaf(node: TreeNode, id: &BlockId) -> Option<TreeNode> {
+    match node {
+        TreeNode::Block { ref block_id } if block_id == id => None,
+        TreeNode::Block { .. } => Some(node),
+        TreeNode::Split { split_id, direction, ratio, before, after } => {
+            match (remove_leaf(*before, id), remove_leaf(*after, id)) {
+                (Some(b), Some(a)) => Some(TreeNode::Split { split_id, direction, ratio, before: Box::new(b), after: Box::new(a) }),
+                (one, other) => one.or(other),
+            }
+        }
+    }
+}
+
+impl ObjectModelStore {
+    /// Takes a block out of the store, as a close that is never undone or a
+    /// program exit does: its leaf goes and the parent split collapses, an
+    /// empty floating layer is removed, and a window left with no blocks
+    /// closes (the next window becomes active, or the previous one if it was
+    /// last; rex-api/session.close_window.txt). Focus moves to the window's
+    /// most recently focused remaining layer. If only minimized layers are
+    /// left, the frontmost one is restored (Kore choice), keeping invariant 4.
+    pub fn remove_block(&mut self, id: &BlockId) -> Option<RemovedBlock> {
+        let pos = self.blocks.iter().position(|b| &b.block_id == id)?;
+        let session_id = self.blocks.remove(pos).session_id;
+        let s = self.sessions.iter_mut().find(|s| s.session_id == session_id)?;
+        if let Some(i) = s.detached_block_ids.iter().position(|d| d == id) {
+            s.detached_block_ids.remove(i);
+            return Some(RemovedBlock { session_id, window_id: None, window_closed: false, revision: None });
+        }
+        let wi = s.windows.iter().position(|w| w.block_ids().contains(&id))?;
+        let w = &mut s.windows[wi];
+        let window_id = w.window_id.clone();
+        for l in &mut w.layers {
+            if let Some(root) = l.root.take() {
+                l.root = remove_leaf(root, id);
+            }
+            if l.last_focused_block_id.as_ref() == Some(id) {
+                l.last_focused_block_id = None;
+            }
+        }
+        let tiled = w.layers.remove(0);
+        w.layers.retain(|l| l.root.is_some());
+        w.layers.insert(0, tiled);
+        let live: BTreeSet<LayerId> = w.layers.iter().map(|l| l.layer_id.clone()).collect();
+        w.layer_focus_order.retain(|l| live.contains(l));
+        for z in [&mut w.zoomed_block_id, &mut w.tiled_zoomed_block_id] {
+            if z.as_ref() == Some(id) {
+                *z = None;
+            }
+        }
+        let window_closed = w.block_ids().is_empty();
+        if window_closed {
+            s.windows.remove(wi);
+            if s.active_window_id.as_ref() == Some(&window_id) {
+                s.active_window_id = s.windows.get(wi).or_else(|| s.windows.last()).map(|w| w.window_id.clone());
+            }
+        } else {
+            if w.layers.iter().all(|l| l.root.is_none() || l.state == Some(LayerState::Minimized)) {
+                if let Some(l) = w.layers.iter_mut().rev().find(|l| l.root.is_some()) {
+                    l.state = None;
+                }
+            }
+            if w.focused_block_id.as_ref() == Some(id) || w.focused_block_id.is_none() {
+                let visible = |l: &LayerEntity| l.root.is_some() && l.state != Some(LayerState::Minimized);
+                let from_order = w
+                    .layer_focus_order
+                    .iter()
+                    .rev()
+                    .filter_map(|lid| w.layers.iter().find(|l| &l.layer_id == lid))
+                    .find(|l| visible(l));
+                let layer = from_order.or_else(|| w.layers.iter().find(|l| visible(l)));
+                w.focused_block_id = layer.and_then(|l| {
+                    l.last_focused_block_id.clone().or_else(|| l.block_ids().first().map(|b| (*b).clone()))
+                });
+                if w.zoomed_block_id.is_some() && w.zoomed_block_id != w.focused_block_id {
+                    w.zoomed_block_id = None;
+                }
+            }
+        }
+        s.revision += 1;
+        Some(RemovedBlock { session_id, window_id: Some(window_id), window_closed, revision: Some(s.revision) })
+    }
+
+    /// Boot reconciliation, run on every start after the store is loaded
+    /// and before [`Self::restore`]'s write-back. `local` is what the PTY
+    /// manager found: running shims and VT checkpoints, by block ID.
+    /// `is_local` tells this node's blocks from blocks on federated nodes,
+    /// which their own node reconciles. The store is the only record of
+    /// which session a block belongs to; a shim's own metadata is ignored.
+    pub fn reconcile_boot(
+        &mut self,
+        local: &BTreeMap<BlockId, LocalPty>,
+        is_local: &dyn Fn(&BlockEntity) -> bool,
+    ) -> BootReconciliation {
+        let mut out = BootReconciliation::default();
+        let ours: Vec<BlockId> = self.blocks.iter().filter(|b| is_local(b)).map(|b| b.block_id.clone()).collect();
+        for id in &ours {
+            match local.get(id) {
+                Some(LocalPty::Live) => {}
+                Some(LocalPty::Checkpoint) => out.dormant.push(id.clone()),
+                None => out.removed.extend(self.remove_block(id)),
+            }
+        }
+        out.reap = local
+            .iter()
+            .filter(|(id, kind)| **kind == LocalPty::Live && self.block(id).is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        out
+    }
+}
+
 /// A loaded store whose revisions jumped but aren't on disk yet.
 #[derive(Debug)]
 #[must_use = "persist the restored revisions before serving any request"]
@@ -4712,6 +4857,60 @@ mod tests {
         assert!(live2.sessions[0].revision > client_holds, "a restart never reuses a revision");
         // A failed write-back refuses to serve.
         assert_eq!(sample_store().restore().persist(|_| Err("disk full")).unwrap_err(), "disk full");
+    }
+
+    #[test]
+    fn remove_block_collapses_layout_and_keeps_invariants() {
+        let mut store = sample_store();
+        // b(2) is focused and zoomed; removing it collapses split 301.
+        let r = store.remove_block(&b(2)).unwrap();
+        store.check_invariants().unwrap();
+        assert_eq!(r.revision, Some(6));
+        assert!(!r.window_closed);
+        let w = &store.sessions[0].windows[0];
+        assert_eq!(w.tiled_zoomed_block_id, None);
+        assert_eq!(w.zoomed_block_id, None);
+        assert_eq!(w.focused_block_id, Some(b(1)));
+        let TreeNode::Split { after, .. } = w.layers[0].root.as_ref().unwrap() else { panic!() };
+        assert_eq!(**after, TreeNode::Block { block_id: b(3) });
+        // A detached block leaves without a revision.
+        let r = store.remove_block(&b(5)).unwrap();
+        assert_eq!((r.window_id, r.revision), (None, None));
+        // Removing the last tiled blocks restores the minimized floating layer.
+        store.remove_block(&b(1)).unwrap();
+        store.remove_block(&b(3)).unwrap();
+        store.check_invariants().unwrap();
+        let w = &store.sessions[0].windows[0];
+        assert_eq!(w.layers[1].state, None);
+        assert_eq!(w.focused_block_id, Some(b(4)));
+        // The last block closes the window and the session has none active.
+        let r = store.remove_block(&b(4)).unwrap();
+        assert!(r.window_closed);
+        store.check_invariants().unwrap();
+        assert!(store.sessions[0].windows.is_empty());
+        assert_eq!(store.sessions[0].active_window_id, None);
+        assert!(store.remove_block(&b(4)).is_none());
+    }
+
+    #[test]
+    fn boot_reconciliation_keeps_live_dormant_and_reaps_unknown() {
+        let mut store = sample_store();
+        // b(2) runs on another node; b(1) is live, b(3) has a checkpoint, b(4)
+        // and b(5) are gone, b(9) is a live shim the store doesn't name.
+        let local: BTreeMap<BlockId, LocalPty> =
+            [(b(1), LocalPty::Live), (b(3), LocalPty::Checkpoint), (b(9), LocalPty::Live), (b(8), LocalPty::Checkpoint)].into();
+        let before = store.sessions[0].revision;
+        let r = store.reconcile_boot(&local, &|b| b.host_id.0 == "h-local");
+        store.check_invariants().unwrap();
+        assert_eq!(r.dormant, [b(3)]);
+        assert_eq!(r.reap, [b(9)], "an unknown live PTY is hung up; a stray checkpoint is just dropped");
+        let removed: Vec<_> = r.removed.iter().map(|x| x.window_id.is_some()).collect();
+        assert_eq!(removed, [true, false], "b(4) was placed, b(5) detached");
+        assert!(store.block(&b(2)).is_some(), "remote blocks are left to their node");
+        assert_eq!(store.sessions[0].revision, before + 1);
+        // Then restore and write back once.
+        let live = store.restore().persist(|_| Ok::<_, ()>(())).unwrap();
+        assert_eq!(live.sessions[0].revision, before + 1 + REVISION_RESTORE_JUMP);
     }
 
     #[test]

@@ -216,7 +216,8 @@ Status: draft for the server team. Nothing in this section is implemented yet. T
 Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same request and response JSON, same error codes, same ordering rules. Differences are listed explicitly under "Kore-only differences". Each Rex fact cites its source:
 
 - `rex-api/<method>.txt` is the exact `rex api describe <method>` output of Rex 1.0.1 (API revision 31). These are ground truth.
-- `rex-cli-study/03` is `rex-cli-study/03-api-actions-lua-protocol.md`, an earlier study of the Rex binary and live frames. It is unverified. Facts that rest only on it are marked "(study)".
+- `rex-cli-study/03` is `rex-cli-study/03-api-actions-lua-protocol.md`, an earlier study of the Rex binary and live frames. It is unverified. Facts that rest only on it are marked "(study)". `rex-cli-study/01` and `/02` are the same study's hook and CLI chapters.
+- `rex-agent-guide` is `specs/rex-mac-src/rex-agent-guide.md`, the agent guide shipped with Rex, and `rex-cli-help/<command>.txt` is `rex <command> --help`. Both are secondary sources.
 
 ### Entities and IDs
 
@@ -283,6 +284,12 @@ Block
 - Detach: `session.detach_block`; idempotent; if it was the last block the window closes (rex-api/session.detach_block.txt).
 - Close: `block.close` with exactly one of `block_id` and `window_id` (that window's focused block). `keep_last: true` fails with `bad_request` instead of closing the only block left in a window, counting floating layers. `undoable: true` holds the block for about a minute; the view changes at once and `block_closed` comes when it is freed. A block still starting closes at once all the same (rex-api/block.close.txt).
 - Rename: `session.set_block_label`. Relabeling a detached block sends no event and keeps the revision (rex-api/session.set_block_label.txt).
+- Program exit. A terminal made to run a program normally closes when the program exits; with the `exit` option set to keep it open, or after a quick failure, Rex keeps the block where it is, running nothing and accepting no input, and `process` reports `last_exit` (rex-agent-guide "Inspect a terminal"; rex-api/com.superlogical.terminal.process.txt; study for the `exit` option). Kore does the same:
+  - The block sends `child_exited` `{exit_code, error?}` first, in every case.
+  - Closing: the block leaves as `block.close` without `undoable` does (`ObjectModelStore::remove_block`): `block_closed`, the layout collapses, a window left empty closes, and a placed block raises the revision and sends `session_view_changed`.
+  - Kept: the block stays placed or detached, `kore.terminal.process` returns `last_exit`, `kore.terminal.format` still reads the screen, and `kore.terminal.write`, `block.event`, and `data.connect` input are accepted and discarded (Kore reading of "accepts no input"). `block.close` removes it.
+  - Kore's `options.exit` values are `close` (default) and `keep_open`, and a quick failure is a non-zero exit within 5 seconds of start. Both are Kore choices until Rex's values are confirmed (open question 13). A shell started without a command counts as running a program.
+- Dormant (Kore-only). A block whose PTY is gone but whose VT checkpoint survived, as after a machine reboot, stays in place as dormant; input or `kore.terminal.wake` starts its command again in the same block.
 - Ownership: `session.own_block` (`take` or `request`) and `session.disown_block`. The block follows its owner's size and theme; ownership passes to the most recent `take`, then `request`, claimant still connected; a reconnecting owner gets its blocks back unless they changed hands since (rex-api/session.own_block.txt).
 
 Client
@@ -696,6 +703,22 @@ mosh transport hooks.
 - `data.connect` and `session.bootstrap` `data_tickets` accept `subprotocol: "kore.data.terminal.ssp1"`. The client presents the ticket on the UDP carrier, which carries viewport snapshots (`KORESNP1`) and `client_seq` input. The keys are exchanged over the SSH channel that bootstraps the carrier.
 - The control stream stays on WebSocket, typically through an SSH tunnel, because the ordered event stream needs a reliable, ordered transport. A mosh-attached client still resumes the control stream with `reconnect_token` and `last_seq` after roaming.
 
+### Daemon boot and session membership
+
+Session membership has one source of truth: the home daemon's `object_model.json`. `BlockEntity.session_id` and the session's windows and detached set say which session holds a block. The shim's stored metadata (`ShimStoredMeta.session_id`) and `BlockInfo.session_id` are not read to decide membership, and `session.transfer_window` doesn't rewrite them.
+
+Every boot, before serving (`ObjectModelStore::reconcile_boot`, then `restore` and one write-back):
+1. Load `object_model.json` (or migrate, below) and run `check_invariants`.
+2. Let `PtyManager::recover_on_startup` re-attach running shims and hydrate VT checkpoints. Shims are crash-isolated and outlive the daemon.
+3. For each of this node's store blocks: a running shim keeps it; a checkpoint without a running program keeps it dormant; with neither, it is removed as a closed block (`remove_block`), which raises the revision of its session if it was placed. No events go out, because no connection exists yet.
+4. A running shim the store doesn't name is hung up and its socket removed. This covers a block whose creation was interrupted before its store write and a block held for undo when the daemon stopped: undo holds aren't persisted, so a restart completes the close. A checkpoint the store doesn't name is deleted.
+5. Blocks on other nodes are left as they are, with `reachable: false` until their node answers. When a node's peer link comes up, the home sends it the IDs of its blocks on that node. The node reports which of them it still runs; the home removes the rest with `block_closed`. The node hangs up any PTY it runs for that home that the list doesn't name.
+6. Apply `REVISION_RESTORE_JUMP`, write the store once, then serve.
+
+Creating a block. The home mints the `block:<uuid>` (UUIDv7) and passes it to the node that runs the block. This changes `PtyManager::create_block`: `CreateBlockOpts` gets `block_id`, used as given (the node rejects a malformed or already used ID with `bad_request` or `conflict`), instead of minting `block:<8hex>` itself. The home writes the store after the PTY has started and before the response or events go out.
+
+Environment of a new shell: `KORE_BLOCK=<block_id>`, `KORE_SESSION=<session_id>` (the real `session:<uuid>`), and `KORE_HOST`. Today `KORE_SESSION` is the block's name (`build_block_env` pushes `name`) and `BlockInfo.session_id` is a per-block `session:<8hex>`; both change. A program keeps the `KORE_SESSION` it started with after `session.transfer_window`, as Rex's `REX_SESSION` does (rex-api/session.transfer_window.txt).
+
 ### Migration from the v2.0 layout tree
 
 Today the daemon has one global `LayoutTree` (`layout_tree.rs`), persisted to `<state_dir>/layout_tree.json`, plus flat blocks from `PtyManager` and the client-owned `layouts.json` profile blobs.
@@ -706,8 +729,8 @@ First start of a v2.1 daemon (`migrate_layout_tree`):
 1. If `object_model.json` exists, load it, run `check_invariants`, add `REVISION_RESTORE_JUMP` to every revision, and write it back before serving (`ObjectModelStore::restore`, then `RestoredStore::persist`). This happens on every boot, not only the first.
 2. Otherwise read `layout_tree.json` and create one session labeled `default` with one window. Its tiled layer is the old tree: `leaf` becomes a block node, `split` keeps `ratio`, `dir: row` becomes `horizontal` and `col` becomes `vertical`, `a` becomes `before` and `b` becomes `after`, and every `sp-N` split gets a new `split:<uuid>`. `focused_block` becomes the window's focused block; `zoomed_block` becomes `tiled_zoomed_block_id`. The revision is the old revision plus the jump.
 3. Leaves naming blocks that no longer exist are dropped and their parent split collapses. Remote leaves the hub kept for peers become blocks with the peer's `host_id`.
-4. Every other known block, including ephemeral ones, becomes a detached block of `default`. v2.1 never auto-places blocks: the reconcile step of `server.rs` that re-inserts every running block into the tree is deleted.
-5. Block IDs are kept, including 8-hex ones, so `KORE_BLOCK` in running shells stays valid. The per-block `session:<8hex>` value of `BlockInfo.session_id` is replaced by the real session ID, and new shells get `KORE_SESSION=<session_id>`.
+4. Every other known block, including ephemeral ones, becomes a detached block of `default`. v2.1 never auto-places blocks: the reconcile step of `server.rs` (`reconcile_layout_tree_for_blocks`), which re-inserts every running block into the tree and drops exited ones, is replaced by the boot reconciliation above, which runs on every boot.
+5. Block IDs are kept, including 8-hex ones, so `KORE_BLOCK` in running shells stays valid. Running shells keep their old `KORE_SESSION` (the block's name); new shells get `KORE_SESSION=<session_id>`.
 6. After `object_model.json` is written, `layout_tree.json` is renamed to `layout_tree.json.v2_0` and `layouts.json` is left untouched for rollback. Neither is read again.
 
 No backward-compatible API is kept. Removed in v2.1: `/api/v2/layout/*`, `GET/POST /api/v2/layout`, `/api/v2/undo-close`, `/api/v2/labels` for sessions, the `layout_sync`, `layout_tree`, `roster_sub`, `events_sub`, and `own_block` WS messages, and the `layout`/`name`/`node_ip` fields of `sub`. Terminal frames (section 2.1), input dedup (2.1.1), and the outbox tiers (2.4) stay. The outbox gets one more queue, the control lane, for `welcome`, every `response`, and every `event`. It is one FIFO: responses never go on a tier that can overtake events. The writer drains it after Tier 0 and before Tier 1. Unlike the other tiers, it never evicts: it is bounded by bytes, and when the queued control frames exceed `event_backlog_bytes` (8 MiB) the server closes the connection with 1008 `event backlog exceeded`, as the overflow rule says. `term_input_ack` and `pong` stay on Tier 0; they belong to the terminal frames and the control lane's order doesn't cover them.
