@@ -29,6 +29,9 @@ private struct TerminalMetalScreenView: View {
     let id: String
     @ObservedObject private var screen: KoreTerminalPaneScreen
     @State private var layout: KoreTerminalLayout?
+    /// IME marked text and its caret (in Characters), drawn at the cursor.
+    @State private var markedText = ""
+    @State private var markedCaret: Int?
 
     init(id: String, screen: KoreTerminalPaneScreen?) {
         self.id = id
@@ -57,6 +60,7 @@ private struct TerminalMetalScreenView: View {
                 grid: screen.grid ?? Self.emptyGrid,
                 selection: screen.selection,
                 isFocused: isActive,
+                preedit: preedit,
                 onLayoutChange: { next in
                     layout = next
                     reportSize(next)
@@ -68,9 +72,12 @@ private struct TerminalMetalScreenView: View {
         }
         .overlay {
             TerminalInputBridge(
+                blockID: id,
                 isActive: isActive,
-                modeBits: pane?.viewport.modeBits ?? 0,
-                onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
+                keyboard: model.terminalKeyboard(blockID: id) { text, caret in
+                    markedText = text
+                    markedCaret = caret
+                },
                 pointer: pointer
             )
         }
@@ -79,6 +86,8 @@ private struct TerminalMetalScreenView: View {
         // block; that block needs the size too.
         .onChange(of: id) { _, _ in
             if let layout { reportSize(layout) }
+            markedText = ""
+            markedCaret = nil
         }
         .overlay(alignment: .bottomTrailing) {
             if screen.scrollOffset > 0 {
@@ -93,6 +102,15 @@ private struct TerminalMetalScreenView: View {
                 .padding(8)
             }
         }
+    }
+
+    /// The marked text placed at the cursor of the published grid, so it
+    /// follows the cursor while output arrives during composition.
+    private var preedit: KorePreedit? {
+        // Only on the live screen: a scrolled-back grid's cursor is not
+        // where the text goes (the view scrolls to the bottom on composing).
+        guard !markedText.isEmpty, screen.scrollOffset == 0, let cursor = screen.grid?.cursor else { return nil }
+        return KorePreedit(text: markedText, cursorCol: cursor.col, cursorRow: cursor.row, caret: markedCaret)
     }
 
     private var pointer: TerminalPointerConfig {

@@ -301,6 +301,106 @@ public enum KoreOverlayBuilder {
         }
         return result
     }
+
+    /// Lays preedit characters out on one row of a `cols`-wide grid.
+    ///
+    /// Each Character takes the widest of its scalars' cell widths, clamped
+    /// to 1...2. A preedit that would run past the last column starts
+    /// further left so it fits (never before column 0); one wider than the
+    /// grid is clipped at the right edge, and a wide character is dropped
+    /// rather than split.
+    public static func preeditLayout(_ preedit: KorePreedit, cols: Int) -> [KorePreeditCell] {
+        guard cols > 0, !preedit.text.isEmpty else { return [] }
+        let characters = preedit.text.map { character -> (text: String, span: Int) in
+            let width = character.unicodeScalars.map { KoreANSIParser.cellWidth(of: $0) }.max() ?? 1
+            return (String(character), min(2, max(1, width)))
+        }
+        let total = characters.reduce(0) { $0 + $1.span }
+        var start = min(max(0, preedit.cursorCol), cols - 1)
+        if start + total > cols { start = max(0, cols - total) }
+        var cells: [KorePreeditCell] = []
+        var col = start
+        for character in characters {
+            guard col + character.span <= cols else { break }
+            cells.append(KorePreeditCell(text: character.text, col: col, span: character.span))
+            col += character.span
+        }
+        return cells
+    }
+
+    /// Instances that draw `preedit` over `grid`: an opaque default-
+    /// background rect per cell, the glyphs in the default foreground, and
+    /// an underline across the span plus a bar caret as decorations.
+    /// Empty when there is no preedit or its row is outside the grid.
+    public static func preedit(_ preedit: KorePreedit?, grid: KoreTerminalGrid, metrics: KoreCellMetrics,
+                               theme: KoreRenderTheme, glyphs source: KoreGlyphSource) -> KorePreeditInstances {
+        var result = KorePreeditInstances()
+        guard let preedit, preedit.cursorRow >= 0, preedit.cursorRow < grid.rows else { return result }
+        let cells = preeditLayout(preedit, cols: grid.cols)
+        guard let first = cells.first, let last = cells.last else { return result }
+        result.cells = cells
+        let row = preedit.cursorRow
+        let cellWidth = metrics.cellWidth
+        let top = Float(row) * metrics.cellHeight
+        let foreground = KoreColorResolver.rgba(grid.defaultForeground)
+        let background = KoreColorResolver.rgba(grid.defaultBackground)
+        for cell in cells {
+            result.backgrounds.append(KoreRectInstance(origin: SIMD2(Float(cell.col) * cellWidth, top),
+                                                       size: SIMD2(Float(cell.span) * cellWidth, metrics.cellHeight),
+                                                       color: background))
+            if let entry = source.glyph(for: KoreGlyphKey(text: cell.text, variant: [], span: UInt8(cell.span))) {
+                result.glyphs.append(KoreGlyphInstance(
+                    atlasOrigin: entry.atlasOrigin, atlasSize: entry.size, offset: entry.offset,
+                    cell: SIMD2(UInt16(clamping: cell.col), UInt16(clamping: row)),
+                    color: foreground,
+                    flags: entry.isColor ? KoreGlyphInstance.colorGlyphFlag : 0
+                ))
+            }
+        }
+        let startX = Float(first.col) * cellWidth
+        let endX = Float(last.col + last.span) * cellWidth
+        result.decorations.append(KoreRectInstance(origin: SIMD2(startX, top + metrics.underlineY),
+                                                   size: SIMD2(endX - startX, metrics.strokeThickness),
+                                                   color: foreground))
+        // The caret sits before the Character at `caret`; past the drawn
+        // cells (or nil) it sits after the last one, inside the grid.
+        let index = min(max(0, preedit.caret ?? cells.count), cells.count)
+        let thickness = max(2, (metrics.scale * 1.5).rounded())
+        var caretX = index < cells.count ? Float(cells[index].col) * cellWidth : endX
+        caretX = max(0, min(caretX, Float(grid.cols) * cellWidth - thickness))
+        result.decorations.append(KoreRectInstance(origin: SIMD2(caretX, top), size: SIMD2(thickness, metrics.cellHeight),
+                                                   color: KoreColorResolver.rgba(theme.cursorColor)))
+        return result
+    }
+}
+
+/// One preedit Character placed on the grid.
+public struct KorePreeditCell: Equatable, Sendable {
+    public var text: String
+    public var col: Int
+    /// Cells covered: 1, or 2 for wide characters.
+    public var span: Int
+
+    public init(text: String, col: Int, span: Int) {
+        self.text = text
+        self.col = col
+        self.span = span
+    }
+}
+
+/// Preedit geometry for one frame, drawn over every grid pass.
+public struct KorePreeditInstances: Equatable {
+    public var cells: [KorePreeditCell] = []
+    /// Opaque default-background rects hiding the grid under the preedit.
+    public var backgrounds: [KoreRectInstance] = []
+    public var glyphs: [KoreGlyphInstance] = []
+    /// The underline, then the caret.
+    public var decorations: [KoreRectInstance] = []
+
+    public init() {}
+
+    /// True when nothing is drawn; the normal cursor shows then.
+    public var isEmpty: Bool { cells.isEmpty }
 }
 
 // MARK: - Change tracking

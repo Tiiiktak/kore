@@ -122,4 +122,13 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
 
     /// Always nil: the caller scrolls its own view.
     public func encodeWheel(lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers = []) -> Data? { nil }
+
+    /// Legacy encoding from the snapshot's mode bits (DECCKM, kitty on/off).
+    public func encodeKey(_ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Data {
+        KoreKeyEncoder(options: KoreKeyEncoderOptions(modeBits: modeBits), optionAsAlt: optionAsAlt).encode(event)
+    }
+
+    public func encodePaste(_ text: String) -> Data {
+        KoreTerminalPaste.encode(text, bracketed: modeBits & KoreTerminalMode.bracketedPaste != 0)
+    }
 }

@@ -13,6 +13,8 @@ struct KoreMetalTerminalView: View {
     var grid: KoreTerminalGrid
     var selection: KoreGridSelection? = nil
     var isFocused: Bool = true
+    /// IME marked text drawn over the grid at the cursor.
+    var preedit: KorePreedit? = nil
     var fontName: String? = nil
     var fontSize: CGFloat = 13
     var theme: KoreRenderTheme = .standard
@@ -53,6 +55,7 @@ struct KoreMetalTerminalView: View {
         view.drawsOpaqueBackground = drawsOpaqueBackground
         view.isTerminalFocused = isFocused
         view.selection = selection
+        view.preedit = preedit
         // Tracked grids compare (sourceID, generation) in O(1) instead of
         // every cell; untracked grids still compare contents.
         if let current = view.grid, current.isSameSnapshot(as: grid) { return }

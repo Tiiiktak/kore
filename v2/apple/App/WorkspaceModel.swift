@@ -9,6 +9,12 @@ import AppKit
 import UIKit
 #endif
 
+struct KoreUnsafePaste: Identifiable, Equatable {
+    let id = UUID()
+    let blockID: String
+    let text: String
+}
+
 struct KoreUIPrompt: Identifiable, Equatable {
     let id: String
     var title: String
@@ -37,6 +43,8 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var serverZoomedBlock: String?
     @Published private(set) var undoCloseEntries: [KoreUndoCloseEntry] = []
     @Published var pendingPrompt: KoreUIPrompt?
+    /// A paste waiting for the person's go-ahead ("Paste Unsafe Text?").
+    @Published var unsafePaste: KoreUnsafePaste?
     @Published private(set) var lastOpenURL: URL?
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
     private var resources: KoreResources?
@@ -213,6 +221,59 @@ final class WorkspaceModel: ObservableObject {
 
     func sendTerminalInput(blockID: String, bytes: Data, sequenced: Bool = true) {
         terminalStream?.sendInput(blockID: blockID, bytes: bytes, sequenced: sequenced)
+    }
+
+    /// Encodes a key with the pane's terminal modes and the Option-as-Alt
+    /// setting (`KoreOptionAsAlt`), then sends it.
+    func sendTerminalKey(blockID: String, _ event: KoreKeyEvent) {
+        terminalStream?.sendKey(blockID: blockID, event, optionAsAlt: KoreOptionAsAlt.effective())
+    }
+
+    /// Committed keyboard or input-method text, sent as typed.
+    func sendTerminalText(blockID: String, _ text: String) {
+        terminalStream?.sendTextInput(blockID: blockID, text)
+    }
+
+    /// Clipboard text, bracketed when the program asked for it. A paste
+    /// that could run commands before it can be reviewed (a line break
+    /// without bracketed paste, control characters, the bracketed-paste end
+    /// marker) waits in `unsafePaste` for confirmation, as in Rex and Ghostty.
+    func sendTerminalPaste(blockID: String, _ text: String) {
+        guard let stream = terminalStream else { return }
+        if stream.pasteNeedsConfirmation(blockID: blockID, text) {
+            unsafePaste = KoreUnsafePaste(blockID: blockID, text: text)
+            return
+        }
+        stream.sendPaste(blockID: blockID, text)
+    }
+
+    /// The person confirmed the unsafe paste.
+    func confirmUnsafePaste() {
+        guard let paste = unsafePaste else { return }
+        unsafePaste = nil
+        terminalStream?.sendPaste(blockID: paste.blockID, paste.text)
+    }
+
+    func terminalCursorCell(blockID: String) -> KoreGridPoint? {
+        terminalStream?.cursorCell(blockID: blockID)
+    }
+
+    /// The keyboard hooks of a pane's input view.
+    func terminalKeyboard(blockID id: String, onPreedit: @escaping (String, Int?) -> Void = { _, _ in }) -> TerminalKeyboardConfig {
+        TerminalKeyboardConfig(
+            optionAsAlt: { KoreOptionAsAlt.effective() },
+            onKey: { [weak self] in self?.sendTerminalKey(blockID: id, $0) },
+            onText: { [weak self] in self?.sendTerminalText(blockID: id, $0) },
+            onPaste: { [weak self] in self?.sendTerminalPaste(blockID: id, $0) },
+            cursorCell: { [weak self] in self?.terminalCursorCell(blockID: id) },
+            gridColumns: { [weak self] in self?.terminalStream?.gridColumns(blockID: id) },
+            onPreedit: { [weak self] text, caret in
+                // Composition happens at the live cursor: a scrolled-back
+                // view returns to the bottom, as terminals do on typing.
+                if !text.isEmpty { self?.scrollTerminalToBottom(blockID: id) }
+                onPreedit(text, caret)
+            }
+        )
     }
 
     func reportTerminalSize(blockID: String, cols: Int, rows: Int) {

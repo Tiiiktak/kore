@@ -44,6 +44,22 @@ public final class KoreTerminalMTKView: MTKView {
         didSet { if selection != oldValue { renderer.selection = selection; requestDraw() } }
     }
 
+    /// IME marked text drawn over the grid at the cursor; `nil` (or empty
+    /// text, which is stored as `nil`) hides it. Never written to the grid.
+    public var preedit: KorePreedit? {
+        didSet {
+            if let current = preedit, current.text.isEmpty { preedit = nil }
+            guard preedit != oldValue else { return }
+            if let preedit {
+                renderer.setPreedit(text: preedit.text, cursorCol: preedit.cursorCol, cursorRow: preedit.cursorRow,
+                                    caret: preedit.caret)
+            } else {
+                renderer.clearPreedit()
+            }
+            requestDraw()
+        }
+    }
+
     public var isTerminalFocused = true {
         didSet {
             guard isTerminalFocused != oldValue else { return }

@@ -170,6 +170,175 @@ final class LiveDaemonE2ETests: XCTestCase {
         XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
     }
 
+    /// Keys and pastes the app encodes, checked by their effect on a real
+    /// PTY: Ctrl+C interrupts `sleep 30`, Up recalls bash history, and
+    /// pastes arrive framed (or not) per mode 2004 with ESC neutralised.
+    func testLiveKeyboardAndPaste() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        var create = KoreCreateBlock(name: "kore-e2e-keys-\(UUID().uuidString.prefix(6).lowercased())")
+        create.size = KoreCreateSize(cols: 100, rows: 30)
+        let block = try await resources.createBlock(create)
+        blockID = block.id
+        let live = LiveSession(endpoint: endpoint, blockID: block.id)
+        defer { live.controller.stop() }
+        live.controller.setTrackedBlocks([block.id])
+        live.controller.reportViewportSize(blockID: block.id, cols: 100, rows: 30)
+        live.controller.start()
+        try await live.wait("first snapshot", timeout: 15) { live.snapshots > 0 }
+        try await live.wait("shell prompt", timeout: 15) { live.gridLines().contains { $0.contains("#") || $0.contains("$") } }
+        let controller = live.controller
+        let id = block.id
+        func type(_ text: String) { XCTAssertTrue(controller.sendTextInput(blockID: id, text)) }
+        func key(_ key: KorePhysicalKey, _ mods: KoreKeyModifiers = [], _ text: String = "") {
+            XCTAssertTrue(controller.sendKey(blockID: id, KoreKeyEvent(key: key, modifiers: mods, text: text)), "\(key) sent")
+        }
+        func count(_ line: String) -> Int { live.allLines().filter { $0 == line }.count }
+
+        // A plain bash with readline, bracketed paste off for now.
+        type("exec bash --norc --noprofile\r")
+        type("PS1='kq$ '; bind 'set enable-bracketed-paste off'; echo kore-bash-$((40+2))\r")
+        try await live.wait("bash", timeout: 15) { count("kore-bash-42") == 1 }
+
+        // (k1) Ctrl+C through the key encoder interrupts sleep 30.
+        type("sleep 30; echo kore-slept-$((40+2))\r")
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let interruptedAt = Date()
+        key(.c, .control, "c")
+        type("echo kore-int-$((40+2))\r")
+        try await live.wait("prompt after ^C", timeout: 10) { count("kore-int-42") == 1 }
+        let interruptDelay = Date().timeIntervalSince(interruptedAt)
+        XCTAssertLessThan(interruptDelay, 10)
+        XCTAssertEqual(count("kore-slept-42"), 0, "the list was interrupted")
+        log("(k1) ok: Ctrl+C (\(controller.encodeKey(blockID: id, KoreKeyEvent(key: .c, modifiers: .control, text: "c")).map { String(format: "%02x", $0) }.joined())) interrupted sleep 30 after \(String(format: "%.2f", interruptDelay))s")
+
+        // (k2) Up recalls the last command; Enter runs it again.
+        type("echo kore-hist-$((6*7))\r")
+        try await live.wait("first run", timeout: 10) { count("kore-hist-42") == 1 }
+        let upBytes = controller.encodeKey(blockID: id, KoreKeyEvent(key: .arrowUp))
+        key(.arrowUp)
+        try await live.wait("recalled line", timeout: 10) { live.gridLines().last { $0.hasPrefix("kq$ ") } == "kq$ echo kore-hist-$((6*7))" }
+        key(.enter)
+        try await live.wait("second run", timeout: 10) { count("kore-hist-42") == 2 }
+        // Left moves the cursor inside the line being edited.
+        type("echo kore-ed-2")
+        key(.arrowLeft)
+        type("4")
+        key(.enter)
+        try await live.wait("edited line", timeout: 10) { count("kore-ed-42") == 1 }
+        log("(k2) ok: Up (\(String(decoding: upBytes.dropFirst(), as: UTF8.self))) recalled 'echo kore-hist-$((6*7))', ran twice; Left edited a line")
+
+        // (k3) Paste with mode 2004 off: LF becomes CR, so it runs, and
+        // the raw bytes have no markers and no ESC.
+        XCTAssertEqual(live.render.engine.modeBits & KoreTerminalMode.bracketedPaste, 0)
+        XCTAssertTrue(controller.sendPaste(blockID: id, "echo kore-paste-$((40+2))\n"))
+        try await live.wait("unbracketed paste ran", timeout: 10) { count("kore-paste-42") == 1 }
+        type("stty -echo -icanon min 1; echo kore-ready-$((40+1)); echo HEX:$(dd bs=1 count=7 2>/dev/null | od -An -tx1 | tr -d ' \\n'); stty sane\r")
+        try await live.wait("raw reader (off)", timeout: 10) { count("kore-ready-41") == 1 }
+        XCTAssertTrue(controller.sendPaste(blockID: id, "kore\u{1B}zz"))
+        try await live.wait("raw bytes (off)", timeout: 10) { live.allLines().contains { $0.hasPrefix("HEX:") } }
+        let rawOff = live.allLines().last { $0.hasPrefix("HEX:") }
+        XCTAssertEqual(rawOff, "HEX:6b6f7265207a7a", "no markers; ESC became a space")
+
+        // (k4) A program turns mode 2004 on: the paste is framed by
+        // ESC[200~ / ESC[201~ and the ESC inside it is neutralised.
+        type("printf '\\033[?2004h'; stty -echo -icanon min 1; echo kore-ready-$((40+2)); echo HEX2:$(dd bs=1 count=19 2>/dev/null | od -An -tx1 | tr -d ' \\n'); stty sane; printf '\\033[?2004l'\r")
+        try await live.wait("raw reader (on)", timeout: 10) {
+            count("kore-ready-42") == 1 && live.render.engine.modeBits & KoreTerminalMode.bracketedPaste != 0
+        }
+        let pasteOn = controller.encodePaste(blockID: id, "kore\u{1B}zz")
+        XCTAssertTrue(controller.sendPaste(blockID: id, "kore\u{1B}zz"))
+        try await live.wait("raw bytes (on)", timeout: 10) { live.allLines().contains { $0.hasPrefix("HEX2:") } }
+        let rawOn = live.allLines().last { $0.hasPrefix("HEX2:") }
+        XCTAssertEqual(rawOn, "HEX2:1b5b3230307e6b6f7265207a7a1b5b3230317e", "framed; the inner ESC became a space")
+        try await live.wait("mode 2004 off again", timeout: 10) { live.render.engine.modeBits & KoreTerminalMode.bracketedPaste == 0 }
+        log("(k3/k4) ok: paste off -> \(rawOff ?? "?"), on -> \(rawOn ?? "?") (\(pasteOn.count) bytes sent)")
+
+        // (k5) readline with bracketed paste: a pasted newline is inserted,
+        // not run, until Enter.
+        type("bind 'set enable-bracketed-paste on'; echo kore-bp-on-$((40+2))\r")
+        try await live.wait("bracketed readline", timeout: 10) {
+            count("kore-bp-on-42") == 1 && live.render.engine.modeBits & KoreTerminalMode.bracketedPaste != 0
+        }
+        XCTAssertTrue(controller.sendPaste(blockID: id, "echo kore-bp-$((40+2))\n"))
+        try await Task.sleep(nanoseconds: 800_000_000)
+        try await live.wait("paste inserted", timeout: 10) { live.gridLines().contains { $0.hasPrefix("kq$ echo kore-bp-$((40+2))") } }
+        XCTAssertEqual(count("kore-bp-42"), 0, "a bracketed paste does not run by itself")
+        key(.enter)
+        try await live.wait("bracketed paste ran", timeout: 10) { count("kore-bp-42") == 1 }
+        log("(k5) ok: bracketed paste into readline waited for Enter, then ran")
+
+        // (k6) Ctrl+[ is ESC, Ctrl+I is TAB and Ctrl+M is CR in legacy mode:
+        // `cat -v` shows the ESC as ^[, the tab as a tab, and Ctrl+M ends
+        // the line (the tty turns CR into NL), so the line comes back.
+        type("cat -v\r")
+        try await Task.sleep(nanoseconds: 600_000_000)
+        key(.bracketLeft, .control, "[")
+        type("x")
+        key(.i, .control, "i")
+        type("y")
+        key(.m, .control, "m")
+        func catLines() -> [String] { live.allLines().filter { $0.hasPrefix("^[x") } }
+        try await live.wait("cat -v output", timeout: 10) { catLines().count >= 2 }
+        XCTAssertTrue(catLines().allSatisfy { $0.hasSuffix("y") && $0.count > "^[xy".count }, "TAB between x and y: \(catLines())")
+        key(.d, .control, "d")
+        type("echo kore-cat-$((40+2))\r")
+        try await live.wait("cat ended", timeout: 10) { count("kore-cat-42") == 1 }
+        let awkward = [KoreKeyEvent(key: .bracketLeft, modifiers: .control, text: "["),
+                       KoreKeyEvent(key: .i, modifiers: .control, text: "i"),
+                       KoreKeyEvent(key: .m, modifiers: .control, text: "m")]
+            .map { controller.encodeKey(blockID: id, $0).map { String(format: "%02x", $0) }.joined() }
+        XCTAssertEqual(awkward, ["1b", "09", "0d"])
+        log("(k6) ok: Ctrl+[ Ctrl+I Ctrl+M sent \(awkward.joined(separator: " ")); cat -v printed \(catLines().last?.debugDescription ?? "?")")
+
+        // (k7) A 10 MiB paste goes out in chunks of at most 64 KiB, paced
+        // by the daemon's acks, and every byte reaches the PTY. The tty is
+        // raw and silent so neither the 4 KiB canonical line limit nor
+        // echo is involved; the text has no line breaks or control bytes.
+        let pasteSize = 10 * 1024 * 1024
+        // The bytes land in a file, so a short count can be measured.
+        type("kf=$(mktemp); stty -echo -icanon min 1; echo kore-ready-$((40+3)); head -c \(pasteSize) > \"$kf\"; wc -c < \"$kf\" | sed 's/^ */WC:/'; stty sane\r")
+        try await live.wait("wc reader", timeout: 10) {
+            count("kore-ready-43") == 1 && live.render.engine.modeBits & KoreTerminalMode.bracketedPaste == 0
+        }
+        let unit = "kore-paste-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ!"
+        let big = String(String(repeating: unit, count: pasteSize / unit.utf8.count + 1).utf8.prefix(pasteSize))!
+        XCTAssertEqual(big.utf8.count, pasteSize)
+        let hellosBefore = live.boundHellos.count
+        let acksBefore = Set(live.acks.keys)
+        let pasteStart = Date()
+        XCTAssertTrue(controller.sendPaste(blockID: id, big), "10 MiB paste accepted")
+        var peakInFlight = 0, peakInFlightBytes = 0, peakQueued = 0
+        try await live.wait("paste drained", timeout: 180) {
+            peakInFlight = max(peakInFlight, controller.inFlightInputCount(blockID: id))
+            peakInFlightBytes = max(peakInFlightBytes, controller.inFlightInputBytes(blockID: id))
+            peakQueued = max(peakQueued, controller.queuedInputCount(blockID: id))
+            return controller.queuedInputCount(blockID: id) == 0 && controller.inFlightInputCount(blockID: id) == 0
+        }
+        // Every chunk is acked once the daemon wrote it, but under load the
+        // shell side can lag; allow 120 s, and on a timeout report how many
+        // bytes did arrive (Ctrl+C stops `head`; ISIG stays on).
+        do {
+            try await live.wait("wc count", timeout: 120, quiet: true) { live.allLines().contains { $0.hasPrefix("WC:") } }
+        } catch {
+            type("\u{03}")
+            type("stty sane; wc -c < \"$kf\" | sed 's/^ */GOT:/'\r")
+            try? await live.wait("byte count", timeout: 15, quiet: true) { live.allLines().contains { $0.hasPrefix("GOT:") } }
+            let got = live.allLines().last { $0.hasPrefix("GOT:") } ?? "unknown"
+            XCTFail("timed out waiting for wc count; PTY received \(got) of \(pasteSize) bytes; errors: \(live.errors)")
+            throw error
+        }
+        let pasteSeconds = Date().timeIntervalSince(pasteStart)
+        XCTAssertEqual(live.allLines().last { $0.hasPrefix("WC:") }, "WC:\(pasteSize)", "every pasted byte arrived")
+        XCTAssertLessThanOrEqual(peakInFlight, KoreTerminalStreamController.maxInFlightBulkInputs)
+        XCTAssertLessThanOrEqual(peakInFlightBytes, KoreTerminalStreamController.maxInFlightInputBytes)
+        XCTAssertEqual(live.boundHellos.count, hellosBefore, "the connection survived the paste (no reconnect)")
+        let pasteAcks = live.acks.filter { !acksBefore.contains($0.key) }.map(\.value)
+        XCTAssertGreaterThanOrEqual(pasteAcks.count, pasteSize / KoreTerminalStreamController.maxInputChunkBytes)
+        XCTAssertTrue(pasteAcks.allSatisfy(\.ok), "every chunk was accepted")
+        log("(k7) ok: 10 MiB paste -> \(live.allLines().last { $0.hasPrefix("WC:") } ?? "?") in \(String(format: "%.1f", pasteSeconds))s; peak in flight \(peakInFlight) chunks / \(peakInFlightBytes) bytes, peak queued \(peakQueued), \(pasteAcks.count) acks")
+        XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
+    }
+
     private func renderPNG(_ grid: KoreTerminalGrid) throws {
         #if canImport(Metal) && canImport(ImageIO)
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
@@ -291,13 +460,14 @@ private final class LiveSession {
     }
 
     /// Publishes once per 16 ms until the condition holds.
-    func wait(_ what: String, timeout: TimeInterval, _ condition: () -> Bool) async throws {
+    /// With `quiet` a timeout only throws, so the caller can report it.
+    func wait(_ what: String, timeout: TimeInterval, quiet: Bool = false, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             publish()
             if condition() { return }
             guard Date() < deadline else {
-                XCTFail("timed out waiting for \(what); errors: \(errors); screen:\n\(gridLines().joined(separator: "\n"))")
+                if !quiet { XCTFail("timed out waiting for \(what); errors: \(errors); screen:\n\(gridLines().joined(separator: "\n"))") }
                 throw CancellationError()
             }
             try await Task.sleep(nanoseconds: 16_000_000)

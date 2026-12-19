@@ -63,15 +63,57 @@ public enum KoreInputAckDisposition: Equatable, Sendable {
     case unknownSequence
 }
 
-/// Per-subscription input sequence allocator and retry queue.
+/// One input accepted for sending but not on the wire yet. It is given its
+/// `client_seq` only when it is sent, so sequence order is wire order.
+public struct KoreQueuedInput: Equatable, Sendable {
+    public let bytes: Data
+    /// A chunk of a paste or of a large input: sent under the tighter
+    /// `KoreInputWindow.maxBulkInFlight` limit.
+    public let bulk: Bool
+
+    public init(bytes: Data, bulk: Bool) {
+        self.bytes = bytes
+        self.bulk = bulk
+    }
+}
+
+/// How much sequenced input may be sent and not yet acknowledged.
 ///
-/// The sequence is allocated only when the caller opts into a tracked send.
-/// The queue is cleared only by the matching ACK, and is discarded when the
-/// daemon `bootID` changes because the daemon's in-memory dedup cache is lost
+/// The daemon keeps at most 256 critical-tier acks in its outbox and 512
+/// sequences in its dedup cache per client, and its PTY buffer is 4 MiB,
+/// so the defaults stay well inside all three.
+public struct KoreInputWindow: Equatable, Sendable {
+    /// Items in flight, of any kind.
+    public var maxInFlight: Int
+    /// Items in flight before another bulk item (a paste chunk) is sent.
+    public var maxBulkInFlight: Int
+    /// Unacknowledged bytes. A single item is always sent when nothing is
+    /// in flight, whatever its size.
+    public var maxInFlightBytes: Int
+
+    public init(maxInFlight: Int, maxBulkInFlight: Int, maxInFlightBytes: Int) {
+        self.maxInFlight = maxInFlight
+        self.maxBulkInFlight = maxBulkInFlight
+        self.maxInFlightBytes = maxInFlightBytes
+    }
+
+    public static let standard = KoreInputWindow(maxInFlight: 256, maxBulkInFlight: 64, maxInFlightBytes: 1024 * 1024)
+}
+
+/// Per-subscription input sequence allocator, send queue and retry queue.
+///
+/// Input waits in `outgoing` (first in, first out) until the window allows
+/// it on the wire; `takeSendable` then gives it the next `client_seq` and
+/// moves it to `pending`. `pending` is cleared only by the matching ACK and
+/// is replayed after a reconnect. Both are discarded when the daemon
+/// `bootID` changes, because the daemon's in-memory dedup cache is lost
 /// across a restart and stale commands must not be replayed blindly.
 public struct KoreInputTrackingState: Equatable, Sendable {
     public private(set) var nextClientSeq: UInt64 = 1
+    /// Sent and not yet acknowledged ("in flight").
     public private(set) var pending: [KorePendingInput] = []
+    /// Accepted and not yet sent, oldest first.
+    public private(set) var outgoing: [KoreQueuedInput] = []
 
     /// `nextClientSeq` continues a counter kept elsewhere, so a rebuilt pane
     /// never reuses a `client_seq` the daemon's dedup cache still holds for
@@ -80,18 +122,78 @@ public struct KoreInputTrackingState: Equatable, Sendable {
         self.nextClientSeq = max(1, nextClientSeq)
     }
 
-    /// Allocate the next sequence and queue the payload. `clientSeq == 0` is
-    /// reserved for fire-and-forget writes and therefore returns nil.
+    /// Bytes sent and not yet acknowledged.
+    public var inFlightBytes: Int { pending.reduce(0) { $0 + $1.bytes.count } }
+
+    /// Bytes waiting in `outgoing`.
+    public var queuedBytes: Int { outgoing.reduce(0) { $0 + $1.bytes.count } }
+
+    /// Items in flight plus items waiting to be sent.
+    public var backlog: Int { pending.count + outgoing.count }
+
+    /// Allocate the next sequence and add the payload to `pending` at once,
+    /// bypassing `outgoing` and the window. `clientSeq == 0` is reserved for
+    /// fire-and-forget writes and therefore returns nil.
     public mutating func enqueue(_ bytes: Data, sequenced: Bool = true) -> KorePendingInput? {
         guard sequenced else { return nil }
-        let item = KorePendingInput(clientSeq: nextClientSeq, bytes: bytes)
-        if nextClientSeq == UInt64.max {
-            nextClientSeq = 1
-        } else {
-            nextClientSeq += 1
-        }
+        let item = KorePendingInput(clientSeq: allocateClientSeq(), bytes: bytes)
         pending.append(item)
         return item
+    }
+
+    /// Adds a payload to the end of `outgoing`. It is sent, in order, by a
+    /// later `takeSendable`.
+    public mutating func queue(_ bytes: Data, bulk: Bool = false) {
+        outgoing.append(KoreQueuedInput(bytes: bytes, bulk: bulk))
+    }
+
+    /// Moves items from the front of `outgoing` to `pending`, with
+    /// consecutive sequences, while `window` allows, and returns them for
+    /// sending. The front item blocks everything behind it, so input
+    /// reaches the program in the order it was queued.
+    public mutating func takeSendable(window: KoreInputWindow = .standard) -> [KorePendingInput] {
+        var sent: [KorePendingInput] = []
+        var bytes = inFlightBytes
+        var taken = 0
+        for head in outgoing {
+            let limit = head.bulk ? min(window.maxBulkInFlight, window.maxInFlight) : window.maxInFlight
+            guard pending.count < limit,
+                  pending.isEmpty || bytes + head.bytes.count <= window.maxInFlightBytes else { break }
+            let item = KorePendingInput(clientSeq: allocateClientSeq(), bytes: head.bytes)
+            pending.append(item)
+            sent.append(item)
+            bytes += head.bytes.count
+            taken += 1
+        }
+        outgoing.removeFirst(taken)
+        return sent
+    }
+
+    private mutating func allocateClientSeq() -> UInt64 {
+        let seq = nextClientSeq
+        nextClientSeq = nextClientSeq == UInt64.max ? 1 : nextClientSeq + 1
+        return seq
+    }
+
+    /// Splits `data` into pieces of at most `maxBytes`, never inside a UTF-8
+    /// sequence: each cut backs up to a byte that is not a continuation byte
+    /// (`10xxxxxx`). A run of continuation bytes longer than `maxBytes`
+    /// (not valid UTF-8) is cut at `maxBytes`. Empty input gives no pieces.
+    public static func splitUTF8(_ data: Data, maxBytes: Int) -> [Data] {
+        precondition(maxBytes > 0)
+        var pieces: [Data] = []
+        var start = data.startIndex
+        while start < data.endIndex {
+            var end = data.index(start, offsetBy: maxBytes, limitedBy: data.endIndex) ?? data.endIndex
+            if end < data.endIndex {
+                var cut = end
+                while cut > start, data[cut] & 0xC0 == 0x80 { cut -= 1 }
+                if cut > start { end = cut }
+            }
+            pieces.append(Data(data[start..<end]))
+            start = end
+        }
+        return pieces
     }
 
     public mutating func acknowledge(_ clientSeq: UInt64) -> KoreInputAckDisposition {
@@ -114,9 +216,11 @@ public struct KoreInputTrackingState: Equatable, Sendable {
         pending.first { $0.clientSeq == clientSeq }
     }
 
-    /// Drop all queued input after an observed daemon restart or identity change.
+    /// Drop all input, in flight and not yet sent, after an observed daemon
+    /// restart or identity change.
     public mutating func discardPending(reason _: String = "identity_or_boot_changed") {
         pending.removeAll()
+        outgoing.removeAll()
     }
 }
 

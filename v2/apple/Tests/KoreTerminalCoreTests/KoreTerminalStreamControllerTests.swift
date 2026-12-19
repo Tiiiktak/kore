@@ -352,6 +352,40 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         XCTAssertEqual(controller.connectionsOpened, 2)
     }
 
+    func testKeysAndPastesFollowTheEngineModes() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine)
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "$ ")))
+        await waitUntil("the snapshot") { controller.renderState(for: "b1") != nil && controller.panes["b1"]?.started == true }
+        func sent() -> [Data] {
+            socket.calls.compactMap { if case let .input(_, _, bytes) = $0 { return bytes } else { return nil } }
+        }
+
+        XCTAssertTrue(controller.sendKey(blockID: "b1", KoreKeyEvent(key: .c, modifiers: .control, text: "c")))
+        XCTAssertTrue(controller.sendKey(blockID: "b1", KoreKeyEvent(key: .arrowUp)))
+        XCTAssertFalse(controller.sendKey(blockID: "b1", KoreKeyEvent(key: .shiftLeft, modifiers: .shift)),
+                       "a bare modifier sends nothing")
+        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "中文"))
+        XCTAssertTrue(controller.sendPaste(blockID: "b1", "a\nb"))
+        // The program turns on DECCKM and bracketed paste.
+        // seq is the stream offset after the frame: 10 + 13 bytes.
+        socket.emit(.binary(dataFrame(subID: sub, seq: 23, "\u{1B}[?1h\u{1B}[?2004h")))
+        await waitUntil("the modes") { controller.encodeKey(blockID: "b1", KoreKeyEvent(key: .arrowUp)) == Data("\u{1B}OA".utf8) }
+        XCTAssertTrue(controller.sendKey(blockID: "b1", KoreKeyEvent(key: .arrowUp)))
+        XCTAssertTrue(controller.sendPaste(blockID: "b1", "x\u{1B}[201~y"))
+        await waitUntil("every input") { sent().count == 6 }
+        XCTAssertEqual(sent(), [
+            Data([0x03]), Data("\u{1B}[A".utf8), Data("中文".utf8), Data("a\rb".utf8),
+            Data("\u{1B}OA".utf8), Data("\u{1B}[200~x [201~y\u{1B}[201~".utf8),
+        ])
+        controller.publishFrame()
+        XCTAssertEqual(controller.cursorCell(blockID: "b1"), KoreGridPoint(row: 0, col: 2))
+    }
+
     func testDaemonRestartStartsOverAndDropsPendingInput() async {
         let controller = makeController()
         controller.setTrackedBlocks(["b1"])

@@ -84,6 +84,10 @@ public final class KoreTerminalPaneScreen: ObservableObject {
 /// - `client_seq` keeps counting per block for the life of the controller,
 ///   across pane rebuilds and reconnects, so the daemon's dedup cache never
 ///   swallows new input. Give each process its own client identity.
+/// - No `TERM_INPUT` carries more than `maxInputChunkBytes`, and sequenced
+///   input is paced per pane (`maxInFlightInputs`, `maxInFlightBulkInputs`,
+///   `maxInFlightInputBytes`), so a large paste can neither exceed the
+///   daemon's message limit nor overrun its ack queue and dedup cache.
 /// - Positions survive reconnects (resume by `since_seq`) but not a daemon
 ///   restart (new `boot_id`), a gap, or `session_woken`, which resubscribe
 ///   for a full snapshot.
@@ -300,25 +304,98 @@ public final class KoreTerminalStreamController: ObservableObject {
 
     // MARK: - Input and geometry
 
+    /// Largest payload of one `TERM_INPUT` frame. The daemon and the relay
+    /// close a connection on a WebSocket message above 4 MiB, so larger
+    /// input is split into chunks of this size.
+    nonisolated public static let maxInputChunkBytes = 64 * 1024
+    /// Sequenced input items sent and not yet acknowledged, per pane. The
+    /// daemon keeps at most 256 critical-tier acks and 512 dedup sequences.
+    nonisolated public static let maxInFlightInputs = 256
+    /// In-flight items before another paste chunk is sent.
+    nonisolated public static let maxInFlightBulkInputs = 64
+    /// Unacknowledged input bytes per pane (the shim's PTY buffer is 4 MiB).
+    nonisolated public static let maxInFlightInputBytes = 1024 * 1024
+    /// Backlog (in flight plus queued) at which key repeats and releases
+    /// stop taking `client_seq`s; see `sendKey`.
+    nonisolated public static let keyEventLowWater = 64
+
+    nonisolated static let inputWindow = KoreInputWindow(maxInFlight: maxInFlightInputs,
+                                             maxBulkInFlight: maxInFlightBulkInputs,
+                                             maxInFlightBytes: maxInFlightInputBytes)
+
     /// Sends terminal input. `sequenced: true` uses the at-most-once retry
     /// queue (replayed after a reconnect until acknowledged); `false` is
     /// fire-and-forget (`client_seq` 0).
+    ///
+    /// Sequenced input joins the pane's send queue and goes out in order,
+    /// at most `maxInFlightInputs` items and `maxInFlightInputBytes` bytes
+    /// unacknowledged; a payload above `maxInputChunkBytes` is split on
+    /// UTF-8 boundaries and paced like a paste. Fire-and-forget input is
+    /// sent at once, so it is refused (false, nothing sent) when it is above
+    /// `maxInputChunkBytes`, or while sequenced input waits in the queue,
+    /// which it would otherwise overtake (landing inside a paste).
     @discardableResult
     public func sendInput(blockID: String, bytes: Data, sequenced: Bool = true) -> Bool {
-        guard var pane = panes[blockID], isBound, subscribed.contains(blockID) else { return false }
-        // Typing returns a scrolled-back view to the live screen.
+        if sequenced {
+            let chunks = bytes.count > Self.maxInputChunkBytes
+                ? KoreInputTrackingState.splitUTF8(bytes, maxBytes: Self.maxInputChunkBytes) : [bytes]
+            return queueInput(blockID: blockID, chunks: chunks, bulk: chunks.count > 1)
+        }
+        guard bytes.count <= Self.maxInputChunkBytes, let pane = panes[blockID], pane.input.outgoing.isEmpty,
+              beginInput(blockID: blockID) else { return false }
+        let subID = pane.subID
+        enqueue { try await $0.sendTerminalInput(subID: subID, clientSeq: 0, bytes: bytes) }
+        return true
+    }
+
+    /// Whether `blockID` can take input now. Typing returns a scrolled-back
+    /// view to the live screen.
+    private func beginInput(blockID: String) -> Bool {
+        guard panes[blockID] != nil, isBound, subscribed.contains(blockID) else { return false }
         if let render = streams[blockID]?.render, render.scrollToBottom() {
             coalescer.markDirty(blockID)
         }
-        let item = pane.input.enqueue(bytes, sequenced: sequenced)
-        nextClientSeqs[blockID] = pane.input.nextClientSeq
-        panes[blockID] = pane
-        let subID = pane.subID
-        let seq = item?.clientSeq ?? 0
-        let payload = item?.bytes ?? bytes
-        enqueue { try await $0.sendTerminalInput(subID: subID, clientSeq: seq, bytes: payload) }
         return true
     }
+
+    /// Adds sequenced chunks, each at most `maxInputChunkBytes`, to the end
+    /// of the pane's send queue and sends what the window allows.
+    private func queueInput(blockID: String, chunks: [Data], bulk: Bool) -> Bool {
+        guard !chunks.isEmpty, beginInput(blockID: blockID), var pane = panes[blockID] else { return false }
+        for chunk in chunks { pane.input.queue(chunk, bulk: bulk) }
+        panes[blockID] = pane
+        pumpInput(blockID)
+        return true
+    }
+
+    /// Sends queued input of a subscribed pane while the window allows.
+    /// Called after queueing, after an ack frees room, and after a
+    /// (re)subscribe has replayed what was in flight.
+    private func pumpInput(_ id: String) {
+        guard isBound, subscribed.contains(id), var pane = panes[id], !pane.input.outgoing.isEmpty else { return }
+        let items = pane.input.takeSendable(window: Self.inputWindow)
+        guard !items.isEmpty else { return }
+        nextClientSeqs[id] = pane.input.nextClientSeq
+        panes[id] = pane
+        let subID = pane.subID
+        enqueue { socket in
+            for item in items {
+                try await socket.sendTerminalInput(subID: subID, clientSeq: item.clientSeq, bytes: item.bytes)
+            }
+        }
+    }
+
+    /// Sequenced input items sent and not yet acknowledged.
+    public func inFlightInputCount(blockID: String) -> Int { panes[blockID]?.input.pending.count ?? 0 }
+
+    /// Bytes of sequenced input sent and not yet acknowledged.
+    public func inFlightInputBytes(blockID: String) -> Int { panes[blockID]?.input.inFlightBytes ?? 0 }
+
+    /// Sequenced input items waiting for room in the window.
+    public func queuedInputCount(blockID: String) -> Int { panes[blockID]?.input.outgoing.count ?? 0 }
+
+    /// Bytes of sequenced input waiting for room in the window.
+    public func queuedInputBytes(blockID: String) -> Int { panes[blockID]?.input.queuedBytes ?? 0 }
 
     public func sendText(_ text: String, blockID: String) {
         sendInput(blockID: blockID, bytes: Data(text.utf8))
@@ -382,6 +459,122 @@ public final class KoreTerminalStreamController: ObservableObject {
         }
     }
 
+    // MARK: - Keyboard, text and paste
+
+    /// Encodes a key with the pane's engine (or, without one, from the
+    /// daemon's mode bits) and sends it. Returns false when the key sends
+    /// nothing in the current modes, or nothing could be sent.
+    ///
+    /// Anything that reaches the program as input (text, a legacy repeat,
+    /// which encodes like a press, a text key's report under kitty
+    /// report-all, committed IME text) and every release is
+    /// sequenced and never dropped; under a backlog it waits in the send
+    /// queue. Only a kitty repeat *report* (event type 2, sent because the
+    /// program asked for report-events) is disposable: a held key can make
+    /// these faster than a stalled connection acks, so once the pane's
+    /// backlog reaches `keyEventLowWater` they stop taking `client_seq`s.
+    /// With nothing queued one goes out fire-and-forget, which keeps its
+    /// order; with input queued it is dropped (the next repeat or the
+    /// release reports the same key).
+    @discardableResult
+    public func sendKey(blockID: String, _ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Bool {
+        let bytes = encodeKey(blockID: blockID, event, optionAsAlt: optionAsAlt)
+        guard !bytes.isEmpty else { return false }
+        // Under report-all (flag 8) a text key is a CSI report too, and the
+        // program inserts its text, so only keys without text qualify.
+        if event.action == .repeat, event.key != .unidentified, event.text.isEmpty, Self.isKittyRepeatReport(bytes),
+           let input = panes[blockID]?.input, input.backlog >= Self.keyEventLowWater {
+            guard input.outgoing.isEmpty else { return false }
+            return sendInput(blockID: blockID, bytes: bytes, sequenced: false)
+        }
+        return sendInput(blockID: blockID, bytes: bytes)
+    }
+
+    /// Whether `bytes` is one kitty keyboard CSI whose event type is repeat
+    /// (`CSI code;mods:2[;text] final`), as opposed to text.
+    nonisolated static func isKittyRepeatReport(_ bytes: Data) -> Bool {
+        let b = [UInt8](bytes)
+        guard b.count >= 4, b[0] == 0x1B, b[1] == UInt8(ascii: "["),
+              let final = b.last, (0x40...0x7E).contains(final) else { return false }
+        let params = b[2..<(b.count - 1)]
+        guard params.allSatisfy({ (0x30...0x3F).contains($0) }) else { return false }
+        let fields = params.split(separator: UInt8(ascii: ";"), omittingEmptySubsequences: false)
+        guard fields.count >= 2 else { return false }
+        let sub = fields[1].split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false)
+        return sub.count >= 2 && Array(sub[1]) == [UInt8(ascii: "2")]
+    }
+
+    /// The bytes `sendKey` would send.
+    public func encodeKey(blockID: String, _ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Data {
+        if let engine = streams[blockID]?.render?.engine {
+            return engine.encodeKey(event, optionAsAlt: optionAsAlt)
+        }
+        let options = KoreKeyEncoderOptions(modeBits: panes[blockID]?.viewport.modeBits ?? 0)
+        return KoreKeyEncoder(options: options, optionAsAlt: optionAsAlt).encode(event)
+    }
+
+    /// Committed text from the keyboard or an input method, sent as typed
+    /// (never as a paste, matching Ghostty).
+    @discardableResult
+    public func sendTextInput(blockID: String, _ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return sendInput(blockID: blockID, bytes: Data(text.utf8))
+    }
+
+    /// Clipboard text: control bytes neutralised and framed as a
+    /// bracketed paste when the program enabled mode 2004. The encoded
+    /// paste is split into sequenced chunks of at most `maxInputChunkBytes`
+    /// on UTF-8 boundaries (the start marker is in the first, the end marker
+    /// in the last) and paced: at most `maxInFlightBulkInputs` chunks and
+    /// `maxInFlightInputBytes` bytes are unacknowledged at once. Input sent
+    /// after it queues behind the remaining chunks.
+    @discardableResult
+    public func sendPaste(blockID: String, _ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        let chunks = KoreInputTrackingState.splitUTF8(encodePaste(blockID: blockID, text), maxBytes: Self.maxInputChunkBytes)
+        return queueInput(blockID: blockID, chunks: chunks, bulk: true)
+    }
+
+    /// The bytes `sendPaste` would send.
+    public func encodePaste(blockID: String, _ text: String) -> Data {
+        if let engine = streams[blockID]?.render?.engine { return engine.encodePaste(text) }
+        let bracketed = (panes[blockID]?.viewport.modeBits ?? 0) & KoreTerminalMode.bracketedPaste != 0
+        return KoreTerminalPaste.encode(text, bracketed: bracketed)
+    }
+
+    /// Where the cursor is drawn: the published grid's cursor cell, or the
+    /// viewport's for panes without an engine. Nil for an unknown pane.
+    public func cursorCell(blockID: String) -> KoreGridPoint? {
+        // The engine's cursor is on the live screen even while the view is
+        // scrolled back, where a published grid's cursor is not.
+        if let engine = streams[blockID]?.render?.engine {
+            let cursor = engine.cursorPosition
+            return KoreGridPoint(row: cursor.row, col: cursor.col)
+        }
+        if let cursor = screens[blockID]?.grid?.cursor { return KoreGridPoint(row: cursor.row, col: cursor.col) }
+        guard let viewport = panes[blockID]?.viewport else { return nil }
+        return KoreGridPoint(row: viewport.cursorY, col: viewport.cursorX)
+    }
+
+    /// Columns of the pane's screen, for laying out a preedit.
+    public func gridColumns(blockID: String) -> Int? {
+        if let render = streams[blockID]?.render { return render.cols }
+        let cols = panes[blockID]?.viewport.cols ?? 0
+        return cols > 0 ? cols : nil
+    }
+
+    /// Whether pasting `text` into the pane needs the person's go-ahead,
+    /// by Ghostty's rule (`KoreTerminalPaste.needsConfirmation`).
+    public func pasteNeedsConfirmation(blockID: String, _ text: String) -> Bool {
+        let bracketed: Bool
+        if let engine = streams[blockID]?.render?.engine {
+            bracketed = engine.modeBits & KoreTerminalMode.bracketedPaste != 0
+        } else {
+            bracketed = (panes[blockID]?.viewport.modeBits ?? 0) & KoreTerminalMode.bracketedPaste != 0
+        }
+        return KoreTerminalPaste.needsConfirmation(text, bracketed: bracketed)
+    }
+
     // MARK: - Mouse (engine panes)
 
     /// Whether clicks on the pane go to the program: it enabled mouse
@@ -394,7 +587,10 @@ public final class KoreTerminalStreamController: ObservableObject {
 
     /// Encodes a mouse event at a cell of the published grid with the
     /// engine's mouse encoder and sends it. Returns false when nothing was
-    /// sent (mouse not reported, or the mode ignores this event).
+    /// sent (mouse not reported, or the mode ignores this event). Mouse
+    /// reports go fire-and-forget, so while a paste is still queued they are
+    /// refused rather than landing inside it: clicks and wheel steps during a
+    /// large paste are dropped.
     @discardableResult
     public func sendMouse(blockID: String, _ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
                           modifiers: KoreMouseModifiers = [], buttonsHeld: Bool = false) -> Bool {
@@ -618,7 +814,8 @@ public final class KoreTerminalStreamController: ObservableObject {
     }
 
     /// Sends `sub` for a block on the current connection, then its size,
-    /// pending input and focus.
+    /// the input in flight (same `client_seq`s) and focus, then as much
+    /// queued input as the window allows.
     private func subscribe(_ id: String, resync: Bool = false, takeLease: Bool = true) {
         guard isBound, let subID = subIDs[id], let stream = streams[id] else { return }
         if resync { stream.beginResync() }
@@ -641,6 +838,8 @@ public final class KoreTerminalStreamController: ObservableObject {
             }
             if focus { try await socket.focusTerminal(id: id) }
         }
+        // Then input that was waiting for room, under the same window.
+        pumpInput(id)
     }
 
     /// Runs socket commands one after another in call order.
@@ -683,6 +882,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                 pane.lastError = message
             }
             panes[id] = pane
+            pumpInput(id)
         case "geom":
             guard let id = object["id"] as? String,
                   let cols = (object["cols"] as? NSNumber)?.intValue,

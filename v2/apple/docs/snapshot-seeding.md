@@ -85,3 +85,9 @@ client:
 
 Until one of these lands, `MOUSE_ANY` and `KITTY_KEYBOARD` stay lossy and the
 items in "Not restored" are not carried by the protocol.
+
+TODO: once the daemon sends `restore_ansi` (PR #9), feed it to the seeded
+engine after the viewport ANSI in `KoreVTEngine.apply(_:)`. The key encoder
+syncs from the engine before every key (`ghostty_key_encoder_set_from_terminal`),
+so keys typed right after a seed would use the program's exact kitty
+keyboard flags instead of flag 1.
