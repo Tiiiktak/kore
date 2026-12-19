@@ -58,4 +58,12 @@ public protocol KoreVTEngineInterface: AnyObject {
     /// alternate scroll (1007) set: arrow keys honouring DECCKM. Otherwise
     /// nil, and the caller scrolls its own view.
     func encodeWheel(lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers) -> Data?
+
+    /// Encodes one key for the PTY, honouring the terminal's key modes
+    /// (DECCKM, keypad, alt-esc-prefix, modifyOtherKeys, kitty flags) and
+    /// the app's Option-as-Alt setting. Empty when the key sends nothing.
+    func encodeKey(_ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt) -> Data
+    /// Clipboard text for the PTY: control characters neutralised, framed
+    /// as a bracketed paste when mode 2004 is on.
+    func encodePaste(_ text: String) -> Data
 }

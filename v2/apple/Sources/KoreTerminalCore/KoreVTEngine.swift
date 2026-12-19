@@ -39,6 +39,8 @@ public final class KoreVTEngine: KoreVTEngineInterface {
     private let mouseEncoder: GhosttyMouseEncoder
     private let mouseEvent: GhosttyMouseEvent
     private var mouseScratch = [UInt8](repeating: 0, count: 128)
+    /// Created on the first key; synced from the terminal before each one.
+    private lazy var keyEncoder = KoreKeyEncoder()
     /// Follows the primary screen's bottom row to count rows pruned from
     /// the top of the scrollback (`takePrunedRowCount()`).
     private var pruneMarker: GhosttyTrackedGridRef?
@@ -539,6 +541,25 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         var data = Data()
         for _ in 0..<count { data.append(arrow) }
         return data
+    }
+
+    // MARK: - Keyboard and paste
+
+    /// Encodes one key with libghostty's key encoder after taking the
+    /// terminal's current key modes (DECCKM, keypad mode, DECBKM,
+    /// alt-esc-prefix, modifyOtherKeys, kitty flags). `optionAsAlt` is the
+    /// app setting, which the terminal does not carry. Empty when the key
+    /// sends nothing.
+    public func encodeKey(_ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Data {
+        keyEncoder.sync(from: terminal)
+        keyEncoder.optionAsAlt = optionAsAlt
+        return keyEncoder.encode(event)
+    }
+
+    /// Clipboard text as the program should receive it, framed by
+    /// bracketed-paste markers when mode 2004 is on (`KoreTerminalPaste`).
+    public func encodePaste(_ text: String) -> Data {
+        KoreTerminalPaste.encode(text, bracketed: mode(.bracketedPaste))
     }
 
     /// The encoder sees a surface of one pixel per cell, so positions are

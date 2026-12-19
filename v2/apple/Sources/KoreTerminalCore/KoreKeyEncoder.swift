@@ -1,0 +1,215 @@
+import Foundation
+import KoreProtocol
+
+/// Terminal modes that change how keys are encoded. `KoreVTEngine` reads
+/// them from its terminal before every key; panes without an engine build
+/// them from the daemon's `mode_bits` (`init(modeBits:)`).
+public struct KoreKeyEncoderOptions: Equatable, Sendable {
+    /// DECCKM (mode 1): arrows, Home and End send `ESC O x`.
+    public var cursorKeyApplication = false
+    /// DECKPAM (mode 66): the keypad sends application sequences.
+    public var keypadKeyApplication = false
+    /// Mode 1036: Alt (Meta) prefixes the key with ESC. On by default, as
+    /// in xterm and Ghostty.
+    public var altEscPrefix = true
+    /// xterm `modifyOtherKeys` level 2.
+    public var modifyOtherKeys2 = false
+    /// DECBKM (mode 67): Backspace sends BS (0x08) instead of DEL.
+    public var backarrowSendsBS = false
+    public var kittyFlags: KoreKittyKeyFlags = []
+
+    public init(cursorKeyApplication: Bool = false, keypadKeyApplication: Bool = false, altEscPrefix: Bool = true,
+                modifyOtherKeys2: Bool = false, backarrowSendsBS: Bool = false, kittyFlags: KoreKittyKeyFlags = []) {
+        self.cursorKeyApplication = cursorKeyApplication
+        self.keypadKeyApplication = keypadKeyApplication
+        self.altEscPrefix = altEscPrefix
+        self.modifyOtherKeys2 = modifyOtherKeys2
+        self.backarrowSendsBS = backarrowSendsBS
+        self.kittyFlags = kittyFlags
+    }
+
+    /// From the daemon's `mode_bits`, which carry only DECCKM and whether
+    /// any kitty flags are set (taken as the base flag, disambiguate).
+    public init(modeBits: UInt32) {
+        cursorKeyApplication = modeBits & KoreTerminalMode.appCursorKeys != 0
+        kittyFlags = modeBits & KoreTerminalMode.kittyKeyboard != 0 ? .disambiguate : []
+    }
+}
+
+#if !(targetEnvironment(simulator) && arch(x86_64))
+import GhosttyVt
+
+/// Encodes key events into the bytes a program reads from its PTY, with
+/// libghostty-vt's key encoder (`ghostty_key_encoder_*`): legacy xterm
+/// sequences, modifyOtherKeys, or the kitty keyboard protocol, as the
+/// terminal's modes select.
+///
+/// `KoreVTEngine.encodeKey` owns one and syncs it from the terminal before
+/// every event; a standalone encoder is configured through `options`.
+///
+/// Not thread-safe; confine it to one thread like the engine.
+public final class KoreKeyEncoder {
+    private let encoder: GhosttyKeyEncoder
+    private let event: GhosttyKeyEvent
+    private var scratch = [UInt8](repeating: 0, count: 128)
+
+    /// Which Option keys act as Alt. Never read from the terminal; the app
+    /// setting (`KoreOptionAsAlt.current()`) decides.
+    public var optionAsAlt: KoreOptionAsAlt = .none {
+        didSet { applyOptionAsAlt() }
+    }
+
+    public var options = KoreKeyEncoderOptions() {
+        didSet { applyOptions() }
+    }
+
+    public init(options: KoreKeyEncoderOptions = KoreKeyEncoderOptions(), optionAsAlt: KoreOptionAsAlt = .none) {
+        var encoder: GhosttyKeyEncoder?
+        precondition(ghostty_key_encoder_new(nil, &encoder) == GHOSTTY_SUCCESS && encoder != nil)
+        self.encoder = encoder!
+        var event: GhosttyKeyEvent?
+        precondition(ghostty_key_event_new(nil, &event) == GHOSTTY_SUCCESS && event != nil)
+        self.event = event!
+        self.options = options
+        self.optionAsAlt = optionAsAlt
+        applyOptions()
+        applyOptionAsAlt()
+    }
+
+    deinit {
+        ghostty_key_event_free(event)
+        ghostty_key_encoder_free(encoder)
+    }
+
+    /// Takes every mode libghostty tracks for keys from `terminal`: DECCKM,
+    /// keypad mode, DECBKM, mode 1035, alt-esc-prefix (1036),
+    /// modifyOtherKeys and the kitty flags of the active screen. `options`
+    /// is not updated; Option-as-Alt is kept.
+    func sync(from terminal: GhosttyTerminal) {
+        _ = ghostty_key_encoder_set_from_terminal(encoder, terminal)
+        // set_from_terminal resets it to false.
+        applyOptionAsAlt()
+    }
+
+    /// The bytes for `key`; empty when the key sends nothing (a bare
+    /// modifier, a release outside kitty report-events, a composing key).
+    public func encode(_ key: KoreKeyEvent) -> Data {
+        _ = ghostty_key_event_set_action(event, Self.action(key.action))
+        _ = ghostty_key_event_set_key(event, GhosttyKey(rawValue: GhosttyKey.RawValue(key.key.rawValue)))
+        _ = ghostty_key_event_set_mods(event, GhosttyMods(key.modifiers.rawValue))
+        _ = ghostty_key_event_set_consumed_mods(event, GhosttyMods(key.consumedModifiers.rawValue))
+        _ = ghostty_key_event_set_composing(event, key.composing)
+        _ = ghostty_key_event_set_unshifted_codepoint(event, key.unshiftedCodepoint)
+        var utf8 = Array(KoreKeyEvent.typedText(key.text).utf8)
+        // The event borrows the text, so encode while the bytes are pinned
+        // and clear it before they go away.
+        return utf8.withUnsafeMutableBufferPointer { text -> Data in
+            _ = ghostty_key_event_set_utf8(event, GhosttyString(ptr: UnsafePointer(text.baseAddress), len: text.count))
+            defer { _ = ghostty_key_event_set_utf8(event, GhosttyString(ptr: nil, len: 0)) }
+            for _ in 0..<2 {
+                var written = 0
+                let result = scratch.withUnsafeMutableBufferPointer {
+                    ghostty_key_encoder_encode(encoder, event, $0.baseAddress, $0.count, &written)
+                }
+                if result == GHOSTTY_SUCCESS { return Data(scratch.prefix(written)) }
+                guard result == GHOSTTY_OUT_OF_SPACE, written > scratch.count else { break }
+                scratch = [UInt8](repeating: 0, count: written)
+            }
+            return Data()
+        }
+    }
+
+    private func applyOptions() {
+        set(GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION, options.cursorKeyApplication)
+        set(GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION, options.keypadKeyApplication)
+        set(GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX, options.altEscPrefix)
+        set(GHOSTTY_KEY_ENCODER_OPT_MODIFY_OTHER_KEYS_STATE_2, options.modifyOtherKeys2)
+        set(GHOSTTY_KEY_ENCODER_OPT_BACKARROW_KEY_MODE, options.backarrowSendsBS)
+        var flags = GhosttyKittyKeyFlags(options.kittyFlags.rawValue)
+        _ = ghostty_key_encoder_set(encoder, GHOSTTY_KEY_ENCODER_OPT_KITTY_FLAGS, &flags)
+    }
+
+    private func set(_ option: GhosttyKeyEncoderOption, _ value: Bool) {
+        var value = value
+        _ = ghostty_key_encoder_set(encoder, option, &value)
+    }
+
+    private func applyOptionAsAlt() {
+        var value: GhosttyOptionAsAlt
+        switch optionAsAlt {
+        case .none: value = GHOSTTY_OPTION_AS_ALT_FALSE
+        case .both: value = GHOSTTY_OPTION_AS_ALT_TRUE
+        case .left: value = GHOSTTY_OPTION_AS_ALT_LEFT
+        case .right: value = GHOSTTY_OPTION_AS_ALT_RIGHT
+        }
+        _ = ghostty_key_encoder_set(encoder, GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, &value)
+    }
+
+    private static func action(_ action: KoreKeyAction) -> GhosttyKeyAction {
+        switch action {
+        case .press: return GHOSTTY_KEY_ACTION_PRESS
+        case .release: return GHOSTTY_KEY_ACTION_RELEASE
+        case .repeat: return GHOSTTY_KEY_ACTION_REPEAT
+        }
+    }
+}
+#else
+/// The x86_64 iOS simulator has no libghostty-vt: a legacy-only encoder
+/// over `KoreTerminalInput.key` so the hardware keyboard still works.
+public final class KoreKeyEncoder {
+    public var optionAsAlt: KoreOptionAsAlt = .none
+    public var options = KoreKeyEncoderOptions()
+
+    public init(options: KoreKeyEncoderOptions = KoreKeyEncoderOptions(), optionAsAlt: KoreOptionAsAlt = .none) {
+        self.options = options
+        self.optionAsAlt = optionAsAlt
+    }
+
+    public func encode(_ key: KoreKeyEvent) -> Data {
+        guard key.action != .release, !key.composing, !key.key.isModifier else { return Data() }
+        let control = key.modifiers.contains(.control)
+        let alt = optionAsAlt.treatsOptionAsAlt(key.modifiers)
+        let cursor = options.cursorKeyApplication
+        let special: KoreTerminalKey?
+        switch key.key {
+        case .enter, .numpadEnter: special = .enter
+        case .tab: special = .tab
+        case .backspace: special = .backspace
+        case .escape: special = .escape
+        case .arrowUp: special = .arrowUp
+        case .arrowDown: special = .arrowDown
+        case .arrowLeft: special = .arrowLeft
+        case .arrowRight: special = .arrowRight
+        case .home: special = .home
+        case .end: special = .end
+        case .pageUp: special = .pageUp
+        case .pageDown: special = .pageDown
+        case .delete: special = .deleteForward
+        case .insert: special = .insert
+        case .f1: special = .f1
+        case .f2: special = .f2
+        case .f3: special = .f3
+        case .f4: special = .f4
+        case .f5: special = .f5
+        case .f6: special = .f6
+        case .f7: special = .f7
+        case .f8: special = .f8
+        case .f9: special = .f9
+        case .f10: special = .f10
+        case .f11: special = .f11
+        case .f12: special = .f12
+        default: special = nil
+        }
+        var data: Data
+        if let special {
+            data = KoreTerminalInput.key(special, control: control, applicationCursorKeys: cursor)
+        } else if control, let scalar = key.key.usCharacter {
+            data = KoreTerminalInput.key(.character(String(scalar)), control: true)
+        } else {
+            data = Data(key.text.utf8)
+        }
+        if alt, !data.isEmpty, options.altEscPrefix { data.insert(0x1B, at: 0) }
+        return data
+    }
+}
+#endif
