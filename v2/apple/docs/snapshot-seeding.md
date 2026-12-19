@@ -2,9 +2,10 @@
 
 `KoreVTEngine.apply(_:)` rebuilds terminal state from a `ViewportSnapshot`
 (`KORESNP1`, see `PROTOCOL_V2.md` §2.1 and §2.2). It replays the same steps as
-kore-vt's `restore_snapshot`: reset, resize, scrollback ANSI followed by one
-CRLF per screen row, `?1049h` when `ALT_SCREEN` is set, ED 2 and the viewport
-ANSI, cursor position, then the modes listed below.
+kore-vt's `restore_snapshot`: reset, resize, scrollback ANSI followed by an
+SGR reset and one CRLF per screen row, `?1049h` when `ALT_SCREEN` is set, an
+SGR reset, ED 2 and the viewport ANSI (whenever the snapshot has scrollback or
+viewport content), cursor position, then the modes listed below.
 
 The snapshot carries less than a terminal's full state, so a seeded engine is
 an approximation of the daemon's engine, not a copy.
@@ -14,7 +15,9 @@ an approximation of the daemon's engine, not a copy.
 - Screen contents with per-cell SGR, the scrollback lines included in the
   snapshot, and the active screen (primary or alternate).
 - Cursor position and visibility. Cursor shape is applied when
-  `cursor.style` is 1 to 6, but the daemon currently always sends 0.
+  `cursor.style` is 1 to 6, but the daemon currently always sends 0
+  (`CursorState { style: 0 }` is hardcoded in `GhosttyVtEngine::cursor` in
+  `crates/kore-vt/src/engine.rs`).
 - `BRACKETED_PASTE`, `APP_CURSOR_KEYS`, `FOCUS_EVENTS`, `SYNC_OUTPUT`,
   `MOUSE_SGR` and `AUTO_WRAP`, exactly.
 - `MOUSE_ANY` as normal tracking (mode 1000).
@@ -46,20 +49,39 @@ once and then scrolls with LF.
 
 ## Protocol follow-up
 
-Proposed change to `ViewportSnapshot` so both engines can restore the gaps
-above:
+Chosen direction, following the server-side review of PR #3. Nothing below
+is implemented yet.
 
-1. Add a `vt_state` object (optional, so old clients ignore it): scroll
-   region top/bottom and left/right margins, current SGR as an SGR parameter
-   string, origin, insert and keypad modes, pending-wrap, charset
-   designations and shift state, tab stops, saved cursor, kitty keyboard
-   flags for each screen, and the exact mouse tracking mode (`x10`,
-   `normal`, `button` or `any`).
-2. Alternatively, add a `restore_ansi` string that the daemon builds from its
-   engine state and the client feeds after the viewport ANSI. This keeps
-   restore logic in one place but cannot express pending-wrap.
-3. Optionally send primary screen contents (`primary_ansi`) while the
-   alternate screen is active.
+A hand-written `vt_state` object in `ViewportSnapshot` was considered and
+rejected. Several of the fields (pending-wrap, DECSC, the kitty push stack)
+cannot be written back through `ghostty_terminal_set`, three engines (Rust,
+Swift, Web) would each need their own encoder or decoder and would drift,
+and the list above still misses mode 2027 (grapheme cluster width, without
+which ZWJ emoji wrap at the wrong column after a replay), soft-wrap metadata
+and OSC 8 hyperlinks. Instead, snapshots take two tracks, negotiated per
+client:
+
+1. **Ghostty to Ghostty (daemon to the Apple client): native `GHOSTSNP`.**
+   Both ends run libghostty-vt 1.1.0, which serializes and restores a whole
+   terminal (`snapshot.h`; kore-vt already binds
+   `ghostty_snapshot_encode_alloc` and the `ghostty_snapshot_decoder_*`
+   functions in `crates/kore-vt/src/sys.rs`). The restore is lossless:
+   pending-wrap, soft-wrap and reflow metadata, both screens, mode 2027, the
+   kitty keyboard stack, the exact mouse mode (1000, 1002 or 1003) and the
+   palette all come across. A client advertises support in `hello`/`sub`
+   capability negotiation and the daemon then sends `GHOSTSNP` instead of
+   `KORESNP1`. Scrollback paging and a compression budget still need to be
+   designed for large histories.
+2. **Cross-engine clients (Web/xterm.js, CLI): `KORESNP1` plus
+   `restore_ansi`.** The daemon generates a `restore_ansi` string with
+   libghostty's own formatter extras (`GHOSTTY_FORMATTER_OPT_EXTRAS` with
+   `GHOSTTY_FORMATTER_EXTRA_*`: modes, scrolling region, tab stops, cursor,
+   style, hyperlink, kitty keyboard, charsets, palette, pwd) and the client
+   feeds it after the viewport ANSI. The formatter is the single source of
+   this state, so no per-engine encoder is written by hand. Pending-wrap is
+   not expressible as ANSI and stays lossy on this track. The same change
+   should replace the hardcoded `cursor.style = 0` in kore-vt with the real
+   DECSCUSR style.
 
 Until one of these lands, `MOUSE_ANY` and `KITTY_KEYBOARD` stay lossy and the
 items in "Not restored" are not carried by the protocol.
