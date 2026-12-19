@@ -9,7 +9,9 @@ xcodebuild -project KoreApp.xcodeproj -scheme KoreApp -destination 'generic/plat
 
 The app connects to a Kore v2 daemon over REST and the terminal WebSocket. It groups blocks by `session_id`, keeps the authoritative server layout tree live, streams viewport snapshots and deltas, restores scrollback lazily, and sends terminal input with reconnect-safe sequence tracking. The ANSI/SGR parser and grid renderer provide styled text, CJK/emoji cell widths, underline styles and cursor placement. This is a transitional renderer: a full glyph-level renderer with selection, complete IME handling and a dedicated alternate-screen path remain future work.
 
-A Metal renderer (`Sources/KoreProtocol/Render`, wrapped by `App/KoreMetalTerminalView.swift`) draws a `KoreTerminalGrid` with a CoreText glyph atlas and instanced quads. It is not yet wired into the workspace; launch the app with `-KoreMetalDemo YES`, or open the `Metal terminal` SwiftUI preview, to see it on a sample grid.
+A Metal renderer (`Sources/KoreProtocol/Render`, wrapped by `App/KoreMetalTerminalView.swift`) draws each pane's `KoreTerminalGrid`, produced by the pane's libghostty-vt engine (`TerminalMetalPaneView`). Launch the app with `-KoreMetalDemo YES`, or open the `Metal terminal` SwiftUI preview, to see it on a sample grid without a server.
+
+To connect at launch, pass `-KoreAutoConnectURL http://host:port -KoreAutoConnectTokenFile /path/to/token`; the token is read from the file, never from arguments.
 
 Layout mutations (split, server zoom, close/restore, focus) are explicit server operations and update the shared layout. Undo-close entries can be restored from the workspace footer. `ui_prompt`, `open_url` and client-action messages are surfaced in the workspace UI where the daemon sends them.
 

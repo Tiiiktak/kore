@@ -93,6 +93,29 @@ final class WorkspaceModel: ObservableObject {
         if generation == current { busy = false }
     }
 
+    /// Connects at launch when the `KoreAutoConnectURL` default is set, e.g.
+    /// `-KoreAutoConnectURL http://127.0.0.1:18298 -KoreAutoConnectTokenFile
+    /// /path/to/token`. The token is read from the file named by
+    /// `KoreAutoConnectTokenFile` so it never appears in arguments or
+    /// defaults; it is kept only for this run, like a typed token.
+    func autoConnectFromDefaults(_ defaults: UserDefaults = .standard) async {
+        guard !connected, !busy,
+              let url = defaults.string(forKey: "KoreAutoConnectURL")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !url.isEmpty else { return }
+        var token = ""
+        if let path = defaults.string(forKey: "KoreAutoConnectTokenFile"), !path.isEmpty {
+            let expanded = (path as NSString).expandingTildeInPath
+            guard let contents = try? String(contentsOfFile: expanded, encoding: .utf8) else {
+                error = "无法读取 Token 文件。"
+                return
+            }
+            token = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        address = url
+        self.token = token
+        await connect()
+    }
+
     func refresh() async {
         guard let resources, !busy else { return }
         let current = generation
