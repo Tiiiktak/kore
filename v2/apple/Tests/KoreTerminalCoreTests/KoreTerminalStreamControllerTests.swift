@@ -942,6 +942,64 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         XCTAssertTrue(controller.panes["b1"]?.input.pending.isEmpty ?? false)
     }
 
+    func testReleaseViewportSizeDoesNotResendHiddenPaneSizeOnReconnect() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1", "b2"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("both subscriptions") { subs(socket).count == 2 }
+
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47)
+        controller.reportViewportSize(blockID: "b2", cols: 52, rows: 47)
+        await waitUntil("initial size leases") {
+            socket.calls.contains(.lease("b1", cols: 52, rows: 47))
+                && socket.calls.contains(.lease("b2", cols: 52, rows: 47))
+        }
+
+        // b2 goes off-screen; release its cached desired size.
+        controller.releaseViewportSize(blockID: "b2")
+
+        // Reconnect: b1 keeps its visible size; b2 must not re-send its old size.
+        controller.restart()
+        await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(hello(clientID: identity.clientID, bootID: "boot-1"))
+        await waitUntil("reconnect leases") {
+            socket.calls.contains(.lease("b1", cols: 52, rows: 47))
+                && socket.calls.contains(.lease("b2", cols: nil, rows: nil))
+        }
+        await settle()
+        XCTAssertFalse(socket.calls.contains(.lease("b2", cols: 52, rows: 47)),
+                       "hidden pane must not re-send its previous size on reconnect")
+
+        // When b2 becomes visible again at the same size, reporting sends a lease immediately.
+        controller.reportViewportSize(blockID: "b2", cols: 52, rows: 47)
+        await waitUntil("b2 visible lease") {
+            socket.calls.contains(.lease("b2", cols: 52, rows: 47))
+        }
+    }
+
+    func testReportViewportSizeForceResendsIdenticalSize() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("subscription") { subs(socket).count == 1 }
+
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47)
+        await waitUntil("first lease") {
+            socket.calls.filter { $0 == .lease("b1", cols: 52, rows: 47) }.count == 1
+        }
+
+        // Default dedup skips an identical size.
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47)
+        await settle()
+        XCTAssertEqual(socket.calls.filter { $0 == .lease("b1", cols: 52, rows: 47) }.count, 1)
+
+        // Forced report re-sends the lease even though the dimensions match.
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47, force: true)
+        await waitUntil("forced lease") {
+            socket.calls.filter { $0 == .lease("b1", cols: 52, rows: 47) }.count == 2
+        }
+    }
+
     private static func crc32(_ data: Data) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
         for byte in data {

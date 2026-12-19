@@ -63,9 +63,9 @@ enum IOSActivityState: Int, Comparable, CaseIterable, Sendable {
     }
 }
 
-/// Tracks per-block viewed state so attention dots clear as soon as a pane is opened or focused,
-/// never reappear on a pane while it is being viewed, and persist across app relaunches in
-/// `UserDefaults` (block IDs and timestamps only; no secrets).
+/// Tracks per-block viewed state scoped by host ID so attention dots clear as soon as a pane
+/// is opened or focused, never reappear while viewed, drop closed blocks when a host's blocks
+/// load, and coalesce persistence writes to `UserDefaults` (block IDs and timestamps only; no secrets).
 @MainActor
 final class IOSUnreadTracker: ObservableObject {
     static let shared = IOSUnreadTracker()
@@ -76,54 +76,96 @@ final class IOSUnreadTracker: ObservableObject {
         let activity: String?
     }
 
-    private struct PersistedState: Codable {
+    private struct HostState: Codable, Equatable {
         var viewed: [String: Snapshot]
         var manualUnread: [String]
     }
 
-    private static let defaultsKey = "KoreIOSUnreadStateV1"
-    private static let maxPersistedEntries = 512
+    private struct PersistedState: Codable {
+        var hosts: [String: HostState]
+    }
 
-    @Published private var viewed: [String: Snapshot] = [:]
-    @Published private var manualUnread: Set<String> = []
+    private static let defaultsKey = "KoreIOSUnreadStateV2"
+    private static let maxEntriesPerHost = 512
+    private static let maxHosts = 32
+    private static let persistDebounce: Duration = .seconds(1)
+
+    @Published private var viewedByHost: [String: [String: Snapshot]] = [:]
+    @Published private var manualUnreadByHost: [String: Set<String>] = [:]
+
+    private var persistTask: Task<Void, Never>?
+    private var isDirty = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private init() {
         loadPersistedState()
+        let center = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushPersist()
+                }
+            }
+            lifecycleObservers.append(token)
+        }
     }
 
-    func markViewed(block: KoreBlock) {
-        let removedManual = manualUnread.remove(block.id) != nil
+    private func hostKey(for block: KoreBlock, fallbackHostID: String?) -> String {
+        if !block.hostID.isEmpty { return block.hostID }
+        if let fallbackHostID, !fallbackHostID.isEmpty { return fallbackHostID }
+        return "default"
+    }
+
+    func markViewed(block: KoreBlock, hostID: String? = nil) {
+        let host = hostKey(for: block, fallbackHostID: hostID)
+        var manual = manualUnreadByHost[host] ?? []
+        let removedManual = manual.remove(block.id) != nil
+        if removedManual {
+            if manual.isEmpty {
+                manualUnreadByHost.removeValue(forKey: host)
+            } else {
+                manualUnreadByHost[host] = manual
+            }
+        }
         let snap = Snapshot(updatedAt: block.updatedAt, status: block.status, activity: block.agent?.activity)
+        var viewed = viewedByHost[host] ?? [:]
         let changedViewed = viewed[block.id] != snap
         if changedViewed {
             viewed[block.id] = snap
+            viewedByHost[host] = viewed
         }
         if removedManual || changedViewed {
-            persistState()
+            schedulePersist()
         }
     }
 
-    func toggleUnread(block: KoreBlock) {
-        if hasUnreadAttention(block: block, pane: nil) {
-            markViewed(block: block)
+    func toggleUnread(block: KoreBlock, hostID: String? = nil) {
+        if hasUnreadAttention(block: block, pane: nil, hostID: hostID) {
+            markViewed(block: block, hostID: hostID)
         } else {
-            manualUnread.insert(block.id)
-            persistState()
+            let host = hostKey(for: block, fallbackHostID: hostID)
+            var manual = manualUnreadByHost[host] ?? []
+            if manual.insert(block.id).inserted {
+                manualUnreadByHost[host] = manual
+                schedulePersist()
+            }
         }
     }
 
     func hasUnreadAttention(
         block: KoreBlock?,
         pane: KoreTerminalPaneState? = nil,
-        isCurrentlyViewed: Bool = false
+        isCurrentlyViewed: Bool = false,
+        hostID: String? = nil
     ) -> Bool {
         guard let block else { return false }
-        if manualUnread.contains(block.id) { return true }
+        let host = hostKey(for: block, fallbackHostID: hostID)
+        if manualUnreadByHost[host]?.contains(block.id) == true { return true }
         if isCurrentlyViewed { return false }
         guard let state = IOSActivityState(block: block, pane: pane), state.needsAttention else {
             return false
         }
-        if let seen = viewed[block.id],
+        if let seen = viewedByHost[host]?[block.id],
            block.updatedAt <= seen.updatedAt,
            block.status == seen.status,
            block.agent?.activity == seen.activity {
@@ -132,24 +174,101 @@ final class IOSUnreadTracker: ObservableObject {
         return true
     }
 
+    /// Drops persisted unread/viewed entries for blocks that no longer exist on `hostID`.
+    func prune(hostID: String?, keeping blockIDs: Set<String>) {
+        guard let hostID, !hostID.isEmpty else { return }
+        var changed = false
+        if let existingViewed = viewedByHost[hostID] {
+            let filtered = existingViewed.filter { blockIDs.contains($0.key) }
+            if filtered.count != existingViewed.count {
+                if filtered.isEmpty {
+                    viewedByHost.removeValue(forKey: hostID)
+                } else {
+                    viewedByHost[hostID] = filtered
+                }
+                changed = true
+            }
+        }
+        if let existingManual = manualUnreadByHost[hostID] {
+            let filtered = existingManual.intersection(blockIDs)
+            if filtered.count != existingManual.count {
+                if filtered.isEmpty {
+                    manualUnreadByHost.removeValue(forKey: hostID)
+                } else {
+                    manualUnreadByHost[hostID] = filtered
+                }
+                changed = true
+            }
+        }
+        if changed {
+            schedulePersist()
+        }
+    }
+
     private func loadPersistedState() {
         guard let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
               let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) else {
             return
         }
-        viewed = decoded.viewed
-        manualUnread = Set(decoded.manualUnread)
+        var nextViewed: [String: [String: Snapshot]] = [:]
+        var nextManual: [String: Set<String>] = [:]
+        for (host, state) in decoded.hosts {
+            if !state.viewed.isEmpty {
+                nextViewed[host] = state.viewed
+            }
+            if !state.manualUnread.isEmpty {
+                nextManual[host] = Set(state.manualUnread)
+            }
+        }
+        viewedByHost = nextViewed
+        manualUnreadByHost = nextManual
     }
 
-    private func persistState() {
-        var prunedViewed = viewed
-        if prunedViewed.count > Self.maxPersistedEntries {
-            let newest = prunedViewed.sorted { $0.value.updatedAt > $1.value.updatedAt }
-                .prefix(Self.maxPersistedEntries)
-            prunedViewed = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
-            viewed = prunedViewed
+    private func schedulePersist() {
+        isDirty = true
+        persistTask?.cancel()
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.persistDebounce)
+            guard !Task.isCancelled, let self else { return }
+            self.flushPersist()
         }
-        let state = PersistedState(viewed: prunedViewed, manualUnread: Array(manualUnread).sorted())
+    }
+
+    func flushPersist() {
+        guard isDirty else { return }
+        isDirty = false
+        persistTask?.cancel()
+        persistTask = nil
+
+        let allHosts = Set(viewedByHost.keys).union(manualUnreadByHost.keys)
+        var hostsPayload: [String: HostState] = [:]
+        for host in allHosts {
+            var viewed = viewedByHost[host] ?? [:]
+            if viewed.count > Self.maxEntriesPerHost {
+                let newest = viewed.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                    .prefix(Self.maxEntriesPerHost)
+                viewed = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+                viewedByHost[host] = viewed
+            }
+            var manual = Array(manualUnreadByHost[host] ?? []).sorted()
+            if manual.count > Self.maxEntriesPerHost {
+                manual = Array(manual.suffix(Self.maxEntriesPerHost))
+                manualUnreadByHost[host] = Set(manual)
+            }
+            if !viewed.isEmpty || !manual.isEmpty {
+                hostsPayload[host] = HostState(viewed: viewed, manualUnread: manual)
+            }
+        }
+        if hostsPayload.count > Self.maxHosts {
+            let newestHosts = hostsPayload.sorted { lhs, rhs in
+                let lMax = lhs.value.viewed.values.map(\.updatedAt).max() ?? 0
+                let rMax = rhs.value.viewed.values.map(\.updatedAt).max() ?? 0
+                return lMax > rMax
+            }.prefix(Self.maxHosts)
+            hostsPayload = Dictionary(uniqueKeysWithValues: newestHosts.map { ($0.key, $0.value) })
+        }
+
+        let state = PersistedState(hosts: hostsPayload)
         if let data = try? JSONEncoder().encode(state) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
@@ -363,6 +482,55 @@ enum IOSBlockPresentation {
             return String(sessionID.dropFirst("session:".count))
         }
         return sessionID
+    }
+
+    /// Returns the human-readable session subtitle from the object model (`KoreSessionSummary.label`
+    /// or `KoreSessionView.label`), falling back to a readable block name, host label, or stripped ID.
+    static func sessionSubtitle(
+        sessionID: String?,
+        objectModel: KoreAdaptedObjectModel?,
+        sessions: [KoreSessionSummary] = [],
+        block: KoreBlock? = nil,
+        fallbackHost: KoreHost? = nil
+    ) -> String {
+        if let sid = sessionID,
+           let summary = sessions.first(where: { $0.sessionID == sid && !$0.label.isEmpty }) {
+            return summary.label
+        }
+        if let label = objectModel?.view.label, !label.isEmpty {
+            return label
+        }
+        if let name = block?.name, !name.isEmpty, name != block?.id {
+            return name
+        }
+        if let fallbackHost {
+            return hostDisplayName(fallbackHost)
+        }
+        if let sessionID, !sessionID.isEmpty {
+            return sessionDisplayName(sessionID)
+        }
+        return "Session"
+    }
+
+    /// Returns a human-readable header for a session group in the Sessions list:
+    /// prefers a matching `KoreSessionSummary.label` or `KoreSessionView.label`, then a
+    /// readable block name when distinct from the displayed title, and finally the stripped ID.
+    static func sessionSectionTitle(
+        sessionID: String,
+        objectModel: KoreAdaptedObjectModel?,
+        sessions: [KoreSessionSummary] = [],
+        blocks: [KoreBlock] = []
+    ) -> String {
+        if let summary = sessions.first(where: { $0.sessionID == sessionID && !$0.label.isEmpty }) {
+            return summary.label
+        }
+        if let view = objectModel?.view, view.sessionID == sessionID, !view.label.isEmpty {
+            return view.label
+        }
+        if let first = blocks.first, !first.name.isEmpty, first.name != first.id {
+            return first.name
+        }
+        return sessionDisplayName(sessionID)
     }
 
     static func taskSummary(block: KoreBlock?, state: IOSActivityState?) -> String {

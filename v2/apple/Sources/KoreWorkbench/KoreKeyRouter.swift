@@ -289,8 +289,14 @@ public struct KoreKeyRouter: Sendable {
         return .perform(KoreKeyPerform(binding: top, keys: prefix))
     }
 
-    private func repeats(_ action: String) -> Bool {
-        (keymap.actions ?? KoreActionCatalog.rexMac).repeats(action)
+    /// Whether holding a key bound to `action` should run it again under this
+    /// router's keymap (shared by router repeat checks and platform key-command
+    /// builders).
+    public func repeats(_ action: String) -> Bool {
+        let catalog = keymap.actions ?? KoreActionCatalog.rexMac
+        if let info = catalog[action] { return info.repeats }
+        let canonical = catalog.canonical(KoreActionInvocation(action: action)).action
+        return catalog.repeats(canonical)
     }
 
     private func hints(_ candidates: [KoreResolvedBinding], prefix: [KoreKeyChord]) -> [KoreSequenceHint] {

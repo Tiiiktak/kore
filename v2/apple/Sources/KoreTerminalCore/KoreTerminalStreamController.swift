@@ -447,13 +447,21 @@ public final class KoreTerminalStreamController: ObservableObject {
     }
 
     /// The size a pane's view fits. Sent with the resize lease now and again
-    /// whenever the block is subscribed.
-    public func reportViewportSize(blockID: String, cols: Int, rows: Int) {
+    /// whenever the block is subscribed. Pass `force: true` to re-send the
+    /// lease even when `(cols, rows)` matches the last reported size (for
+    /// example when a pane becomes visible again after another client resized it).
+    public func reportViewportSize(blockID: String, cols: Int, rows: Int, force: Bool = false) {
         guard cols > 0, rows > 0, panes[blockID] != nil else { return }
-        if let current = desiredSizes[blockID], current == (cols, rows) { return }
+        if !force, let current = desiredSizes[blockID], current == (cols, rows) { return }
         desiredSizes[blockID] = (cols, rows)
         guard subscribed.contains(blockID) else { return }
         enqueue { try await $0.takeLease(name: blockID, cols: UInt16(clamping: cols), rows: UInt16(clamping: rows)) }
+    }
+
+    /// Clears the cached desired size for `blockID` so future reconnects or
+    /// resubscribes do not re-send a size for a pane that is no longer visible.
+    public func releaseViewportSize(blockID: String) {
+        desiredSizes.removeValue(forKey: blockID)
     }
 
     // MARK: - History

@@ -184,9 +184,14 @@ struct IOSSessionsListView: View {
             if !query.isEmpty {
                 let title = IOSBlockPresentation.displayTitle(block, fallback: id).lowercased()
                 let cwd = (IOSBlockPresentation.abbreviatedCwd(block) ?? "").lowercased()
-                let sessionName = IOSBlockPresentation.sessionDisplayName(session).lowercased()
+                let sessionName = IOSBlockPresentation.sessionSectionTitle(
+                    sessionID: session,
+                    objectModel: model.objectModel,
+                    blocks: [block]
+                ).lowercased()
+                let sessionID = IOSBlockPresentation.sessionDisplayName(session).lowercased()
                 let summary = IOSBlockPresentation.taskSummary(block: block, state: state).lowercased()
-                if !title.contains(query) && !cwd.contains(query) && !sessionName.contains(query) && !summary.contains(query) {
+                if !title.contains(query) && !cwd.contains(query) && !sessionName.contains(query) && !sessionID.contains(query) && !summary.contains(query) {
                     return false
                 }
             }
@@ -277,7 +282,7 @@ struct IOSSessionsListView: View {
     private func sessionSubSection(session: String, blockIDs: [String]) -> some View {
         let isCollapsed = collapsedSessions.contains(session)
         return VStack(alignment: .leading, spacing: 6) {
-            sessionHeaderRow(session: session, isCollapsed: isCollapsed)
+            sessionHeaderRow(session: session, blockIDs: blockIDs, isCollapsed: isCollapsed)
 
             if !isCollapsed {
                 if style == .iphoneCard {
@@ -305,9 +310,14 @@ struct IOSSessionsListView: View {
         }
     }
 
-    private func sessionHeaderRow(session: String, isCollapsed: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text(IOSBlockPresentation.sessionDisplayName(session))
+    private func sessionHeaderRow(session: String, blockIDs: [String], isCollapsed: Bool) -> some View {
+        let sectionTitle = IOSBlockPresentation.sessionSectionTitle(
+            sessionID: session,
+            objectModel: model.objectModel,
+            blocks: blockIDs.compactMap(model.block(_:))
+        )
+        return HStack(spacing: 8) {
+            Text(sectionTitle)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(colorScheme == .dark ? Color(koreHex: KorePalette.textSecondaryDark) : Color(koreHex: KorePalette.textSecondaryLight))
                 .lineLimit(1)

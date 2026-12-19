@@ -84,8 +84,11 @@ struct IOSWorkspaceRootView: View {
                 }
             }
         }
-        .onChange(of: model.blocks.map(\.id)) { _, _ in
+        .onChange(of: model.blocks.map(\.id)) { _, ids in
             shell.reconcileSelection(in: model)
+            if model.connected, let hostID = model.host?.hostID {
+                IOSUnreadTracker.shared.prune(hostID: hostID, keeping: Set(ids))
+            }
             applyDebugScreenIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: .koreIOSOpenComposer)) { note in

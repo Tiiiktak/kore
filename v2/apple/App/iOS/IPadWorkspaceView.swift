@@ -30,6 +30,7 @@ struct IPadWorkspaceView: View {
 
     @Namespace private var headerNS
     @State private var headerSize = CGSize(width: 360, height: 36)
+    @State private var overrideCompactPager = false
 
     static let minimumMultiPaneColumns = 40
     private static let paneGutter: CGFloat = 6
@@ -68,13 +69,19 @@ struct IPadWorkspaceView: View {
         )
     }
 
-    private var estimatedCellWidth: CGFloat {
+    private var estimatedCellSize: CGSize {
         let measured = KoreTerminalFont(
             name: terminalFont.name,
             pointSize: terminalFont.size,
             scale: max(1, displayScale)
-        ).metrics.pointSize.width
-        return measured > 0 ? measured : max(6, terminalFont.size * 0.6)
+        ).metrics.pointSize
+        let width = measured.width > 0 ? measured.width : max(6, terminalFont.size * 0.6)
+        let height = measured.height > 0 ? measured.height : max(12, terminalFont.size * 1.2)
+        return CGSize(width: width, height: height)
+    }
+
+    private var estimatedCellWidth: CGFloat {
+        estimatedCellSize.width
     }
 
     var body: some View {
@@ -163,10 +170,11 @@ struct IPadWorkspaceView: View {
             let detailSize = detailProxy.size
             let window = model.objectModel?.view.windows.first
             let paneIDs = window?.blockIDs ?? model.blocks.map(\.id)
-            let usePager = model.connected
+            let layoutWouldUsePager = model.connected
                 && window != nil
                 && !(window?.blockIDs.isEmpty ?? true)
                 && shouldUseCompactPager(for: window!, in: detailSize)
+            let usePager = layoutWouldUsePager && !overrideCompactPager
 
             ZStack(alignment: .topLeading) {
                 if !model.connected {
@@ -181,6 +189,7 @@ struct IPadWorkspaceView: View {
                             stickyModifiers: shell.stickyModifiers,
                             gutterColor: gutterColor,
                             headerOcclusionRect: headerOcclusionRect,
+                            cellSize: estimatedCellSize,
                             minimumColsToReport: window.blockIDs.count > 1 && window.zoomedBlockID == nil
                                 ? Self.minimumMultiPaneColumns
                                 : 20,
@@ -196,13 +205,18 @@ struct IPadWorkspaceView: View {
                         minimumColsToReport: 20,
                         headerClearance: headerOcclusionRect.maxY,
                         menuTopInset: 10,
+                        showPaneMenu: false,
                         onSelectPane: { selectPane($0) }
                     )
                 } else {
                     emptyDetail
                 }
 
-                floatingDetailHeaderBar(detailWidth: detailSize.width)
+                floatingDetailHeaderBar(
+                    detailWidth: detailSize.width,
+                    layoutWouldUsePager: layoutWouldUsePager,
+                    usePager: usePager
+                )
                     .onGeometryChange(for: CGSize.self) { proxy in
                         proxy.size
                     } action: { newSize in
@@ -222,6 +236,11 @@ struct IPadWorkspaceView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: layoutWouldUsePager) { _, wouldUsePager in
+                if !wouldUsePager && overrideCompactPager {
+                    overrideCompactPager = false
+                }
+            }
             .koreSafeAreaBar(edge: .bottom) {
                 if shell.composerExpanded, let activeID = focusedBlockID, model.connected {
                     IOSComposerBar(
@@ -301,6 +320,7 @@ struct IPadWorkspaceView: View {
                     minimumColsToReport: 20,
                     headerClearance: headerOcclusionRect.maxY,
                     menuTopInset: menuTopInset,
+                    showPaneMenu: false,
                     onSelectPane: { selectPane($0) }
                 )
                 .tag(id)
@@ -319,7 +339,11 @@ struct IPadWorkspaceView: View {
 
     // MARK: - Floating Detail Header Bar + Liquid Glass Title Pill (Spec §1.3 & §2.4 / S6, S8)
 
-    private func floatingDetailHeaderBar(detailWidth: CGFloat) -> some View {
+    private func floatingDetailHeaderBar(
+        detailWidth: CGFloat,
+        layoutWouldUsePager: Bool,
+        usePager: Bool
+    ) -> some View {
         let id = focusedBlockID ?? ""
         let block = focusedBlock
         let title = IOSBlockPresentation.displayTitle(block, fallback: model.connected ? "Terminal" : "Kore")
@@ -332,9 +356,12 @@ struct IPadWorkspaceView: View {
             isCurrentlyViewed: scenePhase == .active
         )
         let paneCount = model.objectModel?.view.windows.first?.blockIDs.count ?? max(1, model.blocks.count)
-        let sessionSubtitle = (block?.sessionID ?? shell.selectedSessionID ?? model.selectedSession)
-            .map(IOSBlockPresentation.sessionDisplayName)
-            ?? IOSBlockPresentation.hostDisplayName(model.host)
+        let sessionSubtitle = IOSBlockPresentation.sessionSubtitle(
+            sessionID: block?.sessionID ?? shell.selectedSessionID ?? model.selectedSession,
+            objectModel: model.objectModel,
+            block: block,
+            fallbackHost: model.host
+        )
         let usesDarkChrome = hasActiveTerminal || colorScheme == .dark
         let primaryForeground: Color = usesDarkChrome ? .white : Color(koreHex: KorePalette.textPrimaryLight)
         let secondaryForeground: Color = usesDarkChrome ? Color(koreHex: 0x8E8E93) : Color(koreHex: KorePalette.textSecondaryLight)
@@ -434,6 +461,19 @@ struct IPadWorkspaceView: View {
                         } label: {
                             Label("New Tab", systemImage: "plus.square")
                         }
+                        if layoutWouldUsePager {
+                            Button {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    overrideCompactPager.toggle()
+                                }
+                            } label: {
+                                Label(
+                                    usePager ? "Show Split Layout" : "Use Single-Pane Pager",
+                                    systemImage: usePager ? "rectangle.split.2x1" : "rectangle.stack"
+                                )
+                            }
+                        }
+
                         Button {
                             withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                                 shell.composerExpanded.toggle()
@@ -546,6 +586,7 @@ struct IPadWindowLayoutView: View {
     let stickyModifiers: IOSStickyModifierState
     let gutterColor: Color
     let headerOcclusionRect: CGRect
+    let cellSize: CGSize
     let minimumColsToReport: Int
     let onSelectPane: (String) -> Void
 
@@ -590,6 +631,7 @@ struct IPadWindowLayoutView: View {
                         minimumColsToReport: minimumColsToReport,
                         headerClearance: headerClearance,
                         menuTopInset: menuTopInset,
+                        showPaneMenu: layout.blocks.count > 1 && focusedBlockID != item.blockID,
                         onSelectPane: onSelectPane
                     )
                     .frame(width: cardFrame.width, height: cardFrame.height)
@@ -610,7 +652,16 @@ struct IPadWindowLayoutView: View {
                             DragGesture(minimumDistance: 2, coordinateSpace: .named("ipad-window"))
                                 .onChanged { value in
                                     let point = CGPoint(x: value.location.x + gutter / 2, y: value.location.y + gutter / 2)
-                                    drag = (divider.splitID, divider.ratio(at: point))
+                                    let raw = divider.ratio(at: point)
+                                    let clamped = IOSWindowRatio.clampedRatio(
+                                        raw,
+                                        for: divider,
+                                        in: window,
+                                        minimumCols: IPadWorkspaceView.minimumMultiPaneColumns,
+                                        cellSize: cellSize,
+                                        gutter: gutter
+                                    )
+                                    drag = (divider.splitID, clamped)
                                 }
                                 .onEnded { _ in
                                     guard let final = drag, final.splitID == divider.splitID else { return }
@@ -621,7 +672,15 @@ struct IPadWindowLayoutView: View {
                                 }
                         )
                         .onTapGesture(count: 2) {
-                            Task { await model.resizeSplit(id: divider.splitID, ratio: 0.5) }
+                            let reset = IOSWindowRatio.clampedRatio(
+                                0.5,
+                                for: divider,
+                                in: window,
+                                minimumCols: IPadWorkspaceView.minimumMultiPaneColumns,
+                                cellSize: cellSize,
+                                gutter: gutter
+                            )
+                            Task { await model.resizeSplit(id: divider.splitID, ratio: reset) }
                         }
                         .accessibilityLabel("Split Divider")
                 }
@@ -642,6 +701,7 @@ private struct IPadPaneCardView: View {
     let minimumColsToReport: Int
     let headerClearance: CGFloat
     let menuTopInset: CGFloat
+    var showPaneMenu: Bool = true
     let onSelectPane: (String) -> Void
 
     private var block: KoreBlock? { model.block(id) }
@@ -667,48 +727,50 @@ private struct IPadPaneCardView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            // Per-pane overflow button anchored top-right, pushed below the header when overlapping.
-            Menu {
-                Button {
-                    Task { await model.split(block: id, direction: "right") }
+            if showPaneMenu {
+                // Per-pane overflow button for unfocused sibling panes, pushed below the header when overlapping.
+                Menu {
+                    Button {
+                        Task { await model.split(block: id, direction: "right") }
+                    } label: {
+                        Label("Split Right", systemImage: "rectangle.split.2x1")
+                    }
+                    Button {
+                        Task { await model.split(block: id, direction: "down") }
+                    } label: {
+                        Label("Split Down", systemImage: "rectangle.split.1x2")
+                    }
+                    Button {
+                        Task { await model.zoom(block: id) }
+                    } label: {
+                        let zoomed = model.effectiveZoomedBlock == id
+                        Label(
+                            zoomed ? "Unzoom Pane" : "Zoom Pane",
+                            systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                        )
+                    }
+                    Divider()
+                    Button {
+                        UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID, blockID: id)
+                    } label: {
+                        Label("Copy Tab Link", systemImage: "link")
+                    }
+                    Button(role: .destructive) {
+                        Task { await model.closeBlock(id) }
+                    } label: {
+                        Label("Close Pane", systemImage: "xmark")
+                    }
                 } label: {
-                    Label("Split Right", systemImage: "rectangle.split.2x1")
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Color(koreHex: 0x8E8E93))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
                 }
-                Button {
-                    Task { await model.split(block: id, direction: "down") }
-                } label: {
-                    Label("Split Down", systemImage: "rectangle.split.1x2")
-                }
-                Button {
-                    Task { await model.zoom(block: id) }
-                } label: {
-                    let zoomed = model.effectiveZoomedBlock == id
-                    Label(
-                        zoomed ? "Unzoom Pane" : "Zoom Pane",
-                        systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
-                    )
-                }
-                Divider()
-                Button {
-                    UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID, blockID: id)
-                } label: {
-                    Label("Copy Tab Link", systemImage: "link")
-                }
-                Button(role: .destructive) {
-                    Task { await model.closeBlock(id) }
-                } label: {
-                    Label("Close Pane", systemImage: "xmark")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(Color(koreHex: 0x8E8E93))
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
+                .padding(.top, menuTopInset)
+                .padding(.trailing, 10)
+                .accessibilityLabel("Pane Actions")
             }
-            .padding(.top, menuTopInset)
-            .padding(.trailing, 10)
-            .accessibilityLabel("Pane Actions")
         }
         .background(IOSBlockPresentation.terminalSurfaceColor)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -726,8 +788,90 @@ private struct IPadPaneCardView: View {
     }
 }
 
-/// Live preview helper applying a dragged split ratio to `KoreWindowView`.
+/// Live preview & divider-clamping helper for `KoreWindowView`.
 private enum IOSWindowRatio {
+    /// Clamps a dragged split ratio so no leaf pane drops below `minimumCols` columns
+    /// (preventing a divider drag from collapsing the workspace into the compact pager).
+    static func clampedRatio(
+        _ proposed: Double,
+        for divider: KoreDividerFrame,
+        in window: KoreWindowView,
+        minimumCols: Int,
+        cellSize: CGSize,
+        gutter: CGFloat
+    ) -> Double {
+        let baseClamped = min(max(proposed, 0.05), 0.95)
+        guard let split = findSplit(divider.splitID, in: window) else { return baseClamped }
+
+        switch divider.direction {
+        case .horizontal:
+            let splitWidth = divider.splitFrame.width
+            guard splitWidth > 0 else { return baseClamped }
+            let horizontalChrome = 20 + 2 * KoreMetalTerminalView.contentInset
+            // +1pt safety margin guards against pixel snapping rounding a pane to 39 cols.
+            let minLeafWidth = ceil(CGFloat(minimumCols) * cellSize.width) + horizontalChrome + gutter + 1
+            let beforeMin = minimumWidth(of: split.before, minLeafWidth: minLeafWidth)
+            let afterMin = minimumWidth(of: split.after, minLeafWidth: minLeafWidth)
+            let lo = max(0.05, Double(beforeMin / splitWidth))
+            let hi = min(0.95, 1.0 - Double(afterMin / splitWidth))
+            guard lo <= hi else { return baseClamped }
+            return min(max(baseClamped, lo), hi)
+
+        case .vertical:
+            let splitHeight = divider.splitFrame.height
+            guard splitHeight > 0 else { return baseClamped }
+            let verticalChrome = 18 + 2 * KoreMetalTerminalView.contentInset
+            let minLeafHeight = ceil(5 * cellSize.height) + verticalChrome + gutter + 1
+            let beforeMin = minimumHeight(of: split.before, minLeafHeight: minLeafHeight)
+            let afterMin = minimumHeight(of: split.after, minLeafHeight: minLeafHeight)
+            let lo = max(0.05, Double(beforeMin / splitHeight))
+            let hi = min(0.95, 1.0 - Double(afterMin / splitHeight))
+            guard lo <= hi else { return baseClamped }
+            return min(max(baseClamped, lo), hi)
+        }
+    }
+
+    private static func findSplit(_ splitID: String, in window: KoreWindowView) -> KoreViewSplit? {
+        for layer in window.layers {
+            if let root = layer.layout, let found = findSplit(splitID, in: root) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func findSplit(_ splitID: String, in node: KoreViewLayoutNode) -> KoreViewSplit? {
+        guard let split = node.split else { return nil }
+        if split.splitID == splitID { return split }
+        return findSplit(splitID, in: split.before) ?? findSplit(splitID, in: split.after)
+    }
+
+    private static func minimumWidth(of node: KoreViewLayoutNode, minLeafWidth: CGFloat) -> CGFloat {
+        guard let split = node.split else { return minLeafWidth }
+        let before = minimumWidth(of: split.before, minLeafWidth: minLeafWidth)
+        let after = minimumWidth(of: split.after, minLeafWidth: minLeafWidth)
+        switch split.direction {
+        case .horizontal:
+            let r = min(max(split.ratio, 0.05), 0.95)
+            return max(before / CGFloat(r), after / CGFloat(1 - r))
+        case .vertical:
+            return max(before, after)
+        }
+    }
+
+    private static func minimumHeight(of node: KoreViewLayoutNode, minLeafHeight: CGFloat) -> CGFloat {
+        guard let split = node.split else { return minLeafHeight }
+        let before = minimumHeight(of: split.before, minLeafHeight: minLeafHeight)
+        let after = minimumHeight(of: split.after, minLeafHeight: minLeafHeight)
+        switch split.direction {
+        case .vertical:
+            let r = min(max(split.ratio, 0.05), 0.95)
+            return max(before / CGFloat(r), after / CGFloat(1 - r))
+        case .horizontal:
+            return max(before, after)
+        }
+    }
+
     static func apply(_ ratio: Double, toSplit splitID: String, in window: KoreWindowView) -> KoreWindowView {
         var window = window
         for index in window.layers.indices {

@@ -68,6 +68,11 @@ final class WorkspaceModel: ObservableObject {
     /// Last size each pane's view reported, kept for blocks that are not
     /// tracked yet; pruned to the blocks that exist.
     private var terminalSizes: [String: (cols: Int, rows: Int)] = [:]
+    #if os(iOS)
+    /// Active visible pane views currently claiming PTY size reporting for each block,
+    /// so releasing a hidden pane in one iPad scene never drops another visible scene's size.
+    private var visibleSizeReporters: [String: Set<UUID>] = [:]
+    #endif
     private var terminalObservers: [AnyCancellable] = []
     private var generation = 0
 
@@ -214,6 +219,9 @@ final class WorkspaceModel: ObservableObject {
         terminalLayoutTree = nil
         terminalPanes = [:]
         terminalSizes = [:]
+        #if os(iOS)
+        visibleSizeReporters = [:]
+        #endif
         terminalRTTms = nil
         terminalShouldRetry = false
         serverZoomedBlock = nil
@@ -292,10 +300,32 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
-    func reportTerminalSize(blockID: String, cols: Int, rows: Int) {
+    func reportTerminalSize(blockID: String, cols: Int, rows: Int, force: Bool = false) {
         terminalSizes[blockID] = (cols, rows)
-        terminalStream?.reportViewportSize(blockID: blockID, cols: cols, rows: rows)
+        terminalStream?.reportViewportSize(blockID: blockID, cols: cols, rows: rows, force: force)
     }
+
+    #if os(iOS)
+    func registerVisibleSizeReporter(_ token: UUID, for blockID: String) {
+        visibleSizeReporters[blockID, default: []].insert(token)
+    }
+
+    func unregisterVisibleSizeReporter(_ token: UUID, for blockID: String) {
+        guard var tokens = visibleSizeReporters[blockID] else { return }
+        tokens.remove(token)
+        if tokens.isEmpty {
+            visibleSizeReporters.removeValue(forKey: blockID)
+            releaseTerminalSize(blockID: blockID)
+        } else {
+            visibleSizeReporters[blockID] = tokens
+        }
+    }
+
+    func releaseTerminalSize(blockID: String) {
+        terminalSizes.removeValue(forKey: blockID)
+        terminalStream?.releaseViewportSize(blockID: blockID)
+    }
+    #endif
 
     func loadScrollback(blockID: String, count: Int = 200) {
         terminalStream?.loadScrollback(blockID: blockID, count: count)
@@ -586,6 +616,9 @@ final class WorkspaceModel: ObservableObject {
         guard connected, let terminalStream else { return }
         let known = Set(blocks.map(\.id))
         terminalSizes = terminalSizes.filter { known.contains($0.key) }
+        #if os(iOS)
+        visibleSizeReporters = visibleSizeReporters.filter { known.contains($0.key) }
+        #endif
         let tracked = visibleTerminalBlocks()
         terminalStream.setTrackedBlocks(tracked)
         for id in tracked {

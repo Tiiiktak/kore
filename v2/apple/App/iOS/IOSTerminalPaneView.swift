@@ -8,12 +8,16 @@ import KoreTerminalCore
 /// pager panes or sizes narrower than the pane's real visible minimum).
 struct IOSTerminalPaneView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.scenePhase) private var scenePhase
     let id: String
     let isActive: Bool
     let stickyModifiers: IOSStickyModifierState
     var reportsSize: Bool = true
     var minimumColsToReport: Int = 20
     let onActivate: () -> Void
+
+    @State private var fallbackReporterToken = UUID()
+    @State private var fallbackLastSize: (cols: Int, rows: Int)?
 
     var body: some View {
         if KoreTerminalStreamController.usesEngine {
@@ -31,12 +35,49 @@ struct IOSTerminalPaneView: View {
                 isActive: isActive,
                 onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
                 onResize: { cols, rows in
-                    guard reportsSize, cols >= minimumColsToReport, rows >= 5 else { return }
-                    model.reportTerminalSize(blockID: id, cols: cols, rows: rows)
+                    fallbackLastSize = (cols, rows)
+                    reportFallbackSize(cols: cols, rows: rows, force: false)
                 },
                 onLoadScrollback: { model.loadScrollback(blockID: id) }
             )
+            .onAppear {
+                if reportsSize, let size = fallbackLastSize {
+                    reportFallbackSize(cols: size.cols, rows: size.rows, force: true)
+                }
+            }
+            .onDisappear {
+                model.unregisterVisibleSizeReporter(fallbackReporterToken, for: id)
+            }
+            .onChange(of: id) { oldID, _ in
+                model.unregisterVisibleSizeReporter(fallbackReporterToken, for: oldID)
+                if reportsSize, let size = fallbackLastSize {
+                    reportFallbackSize(cols: size.cols, rows: size.rows, force: true)
+                }
+            }
+            .onChange(of: reportsSize) { _, nowReporting in
+                if nowReporting {
+                    if let size = fallbackLastSize {
+                        reportFallbackSize(cols: size.cols, rows: size.rows, force: true)
+                    }
+                } else {
+                    model.unregisterVisibleSizeReporter(fallbackReporterToken, for: id)
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active, reportsSize, let size = fallbackLastSize {
+                    reportFallbackSize(cols: size.cols, rows: size.rows, force: true)
+                }
+            }
         }
+    }
+
+    private func reportFallbackSize(cols: Int, rows: Int, force: Bool) {
+        guard reportsSize, cols >= minimumColsToReport, rows >= 5 else {
+            model.unregisterVisibleSizeReporter(fallbackReporterToken, for: id)
+            return
+        }
+        model.registerVisibleSizeReporter(fallbackReporterToken, for: id)
+        model.reportTerminalSize(blockID: id, cols: cols, rows: rows, force: force)
     }
 }
 
@@ -87,7 +128,9 @@ private struct IOSTerminalMetalScreenView: View {
     @State private var layout: KoreTerminalLayout?
     @State private var markedText = ""
     @State private var markedCaret: Int?
+    @State private var reporterToken = UUID()
     @Environment(\.koreTerminalFont) private var font
+    @Environment(\.scenePhase) private var scenePhase
 
     init(
         id: String,
@@ -136,7 +179,7 @@ private struct IOSTerminalMetalScreenView: View {
                 drawsOpaqueBackground: true,
                 onLayoutChange: { next in
                     layout = next
-                    reportSize(next)
+                    reportSize(next, force: false)
                 }
             )
             if screen.grid == nil {
@@ -156,14 +199,34 @@ private struct IOSTerminalMetalScreenView: View {
             )
         }
         .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
-        .onChange(of: id) { _, _ in
-            if let layout { reportSize(layout) }
+        .onAppear {
+            if reportsSize, let layout {
+                reportSize(layout, force: true)
+            }
+        }
+        .onDisappear {
+            model.unregisterVisibleSizeReporter(reporterToken, for: id)
+        }
+        .onChange(of: id) { oldID, _ in
+            model.unregisterVisibleSizeReporter(reporterToken, for: oldID)
+            if reportsSize, let layout {
+                reportSize(layout, force: true)
+            }
             markedText = ""
             markedCaret = nil
         }
         .onChange(of: reportsSize) { _, nowReporting in
-            if nowReporting, let layout {
-                reportSize(layout)
+            if nowReporting {
+                if let layout {
+                    reportSize(layout, force: true)
+                }
+            } else {
+                model.unregisterVisibleSizeReporter(reporterToken, for: id)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active, reportsSize, let layout {
+                reportSize(layout, force: true)
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -192,7 +255,17 @@ private struct IOSTerminalMetalScreenView: View {
         return TerminalPointerConfig(
             cellSize: layout?.metrics.pointSize ?? CGSize(width: 8, height: 16),
             contentInset: KoreMetalTerminalView.contentInset,
-            onActivate: onActivate,
+            onActivate: {
+                if reportsSize, let layout {
+                    let targetCols = min(500, layout.cols)
+                    let targetRows = min(200, layout.rows)
+                    let viewport = model.terminalPane(for: id)?.viewport
+                    if viewport == nil || viewport?.cols != targetCols || viewport?.rows != targetRows {
+                        reportSize(layout, force: true)
+                    }
+                }
+                onActivate()
+            },
             onWheel: { model.terminalWheel(blockID: id, lines: $0, cell: $1, modifiers: $2) },
             onSelectionBegin: { model.beginTerminalSelection(blockID: id, at: $0, rectangular: $1, granularity: $2) },
             onSelectionExtend: { model.extendTerminalSelection(blockID: id, to: $0) },
@@ -225,16 +298,20 @@ private struct IOSTerminalMetalScreenView: View {
 
     /// Reports the pane's real visible size only when this pane is permitted to report
     /// (e.g. visible in pager or readable in multi-pane layout) and meets the minimum column threshold.
-    private func reportSize(_ layout: KoreTerminalLayout) {
+    /// Releases the cached size if the pane is hidden or falls below its visible minimum.
+    private func reportSize(_ layout: KoreTerminalLayout, force: Bool) {
         guard reportsSize,
               layout.cols >= minimumColsToReport,
               layout.rows >= 5 else {
+            model.unregisterVisibleSizeReporter(reporterToken, for: id)
             return
         }
+        model.registerVisibleSizeReporter(reporterToken, for: id)
         model.reportTerminalSize(
             blockID: id,
             cols: min(500, layout.cols),
-            rows: min(200, layout.rows)
+            rows: min(200, layout.rows),
+            force: force
         )
     }
 }

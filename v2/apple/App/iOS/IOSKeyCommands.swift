@@ -423,8 +423,41 @@ final class IOSWorkspaceActions: ObservableObject {
         case command
     }
 
+    enum HardwareKeyResult: Equatable {
+        case forwarded
+        case consumed(shouldRepeat: Bool)
+        case suppressedByCommand
+    }
+
+    private struct KeyCommandsCacheKey: Equatable {
+        let keymapVersion: UInt64
+        let selector: Selector
+        let activeMode: String?
+        let connected: Bool
+        let hasPane: Bool
+        let hasUndoClose: Bool
+        let supportsSidebar: Bool
+        let hasShell: Bool
+    }
+
+    private final class CachedKeyCommandsEntry {
+        weak var scene: UIWindowScene?
+        let hadScene: Bool
+        let key: KeyCommandsCacheKey
+        let commands: [UIKeyCommand]
+
+        init(scene: UIWindowScene?, key: KeyCommandsCacheKey, commands: [UIKeyCommand]) {
+            self.scene = scene
+            self.hadScene = scene != nil
+            self.key = key
+            self.commands = commands
+        }
+    }
+
     private var shells: [WeakShell] = []
     private var router: KoreKeyRouter
+    private var keymapVersion: UInt64 = 0
+    private var keyCommandsCache: [CachedKeyCommandsEntry] = []
     private var pendingTimer: Timer?
     private var routingScene: UIWindowScene?
     private var lastExecution: (canonical: KoreActionInvocation, source: ExecutionSource, uptime: TimeInterval)?
@@ -439,6 +472,21 @@ final class IOSWorkspaceActions: ObservableObject {
         router.isAvailable = { invocation in
             MainActor.assumeIsolated { IOSWorkspaceActions.shared.canPerform(invocation) }
         }
+    }
+
+    func replaceKeymap(_ newKeymap: KoreKeymap) {
+        keymap = newKeymap
+        router.replaceKeymap(newKeymap)
+        keymapVersion &+= 1
+        keyCommandsCache.removeAll()
+        syncRouterState()
+    }
+
+    /// Maps an action name to `UIMenuElement.RepeatBehavior` using the exact same
+    /// catalog lookup as `KoreKeyRouter` so non-repeating actions (split, close,
+    /// new tab, new session, zoom, etc.) never repeat when held via `UIKeyCommand`.
+    static func repeatBehavior(for action: String, in router: KoreKeyRouter) -> UIMenuElement.RepeatBehavior {
+        router.repeats(action) ? .repeatable : .nonRepeatable
     }
 
     func install(model: WorkspaceModel) {
@@ -489,10 +537,35 @@ final class IOSWorkspaceActions: ObservableObject {
         return label.isEmpty ? nil : label
     }
 
-    /// Builds `UIKeyCommand` descriptors directly from the active `KoreKeymap` for the iPadOS
-    /// Cmd-hold shortcut discoverability overlay, with `wantsPriorityOverSystemBehavior = true`
-    /// and human-readable labels taken from the keymap / action catalog.
+    /// Builds and caches `UIKeyCommand` descriptors directly from the active `KoreKeymap` for
+    /// the iPadOS Cmd-hold shortcut discoverability overlay, with `wantsPriorityOverSystemBehavior`,
+    /// catalog-driven `repeatBehavior`, and human-readable labels taken from the keymap / catalog.
+    /// Rebuilt only when the keymap, active mode, or command availability inputs change.
     func discoverableKeyCommands(action selector: Selector, in scene: UIWindowScene?) -> [UIKeyCommand] {
+        let targetShell = shell(for: scene)
+        let connected = model?.connected == true
+        let hasPane = connected && selectedBlock(for: targetShell) != nil
+        let hasUndoClose = connected && model?.undoCloseEntries.isEmpty == false
+        let supportsSidebar = targetShell?.supportsSidebar == true
+        let hasShell = targetShell != nil
+
+        let cacheKey = KeyCommandsCacheKey(
+            keymapVersion: keymapVersion,
+            selector: selector,
+            activeMode: activeMode,
+            connected: connected,
+            hasPane: hasPane,
+            hasUndoClose: hasUndoClose,
+            supportsSidebar: supportsSidebar,
+            hasShell: hasShell
+        )
+
+        if let hit = keyCommandsCache.first(where: {
+            ($0.hadScene ? $0.scene === scene : scene == nil) && $0.key == cacheKey
+        }) {
+            return hit.commands
+        }
+
         struct ChordKey: Hashable {
             let input: String
             let modifiersRaw: Int
@@ -539,8 +612,15 @@ final class IOSWorkspaceActions: ObservableObject {
             )
             cmd.discoverabilityTitle = label
             cmd.wantsPriorityOverSystemBehavior = true
+            cmd.repeatBehavior = Self.repeatBehavior(for: binding.action, in: router)
             commands.append(cmd)
         }
+
+        keyCommandsCache.removeAll { entry in
+            (entry.hadScene && entry.scene == nil)
+                || (entry.hadScene ? entry.scene === scene : scene == nil)
+        }
+        keyCommandsCache.append(CachedKeyCommandsEntry(scene: scene, key: cacheKey, commands: commands))
         return commands
     }
 
@@ -585,9 +665,8 @@ final class IOSWorkspaceActions: ObservableObject {
     }
 
     /// Routes every hardware keyboard press through `KoreKeyRouter` (not only Cmd chords).
-    /// Returns `true` when the keymap consumed the key so it is not forwarded to the PTY.
-    func handleHardwareKey(_ key: UIKey, in scene: UIWindowScene? = nil, isRepeat: Bool = false) -> Bool {
-        guard let press = KoreIOSKeyChord.press(for: key, isRepeat: isRepeat) else { return false }
+    func handleHardwareKey(_ key: UIKey, in scene: UIWindowScene? = nil, isRepeat: Bool = false) -> HardwareKeyResult {
+        guard let press = KoreIOSKeyChord.press(for: key, isRepeat: isRepeat) else { return .forwarded }
         let previousScene = routingScene
         routingScene = scene
         defer {
@@ -599,28 +678,27 @@ final class IOSWorkspaceActions: ObservableObject {
         let route = router.route(press, now: now)
         switch route {
         case .forward:
-            return false
+            return .forwarded
         case .swallowed:
-            return true
+            return .consumed(shouldRepeat: false)
         case .pending:
             schedulePendingTimeout()
-            return true
+            return .consumed(shouldRepeat: false)
         case .perform(let perform):
             let canonical = catalog.canonical(perform.invocation)
             // Guard against cross-source double-execution when UIKit fires a UIKeyCommand
-            // immediately before `pressesBegan` for the same chord. Same-source repeats are
-            // never suppressed.
+            // immediately before `pressesBegan` for the same chord. Keep `lastExecution`
+            // intact so the UIKeyCommand path remains the single owner of that held chord.
             if !isRepeat,
                let last = lastExecution,
                last.source == .command,
                last.canonical == canonical,
                now - last.uptime < 0.15 {
-                lastExecution = nil
-                return true
+                return .suppressedByCommand
             }
             lastExecution = (canonical, .router, now)
             execute(perform.invocation, in: scene)
-            return true
+            return .consumed(shouldRepeat: router.repeats(perform.binding.action))
         }
     }
 
@@ -634,7 +712,6 @@ final class IOSWorkspaceActions: ObservableObject {
            last.source == .router,
            last.canonical == canonical,
            now - last.uptime < 0.15 {
-            lastExecution = nil
             return
         }
         lastExecution = (canonical, .command, now)

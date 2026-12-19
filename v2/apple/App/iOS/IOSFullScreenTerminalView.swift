@@ -71,8 +71,12 @@ struct IOSFullScreenTerminalView: View {
     }
 
     private var sessionName: String {
-        guard let sid = activeBlock?.sessionID ?? shell.selectedSessionID ?? model.selectedSession else { return "session" }
-        return IOSBlockPresentation.sessionDisplayName(sid)
+        IOSBlockPresentation.sessionSubtitle(
+            sessionID: activeBlock?.sessionID ?? shell.selectedSessionID ?? model.selectedSession,
+            objectModel: model.objectModel,
+            block: activeBlock,
+            fallbackHost: model.host
+        )
     }
 
     var body: some View {

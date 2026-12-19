@@ -787,6 +787,8 @@ final class TerminalInputUIView: UIView, UITextInput {
     private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
     /// Presses consumed by `KoreKeyRouter`, so repeats route and releases don't leak to `super`.
     private var routedPresses: [ObjectIdentifier: UIKey] = [:]
+    /// Presses whose action already ran via `UIKeyCommand`, kept only so changes/releases don't leak to `super`.
+    private var suppressedCommandPresses: Set<ObjectIdentifier> = []
     private enum RepeatTarget {
         case encoded(KoreKeyEvent)
         case routed(UIKey)
@@ -831,12 +833,33 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     @objc private func handleDiscoverableKeyCommand(_ command: UIKeyCommand) {
+        if let input = command.input, hasHeldRoutedPress(input: input, modifiers: command.modifierFlags) {
+            return
+        }
         IOSWorkspaceActions.shared.performKeyCommand(command, in: window?.windowScene)
+    }
+
+    private func hasHeldRoutedPress(input: String, modifiers: UIKeyModifierFlags) -> Bool {
+        let relevantMask: UIKeyModifierFlags = [.command, .control, .alternate, .shift]
+        let targetMods = modifiers.intersection(relevantMask)
+        for key in routedPresses.values {
+            guard let press = KoreIOSKeyChord.press(for: key),
+                  let mapped = KoreIOSKeyChord.uiKeyCommandInput(press.chord) else { continue }
+            if mapped.input == input && mapped.modifiers.intersection(relevantMask) == targetMods {
+                return true
+            }
+        }
+        return false
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         pasteConfiguration = UIPasteConfiguration(forAccepting: String.self)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(handleAppResignActive(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleAppResignActive(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleSceneWillDeactivate(_:)), name: UIScene.willDeactivateNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleWindowDidResignKey(_:)), name: UIWindow.didResignKeyNotification, object: nil)
     }
 
     @available(*, unavailable)
@@ -845,8 +868,27 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         repeatDelayTimer?.invalidate()
         repeatIntervalTimer?.invalidate()
+    }
+
+    @objc private func handleAppResignActive(_ note: Notification) {
+        stopKeyRepeat()
+    }
+
+    @objc private func handleSceneWillDeactivate(_ note: Notification) {
+        if let scene = note.object as? UIScene, let myScene = window?.windowScene, scene !== myScene {
+            return
+        }
+        stopKeyRepeat()
+    }
+
+    @objc private func handleWindowDidResignKey(_ note: Notification) {
+        if let resigned = note.object as? UIWindow, let myWindow = window, resigned !== myWindow {
+            return
+        }
+        stopKeyRepeat()
     }
 
     override func didMoveToWindow() {
@@ -1049,7 +1091,13 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     private func fireKeyRepeat() {
-        guard isActive, isFirstResponder, !composer.hasMarkedText, window != nil,
+        guard isActive,
+              isFirstResponder,
+              !composer.hasMarkedText,
+              let window,
+              window.isKeyWindow,
+              UIApplication.shared.applicationState == .active,
+              window.windowScene == nil || window.windowScene?.activationState == .foregroundActive,
               let target = repeatingTarget else {
             stopKeyRepeat()
             return
@@ -1059,7 +1107,9 @@ final class TerminalInputUIView: UIView, UITextInput {
             event.action = .repeat
             keyboard?.onKey(event)
         case .routed(let key):
-            _ = IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene, isRepeat: true)
+            if case .consumed(shouldRepeat: false) = IOSWorkspaceActions.shared.handleHardwareKey(key, in: window.windowScene, isRepeat: true) {
+                stopKeyRepeat()
+            }
         }
     }
 
@@ -1077,15 +1127,23 @@ final class TerminalInputUIView: UIView, UITextInput {
         var passOn = Set<UIPress>()
         for press in presses {
             let pressID = ObjectIdentifier(press)
-            if !composer.hasMarkedText, let key = press.key,
-               IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene, isRepeat: false) {
-                activeStickyModifiers.clear()
-                routedPresses[pressID] = key
-                let isModifier = KorePhysicalKey(hidUsage: key.keyCode.rawValue)?.isModifier ?? false
-                if !isModifier {
-                    startKeyRepeat(for: pressID, target: .routed(key))
+            if !composer.hasMarkedText, let key = press.key {
+                switch IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene, isRepeat: false) {
+                case .forwarded:
+                    break
+                case .suppressedByCommand:
+                    activeStickyModifiers.clear()
+                    suppressedCommandPresses.insert(pressID)
+                    continue
+                case .consumed(let shouldRepeat):
+                    activeStickyModifiers.clear()
+                    routedPresses[pressID] = key
+                    let isModifier = KorePhysicalKey(hidUsage: key.keyCode.rawValue)?.isModifier ?? false
+                    if shouldRepeat && !isModifier {
+                        startKeyRepeat(for: pressID, target: .routed(key))
+                    }
+                    continue
                 }
-                continue
             }
             guard let key = press.key, case let .encode(keyEvent) = route(key, action: .press) else {
                 passOn.insert(press)
@@ -1104,7 +1162,7 @@ final class TerminalInputUIView: UIView, UITextInput {
     override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         let passOn = presses.filter {
             let id = ObjectIdentifier($0)
-            return encodedPresses[id] == nil && routedPresses[id] == nil
+            return encodedPresses[id] == nil && routedPresses[id] == nil && !suppressedCommandPresses.contains(id)
         }
         if !passOn.isEmpty { super.pressesChanged(passOn, with: event) }
     }
@@ -1130,6 +1188,8 @@ final class TerminalInputUIView: UIView, UITextInput {
                 keyEvent.action = .release
                 keyboard?.onKey(keyEvent)
             } else if routedPresses.removeValue(forKey: pressID) != nil {
+                continue
+            } else if suppressedCommandPresses.remove(pressID) != nil {
                 continue
             } else {
                 rest.insert(press)
