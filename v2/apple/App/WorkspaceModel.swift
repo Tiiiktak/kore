@@ -218,7 +218,7 @@ final class WorkspaceModel: ObservableObject {
     /// Encodes a key with the pane's terminal modes and the Option-as-Alt
     /// setting (`KoreOptionAsAlt`), then sends it.
     func sendTerminalKey(blockID: String, _ event: KoreKeyEvent) {
-        terminalStream?.sendKey(blockID: blockID, event, optionAsAlt: KoreOptionAsAlt.current())
+        terminalStream?.sendKey(blockID: blockID, event, optionAsAlt: KoreOptionAsAlt.effective())
     }
 
     /// Committed keyboard or input-method text, sent as typed.
@@ -238,7 +238,7 @@ final class WorkspaceModel: ObservableObject {
     /// The keyboard hooks of a pane's input view.
     func terminalKeyboard(blockID id: String, onPreedit: @escaping (String, Int?) -> Void = { _, _ in }) -> TerminalKeyboardConfig {
         TerminalKeyboardConfig(
-            optionAsAlt: { KoreOptionAsAlt.current() },
+            optionAsAlt: { KoreOptionAsAlt.effective() },
             onKey: { [weak self] in self?.sendTerminalKey(blockID: id, $0) },
             onText: { [weak self] in self?.sendTerminalText(blockID: id, $0) },
             onPaste: { [weak self] in self?.sendTerminalPaste(blockID: id, $0) },

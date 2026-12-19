@@ -184,6 +184,15 @@ final class KoreMacKeyInputTests: XCTestCase {
         XCTAssertFalse(ctrlC.text.unicodeScalars.contains { $0.value < 0x20 })
         XCTAssertFalse(ctrlC.consumedModifiers.contains(.control))
         XCTAssertEqual(KoreKeyEncoder().encode(ctrlC), Data([0x03]))
+
+        // Ctrl+[ as AppKit delivers it: characters ESC, layout character "[".
+        let ctrlBracket = KoreMacKeyInput.keyEvent(event(keyCode: 0x21, characters: "\u{1B}", ignoring: "[", flags: .control))
+        XCTAssertEqual(ctrlBracket.key, .bracketLeft)
+        XCTAssertEqual(KoreKeyEncoder().encode(ctrlBracket), Data([0x1B]))
+        let ctrlI = KoreMacKeyInput.keyEvent(event(keyCode: 0x22, characters: "\t", ignoring: "i", flags: .control))
+        XCTAssertEqual(KoreKeyEncoder().encode(ctrlI), Data([0x09]))
+        let ctrlM = KoreMacKeyInput.keyEvent(event(keyCode: 0x2E, characters: "\r", ignoring: "m", flags: .control))
+        XCTAssertEqual(KoreKeyEncoder().encode(ctrlM), Data([0x0D]))
     }
 
     func testOptionAsAltTranslationRemovesOption() {

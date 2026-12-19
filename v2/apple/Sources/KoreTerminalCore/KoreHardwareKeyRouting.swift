@@ -33,7 +33,7 @@ public enum KoreHardwareKeyRouting {
         // an input method owns every key while it composes.
         if modifiers.contains(.command) || composing { return .textSystem }
         guard key != .unidentified else { return .textSystem }
-        let alt = optionAsAlt != .none && modifiers.contains(.option)
+        let alt = optionAsAlt != .none && optionAsAlt != .automatic && modifiers.contains(.option)
         var mods = modifiers
         if alt { mods.remove(.rightOption) }
         let text = printable(characters)

@@ -36,6 +36,43 @@ public struct KoreKeyEncoderOptions: Equatable, Sendable {
     }
 }
 
+/// Ctrl+[, Ctrl+I and Ctrl+M in the legacy encoding: ESC, TAB and CR, as
+/// in xterm, Terminal.app and iTerm2, which vim and readline users rely on
+/// (Ctrl+[ as Escape).
+///
+/// libghostty-vt 1.1.0 sends `CSI 91;5u`, `CSI 105;5u` and `CSI 109;5u`
+/// for them even with no kitty flags and no modifyOtherKeys: its
+/// `ctrlSeq` (src/input/key_encode.zig) leaves `[`, `i` and `m` out of the
+/// C0 table on purpose, following Paul Evans's fixterms, and its unit
+/// test "legacy: fixterm awkward letters" expects exactly those CSI u
+/// forms for the inputs Ghostty's macOS app builds (`utf8 = "["`, Control
+/// stripped from the text). No choice of text, unshifted codepoint,
+/// consumed modifiers or key reaches the C0 byte, so `KoreKeyEncoder`
+/// substitutes it here, only in the legacy encoding; with kitty flags or
+/// modifyOtherKeys 2 the library's sequences stand.
+enum KoreLegacyControlKey {
+    /// The C0 byte for a Ctrl+[ / Ctrl+I / Ctrl+M press, or nil.
+    static func byte(for key: KoreKeyEvent) -> UInt8? {
+        guard key.action != .release, !key.composing else { return nil }
+        let mods = key.modifiers.core
+        // Exactly Control, optionally with Option (the Alt prefix is
+        // decided by the library); Shift or Command select CSI u.
+        guard mods.contains(.control), mods.subtracting([.control, .option]).isEmpty else { return nil }
+        // Like the library's ctrlSeq: the single typed byte, else the
+        // key's own character (so Ctrl+ш on a Russian layout is Ctrl+I,
+        // as Ctrl+с is Ctrl+C).
+        let typed = Array(key.text.utf8)
+        let character = typed.count == 1 ? Unicode.Scalar(typed[0]) : key.key.usCharacter
+        // Caps Lock types I and M; they are the same keys.
+        switch character.map({ Character($0).lowercased() }) {
+        case "[": return 0x1B
+        case "i": return 0x09
+        case "m": return 0x0D
+        default: return nil
+        }
+    }
+}
+
 #if !(targetEnvironment(simulator) && arch(x86_64))
 import GhosttyVt
 
@@ -52,9 +89,14 @@ public final class KoreKeyEncoder {
     private let encoder: GhosttyKeyEncoder
     private let event: GhosttyKeyEvent
     private var scratch = [UInt8](repeating: 0, count: 128)
+    /// The kitty flags and modifyOtherKeys state the encoder is using:
+    /// from `options`, or from the terminal after `sync(from:)`.
+    private var activeKittyFlags: KoreKittyKeyFlags = []
+    private var activeModifyOtherKeys2 = false
 
     /// Which Option keys act as Alt. Never read from the terminal; the app
-    /// setting (`KoreOptionAsAlt.current()`) decides.
+    /// setting decides (`KoreOptionAsAlt.effective()`, which resolves
+    /// `automatic` for the keyboard layout).
     public var optionAsAlt: KoreOptionAsAlt = .none {
         didSet { applyOptionAsAlt() }
     }
@@ -89,11 +131,32 @@ public final class KoreKeyEncoder {
         _ = ghostty_key_encoder_set_from_terminal(encoder, terminal)
         // set_from_terminal resets it to false.
         applyOptionAsAlt()
+        var flags: UInt8 = 0
+        activeKittyFlags = ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &flags) == GHOSTTY_SUCCESS
+            ? KoreKittyKeyFlags(rawValue: flags) : []
+        var modifyOtherKeys = false
+        activeModifyOtherKeys2 = ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_MODIFY_OTHER_KEYS_STATE_2,
+                                                      &modifyOtherKeys) == GHOSTTY_SUCCESS && modifyOtherKeys
     }
 
     /// The bytes for `key`; empty when the key sends nothing (a bare
     /// modifier, a release outside kitty report-events, a composing key).
     public func encode(_ key: KoreKeyEvent) -> Data {
+        if let byte = KoreLegacyControlKey.byte(for: key), activeKittyFlags.isEmpty, !activeModifyOtherKeys2 {
+            // The library's own C0 path decides the Alt prefix (Option as
+            // Alt, which side, mode 1036): Ctrl+Alt+A is `ESC 01` or `01`.
+            var probe = key
+            probe.key = .a
+            probe.text = "a"
+            probe.unshiftedCodepoint = 0x61
+            let control = libraryEncode(probe)
+            guard control.last == 0x01 else { return libraryEncode(key) }
+            return control.dropLast() + Data([byte])
+        }
+        return libraryEncode(key)
+    }
+
+    private func libraryEncode(_ key: KoreKeyEvent) -> Data {
         _ = ghostty_key_event_set_action(event, Self.action(key.action))
         _ = ghostty_key_event_set_key(event, GhosttyKey(rawValue: GhosttyKey.RawValue(key.key.rawValue)))
         _ = ghostty_key_event_set_mods(event, GhosttyMods(key.modifiers.rawValue))
@@ -120,6 +183,8 @@ public final class KoreKeyEncoder {
     }
 
     private func applyOptions() {
+        activeKittyFlags = options.kittyFlags
+        activeModifyOtherKeys2 = options.modifyOtherKeys2
         set(GHOSTTY_KEY_ENCODER_OPT_CURSOR_KEY_APPLICATION, options.cursorKeyApplication)
         set(GHOSTTY_KEY_ENCODER_OPT_KEYPAD_KEY_APPLICATION, options.keypadKeyApplication)
         set(GHOSTTY_KEY_ENCODER_OPT_ALT_ESC_PREFIX, options.altEscPrefix)
@@ -137,7 +202,8 @@ public final class KoreKeyEncoder {
     private func applyOptionAsAlt() {
         var value: GhosttyOptionAsAlt
         switch optionAsAlt {
-        case .none: value = GHOSTTY_OPTION_AS_ALT_FALSE
+        // Unresolved automatic composes, the safe choice for unknown layouts.
+        case .none, .automatic: value = GHOSTTY_OPTION_AS_ALT_FALSE
         case .both: value = GHOSTTY_OPTION_AS_ALT_TRUE
         case .left: value = GHOSTTY_OPTION_AS_ALT_LEFT
         case .right: value = GHOSTTY_OPTION_AS_ALT_RIGHT

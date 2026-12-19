@@ -95,12 +95,6 @@ final class KoreKeyEncoderTests: XCTestCase {
         XCTAssertEqual(encode(.c, "c", mods: .control), "\u{03}")
         XCTAssertEqual(encode(.z, "z", mods: .control), "\u{1A}")
         XCTAssertEqual(encode(.space, " ", mods: .control), "\u{00}")
-        // Ctrl+[, Ctrl+I and Ctrl+M are not folded into ESC, Tab and Enter:
-        // libghostty follows fixterms and sends CSI u so programs can tell
-        // them apart (the real Esc, Tab and Enter keys still send C0).
-        XCTAssertEqual(encode(.bracketLeft, "[", mods: .control), "\(esc)[91;5u")
-        XCTAssertEqual(encode(.i, "i", mods: .control), "\(esc)[105;5u")
-        XCTAssertEqual(encode(.m, "m", mods: .control), "\(esc)[109;5u")
         XCTAssertEqual(encode(.backslash, "\\", mods: .control), "\u{1C}")
         XCTAssertEqual(encode(.bracketRight, "]", mods: .control), "\u{1D}")
         XCTAssertEqual(encode(.slash, "/", mods: .control), "\u{1F}")
@@ -116,6 +110,49 @@ final class KoreKeyEncoderTests: XCTestCase {
         XCTAssertEqual(encode(.backquote, "`", mods: .control), "\(esc)[96;5u")
         // The physical key decides on another layout.
         XCTAssertEqual(encode(.c, "с", mods: .control), "\u{03}")
+    }
+
+    /// Ctrl+[, Ctrl+I and Ctrl+M are ESC, TAB and CR in the legacy encoding
+    /// (vim and readline use Ctrl+[ as Escape). libghostty-vt sends CSI u
+    /// for them (fixterms), so `KoreKeyEncoder` substitutes the C0 byte.
+    func testAwkwardControlKeysSendC0InLegacyMode() {
+        XCTAssertEqual(encode(.bracketLeft, "[", mods: .control), "\u{1B}")
+        XCTAssertEqual(encode(.i, "i", mods: .control), "\u{09}")
+        XCTAssertEqual(encode(.m, "m", mods: .control), "\u{0D}")
+        // The physical key decides when the layout types something else
+        // (Cyrillic), and when the platform gave no text.
+        XCTAssertEqual(encode(.i, "ш", mods: .control), "\u{09}")
+        XCTAssertEqual(encode(.bracketLeft, "", mods: .control), "\u{1B}")
+        // Caps Lock: Ctrl+I is still TAB.
+        XCTAssertEqual(encode(.i, "I", mods: [.control, .capsLock]), "\u{09}")
+        // A layout whose [ sits on another key (German: Option-5).
+        XCTAssertEqual(encode(.digit5, "[", mods: .control), "\u{1B}")
+        // Alt follows the library's own C0 rule: ESC-prefixed as Ctrl+Alt+A is.
+        XCTAssertEqual(encode(.a, "a", mods: [.control, .option], optionAsAlt: .both), "\u{1B}\u{01}")
+        XCTAssertEqual(encode(.bracketLeft, "[", mods: [.control, .option], optionAsAlt: .both), "\u{1B}\u{1B}")
+        XCTAssertEqual(encode(.i, "i", mods: [.control, .option], optionAsAlt: .both), "\u{1B}\u{09}")
+        // Shift (and Command) keep the CSI u form, as for every Ctrl+Shift letter.
+        let ctrlShiftBracket = KoreKeyEvent(key: .bracketLeft, modifiers: [.control, .shift], consumedModifiers: .shift,
+                                            text: "{", unshiftedCodepoint: 0x5B)
+        XCTAssertEqual(KoreKeyEncoder().encode(ctrlShiftBracket), Data("\(esc)[123;5u".utf8))
+        XCTAssertEqual(encode(.i, "I", mods: [.control, .shift], consumed: .shift), "\(esc)[105;6u")
+        // Releases send nothing in legacy mode.
+        XCTAssertEqual(encode(.bracketLeft, "[", mods: .control, action: .release), "")
+        // Only these three: other letters come from the library unchanged.
+        XCTAssertEqual(encode(.h, "h", mods: .control), "\u{08}")
+        XCTAssertEqual(encode(.j, "j", mods: .control), "\u{0A}")
+    }
+
+    func testAwkwardControlKeysUnderKittyAndModifyOtherKeys() {
+        let kitty = KoreKeyEncoderOptions(kittyFlags: .disambiguate)
+        XCTAssertEqual(encode(.bracketLeft, "[", mods: .control, options: kitty), "\(esc)[91;5u")
+        XCTAssertEqual(encode(.i, "i", mods: .control, options: kitty), "\(esc)[105;5u")
+        XCTAssertEqual(encode(.m, "m", mods: .control, options: kitty), "\(esc)[109;5u")
+        // xterm modifyOtherKeys 2: CSI 27 ; mods ; code ~.
+        let mok = KoreKeyEncoderOptions(modifyOtherKeys2: true)
+        XCTAssertEqual(encode(.bracketLeft, "[", mods: .control, options: mok), "\(esc)[27;5;91~")
+        XCTAssertEqual(encode(.i, "i", mods: .control, options: mok), "\(esc)[27;5;105~")
+        XCTAssertEqual(encode(.m, "m", mods: .control, options: mok), "\(esc)[27;5;109~")
     }
 
     func testOptionAsMeta() {
@@ -204,6 +241,16 @@ final class KoreKeyEncoderTests: XCTestCase {
 
     func testOptionAsAltSetting() {
         let defaults = UserDefaults(suiteName: "KoreKeyEncoderTests-\(UUID().uuidString)")!
+        // Rex's default: Automatic (by keyboard layout).
+        XCTAssertEqual(KoreOptionAsAlt.current(defaults), .automatic)
+        XCTAssertEqual(KoreOptionAsAlt.automatic.resolved(keyboardLayoutID: "com.apple.keylayout.US"), .both)
+        XCTAssertEqual(KoreOptionAsAlt.automatic.resolved(keyboardLayoutID: "com.apple.keylayout.USInternational"), .both)
+        XCTAssertEqual(KoreOptionAsAlt.automatic.resolved(keyboardLayoutID: "com.apple.keylayout.ABC"), KoreOptionAsAlt.none)
+        XCTAssertEqual(KoreOptionAsAlt.automatic.resolved(keyboardLayoutID: "com.apple.keylayout.German"), KoreOptionAsAlt.none)
+        XCTAssertEqual(KoreOptionAsAlt.automatic.resolved(keyboardLayoutID: nil), KoreOptionAsAlt.none)
+        XCTAssertEqual(KoreOptionAsAlt.left.resolved(keyboardLayoutID: "com.apple.keylayout.German"), .left)
+        XCTAssertFalse(KoreOptionAsAlt.automatic.treatsOptionAsAlt(.option), "unresolved automatic composes")
+        defaults.set("false", forKey: KoreOptionAsAlt.defaultsKey)
         XCTAssertEqual(KoreOptionAsAlt.current(defaults), KoreOptionAsAlt.none)
         defaults.set("true", forKey: KoreOptionAsAlt.defaultsKey)
         XCTAssertEqual(KoreOptionAsAlt.current(defaults), .both)
@@ -237,6 +284,20 @@ final class KoreKeyEncoderTests: XCTestCase {
                        Data("\(esc)[97;1:3u".utf8), "release in report-events mode")
         engine.feed("\(esc)[<u\(esc)[<u")
         XCTAssertEqual(engine.encodeKey(escape), Data(esc.utf8), "flags popped")
+
+        // Ctrl+[ follows the terminal's modes: C0 in legacy, CSI u under
+        // kitty flags pushed by the program, CSI 27 under modifyOtherKeys 2.
+        let ctrlBracket = KoreKeyEvent(key: .bracketLeft, modifiers: .control, text: "[")
+        XCTAssertEqual(engine.encodeKey(ctrlBracket), Data([0x1B]))
+        engine.feed("\(esc)[>1u")
+        XCTAssertEqual(engine.encodeKey(ctrlBracket), Data("\(esc)[91;5u".utf8))
+        engine.feed("\(esc)[<u")
+        XCTAssertEqual(engine.encodeKey(ctrlBracket), Data([0x1B]))
+        engine.feed("\(esc)[>4;2m")
+        XCTAssertEqual(engine.encodeKey(ctrlBracket), Data("\(esc)[27;5;91~".utf8))
+        engine.feed("\(esc)[>4m")
+        XCTAssertEqual(engine.encodeKey(ctrlBracket), Data([0x1B]))
+        XCTAssertEqual(engine.encodeKey(KoreKeyEvent(key: .m, modifiers: .control, text: "m")), Data([0x0D]))
 
         // modifyOtherKeys level 2.
         engine.feed("\(esc)[>4;2m")

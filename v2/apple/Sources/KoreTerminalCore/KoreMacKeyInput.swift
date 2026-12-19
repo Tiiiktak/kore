@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Carbon
 
 /// Turns AppKit key events into `KoreKeyEvent`s the way Ghostty's macOS
 /// `SurfaceView` does: the physical key comes from the virtual key code,
@@ -18,6 +19,14 @@ public enum KoreMacKeyInput {
         static let leftOption: UInt = 0x0020
         static let rightOption: UInt = 0x0040
         static let rightControl: UInt = 0x2000
+    }
+
+    /// The ID of the keyboard layout in use (`com.apple.keylayout.US`, ...),
+    /// which is the layout under an input method such as Pinyin.
+    public static func currentKeyboardLayoutID() -> String? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
     }
 
     public static func modifiers(_ flags: NSEvent.ModifierFlags) -> KoreKeyModifiers {

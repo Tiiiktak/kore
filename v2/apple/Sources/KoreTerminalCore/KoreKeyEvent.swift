@@ -30,10 +30,16 @@ public struct KoreKeyModifiers: OptionSet, Hashable, Sendable {
     public var core: KoreKeyModifiers { intersection([.shift, .control, .option, .command]) }
 }
 
-/// Ghostty's `macos-option-as-alt`: which Option keys act as Alt (Meta),
-/// sending ESC-prefixed or modifier-encoded keys instead of the character
-/// the layout composes (`å` for Option-a on a US layout).
+/// Ghostty's `macos-option-as-alt` and Rex's Option Key Behavior
+/// (`Workspace.terminalOptionKeyBehavior`): which Option keys act as Alt
+/// (Meta), sending ESC-prefixed or modifier-encoded keys instead of the
+/// character the layout composes (`å` for Option-a on a US layout).
 public enum KoreOptionAsAlt: String, CaseIterable, Sendable {
+    /// Rex's default, "Automatic (by keyboard layout)", which is also
+    /// Ghostty's unset default: Alt on the U.S. and U.S. International
+    /// layouts, composing characters on every other layout. Resolve it
+    /// with `resolved(keyboardLayoutID:)` before encoding.
+    case automatic
     case none = "false"
     case both = "true"
     case left
@@ -43,22 +49,45 @@ public enum KoreOptionAsAlt: String, CaseIterable, Sendable {
     /// or launch with `-KoreOptionAsAlt left`).
     public static let defaultsKey = "KoreOptionAsAlt"
 
-    /// The current setting; `false` (Ghostty's default) when unset or unknown.
+    /// Layouts where `automatic` means Alt (Rex and Ghostty's list).
+    public static let altLayouts: Set<String> = ["com.apple.keylayout.US", "com.apple.keylayout.USInternational"]
+
+    /// The stored setting; `automatic` when unset or unknown, as in Rex.
     public static func current(_ defaults: UserDefaults = .standard) -> KoreOptionAsAlt {
-        guard let raw = defaults.string(forKey: defaultsKey)?.lowercased() else { return .none }
+        guard let raw = defaults.string(forKey: defaultsKey)?.lowercased() else { return .automatic }
         switch raw {
         case "true", "yes", "1", "both": return .both
+        case "false", "no", "0", "none": return .none
         case "left": return .left
         case "right": return .right
-        default: return .none
+        default: return .automatic
         }
     }
 
-    /// Whether Option, as held in `modifiers`, acts as Alt.
+    /// The setting with `automatic` decided by the keyboard layout (a
+    /// `TISInputSource` ID such as `com.apple.keylayout.US`; nil when
+    /// unknown, which composes).
+    public func resolved(keyboardLayoutID: String?) -> KoreOptionAsAlt {
+        guard self == .automatic else { return self }
+        return keyboardLayoutID.map { Self.altLayouts.contains($0) } == true ? .both : .none
+    }
+
+    /// The stored setting resolved for the current keyboard layout on
+    /// macOS. iOS reports no layout, so `automatic` composes there.
+    public static func effective(_ defaults: UserDefaults = .standard) -> KoreOptionAsAlt {
+        #if os(macOS)
+        return current(defaults).resolved(keyboardLayoutID: KoreMacKeyInput.currentKeyboardLayoutID())
+        #else
+        return current(defaults).resolved(keyboardLayoutID: nil)
+        #endif
+    }
+
+    /// Whether Option, as held in `modifiers`, acts as Alt. `automatic`
+    /// must be resolved first; unresolved it composes.
     public func treatsOptionAsAlt(_ modifiers: KoreKeyModifiers) -> Bool {
         guard modifiers.contains(.option) else { return false }
         switch self {
-        case .none: return false
+        case .none, .automatic: return false
         case .both: return true
         case .left: return !modifiers.contains(.rightOption)
         case .right: return modifiers.contains(.rightOption)

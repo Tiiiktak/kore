@@ -266,6 +266,29 @@ final class LiveDaemonE2ETests: XCTestCase {
         key(.enter)
         try await live.wait("bracketed paste ran", timeout: 10) { count("kore-bp-42") == 1 }
         log("(k5) ok: bracketed paste into readline waited for Enter, then ran")
+
+        // (k6) Ctrl+[ is ESC, Ctrl+I is TAB and Ctrl+M is CR in legacy mode:
+        // `cat -v` shows the ESC as ^[, the tab as a tab, and Ctrl+M ends
+        // the line (the tty turns CR into NL), so the line comes back.
+        type("cat -v\r")
+        try await Task.sleep(nanoseconds: 600_000_000)
+        key(.bracketLeft, .control, "[")
+        type("x")
+        key(.i, .control, "i")
+        type("y")
+        key(.m, .control, "m")
+        func catLines() -> [String] { live.allLines().filter { $0.hasPrefix("^[x") } }
+        try await live.wait("cat -v output", timeout: 10) { catLines().count >= 2 }
+        XCTAssertTrue(catLines().allSatisfy { $0.hasSuffix("y") && $0.count > "^[xy".count }, "TAB between x and y: \(catLines())")
+        key(.d, .control, "d")
+        type("echo kore-cat-$((40+2))\r")
+        try await live.wait("cat ended", timeout: 10) { count("kore-cat-42") == 1 }
+        let awkward = [KoreKeyEvent(key: .bracketLeft, modifiers: .control, text: "["),
+                       KoreKeyEvent(key: .i, modifiers: .control, text: "i"),
+                       KoreKeyEvent(key: .m, modifiers: .control, text: "m")]
+            .map { controller.encodeKey(blockID: id, $0).map { String(format: "%02x", $0) }.joined() }
+        XCTAssertEqual(awkward, ["1b", "09", "0d"])
+        log("(k6) ok: Ctrl+[ Ctrl+I Ctrl+M sent \(awkward.joined(separator: " ")); cat -v printed \(catLines().last?.debugDescription ?? "?")")
         XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
     }
 

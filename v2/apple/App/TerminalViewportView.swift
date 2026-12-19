@@ -123,10 +123,10 @@ struct TerminalKeyboardConfig {
     static func legacy(modeBits: UInt32, onInput: @escaping (Data) -> Void) -> TerminalKeyboardConfig {
         let bracketed = modeBits & KoreTerminalMode.bracketedPaste != 0
         return TerminalKeyboardConfig(
-            optionAsAlt: { KoreOptionAsAlt.current() },
+            optionAsAlt: { KoreOptionAsAlt.effective() },
             onKey: { event in
                 let encoder = KoreKeyEncoder(options: KoreKeyEncoderOptions(modeBits: modeBits),
-                                             optionAsAlt: KoreOptionAsAlt.current())
+                                             optionAsAlt: KoreOptionAsAlt.effective())
                 let bytes = encoder.encode(event)
                 if !bytes.isEmpty { onInput(bytes) }
             },
