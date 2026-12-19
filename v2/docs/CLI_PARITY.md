@@ -205,23 +205,23 @@ Rex help, the API docs and the agent guide have no general exit-code table. The 
 
 **Still open** (unverified: derive from live rex): the codes for connection refused or reset with autostart enabled, `--timeout` expiry of a request after the connection is up, HTTP 404/408/410/502/503/504 when connecting, and the API codes no probe triggered (`not_supported`, `revision_too_low`, `refused`, `client_unavailable`, `too_large`, a server-reported `timeout`).
 
-**v2.1 contract choices checked against the measurements** (`ErrorCode::cli_exit_code`, Tiiiktak/kore#5). The contract sets `timeout` to `1` and code-less HTTP 401/403 to `4`. Rows marked **differs** must change in the contract:
+**v2.1 contract choices checked against the measurements** (Tiiiktak/kore#5 at 1513d51). The contract now decides the exit by failure class (`CliFailure::exit_code`); `ErrorCode::cli_exit_code` covers errors the server returns on an open connection. Every row below that was marked **differs** or **missing** against the earlier contract is fixed there:
 
 | Case | Contract exit | Measured Rex exit | Status |
 | --- | --- | --- | --- |
 | `not_supported`, `revision_too_low`, `refused`, `client_unavailable`, `too_large`, unknown codes | `1` | not triggered | Rex rule, unverified. An unimplemented command exits `1` (`e6_block_window_session.json:block_new_terminal`), consistent with `not_supported` → `1`. |
 | `internal` | `1` | `1` for an in-band `status=403 code=internal` (`e2_disconnect_and_auth.json:http_anon_config_reload`) | matches |
 | `timeout` from `wait --for` expiry | `1` | `1` (`e1_timeouts.json:wait_for_300ms_human`, `wait_for_300ms_json`) | matches |
-| The global `--timeout` deadline while connecting | `1` if Kore reports it as `timeout` | `4` (`e1_timeouts.json:global_timeout_1s_ls`, `global_timeout_1s_session_inspect`) | **differs**: a client-side connect deadline must exit `4`; `timeout` → `1` may only cover `wait --for` and server-reported timeouts |
+| The global `--timeout` deadline while connecting | `4` (`ConnectFailure::Deadline`, no error code) | `4` (`e1_timeouts.json:global_timeout_1s_ls`, `global_timeout_1s_session_inspect`) | matches (fixed in 1513d51) |
 | `not_found`, `session_not_found` from target resolution | `3` | `3` (`b_exit_codes.json:not_found_*`, `e6_block_window_session.json:*_not_found`) | matches |
-| `not_found` returned by a block method | `3` | `1` for `cp`'s remote `not found: stat ...` and `not found: ... matches nothing` (`e4_cp.json:cp_missing_remote_src`, `cp_unmatched_glob`); `1` for `block call` of a method the block lacks (`e6_block_window_session.json:block_call_unknown_method`) | **differs** (probable): the probe does not show the API code behind `cp`'s messages, but neither case exits `3` |
-| A query containing a control character | `1` (as `bad_request`) | `2`, rejected by the CLI before any request (`e8_env_color_suffix_ctrl.json:ctrl_char_*`) | **differs** |
-| No app client for `open` | `1` if Kore reports it as `client_unavailable` | `3`, a client target not found (`e5_open_and_do.json:open_url_no_app_client`, `open_file_no_app_client`) | **differs** if Kore uses `client_unavailable` here |
+| `not_found` returned by a block method | `1` | `1` for `cp`'s remote `not found: stat ...` and `not found: ... matches nothing` (`e4_cp.json:cp_missing_remote_src`, `cp_unmatched_glob`); `1` for `block call` of a method the block lacks (`e6_block_window_session.json:block_call_unknown_method`). Rex's CLI builds the `block call` message itself from the block's method list, so no server code is involved; the server would answer `method_not_found` (`rex-api/block.method.txt`), which the contract maps to `1` for `block call` and `3` for `api call` | matches (fixed in 1513d51) |
+| A query containing a control character | `2` (`check_cli_target`, Rex's exact message) | `2`, rejected by the CLI before any request (`e8_env_color_suffix_ctrl.json:ctrl_char_*`) | matches (fixed in 1513d51) |
+| No app client for `open` | `3` (resolved through `target.resolve` with the empty client query; `client_unavailable` stays `1` for a named client that disconnects mid-call) | `3`, a client target not found (`e5_open_and_do.json:open_url_no_app_client`, `open_file_no_app_client`) | matches (fixed in 1513d51) |
 | `unauthorized`, `host_unreachable` (Kore-only codes) | `4` | — | Kore choice |
 | HTTP 401 or 403 without a code, when connecting | `4` | `4` (`e2_disconnect_and_auth.json:http_401_plain_ls`, `http_403_plain_ls`) | matches |
-| HTTP 401 or 403 with a code in the body (`unauthenticated`, `permission_denied`, `forbidden`), when connecting | `1` (unknown codes) | `4` (`e2_disconnect_and_auth.json:http_401_json_ls`, `http_403_json_ls`, `http_403_api_code_ls`) | **differs**: a refused connection must exit `4` whatever code the body carries |
+| HTTP 401 or 403 with a code in the body (`unauthenticated`, `permission_denied`, `forbidden`), when connecting | `4` (a refusal at connect time exits `4` whatever the body) | `4` (`e2_disconnect_and_auth.json:http_401_json_ls`, `http_403_json_ls`, `http_403_api_code_ls`) | matches (fixed in 1513d51). Over REST, which has no connect phase, the contract exits `4` for any 401 and for a 403 unless its code is `refused` (Kore's in-band 403, where Rex sends `internal`; both exit `1`) |
 | HTTP 403 with a code, for one request on an open connection | `1` | `1` (`e2_disconnect_and_auth.json:http_anon_config_reload`) | matches |
-| Server lost during a stream (`events`) | no row | `4` (`e2_disconnect_and_auth.json:events_midstream_server_kill`) | **missing**: add a row mapping a lost connection to `4` |
+| Server lost during a stream (`events`) | `4` (`CliFailure::ConnectionLost`) | `4` (`e2_disconnect_and_auth.json:events_midstream_server_kill`) | matches (fixed in 1513d51) |
 | Error without a code: HTTP 408, 502, 503, 504 | `4` | not triggered | Kore choice |
 | Error without a code: HTTP 404, 410 | `3` | not triggered | Kore choice |
 | Error without a code: any other status | `1` | not triggered | Kore choice |
