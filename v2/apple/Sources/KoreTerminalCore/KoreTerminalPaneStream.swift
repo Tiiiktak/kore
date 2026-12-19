@@ -70,6 +70,9 @@ public final class KoreTerminalPaneStream {
 
     private var held: [UInt64: Data] = [:]
     private var heldBytes = 0
+    /// Highest seq dropped by a hold overflow while waiting for a snapshot.
+    /// A snapshot older than it leaves a hole, so the pane must resync.
+    private var droppedWhileAwaiting: UInt64 = 0
     /// A subscribe was sent and neither its resume ack nor its snapshot
     /// arrived yet.
     public private(set) var isAttaching = false
@@ -93,7 +96,8 @@ public final class KoreTerminalPaneStream {
             guard let snapshot = try? ViewportSnapshot.decode(frame.payload) else { return .malformed(frame.type) }
             sync.observeViewport(seq: frame.seq)
             render?.apply(snapshot)
-            needsResync = false
+            needsResync = droppedWhileAwaiting > frame.seq
+            droppedWhileAwaiting = 0
             isAttaching = false
             drainHeld()
             return .snapshot(snapshot)
@@ -141,6 +145,17 @@ public final class KoreTerminalPaneStream {
         render.resize(cols: cols, rows: rows)
     }
 
+    /// The resume delta for `seq` did not arrive in time (for example the
+    /// daemon evicted it). Held output can never become contiguous, so the
+    /// pane must resync. Returns true when that changed anything.
+    @discardableResult
+    public func abandonResumeDelta(seq: UInt64) -> Bool {
+        guard sync.pendingResumeSeq == seq else { return false }
+        clearHeld()
+        needsResync = true
+        return true
+    }
+
     /// Call when sending a subscribe: output that skips ahead is held until
     /// its resume ack or snapshot arrives.
     public func beginAttach() {
@@ -151,6 +166,7 @@ public final class KoreTerminalPaneStream {
     /// asked for: the screen is discarded until its snapshot.
     public func beginResync() {
         needsResync = false
+        droppedWhileAwaiting = 0
         sync.requireFullSnapshot()
         discardScreen()
     }
@@ -160,6 +176,7 @@ public final class KoreTerminalPaneStream {
     public func restart() {
         sync = KoreTerminalSyncState()
         needsResync = false
+        droppedWhileAwaiting = 0
         isAttaching = false
         discardScreen()
     }
@@ -201,8 +218,12 @@ public final class KoreTerminalPaneStream {
             heldBytes += payload.count
         }
         if held.count > Self.maxHeldFrames || heldBytes > Self.maxHeldBytes {
+            if sync.needsFullSnapshot {
+                droppedWhileAwaiting = max(droppedWhileAwaiting, held.keys.max() ?? 0)
+            } else {
+                needsResync = true
+            }
             clearHeld()
-            if !sync.needsFullSnapshot { needsResync = true }
         }
         return .held(seq: seq)
     }

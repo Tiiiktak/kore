@@ -22,6 +22,7 @@ public enum KoreAutoConnect {
         case notRegularFile
         case tooLarge
         case sharedPermissions
+        case notOwned
         case empty
         case multipleLines
 
@@ -30,6 +31,7 @@ public enum KoreAutoConnect {
             case .unreadable: return "token file cannot be read"
             case .notRegularFile: return "token file must be a regular file, not a symlink"
             case .tooLarge: return "token file is larger than 4 KiB"
+            case .notOwned: return "token file must be owned by the current user"
             case .sharedPermissions: return "token file must not be readable by group or others"
             case .empty: return "token file is empty"
             case .multipleLines: return "token file must hold a single line"
@@ -68,13 +70,20 @@ public enum KoreAutoConnect {
     }
 
     static func readTokenSync(at path: String) throws -> String {
+        // Open once without following a symlink, then check the descriptor
+        // itself, so the file cannot be swapped between check and read.
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw errno == ELOOP ? TokenError.notRegularFile : TokenError.unreadable
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
         var info = stat()
-        guard lstat(path, &info) == 0 else { throw TokenError.unreadable }
+        guard fstat(fd, &info) == 0 else { throw TokenError.unreadable }
         guard info.st_mode & S_IFMT == S_IFREG else { throw TokenError.notRegularFile }
+        guard info.st_uid == getuid() else { throw TokenError.notOwned }
         guard info.st_mode & (S_IRWXG | S_IRWXO) == 0 else { throw TokenError.sharedPermissions }
         guard info.st_size <= maxTokenFileBytes else { throw TokenError.tooLarge }
-        guard let handle = FileHandle(forReadingAtPath: path) else { throw TokenError.unreadable }
-        defer { try? handle.close() }
         let data = (try? handle.read(upToCount: maxTokenFileBytes + 1)) ?? Data()
         guard data.count <= maxTokenFileBytes else { throw TokenError.tooLarge }
         guard let text = String(data: data, encoding: .utf8) else { throw TokenError.unreadable }

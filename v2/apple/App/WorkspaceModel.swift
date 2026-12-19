@@ -41,11 +41,14 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
     private var resources: KoreResources?
     private var terminalStream: KoreTerminalStreamController?
-    /// One identity per process, reused across reconnects. The daemon's
-    /// input dedup cache is keyed by (client_id, block, client_seq); a
-    /// persisted identity with a counter restarting at 1 would have new
-    /// keystrokes swallowed as duplicates of the previous run's.
-    private let clientIdentity = KoreClientIdentity.generate(kind: WorkspaceModel.clientKind)
+    // Identity: each terminal stream controller gets a fresh client
+    // identity (see `startTerminalStream`). The controller reuses it across
+    // its own reconnects and keeps `client_seq` counting per block, so
+    // retries dedup. The daemon's input dedup cache is keyed by
+    // (client_id, block) and keeps up to 512 seqs for 5 minutes; a new
+    // controller starts its counters at 1, so it must never reuse an
+    // identity an earlier controller used, or its first keystrokes would be
+    // dropped as duplicates.
     #if os(macOS)
     static let clientKind = "macos"
     #else
@@ -377,7 +380,8 @@ final class WorkspaceModel: ObservableObject {
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
-        let stream = KoreTerminalStreamController(endpoint: endpoint, identity: clientIdentity,
+        let stream = KoreTerminalStreamController(endpoint: endpoint,
+                                                  identity: KoreClientIdentity.generate(kind: Self.clientKind),
                                                   clientKind: Self.clientKind, session: session,
                                                   frameScheduler: KoreDisplayFrameClock())
         terminalStream = stream

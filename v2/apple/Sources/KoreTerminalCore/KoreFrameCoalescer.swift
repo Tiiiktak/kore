@@ -31,8 +31,12 @@ public final class KoreFrameCoalescer<ID: Hashable> {
         pending.remove(id)
     }
 
+    /// Forgets every pane and any frame request in flight. Call after the
+    /// frame scheduler was invalidated: the request it was answering will
+    /// never arrive, so the next mark must request a new frame.
     public func removeAll() {
         pending.removeAll()
+        isFrameRequested = false
     }
 
     /// Call once per display frame. Returns the panes to publish and clears

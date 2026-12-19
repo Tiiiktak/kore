@@ -117,6 +117,9 @@ public final class KoreTerminalStreamController: ObservableObject {
     private let reconnectDelay: (Int) -> TimeInterval
     private let heartbeatInterval: TimeInterval
     private let layoutRefreshInterval: TimeInterval
+    /// How long a resume ack may wait for its delta before the pane resyncs.
+    private let resumeDeltaTimeout: TimeInterval
+    private var resumeDeltaTasks: [String: Task<Void, Never>] = [:]
     private lazy var coalescer = KoreFrameCoalescer<String> { [weak self] in self?.frames.requestFrame() }
 
     // Connection
@@ -166,6 +169,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                 reconnectDelay: @escaping (Int) -> TimeInterval = KoreTerminalStreamController.defaultReconnectDelay,
                 heartbeatInterval: TimeInterval = 15,
                 layoutRefreshInterval: TimeInterval = 15,
+                resumeDeltaTimeout: TimeInterval = 3,
                 makeSocket: @escaping () throws -> KoreTerminalSocket) {
         self.identity = identity
         self.clientKind = clientKind
@@ -174,6 +178,7 @@ public final class KoreTerminalStreamController: ObservableObject {
         self.reconnectDelay = reconnectDelay
         self.heartbeatInterval = heartbeatInterval
         self.layoutRefreshInterval = layoutRefreshInterval
+        self.resumeDeltaTimeout = resumeDeltaTimeout
         self.makeSocket = makeSocket
         frameScheduler.onFrame = { [weak self] in self?.publishFrame() }
     }
@@ -211,6 +216,8 @@ public final class KoreTerminalStreamController: ObservableObject {
         tearDownConnection()
         frames.invalidate()
         coalescer.removeAll()
+        resumeDeltaTasks.values.forEach { $0.cancel() }
+        resumeDeltaTasks.removeAll()
         hasBoundOnce = false
         state = .idle
     }
@@ -731,6 +738,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                 panes[id]?.viewport.cols = cols
                 panes[id]?.viewport.rows = rows
             }
+            if let pending = stream.sync.pendingResumeSeq { watchResumeDelta(id, seq: pending) }
         case let .resized(cols, rows):
             panes[id]?.viewport.cols = cols
             panes[id]?.viewport.rows = rows
@@ -774,6 +782,21 @@ public final class KoreTerminalStreamController: ObservableObject {
             subscribe(id, resync: true)
         }
         if stream.needsPublish { coalescer.markDirty(id) }
+    }
+
+    /// A resume ack promised a delta; if it never comes, held output stays
+    /// invisible. Resync the pane once the delta is overdue.
+    private func watchResumeDelta(_ id: String, seq: UInt64) {
+        resumeDeltaTasks[id]?.cancel()
+        let generation = connectionGeneration
+        let timeout = resumeDeltaTimeout
+        resumeDeltaTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.connectionGeneration == generation,
+                  let stream = self.streams[id], stream.abandonResumeDelta(seq: seq),
+                  self.subscribed.contains(id) else { return }
+            self.subscribe(id, resync: true)
+        }
     }
 
     private func resize(_ id: String, cols: Int, rows: Int) {
