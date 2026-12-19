@@ -575,7 +575,7 @@ private final class OffscreenTarget {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         let commandBuffer = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
-        renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(width), Float(height)))
+        XCTAssertTrue(renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(width), Float(height))))
         #if os(macOS)
         if texture.storageMode == .managed, let blit = commandBuffer.makeBlitCommandEncoder() {
             blit.synchronize(resource: texture)

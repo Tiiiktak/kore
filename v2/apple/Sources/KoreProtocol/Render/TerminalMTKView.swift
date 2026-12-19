@@ -173,7 +173,7 @@ public final class KoreTerminalMTKView: MTKView {
         let scale = Float(renderer.metrics.scale)
         renderer.gridOffset = SIMD2(repeating: (Float(contentInset) * scale).rounded())
         let size = drawableSize
-        renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(size.width), Float(size.height)))
+        guard renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(size.width), Float(size.height))) else { return }
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }

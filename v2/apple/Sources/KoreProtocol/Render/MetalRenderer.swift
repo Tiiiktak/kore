@@ -152,17 +152,28 @@ public final class KoreMetalRenderer {
 
     /// Encodes one frame into `commandBuffer`. Blocks while
     /// `maxFramesInFlight` earlier frames are still on the GPU.
-    public func encode(into commandBuffer: MTLCommandBuffer, pass: MTLRenderPassDescriptor, viewportSize: SIMD2<Float>) {
-        inFlight.wait()
-        let semaphore = inFlight
-        commandBuffer.addCompletedHandler { _ in semaphore.signal() }
-        let slot = frameIndex % Self.maxFramesInFlight
-        frameIndex &+= 1
-
+    ///
+    /// Returns `false` without encoding anything, and without holding a
+    /// frame slot, when no render encoder could be created. After it returns
+    /// `true` the caller must commit `commandBuffer`: the frame slot is
+    /// released by the buffer's completion handler.
+    @discardableResult
+    public func encode(into commandBuffer: MTLCommandBuffer, pass: MTLRenderPassDescriptor, viewportSize: SIMD2<Float>) -> Bool {
         let background = grid?.defaultBackground ?? KoreANSIStyle.defaultBackground
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].clearColor = MTLClearColor(red: background.red, green: background.green, blue: background.blue, alpha: 1)
         pass.colorAttachments[0].storeAction = .store
+
+        inFlight.wait()
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            // Nothing references the slot, so give it back right away.
+            inFlight.signal()
+            return false
+        }
+        let semaphore = inFlight
+        commandBuffer.addCompletedHandler { _ in semaphore.signal() }
+        let slot = frameIndex % Self.maxFramesInFlight
+        frameIndex &+= 1
 
         uploadAtlases()
         uploadRows(slot: slot)
@@ -182,7 +193,6 @@ public final class KoreMetalRenderer {
             if overlays.cursor.blockIsWide { uniforms.flags |= KoreRenderUniforms.cursorWideFlag }
         }
 
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.label = "KoreTerminal"
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<KoreRenderUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<KoreRenderUniforms>.stride, index: 1)
@@ -214,6 +224,7 @@ public final class KoreMetalRenderer {
                       count: overlays.overlayCount)
         }
         encoder.endEncoding()
+        return true
     }
 
     private func drawQuads(_ encoder: MTLRenderCommandEncoder, buffer: MTLBuffer, offset: Int, count: Int) {
