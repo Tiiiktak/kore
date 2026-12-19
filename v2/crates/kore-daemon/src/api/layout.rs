@@ -103,6 +103,9 @@ async fn api_layout_split(
         if let Some(n) = body["name"].as_str().filter(|s| !s.trim().is_empty()) {
             req["name"] = json!(n);
         }
+        if let Some(env_obj) = body.get("env").and_then(|v| v.as_object()).filter(|m| !m.is_empty()) {
+            req["env"] = Value::Object(env_obj.clone());
+        }
         let (status, Json(resp)) = st.cluster.proxy_post(&peer, "/api/v2/blocks", &req).await;
         if !status.is_success() || resp["ok"] != true {
             return (status, Json(resp));
@@ -121,6 +124,14 @@ async fn api_layout_split(
     } else {
         let name = full_session_name(body["name"].as_str().unwrap_or(""));
         let cwd = body["cwd"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+        let env: Vec<(String, String)> = body["env"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
         match st
             .pty
             .create_block(CreateBlockOpts {
@@ -129,7 +140,7 @@ async fn api_layout_split(
                 cwd,
                 command: None,
                 size: None,
-                env: Vec::new(),
+                env,
                 ephemeral: false,
             })
             .await

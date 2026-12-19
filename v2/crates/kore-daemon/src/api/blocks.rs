@@ -27,6 +27,8 @@ pub fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/api/v2/blocks", get(api_list_blocks).post(api_create_block))
         .route("/api/v2/blocks/:id", delete(api_delete_block))
+        .route("/api/v2/blocks/:id/program-status", get(api_block_program_status))
+        .route("/api/v2/blocks/:id/program-resume", get(api_block_program_resume))
         .route("/api/v2/blocks/kill", post(api_kill_block))
         .route("/api/v2/blocks/wake", post(api_wake_block))
         .route("/api/v2/blocks/promote", post(api_promote_block))
@@ -207,9 +209,18 @@ async fn api_delete_block(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let resolved = st.pty.resolve_block_id(&id).unwrap_or(id);
+    let sess_name = st.pty.get_block(&resolved).map(|b| full_session_name(&b.name));
     match st.pty.kill_block(&resolved) {
         Ok(()) => {
             st.layout_remove_leaf(&resolved);
+            if let Some(sn) = sess_name {
+                if st.store.remove_activity_for_block(&st.self_ip, &sn) {
+                    let _ = st.broadcast_tx.send(BroadcastEvent::Activity(json!({
+                        "t": "activity",
+                        "records": st.store.list_activities(),
+                    })));
+                }
+            }
             let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
                 "t": "block_killed", "node_ip": st.self_ip, "block_id": resolved,
             })));
@@ -270,9 +281,18 @@ async fn api_kill_block(
             undoable_for_secs: 60,
         })
     };
+    let sess_name = st.pty.get_block(&bid).map(|b| full_session_name(&b.name));
     match st.pty.kill_block(&bid) {
         Ok(()) => {
             st.layout_remove_leaf(&bid);
+            if let Some(sn) = sess_name {
+                if st.store.remove_activity_for_block(&st.self_ip, &sn) {
+                    let _ = st.broadcast_tx.send(BroadcastEvent::Activity(json!({
+                        "t": "activity",
+                        "records": st.store.list_activities(),
+                    })));
+                }
+            }
             if let Some(rec) = undo_rec {
                 st.store.push_undo_close(rec);
                 let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({
@@ -476,5 +496,55 @@ async fn api_capture_block(
     (StatusCode::OK, Json(json!({
         "ok": true, "output": text, "text": text, "lines": line_count,
         "cols": cols, "rows": rows, "cursor_x": cx, "cursor_y": cy,
+    })))
+}
+
+async fn api_block_program_status(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let path = format!("/api/v2/blocks/{}/program-status", pct_q(&id));
+        return st.cluster.proxy_get(&peer, &path).await;
+    }
+    let Some(bid) = st.pty.resolve_block_id(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+    };
+    let Some(status) = st.pty.program_status(&bid) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+    };
+    (StatusCode::OK, Json(json!({
+        "ok": true,
+        "block_id": bid,
+        "program_status": status,
+    })))
+}
+
+async fn api_block_program_resume(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        let path = format!("/api/v2/blocks/{}/program-resume", pct_q(&id));
+        return st.cluster.proxy_get(&peer, &path).await;
+    }
+    let Some(bid) = st.pty.resolve_block_id(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+    };
+    let Some(records) = st.pty.program_resume_records(&bid) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("block not found: {id}") })));
+    };
+    (StatusCode::OK, Json(json!({
+        "ok": true,
+        "block_id": bid,
+        "records": records,
     })))
 }

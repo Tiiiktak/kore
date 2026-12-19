@@ -113,6 +113,9 @@ enum Command {
         #[arg(short, long)] name: Option<String>,
         #[arg(short = 'd', long)] cwd: Option<String>,
         #[arg(long)] node: Option<String>,
+        /// Extra environment variable(s) (`KEY=VAL`, repeatable)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
         #[arg(long)] ephemeral: bool,
         #[arg(last = true)] command: Vec<String>,
     },
@@ -126,6 +129,9 @@ enum Command {
         #[arg(short = 'd', long)] cwd: Option<String>,
         #[arg(short, long)] name: Option<String>,
         #[arg(long)] node: Option<String>,
+        /// Extra environment variable(s) (`KEY=VAL`, repeatable)
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env: Vec<String>,
         #[arg(short, long)] wait: bool,
         /// Keep the terminal block after `run --wait` finishes instead of auto-removing it
         #[arg(long)] keep: bool,
@@ -468,17 +474,17 @@ async fn run_main() -> Result<()> {
             eprintln!("kore-relay v{APP_VERSION} listening on http://{bind}");
             serve_relay(bind, relay_tok).await
         }
-        Command::New { name, cwd, node, ephemeral, command } => {
+        Command::New { name, cwd, node, env, ephemeral, command } => {
             let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
-            commands::cmd_new(&c, name, cwd, node.as_deref(), ephemeral, command, json).await
+            commands::cmd_new(&c, name, cwd, node.as_deref(), &env, ephemeral, command, json).await
         }
         Command::Ls { node } => {
             let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
             commands::cmd_ls(&c, node.as_deref(), json).await
         }
-        Command::Run { cwd, name, node, wait, keep, ephemeral, command } => {
+        Command::Run { cwd, name, node, env, wait, keep, ephemeral, command } => {
             let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout)?;
-            let code = commands::cmd_run(&c, name, cwd, node.as_deref(), wait, keep, ephemeral, command, json).await?;
+            let code = commands::cmd_run(&c, name, cwd, node.as_deref(), &env, wait, keep, ephemeral, command, json).await?;
             if code != 0 {
                 std::process::exit(code);
             }

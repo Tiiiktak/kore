@@ -389,6 +389,121 @@ impl DaemonState {
         }
     }
 
+    /// Bridge daemon-wide `GlobalBlockEvent` emissions from `PtyManager` (OSC 7501
+    /// program status, OSC 9/777 notifications, OSC 7577 resume records) into
+    /// `WorkbenchStore`, WS broadcasts, and external notification webhooks — even
+    /// when zero clients are attached to the emitting pane.
+    pub fn spawn_global_event_bridge(&self) -> tokio::task::JoinHandle<()> {
+        let st = self.clone();
+        let mut rx = self.pty.subscribe_global_events();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(kore_pty::GlobalBlockEvent::ProgramStatusChanged {
+                        block_id,
+                        block_name,
+                        state,
+                    }) => {
+                        let sess_name = if block_name.starts_with(crate::api::PREFIX) {
+                            block_name.clone()
+                        } else {
+                            format!("{}{}", crate::api::PREFIX, block_name)
+                        };
+                        let updated = st
+                            .store
+                            .upsert_program_activity(&st.self_ip, &sess_name, &state);
+                        let _ = st.broadcast_tx.send(BroadcastEvent::Activity(serde_json::json!({
+                            "t": "activity",
+                            "records": st.store.list_activities(),
+                            "block_id": block_id,
+                            "program_status": state,
+                        })));
+                        let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(serde_json::json!({
+                            "t": "program_status",
+                            "node_ip": st.self_ip,
+                            "block_id": block_id,
+                            "name": sess_name,
+                            "program_status": state,
+                        })));
+                        if let Some(rec) = updated {
+                            let ev_kind = match rec.state.as_str() {
+                                "blocked" => Some("waiting"),
+                                "error" => Some("error"),
+                                "done" => Some("done"),
+                                _ => None,
+                            };
+                            if let Some(ev) = ev_kind {
+                                let notify = st.notify.clone();
+                                let sk = rec.session_key.clone();
+                                let title = if !rec.title.is_empty() {
+                                    rec.title.clone()
+                                } else if !rec.app.is_empty() {
+                                    rec.app.clone()
+                                } else {
+                                    sess_name.clone()
+                                };
+                                let body = if !rec.msg.is_empty() {
+                                    rec.msg.clone()
+                                } else {
+                                    rec.state.clone()
+                                };
+                                tokio::spawn(async move {
+                                    let _ = notify.on_activity_event(ev, &sk, &title, &body).await;
+                                });
+                            }
+                        }
+                        st.notify_roster();
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::Notification {
+                        block_id,
+                        block_name,
+                        source,
+                        title,
+                        body,
+                    }) => {
+                        let sess_name = if block_name.starts_with(crate::api::PREFIX) {
+                            block_name.clone()
+                        } else {
+                            format!("{}{}", crate::api::PREFIX, block_name)
+                        };
+                        let sk = format!("{}/{sess_name}", st.self_ip);
+                        let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(serde_json::json!({
+                            "t": "notification",
+                            "node_ip": st.self_ip,
+                            "block_id": block_id,
+                            "name": sess_name,
+                            "source": source,
+                            "title": title,
+                            "body": body,
+                        })));
+                        let notify = st.notify.clone();
+                        let ttl = if title.is_empty() { sess_name } else { title };
+                        tokio::spawn(async move {
+                            let _ = notify
+                                .on_activity_event("notification", &sk, &ttl, &body)
+                                .await;
+                        });
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::ProgramResumeChanged {
+                        block_id,
+                        block_name,
+                        records,
+                    }) => {
+                        let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(serde_json::json!({
+                            "t": "program_resume",
+                            "node_ip": st.self_ip,
+                            "block_id": block_id,
+                            "name": block_name,
+                            "records": records,
+                        })));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
     pub fn authorized(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
         if let Some(v) = headers
             .get(axum::http::header::AUTHORIZATION)
@@ -514,6 +629,7 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
             .start(state.clone(), Some(relay_url), Some(rtok));
     }
 
+    let global_bridge = state.spawn_global_event_bridge();
     let uds_handle = spawn_uds_listener(state.clone(), sock_path.clone()).await?;
     let shutdown_pty = Arc::clone(&pty);
     let shutdown_sock = sock_path.clone();
@@ -538,6 +654,7 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         let _ = std::fs::remove_file(&shutdown_sock);
     }
     uds_handle.abort();
+    global_bridge.abort();
     Ok(())
 }
 

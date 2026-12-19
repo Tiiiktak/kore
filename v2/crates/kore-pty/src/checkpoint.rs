@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
+use kore_proto::terminal_event::ProgramStatusState;
 use kore_vt::create_engine;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::binder::probe_agent_binding;
 use crate::manager::PtyManager;
+use crate::osc7577::Osc7577Scanner;
 use crate::ring::ByteRing;
 use crate::shim::probe_shim_meta;
 use crate::store::StoredBlockMeta;
@@ -107,6 +109,9 @@ impl PtyManager {
                             shim_mode_bits: bin.mode_bits,
                             waking: false,
                             last_output_at: None,
+                            resume_token: String::new(),
+                            program_status: ProgramStatusState::default(),
+                            osc7577: Osc7577Scanner::new(String::new()),
                         };
                         // Insert BEFORE spawning pump so initial AttachAck/Data never race `None`!
                         self.blocks
@@ -192,6 +197,9 @@ impl PtyManager {
                 shim_mode_bits: 0,
                 waking: false,
                 last_output_at: None,
+                resume_token: String::new(),
+                program_status: ProgramStatusState::default(),
+                osc7577: Osc7577Scanner::new(String::new()),
             };
             self.blocks
                 .lock()
@@ -294,6 +302,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let store = VtStore::open(&dir).unwrap();
+        let (global_tx, _) = broadcast::channel(64);
         let mgr = PtyManager {
             host_id: "host-init".into(),
             runtime_dir: dir.clone(),
@@ -304,6 +313,7 @@ mod tests {
                 host_id: "host-init".into(),
             }),
             blocks: Arc::new(Mutex::new(HashMap::new())),
+            global_tx,
         };
         (mgr, dir)
     }
@@ -311,19 +321,34 @@ mod tests {
     #[test]
     fn set_server_env_injects_kore_identity_vars() {
         let (mgr, dir) = test_manager("env");
-        mgr.set_server_env("http://10.0.0.5:8198".into(), "node-gpu-01".into());
-        let env = mgr.build_block_env("block:abcd1234", "kore-dev", vec![("FOO".into(), "bar".into())]);
+        mgr.set_server_env("http://198.51.100.5:8198".into(), "node-gpu-01".into());
+        let env = mgr.build_block_env(
+            "block:abcd1234",
+            "kore-dev",
+            "tok1234567890abcdef",
+            vec![
+                ("FOO".into(), "bar".into()),
+                ("KORE_BLOCK".into(), "spoofed".into()),
+                ("OSC7577_TOKEN".into(), "spoofed".into()),
+            ],
+        );
         let map: HashMap<String, String> = env.into_iter().collect();
+        assert_eq!(map.get("TERM_PROGRAM").map(String::as_str), Some("kore"));
+        assert_eq!(
+            map.get("TERM_PROGRAM_VERSION").map(String::as_str),
+            Some(kore_proto::APP_VERSION)
+        );
         assert_eq!(map.get("KORE_BLOCK").map(String::as_str), Some("block:abcd1234"));
+        assert_eq!(map.get("OSC7577_TOKEN").map(String::as_str), Some("tok1234567890abcdef"));
         assert_eq!(map.get("KORE_HOST").map(String::as_str), Some("node-gpu-01"));
-        assert_eq!(map.get("KORE_SERVER").map(String::as_str), Some("http://10.0.0.5:8198"));
+        assert_eq!(map.get("KORE_SERVER").map(String::as_str), Some("http://198.51.100.5:8198"));
         assert_eq!(map.get("KORE_SESSION").map(String::as_str), Some("kore-dev"));
         assert_eq!(map.get("FOO").map(String::as_str), Some("bar"));
 
         // Empty host_id preserves existing host_id
         mgr.set_server_env("http://127.0.0.1:8198".into(), String::new());
         let env2: HashMap<String, String> = mgr
-            .build_block_env("block:abcd1234", "kore-dev", Vec::new())
+            .build_block_env("block:abcd1234", "kore-dev", "", Vec::new())
             .into_iter()
             .collect();
         assert_eq!(env2.get("KORE_HOST").map(String::as_str), Some("node-gpu-01"));
@@ -371,6 +396,9 @@ mod tests {
             shim_mode_bits: 0,
             waking: false,
             last_output_at: None,
+            resume_token: String::new(),
+            program_status: ProgramStatusState::default(),
+            osc7577: Osc7577Scanner::new(String::new()),
         };
         mgr.blocks.lock().unwrap().insert("block:ephem001".into(), blk);
         assert!(mgr.store.load_all().is_empty());

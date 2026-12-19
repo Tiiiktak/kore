@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus};
-use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::terminal_event::{SemanticPromptKind, TerminalMetadataEvent};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::manager::PtyManager;
 use crate::shim::{
@@ -18,7 +19,8 @@ use crate::shim::{
     C2S_ACK_EXIT, C2S_ATTACH, C2S_INPUT, C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::types::{
-    bound_meta_command, unix_now, BlockEvent, ShimCmd, DEFAULT_RING_BYTES, SHIM_INPUT_CHUNK,
+    bound_meta_command, unix_now, BlockEvent, GlobalBlockEvent, ShimCmd, DEFAULT_RING_BYTES,
+    SHIM_INPUT_CHUNK,
 };
 
 impl PtyManager {
@@ -110,22 +112,74 @@ impl PtyManager {
                             if !c.is_empty() {
                                 blk.info.cwd = c.to_string();
                             }
-                            // Always drain synthetic DA1/DSR replies, but ONLY forward when detached
-                            // (prevents double reply injecting garbage keystrokes when xterm.js is attached!)
+                            // Always drain synthetic replies:
+                            // - OSC 7501 capability query replies (`\x1b]7501;...`) are
+                            //   ALWAYS answered authoritatively by the daemon even when
+                            //   clients are attached (so programs reliably detect 7501).
+                            // - Generic DA1/DSR replies are only forwarded when detached
+                            //   (prevents double reply when xterm.js is attached).
                             let replies = blk.vt.take_pending_replies();
-                            if blk.tx.receiver_count() == 0 {
-                                for reply in replies {
+                            let detached = blk.tx.receiver_count() == 0;
+                            for reply in replies {
+                                let is_osc7501_reply = reply.starts_with(b"\x1b]7501;");
+                                if is_osc7501_reply || detached {
                                     if let Some(tx) = &blk.cmd_tx {
                                         let _ = tx.send(ShimCmd::Input(Bytes::from(reply)));
                                     }
                                 }
                             }
+                            if blk.osc7577.feed(&bytes) {
+                                let summaries = blk
+                                    .osc7577
+                                    .records()
+                                    .iter()
+                                    .map(|r| r.summary())
+                                    .collect();
+                                let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramResumeChanged {
+                                    block_id: block_id.clone(),
+                                    block_name: blk.info.name.clone(),
+                                    records: summaries,
+                                });
+                            }
                             let _ = blk.tx.send(BlockEvent::Data { seq, bytes });
+                            let mut status_changed = false;
                             for mut event in blk.vt.take_pending_events() {
-                                if let TerminalMetadataEvent::ProgramStatus(status) = &mut event {
-                                    status.record.seq = seq;
+                                match &mut event {
+                                    TerminalMetadataEvent::ProgramStatus(status) => {
+                                        status.record.seq = seq;
+                                        blk.program_status.apply(status);
+                                        status_changed = true;
+                                    }
+                                    TerminalMetadataEvent::SemanticPrompt(sp) => {
+                                        if sp.kind == SemanticPromptKind::PromptStart
+                                            && !blk.program_status.records.is_empty()
+                                        {
+                                            let before = blk.program_status.clone();
+                                            blk.program_status.clear_working_on_prompt();
+                                            if blk.program_status != before {
+                                                status_changed = true;
+                                            }
+                                        }
+                                    }
+                                    TerminalMetadataEvent::Notification(notif) => {
+                                        let _ = mgr.global_tx.send(GlobalBlockEvent::Notification {
+                                            block_id: block_id.clone(),
+                                            block_name: blk.info.name.clone(),
+                                            source: notif.source.clone(),
+                                            title: notif.title.clone(),
+                                            body: notif.body.clone(),
+                                        });
+                                    }
+                                    TerminalMetadataEvent::Progress(_) => {}
                                 }
                                 let _ = blk.tx.send(BlockEvent::Metadata { seq, event });
+                            }
+                            if status_changed {
+                                let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramStatusChanged {
+                                    block_id: block_id.clone(),
+                                    block_name: blk.info.name.clone(),
+                                    state: blk.program_status.clone(),
+                                });
                             }
                         }
                     }
@@ -136,6 +190,16 @@ impl PtyManager {
                             blk.info.status = BlockStatus::Exited;
                             blk.info.exit_code = Some(exit_code);
                             blk.info.updated_at = unix_now();
+                            if !blk.program_status.records.is_empty()
+                                || blk.program_status.activity != "idle"
+                            {
+                                blk.program_status.clear();
+                                let _ = mgr.global_tx.send(GlobalBlockEvent::ProgramStatusChanged {
+                                    block_id: block_id.clone(),
+                                    block_name: blk.info.name.clone(),
+                                    state: blk.program_status.clone(),
+                                });
+                            }
                             if let Some(tx) = blk.cmd_tx.take() {
                                 let _ = tx.send(ShimCmd::AckExit);
                             }
@@ -168,6 +232,14 @@ impl PtyManager {
                 blk.info.status = BlockStatus::Exited;
                 blk.cmd_tx = None;
                 blk.info.updated_at = unix_now();
+                if !blk.program_status.records.is_empty() || blk.program_status.activity != "idle" {
+                    blk.program_status.clear();
+                    let _ = self.global_tx.send(GlobalBlockEvent::ProgramStatusChanged {
+                        block_id: block_id.to_string(),
+                        block_name: blk.info.name.clone(),
+                        state: blk.program_status.clone(),
+                    });
+                }
                 let _ = blk.tx.send(BlockEvent::Exited {
                     exit_code: -1,
                     seq: blk.info.seq,
@@ -177,7 +249,7 @@ impl PtyManager {
     }
 
     pub async fn wake_block(self: &Arc<Self>, block_id: &str) -> Result<BlockInfo> {
-        let (name, session_id, cwd, command, size, sock_path, created_at) = {
+        let (name, session_id, cwd, command, resume_env, size, sock_path, created_at, new_token) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
                 .get_mut(block_id)
@@ -189,14 +261,33 @@ impl PtyManager {
                 bail!("block {block_id} is already waking");
             }
             blk.waking = true;
+            let chosen = blk.osc7577.chosen_trusted().cloned();
+            let wake_cmd = chosen
+                .as_ref()
+                .filter(|r| !r.command.is_empty())
+                .map(|r| r.command.clone())
+                .unwrap_or_else(|| blk.command.clone());
+            let wake_cwd = chosen
+                .as_ref()
+                .filter(|r| !r.cwd.is_empty() && std::path::Path::new(&r.cwd).is_dir())
+                .map(|r| r.cwd.clone())
+                .unwrap_or_else(|| blk.info.cwd.clone());
+            let wake_env: Vec<(String, String)> = chosen
+                .map(|r| r.env.into_iter().collect())
+                .unwrap_or_default();
+            let new_token = Uuid::new_v4().simple().to_string();
+            blk.resume_token = new_token.clone();
+            blk.osc7577.set_token(new_token.clone());
             (
                 blk.info.name.clone(),
                 blk.info.session_id.clone(),
-                blk.info.cwd.clone(),
-                blk.command.clone(),
+                wake_cwd,
+                wake_cmd,
+                wake_env,
                 blk.info.size,
                 blk.sock_path.clone(),
                 blk.info.created_at,
+                new_token,
             )
         };
 
@@ -209,7 +300,7 @@ impl PtyManager {
             provider: "shell".into(),
             created_at,
         };
-        let env_vars = self.build_block_env(block_id, &name, Vec::new());
+        let env_vars = self.build_block_env(block_id, &name, &new_token, resume_env);
 
         let spawn_res = spawn_shim(
             &self.shim_bin,

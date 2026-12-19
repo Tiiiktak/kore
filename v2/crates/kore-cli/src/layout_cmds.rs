@@ -27,6 +27,9 @@ pub struct SplitArgs {
     /// Name for the newly spawned block
     #[arg(short, long)]
     pub name: Option<String>,
+    /// Extra environment variable(s) (`KEY=VAL`, repeatable)
+    #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
     /// Target cluster node IP when spawning a new block
     #[arg(long)]
     pub node: Option<String>,
@@ -104,11 +107,13 @@ pub async fn cmd_layout(client: &KoreClient, json_out: bool) -> Result<()> {
 pub async fn cmd_split(client: &KoreClient, args: SplitArgs, json_out: bool) -> Result<()> {
     let dir = validate_dir(&args.dir)?;
     let ratio = validate_ratio(args.ratio)?;
+    let env_map = crate::commands::parse_env_pairs(&args.env)?;
     let mut body = json!({ "dir": dir, "ratio": ratio });
     if let Some(t) = args.target { body["block_id"] = json!(t); }
     if let Some(nb) = args.new_block { body["new_block_id"] = json!(nb); }
     if let Some(cwd) = args.cwd { body["cwd"] = json!(cwd); }
     if let Some(name) = args.name { body["name"] = json!(name); }
+    if !env_map.is_empty() { body["env"] = Value::Object(env_map); }
     let resp = client.layout_split(body, args.node.as_deref()).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);

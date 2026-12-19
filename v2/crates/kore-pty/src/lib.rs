@@ -7,6 +7,7 @@
 pub mod binder;
 mod checkpoint;
 pub mod manager;
+pub mod osc7577;
 mod pump;
 pub mod ring;
 pub mod shim;
@@ -14,6 +15,8 @@ pub mod store;
 mod types;
 
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager};
+pub use osc7577::{ProgramResumeRecord, ProgramResumeSummary};
+pub use types::GlobalBlockEvent;
 
 /// Runtime version string of the statically linked `libghostty-vt` engine.
 pub fn vt_engine_version() -> &'static str {

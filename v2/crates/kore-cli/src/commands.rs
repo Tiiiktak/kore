@@ -95,15 +95,39 @@ pub fn send_key_to_bytes(key: &str) -> Result<Vec<u8>> {
     Ok(seq.to_vec())
 }
 
+/// Parse repeatable `-e/--env KEY=VAL` arguments into a JSON object map.
+pub fn parse_env_pairs(pairs: &[String]) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut map = serde_json::Map::new();
+    for raw in pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(CliExitError::usage(format!(
+                "invalid --env '{raw}'; expected KEY=VAL"
+            ))
+            .into());
+        };
+        if k.is_empty() || k.contains('\0') {
+            return Err(CliExitError::usage(format!(
+                "invalid --env key in '{raw}'; key must be non-empty"
+            ))
+            .into());
+        }
+        map.insert(k.to_string(), json!(v));
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_new(
     client: &KoreClient,
     name: Option<String>,
     cwd: Option<String>,
     node: Option<&str>,
+    env: &[String],
     ephemeral: bool,
     command: Vec<String>,
     json_out: bool,
 ) -> Result<()> {
+    let env_map = parse_env_pairs(env)?;
     let mut body = json!({
         "ephemeral": ephemeral,
         "client_request_id": uuid::Uuid::new_v4().to_string(),
@@ -113,6 +137,9 @@ pub async fn cmd_new(
     }
     if let Some(d) = cwd {
         body["cwd"] = json!(d);
+    }
+    if !env_map.is_empty() {
+        body["env"] = serde_json::Value::Object(env_map);
     }
     if !command.is_empty() {
         body["command"] = json!(command);
@@ -178,12 +205,14 @@ pub async fn cmd_run(
     name: Option<String>,
     cwd: Option<String>,
     node: Option<&str>,
+    env: &[String],
     wait: bool,
     keep: bool,
     ephemeral: bool,
     command: Vec<String>,
     json_out: bool,
 ) -> Result<i32> {
+    let env_map = parse_env_pairs(env)?;
     let auto_gc = wait && !keep;
     let effective_ephemeral = if auto_gc { true } else { ephemeral };
     let mut body = json!({
@@ -196,6 +225,9 @@ pub async fn cmd_run(
     }
     if let Some(d) = cwd {
         body["cwd"] = json!(d);
+    }
+    if !env_map.is_empty() {
+        body["env"] = serde_json::Value::Object(env_map);
     }
     let resp = client.create_block(body, node).await?;
     let target = resp["name"]
@@ -382,5 +414,23 @@ mod tests {
         assert_eq!(send_key_to_bytes("M-x").unwrap(), b"\x1bx");
         assert_eq!(send_key_to_bytes("A").unwrap(), b"A");
         assert!(send_key_to_bytes("NotARealKey").is_err());
+    }
+
+    #[test]
+    fn parse_env_pairs_validates_and_preserves_equals_in_value() {
+        let m = parse_env_pairs(&[
+            "FOO=bar".into(),
+            "TOKEN=a=b==c".into(),
+            "EMPTY=".into(),
+        ])
+        .unwrap();
+        assert_eq!(m["FOO"], json!("bar"));
+        assert_eq!(m["TOKEN"], json!("a=b==c"));
+        assert_eq!(m["EMPTY"], json!(""));
+
+        let missing_eq = parse_env_pairs(&["NOEQUALS".into()]).unwrap_err();
+        assert_eq!(crate::exit::classify_error(&missing_eq), crate::exit::EXIT_USAGE);
+        let empty_key = parse_env_pairs(&["=val".into()]).unwrap_err();
+        assert_eq!(crate::exit::classify_error(&empty_key), crate::exit::EXIT_USAGE);
     }
 }

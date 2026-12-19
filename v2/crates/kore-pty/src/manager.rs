@@ -10,16 +10,19 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
+use kore_proto::terminal_event::ProgramStatusState;
 use kore_proto::wire::ResizeLeaseAction;
+use kore_proto::APP_VERSION;
 use kore_vt::create_engine;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::binder::probe_live_process;
+use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
 use crate::ring::ByteRing;
 use crate::shim::{ensure_shim_binary, probe_shim_meta, spawn_shim, ShimStoredMeta};
 use crate::store::VtStore;
-pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts};
+pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, default_shell_cmd, resolve_cwd, sock_path_for,
     unix_now, ManagedBlock, ResizeLease, ServerEnv, ShimCmd, DEFAULT_RING_BYTES,
@@ -33,6 +36,7 @@ pub struct PtyManager {
     pub(crate) store: VtStore,
     pub(crate) server_env: Mutex<ServerEnv>,
     pub(crate) blocks: Arc<Mutex<HashMap<String, ManagedBlock>>>,
+    pub(crate) global_tx: broadcast::Sender<GlobalBlockEvent>,
 }
 
 impl PtyManager {
@@ -44,6 +48,7 @@ impl PtyManager {
         shim_bin: PathBuf,
     ) -> Result<Self> {
         let store = VtStore::open(&runtime_dir)?;
+        let (global_tx, _) = broadcast::channel(256);
         Ok(Self {
             host_id: host_id.clone(),
             runtime_dir,
@@ -54,6 +59,7 @@ impl PtyManager {
                 host_id,
             }),
             blocks: Arc::new(Mutex::new(HashMap::new())),
+            global_tx,
         })
     }
 
@@ -67,6 +73,7 @@ impl PtyManager {
             server_url: std::env::var("KORE_SERVER").unwrap_or_default(),
             host_id: host_id.clone(),
         };
+        let (global_tx, _) = broadcast::channel(256);
         let mgr = Arc::new(Self {
             host_id,
             runtime_dir,
@@ -74,6 +81,7 @@ impl PtyManager {
             store,
             server_env: Mutex::new(server_env),
             blocks: Arc::new(Mutex::new(HashMap::new())),
+            global_tx,
         });
         mgr.recover_on_startup().await;
         Ok(mgr)
@@ -100,15 +108,18 @@ impl PtyManager {
         &self,
         block_id: &str,
         name: &str,
+        resume_token: &str,
         extra: Vec<(String, String)>,
     ) -> Vec<(String, String)> {
         let (server_url, host_id) = {
             let env = self.server_env.lock().unwrap_or_else(|e| e.into_inner());
             (env.server_url.clone(), env.host_id.clone())
         };
-        let mut out = Vec::with_capacity(extra.len() + 6);
+        let mut out = Vec::with_capacity(extra.len() + 10);
         out.push(("TERM".into(), "xterm-256color".into()));
         out.push(("COLORTERM".into(), "truecolor".into()));
+        out.push(("TERM_PROGRAM".into(), "kore".into()));
+        out.push(("TERM_PROGRAM_VERSION".into(), APP_VERSION.into()));
         if !host_id.is_empty() {
             out.push(("KORE_HOST".into(), host_id));
         }
@@ -116,9 +127,28 @@ impl PtyManager {
             out.push(("KORE_SERVER".into(), server_url));
         }
         out.extend(extra);
+        // Kore-managed terminal identity and OSC 7577 MAC token are placed last so
+        // user `--env` pairs cannot spoof block identity or resume verification.
         out.push(("KORE_BLOCK".into(), block_id.to_string()));
         out.push(("KORE_SESSION".into(), name.to_string()));
+        if !resume_token.is_empty() {
+            out.push(("OSC7577_TOKEN".into(), resume_token.to_string()));
+        }
         out
+    }
+
+    pub fn subscribe_global_events(&self) -> broadcast::Receiver<GlobalBlockEvent> {
+        self.global_tx.subscribe()
+    }
+
+    pub fn program_status(&self, block_id: &str) -> Option<ProgramStatusState> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(block_id).map(|b| b.program_status.clone())
+    }
+
+    pub fn program_resume_records(&self, block_id: &str) -> Option<Vec<ProgramResumeRecord>> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(block_id).map(|b| b.osc7577.records().to_vec())
     }
 
     pub async fn create_block(self: &Arc<Self>, opts: CreateBlockOpts) -> Result<BlockInfo> {
@@ -152,7 +182,8 @@ impl PtyManager {
             provider: "shell".into(),
             created_at: now,
         };
-        let env_vars = self.build_block_env(&id, &name, opts.env);
+        let resume_token = Uuid::new_v4().simple().to_string();
+        let env_vars = self.build_block_env(&id, &name, &resume_token, opts.env);
 
         spawn_shim(
             &self.shim_bin,
@@ -207,6 +238,9 @@ impl PtyManager {
             shim_mode_bits: bin.mode_bits,
             waking: false,
             last_output_at: None,
+            resume_token: resume_token.clone(),
+            program_status: ProgramStatusState::default(),
+            osc7577: Osc7577Scanner::new(resume_token),
         };
         self.blocks
             .lock()

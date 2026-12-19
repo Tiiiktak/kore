@@ -628,6 +628,7 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
             cwd: "/tmp".into(),
             viewport_ansi: String::new(),
             scrollback_ansi: String::new(),
+            restore_ansi: String::new(),
         };
         store.save(&meta, &snap).unwrap();
     }
@@ -781,4 +782,289 @@ async fn e2e_native_uds_only_http_and_ws_without_tcp() {
 
     let _ = state.pty.kill_block(&block_id);
     uds_task.abort();
+}
+
+#[tokio::test]
+async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
+    let rdir = temp_runtime_dir("step2b");
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let token = "tok-step2b-test";
+    let (addr, state) = spawn_test_daemon("host-step2b", token, rdir.clone()).await;
+    let bridge = state.spawn_global_event_bridge();
+    guard.track(state.pty.clone());
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Spawn block via REST with custom env + spoof attempts on KORE_BLOCK / OSC7577_TOKEN.
+    let created: Value = http
+        .post(format!("{base}/api/v2/blocks"))
+        .bearer_auth(token)
+        .json(&json!({
+            "name": "step2b-blk",
+            "cwd": "/tmp",
+            "command": ["/bin/sh"],
+            "env": {
+                "MY_CUSTOM_ENV": "hello=world",
+                "KORE_BLOCK": "spoofed-block",
+                "OSC7577_TOKEN": "spoofed-token"
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["ok"], true, "create_block failed: {created}");
+    let block_id = created["block"]["id"].as_str().unwrap().to_string();
+    let block_name = created["block"]["name"].as_str().unwrap().to_string();
+
+    // 2. Attach a WS client with roster_sub=true AND terminal sub (so receiver_count() > 0).
+    let ws_url = format!("ws://{addr}/ws?token={token}");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    ws.send(WsMsg::Text(json!({ "t": "roster_sub" }).to_string()))
+        .await
+        .unwrap();
+    ws.send(WsMsg::Text(
+        json!({
+            "t": "sub",
+            "id": "s2b",
+            "sub_id": 1,
+            "name": block_name,
+            "since_seq": 0,
+            "want_scrollback": false
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    let mut attached = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !attached {
+        if let Ok(Some(Ok(WsMsg::Binary(bin)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws.next()).await
+        {
+            if let Some((ftype, 1, _, _)) = unpack_frame(&bin) {
+                if ftype == FTYPE_TERM_VIEWPORT || ftype == FTYPE_TERM_RESUME_ACK {
+                    attached = true;
+                }
+            }
+        }
+    }
+    assert!(attached, "WS client should be attached to block");
+
+    // 3. Verify TERM_PROGRAM, TERM_PROGRAM_VERSION, custom env, and anti-spoof KORE_BLOCK / OSC7577_TOKEN.
+    state
+        .pty
+        .write_input(
+            &block_id,
+            bytes::Bytes::from_static(
+                b"printf '%s:%s|%s|%s|%s|%s:%s\\n' ENV_CHECK \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\" \"$MY_CUSTOM_ENV\" \"$KORE_BLOCK\" \"$OSC7577_TOKEN\" END_ENV\r",
+            ),
+        )
+        .unwrap();
+
+    let mut env_line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let cap = state.pty.capture(&block_id, 50, false, false).unwrap_or_default();
+        if let Some(start) = cap.find("ENV_CHECK:") {
+            if let Some(end) = cap[start..].find(":END_ENV") {
+                env_line = cap[start + "ENV_CHECK:".len()..start + end].to_string();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let parts: Vec<&str> = env_line.split('|').collect();
+    assert_eq!(parts.len(), 5, "expected 5 env fields, got {env_line:?}");
+    assert_eq!(parts[0], "kore");
+    assert_eq!(parts[1], kore_proto::APP_VERSION);
+    assert_eq!(parts[2], "hello=world");
+    assert_eq!(parts[3], block_id, "user --env must not spoof KORE_BLOCK");
+    let osc7577_token = parts[4].to_string();
+    assert_eq!(osc7577_token.len(), 32, "OSC7577_TOKEN must be 32 hex chars, got {osc7577_token:?}");
+    assert_ne!(osc7577_token, "spoofed-token", "user --env must not spoof OSC7577_TOKEN");
+    assert!(osc7577_token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // 4. OSC 7501 capability query MUST get daemon reply even while WS client is attached.
+    state
+        .pty
+        .write_input(
+            &block_id,
+            bytes::Bytes::from_static(
+                b"stty -echo -icanon min 0 time 15; printf '\\033]7501;?\\033\\\\'; reply=$(dd bs=128 count=1 2>/dev/null | tr '\\033' 'E'); stty echo icanon; printf '\\n%s:%s:%s\\n' Q7501 \"$reply\" ENDQ\r",
+            ),
+        )
+        .unwrap();
+    let mut query_reply = String::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let cap = state.pty.capture(&block_id, 50, false, false).unwrap_or_default();
+        if let Some(start) = cap.find("Q7501:") {
+            if let Some(end) = cap[start..].find(":ENDQ") {
+                query_reply = cap[start + "Q7501:".len()..start + end].to_string();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        query_reply.contains("7501;?:states=") && query_reply.contains("kinds=permission,question,auth"),
+        "expected authoritative OSC 7501 reply while WS attached, got: {query_reply:?}"
+    );
+
+    // 5. OSC 7501 working -> blocked -> server-held program-status + /api/v2/activity + WS broadcast.
+    // Per OSC 7501 spec, `title=` and `msg=` values are base64-encoded (`SW5kZXhpbmc=` = "Indexing").
+    state
+        .pty
+        .write_input(
+            &block_id,
+            bytes::Bytes::from_static(
+                b"printf '\\033]7501;id=job1:state=working:progress=42:app=claude:title=SW5kZXhpbmc=\\033\\\\'\r",
+            ),
+        )
+        .unwrap();
+
+    let mut saw_working = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let resp: Value = http
+            .get(format!("{base}/api/v2/blocks/{block_id}/program-status"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if resp["program_status"]["activity"].as_str() == Some("working") {
+            saw_working = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_working, "expected server-held program_status activity=working");
+
+    // Emit OSC 133;A (PromptStart) and verify `working` is cleared automatically!
+    state
+        .pty
+        .write_input(
+            &block_id,
+            bytes::Bytes::from_static(b"printf '\\033]133;A\\033\\\\'\r"),
+        )
+        .unwrap();
+    let mut cleared_on_prompt = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let resp: Value = http
+            .get(format!("{base}/api/v2/blocks/{block_id}/program-status"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if resp["program_status"]["activity"].as_str() == Some("idle") {
+            cleared_on_prompt = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(cleared_on_prompt, "expected OSC 133 PromptStart to clear OSC 7501 working state");
+
+    // Now emit `blocked` (`QXBwcm92ZQ==` = "Approve") and verify REST /api/v2/activity + WS `activity` broadcast.
+    state
+        .pty
+        .write_input(
+            &block_id,
+            bytes::Bytes::from_static(
+                b"printf '\\033]7501;id=ask1:state=blocked:kind=permission:app=claude:title=QXBwcm92ZQ==\\033\\\\'\r",
+            ),
+        )
+        .unwrap();
+    let mut saw_ws_blocked = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_ws_blocked {
+        if let Ok(Some(Ok(WsMsg::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(250), ws.next()).await
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v["t"] == "activity"
+                    && v["records"].as_array().is_some_and(|arr| {
+                        arr.iter().any(|r| r["state"] == "blocked" && r["app"] == "claude")
+                    })
+                {
+                    saw_ws_blocked = true;
+                }
+            }
+        }
+    }
+    assert!(saw_ws_blocked, "expected WS BroadcastEvent::Activity with blocked record");
+
+    let act_resp: Value = http
+        .get(format!("{base}/api/v2/activity"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        act_resp["records"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["state"] == "blocked" && r["title"] == "Approve")),
+        "expected blocked activity in GET /api/v2/activity, got: {act_resp}"
+    );
+
+    // 6. OSC 7577: unsigned/forged record is untrusted; HMAC-SHA256 signed record is trusted.
+    let signed_prefix = "id=agent-1:app=claude:cmd=WyIvYmluL3NoIiwiLWMiLCJlY2hvIHJlc3VtZWQiXQ==:cwd=/tmp";
+    let mac = kore_pty::osc7577::hmac_sha256_hex(osc7577_token.as_bytes(), signed_prefix.as_bytes());
+    let osc7577_cmd = format!(
+        "printf '\\033]7577;id=forged:app=evil:cmd=L2Jpbi9zaA==:mac=deadbeef\\033\\\\\\033]7577;{signed_prefix}:mac={mac}\\033\\\\'\r"
+    );
+    state
+        .pty
+        .write_input(&block_id, bytes::Bytes::from(osc7577_cmd))
+        .unwrap();
+
+    let mut resume_records: Vec<Value> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let resp: Value = http
+            .get(format!("{base}/api/v2/blocks/{block_id}/program-resume"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(arr) = resp["records"].as_array() {
+            if arr.len() >= 2 {
+                resume_records = arr.clone();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let forged = resume_records
+        .iter()
+        .find(|r| r["id"] == "forged")
+        .expect("forged OSC 7577 record should be tracked as untrusted");
+    assert_eq!(forged["trusted"], false);
+    let trusted = resume_records
+        .iter()
+        .find(|r| r["id"] == "agent-1")
+        .expect("signed OSC 7577 record should be stored");
+    assert_eq!(trusted["trusted"], true);
+    assert_eq!(trusted["app"], "claude");
+    assert_eq!(trusted["command"], json!(["/bin/sh", "-c", "echo resumed"]));
+
+    let _ = state.pty.kill_block(&block_id);
+    bridge.abort();
 }
