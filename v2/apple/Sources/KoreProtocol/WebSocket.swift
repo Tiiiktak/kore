@@ -4,38 +4,43 @@ import FoundationNetworking
 #endif
 
 /// One WebSocket message in the order received. Text is kept intact, including
-/// unknown controls and input acknowledgements. Binary decoding is left to the caller.
+/// unknown controls, events, responses and input acknowledgements. Binary
+/// decoding is left to the caller.
 public enum KoreWebSocketEvent: Sendable, Equatable {
-    case hello(KoreWebSocketHello)
+    /// The daemon's answer to this connection's `hello`; always first.
+    case welcome(KoreControlWelcome)
     case text(String)
     case binary(Data)
-}
-
-public struct KoreWebSocketHello: Decodable, Sendable, Equatable {
-    public let version: String
-    public let hostID: String
-    public let nodeIP: String
-    public let proto: Int
-    public let clientID: String
-    /// Identity used by the daemon's `(client_id, block_id)` input dedup cache.
-    /// Equal to `clientID` for local clients; optional for older server hellos.
-    public let dedupClientID: String?
-    public let clientKind: String?
-    public let bootID: String?
-    enum CodingKeys: String, CodingKey {
-        case version, hostID = "host_id", nodeIP = "node_ip", proto, clientID = "client_id"
-        case dedupClientID = "dedup_client_id", clientKind = "client_kind", bootID = "boot_id"
-    }
 }
 
 public enum KoreWebSocketError: Error, Equatable {
     case alreadyStarted
     case notStarted
     case closed
-    case invalidHello
-    case unsupportedProtocol(Int)
+    /// The first server frame was not a `welcome`.
+    case invalidWelcome
+    /// `welcome.protocol` is not `kore.control.v2`.
+    case unsupportedProtocol(String)
     case invalidSubscription
+    /// The hello's `instance_id` would make the daemon refuse it.
     case invalidClientIdentity
+    /// The daemon closed the connection, for example 1008 `hello timeout`.
+    case serverClosed(code: Int, reason: String)
+}
+
+extension KoreWebSocketError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case let .serverClosed(code, reason): return reason.isEmpty ? "closed by server (\(code))" : "closed by server (\(code) \(reason))"
+        case let .unsupportedProtocol(name): return "unsupported control protocol \(name)"
+        case .invalidWelcome: return "the server did not answer hello with welcome"
+        case .invalidClientIdentity: return "invalid client instance_id"
+        case .invalidSubscription: return "invalid subscription"
+        case .alreadyStarted: return "already started"
+        case .notStarted: return "not started"
+        case .closed: return "connection closed"
+        }
+    }
 }
 
 /// Thread-safe shutdown handle for an actor-isolated web socket.
@@ -79,57 +84,56 @@ private final class URLSocketTransport: KoreSocketTransport, @unchecked Sendable
     }
     func start() { task.resume() }
     func send(_ message: URLSessionWebSocketTask.Message) async throws { try await task.send(message) }
-    func receive() async throws -> URLSessionWebSocketTask.Message { try await task.receive() }
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        do {
+            return try await task.receive()
+        } catch {
+            // Report the daemon's close code (1008 `hello timeout`, `event
+            // backlog exceeded`, ...) instead of a bare socket error.
+            guard task.closeCode != .invalid else { throw error }
+            let reason = task.closeReason.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            throw KoreWebSocketError.serverClosed(code: task.closeCode.rawValue, reason: reason)
+        }
+    }
     func cancel() { lifecycle.cancel() }
 }
 
-/// A single-use connection. Call start once, consume its single event stream,
-/// and call close when finished. The unbounded stream preserves received order
-/// but callers must consume promptly to avoid unbounded memory growth.
-/// Reconnection, subscription replay, heartbeat, and input retry are layered on
-/// by the client model; a successful send only means the local transport
-/// accepted the message.
+/// A single-use connection. Call `start(hello:)` once, consume its single
+/// event stream, and call close when finished. The unbounded stream
+/// preserves received order but callers must consume promptly to avoid
+/// unbounded memory growth. Reconnection, resume, subscription replay,
+/// heartbeat, and input retry are layered on by the client model; a
+/// successful send only means the local transport accepted the message.
 public actor KoreWebSocket {
-    private enum StartState { case idle, pending, started }
     private enum State { case idle, running, closed }
-    private var startState: StartState = .idle
+    private var started = false
     private var state: State = .idle
     private let transport: any KoreSocketTransport
     private let lifecycle: KoreWebSocketLifecycle
     private var reader: Task<Void, Never>?
     private var sendTail: Task<Void, Never>?
     private var continuation: AsyncThrowingStream<KoreWebSocketEvent, Error>.Continuation?
-    private let identityLock = NSLock()
-    private var _identityRequest: (id: UUID, clientID: String, kind: String)?
-    private var _sentIdentityID: UUID?
-    private var helloReceived = false
 
-    private func setIdentityRequest(_ request: (id: UUID, clientID: String, kind: String)?) {
-        identityLock.lock(); _identityRequest = request; identityLock.unlock()
-    }
-    private func takePendingIdentityRequest() -> (id: UUID, clientID: String, kind: String)? {
-        identityLock.lock(); defer { identityLock.unlock() }
-        guard let request = _identityRequest, _sentIdentityID != request.id else { return nil }
-        _sentIdentityID = request.id
-        return request
-    }
-
-    public init(endpoint: KoreEndpoint, session: URLSession = .shared, clientKind: String? = nil,
+    public init(endpoint: KoreEndpoint, session: URLSession = .shared,
                 lifecycle: KoreWebSocketLifecycle = KoreWebSocketLifecycle()) throws {
         transport = URLSocketTransport(session: session, request: try endpoint.webSocketRequest(), lifecycle: lifecycle)
         self.lifecycle = lifecycle
     }
-    init(transport: any KoreSocketTransport, clientKind: String? = nil,
-         lifecycle: KoreWebSocketLifecycle = KoreWebSocketLifecycle()) {
+    init(transport: any KoreSocketTransport, lifecycle: KoreWebSocketLifecycle = KoreWebSocketLifecycle()) {
         self.transport = transport
         self.lifecycle = lifecycle
     }
 
-    /// Returns immediately after starting transport. The first event is hello.
+    /// Starts the transport and sends `hello` as the connection's first
+    /// frame, ahead of anything sent later. Returns at once; the stream's
+    /// first event is the daemon's `welcome`, and a connection whose first
+    /// server frame is anything else fails with `invalidWelcome`.
     /// Terminating the stream by cancellation closes this connection.
-    public func start() throws -> AsyncThrowingStream<KoreWebSocketEvent, Error> {
-        guard startState == .idle else { throw KoreWebSocketError.alreadyStarted }
-        startState = .started
+    public func start(hello: KoreControlHello) throws -> AsyncThrowingStream<KoreWebSocketEvent, Error> {
+        guard !started else { throw KoreWebSocketError.alreadyStarted }
+        guard KoreControl.isValidInstanceID(hello.client.instanceID) else { throw KoreWebSocketError.invalidClientIdentity }
+        let text = try hello.json()
+        started = true
         state = .running
         let stream = AsyncThrowingStream<KoreWebSocketEvent, Error> { continuation in
             self.continuation = continuation
@@ -137,6 +141,10 @@ public actor KoreWebSocket {
                 Task { await self?.close() }
             }
             transport.start()
+            // Every later send waits on this one, so hello is always first.
+            sendTail = Task { [weak self] in
+                do { try await self?.performSend(.string(text)) } catch {}
+            }
             reader = Task { [weak self] in await self?.readLoop() }
         }
         return stream
@@ -165,58 +173,29 @@ public actor KoreWebSocket {
     }
 
     private func readLoop() async {
-        var needsHello = true
+        var needsWelcome = true
         do {
             while state == .running {
                 let message = try await transport.receive()
                 guard state == .running else { return }
-                if needsHello {
-                    guard case .string(let raw) = message,
-                          let data = raw.data(using: .utf8),
-                          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          object["t"] as? String == "hello",
-                          let hello = try? JSONDecoder().decode(KoreWebSocketHello.self, from: data)
-                    else { throw KoreWebSocketError.invalidHello }
-                    guard hello.proto == 2 else { throw KoreWebSocketError.unsupportedProtocol(hello.proto) }
-                    helloReceived = true
-                    await sendPendingIdentityIfNeeded()
-                    continuation?.yield(.hello(hello))
-                    needsHello = false
-                } else {
-                    switch message {
-                    case .string(let text):
-                        if let data = text.data(using: .utf8),
-                           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           object["t"] as? String == "hello",
-                           let hello = try? JSONDecoder().decode(KoreWebSocketHello.self, from: data) {
-                            guard hello.proto == 2 else { throw KoreWebSocketError.unsupportedProtocol(hello.proto) }
-                            await sendPendingIdentityIfNeeded()
-                            continuation?.yield(.hello(hello))
-                        } else {
-                            continuation?.yield(.text(text))
-                        }
-                    case .data(let data): continuation?.yield(.binary(data))
-                    @unknown default: throw KoreWebSocketError.invalidHello
+                if needsWelcome {
+                    guard case .string(let raw) = message, let welcome = KoreControlWelcome.parse(raw) else {
+                        throw KoreWebSocketError.invalidWelcome
                     }
+                    guard welcome.protocolName == KoreControl.protocolName else {
+                        throw KoreWebSocketError.unsupportedProtocol(welcome.protocolName)
+                    }
+                    needsWelcome = false
+                    continuation?.yield(.welcome(welcome))
+                    continue
+                }
+                switch message {
+                case .string(let text): continuation?.yield(.text(text))
+                case .data(let data): continuation?.yield(.binary(data))
+                @unknown default: break
                 }
             }
         } catch { fail(error) }
-    }
-
-    /// Send the requested identity binding once per request. A later bind
-    /// request gets a new token and is sent immediately; the daemon remains
-    /// authoritative for whether a connection may change identity.
-    private func sendPendingIdentityIfNeeded() async {
-        guard let request = takePendingIdentityRequest() else { return }
-        try? await sendIdentity(request.clientID, kind: request.kind)
-    }
-
-    /// Send one identity binding frame. The daemon binds the first valid hello
-    /// per connection and echoes the effective `dedup_client_id` in its reply.
-    private func sendIdentity(_ clientID: String, kind: String) async throws {
-        let data = try JSONEncoder().encode(IdentityControl(clientID: clientID, clientKind: kind))
-        guard let text = String(data: data, encoding: .utf8) else { throw KoreWebSocketError.invalidSubscription }
-        try await send(.string(text))
     }
 
     /// Serialized in actor admission order. Cancellation before a queued send
@@ -256,27 +235,6 @@ public actor KoreWebSocket {
         try await send(.string(text))
     }
 
-    /// Bind an identity before subscribing on servers that advertise `boot_id`.
-    /// The binding is sent immediately after the first server hello and before
-    /// any subscription or input sent through this connection. A later server
-    /// hello confirms the effective dedup identity.
-    public func bindIdentity(_ clientID: String, kind: String) async throws {
-        let permitted = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
-        guard !clientID.isEmpty, clientID.utf8.count <= 128,
-              clientID.unicodeScalars.allSatisfy({ permitted.contains($0) }),
-              ["macos", "ios", "web", "cli"].contains(kind) else {
-            throw KoreWebSocketError.invalidClientIdentity
-        }
-        setIdentityRequest((id: UUID(), clientID: clientID, kind: kind))
-        // Before the server hello arrives, readLoop sends the binding right
-        // after consuming it. Afterwards send it now. Never send a bare hello
-        // first: the daemon binds the first hello on a connection, so a probe
-        // would pin a temporary ws_* identity and break input dedup.
-        if state == .running, helloReceived {
-            await sendPendingIdentityIfNeeded()
-        }
-    }
-
     /// IDs must be nonempty and subID nonzero. Reusing either replaces the
     /// corresponding server subscription. Success does not confirm attachment.
     public func subscribe(id: String, subID: UInt16, nodeIP: String? = nil, name: String,
@@ -285,24 +243,14 @@ public actor KoreWebSocket {
             throw KoreWebSocketError.invalidSubscription
         }
         try await sendControl(Subscription(id: id, subID: subID, nodeIP: nodeIP, name: name,
-                                           sinceSeq: sinceSeq, wantScrollback: wantScrollback, layout: false))
+                                           sinceSeq: sinceSeq, wantScrollback: wantScrollback))
     }
 
-    /// Subscribe to the authoritative server layout tree. Passing a nonempty
-    /// `name` also attaches that terminal block on the same `sub_id`.
-    public func subscribeLayout(id: String, subID: UInt16, nodeIP: String? = nil, name: String? = nil,
-                                sinceSeq: UInt64 = 0, wantScrollback: Bool = false) async throws {
-        guard !id.isEmpty, subID != 0 else { throw KoreWebSocketError.invalidSubscription }
-        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        try await sendControl(Subscription(
-            id: id,
-            subID: subID,
-            nodeIP: nodeIP,
-            name: trimmed.isEmpty ? nil : trimmed,
-            sinceSeq: sinceSeq,
-            wantScrollback: wantScrollback,
-            layout: true
-        ))
+    /// Sends one control `request`. Its `response` (or an `err` with an
+    /// empty id, for a frame the daemon could not read) arrives as text.
+    public func request(_ request: KoreControlRequest) async throws {
+        guard !request.id.isEmpty, !request.method.isEmpty else { throw KoreWebSocketError.invalidSubscription }
+        try await send(.string(try request.json()))
     }
 
     public func resume(id: String, sinceSeq: UInt64) async throws {
@@ -326,30 +274,15 @@ public actor KoreWebSocket {
         try await send(.data(BinaryFrame(type: .termScrollbackReq, subID: subID, seq: 0, payload: data).encode()))
     }
 
-    public func sendResize(subID: UInt16, cols: UInt16, rows: UInt16, pixelW: UInt16 = 0, pixelH: UInt16 = 0,
-                           lease: String = "take") async throws {
-        guard subID != 0, cols > 0, rows > 0, ["take", "request", "disown"].contains(lease) else {
-            throw KoreWebSocketError.invalidSubscription
-        }
-        let payload = ResizeRequest(cols: cols, rows: rows, pixelW: pixelW, pixelH: pixelH, lease: lease)
+    /// Binary `TERM_RESIZE`: this client's size request for a block it
+    /// streams. It applies at once when the client owns the block or no
+    /// client does (v2.1 "Size and ownership"; ownership itself is
+    /// `session.own_block`, which M2 doesn't implement yet).
+    public func sendResize(subID: UInt16, cols: UInt16, rows: UInt16, pixelW: UInt16 = 0, pixelH: UInt16 = 0) async throws {
+        guard subID != 0, cols > 0, rows > 0 else { throw KoreWebSocketError.invalidSubscription }
+        let payload = ResizeRequest(cols: cols, rows: rows, pixelW: pixelW, pixelH: pixelH)
         let data = try JSONEncoder().encode(payload)
         try await send(.data(BinaryFrame(type: .termResize, subID: subID, seq: 0, payload: data).encode()))
-    }
-
-    public func ownBlock(nodeIP: String? = nil, name: String, action: String = "take",
-                         cols: UInt16? = nil, rows: UInt16? = nil, pixelW: UInt16 = 0, pixelH: UInt16 = 0) async throws {
-        guard !name.isEmpty, ["take", "request", "disown"].contains(action) else {
-            throw KoreWebSocketError.invalidSubscription
-        }
-        try await sendControl(OwnBlockRequest(
-            nodeIP: nodeIP,
-            name: name,
-            action: action,
-            cols: cols,
-            rows: rows,
-            pixelW: pixelW,
-            pixelH: pixelH
-        ))
     }
 
     public func ping(timestamp: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)) async throws {
@@ -366,7 +299,8 @@ public actor KoreWebSocket {
         try await sendControl(Control(t: "focus", id: id))
     }
     /// `clientSeq` correlates the daemon's `term_input_ack`. Nonzero values are
-    /// deduplicated by the daemon per bound `(client_id, block_id)`.
+    /// deduplicated by the daemon per `(InputDedupKey, block_id)`, the key
+    /// being the principal plus `hello.client.instance_id`.
     public func sendInput(subID: UInt16, clientSeq: UInt64, bytes: Data) async throws {
         guard subID != 0 else { throw KoreWebSocketError.invalidSubscription }
         try await send(.data(BinaryFrame(type: .termInput, subID: subID, seq: clientSeq, payload: bytes).encode()))
@@ -374,26 +308,16 @@ public actor KoreWebSocket {
 }
 
 private struct Control: Encodable { let t: String; let id: String }
-private struct IdentityControl: Encodable {
-    let t = "hello"
-    let protocolVersion = 2
-    let clientID: String
-    let clientKind: String
-    enum CodingKeys: String, CodingKey {
-        case t, protocolVersion = "protocol_version", clientID = "client_id", clientKind = "client_kind"
-    }
-}
 private struct Subscription: Encodable {
     let t = "sub"
     let id: String
     let subID: UInt16
     let nodeIP: String?
-    let name: String?
+    let name: String
     let sinceSeq: UInt64
     let wantScrollback: Bool
-    let layout: Bool
     enum CodingKeys: String, CodingKey {
-        case t, id, subID = "sub_id", nodeIP = "node_ip", name, sinceSeq = "since_seq", wantScrollback = "want_scrollback", layout
+        case t, id, subID = "sub_id", nodeIP = "node_ip", name, sinceSeq = "since_seq", wantScrollback = "want_scrollback"
     }
 }
 private struct ResumeControl: Encodable {
@@ -413,19 +337,5 @@ private struct ResizeRequest: Encodable {
     let rows: UInt16
     let pixelW: UInt16
     let pixelH: UInt16
-    let lease: String
-    enum CodingKeys: String, CodingKey { case cols, rows, pixelW = "pixel_w", pixelH = "pixel_h", lease }
-}
-private struct OwnBlockRequest: Encodable {
-    let t = "own_block"
-    let nodeIP: String?
-    let name: String
-    let action: String
-    let cols: UInt16?
-    let rows: UInt16?
-    let pixelW: UInt16
-    let pixelH: UInt16
-    enum CodingKeys: String, CodingKey {
-        case t, nodeIP = "node_ip", name, action, cols, rows, pixelW = "pixel_w", pixelH = "pixel_h"
-    }
+    enum CodingKeys: String, CodingKey { case cols, rows, pixelW = "pixel_w", pixelH = "pixel_h" }
 }

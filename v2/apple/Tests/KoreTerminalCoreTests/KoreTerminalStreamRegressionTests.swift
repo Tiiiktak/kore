@@ -13,13 +13,16 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
     private var socket: FakeTerminalSocket { sockets.last! }
 
     private func makeController(identity: KoreClientIdentity? = nil,
-                                resumeDeltaTimeout: TimeInterval = 3600) -> KoreTerminalStreamController {
+                                resumeDeltaTimeout: TimeInterval = 3600,
+                                clientSeqs: KoreClientSeqLedger = KoreClientSeqLedger(),
+                                layout: FakeLayoutSource? = nil) -> KoreTerminalStreamController {
         sockets = []
         scheduler = ManualFrameScheduler()
         return KoreTerminalStreamController(identity: identity ?? self.identity, clientKind: "macos", frameScheduler: scheduler,
                                             reconnectDelay: { _ in 0 }, heartbeatInterval: 3600,
                                             layoutRefreshInterval: 3600,
-                                            resumeDeltaTimeout: resumeDeltaTimeout) { [unowned self] in
+                                            resumeDeltaTimeout: resumeDeltaTimeout,
+                                            clientSeqs: clientSeqs, layoutFetcher: layout?.fetcher) { [unowned self] in
             let s = FakeTerminalSocket()
             self.sockets.append(s)
             return s
@@ -37,10 +40,11 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
 
     private func settle() async { for _ in 0..<30 { try? await Task.sleep(nanoseconds: 1_000_000) } }
 
-    private func hello(_ clientID: String, boot: String? = "boot-1") -> KoreWebSocketEvent {
-        var o: [String: Any] = ["version": "2", "host_id": "h", "node_ip": "127.0.0.1", "proto": 2, "client_id": clientID]
-        if let boot { o["boot_id"] = boot }
-        return .hello(try! JSONDecoder().decode(KoreWebSocketHello.self, from: JSONSerialization.data(withJSONObject: o)))
+    /// The welcome for the current connection: a resumed replay when its
+    /// hello carried a reconnect token, a new client otherwise.
+    private func hello(_ clientID: String, boot: String = "boot-1") -> KoreWebSocketEvent {
+        guard let last = socket.hello, last.reconnectToken != nil else { return welcomeEvent(bootID: boot) }
+        return welcomeEvent(bootID: boot, resumed: true, replayed: true, nextSeq: (last.lastSeq ?? 0) + 1)
     }
 
     private func subs(_ s: FakeTerminalSocket) -> [FakeTerminalSocket.Call] {
@@ -130,9 +134,9 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
         XCTAssertFalse(c.paneStream(for: "b1")!.needsResync)
     }
 
-    // MARK: 2. Unbound hello on reconnect must not restart streams or drop pending input
+    // MARK: 2. Nothing before the welcome on reconnect; resume keeps streams and pending input
 
-    func testUnboundHelloOnReconnect() async throws {
+    func testNothingBeforeTheWelcomeOnReconnect() async throws {
         let c = makeController()
         let sub = await setUpPane(c)
         socket.emit(.binary(snap(sub, seq: 10, "ab")))
@@ -142,10 +146,12 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
 
         socket.finish()
         await waitUntil("reconnect") { sockets.count == 2 && socket.calls.contains(.open) }
-        XCTAssertEqual(Array(socket.calls.prefix(2)), [.bind(identity.clientID), .open])
-        socket.emit(hello("ws_deadbeef"))
+        XCTAssertEqual(socket.calls, [.open], "hello opens the connection")
+        // A text frame before the welcome is impossible on M2 (the socket
+        // layer refuses it); unrelated control text must not bind anything.
+        socket.emit(.text(#"{"t":"pong","ts":1}"#))
         await settle()
-        XCTAssertTrue(subs(socket).isEmpty, "temporary ws_* hello must start nothing")
+        XCTAssertTrue(subs(socket).isEmpty, "nothing starts before the welcome")
         XCTAssertEqual(c.paneStream(for: "b1")?.resumeSinceSeq, 10, "position kept")
         XCTAssertEqual(c.panes["b1"]?.input.pending.count, 1, "pending input kept")
         XCTAssertNotEqual(c.state, .open)
@@ -161,18 +167,23 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
     // MARK: 3. Unchanged layout tree / tracking causes no extra subs
 
     func testUnchangedLayoutNoExtraSubs() async throws {
-        let c = makeController()
-        c.setTrackedBlocks(["a", "b"])
-        await connect(c)
-        await waitUntil("subs") { subs(socket).count == 2 }
+        let layout = FakeLayoutSource(layoutTree(revision: 7, block: "a"))
+        let c = makeController(layout: layout)
         var layoutPublishes = 0
         let o = c.$layoutTree.dropFirst().sink { _ in layoutPublishes += 1 }
         defer { o.cancel() }
-        let tree = #"{"t":"layout_tree","tree":{"revision":7,"root":{"type":"leaf","block_id":"a"}}}"#
-        for _ in 0..<20 { socket.emit(.text(tree)) }
-        // An older revision arriving late must be ignored.
-        socket.emit(.text(#"{"t":"layout_tree","tree":{"revision":6,"root":{"type":"leaf","block_id":"b"}}}"#))
+        c.setTrackedBlocks(["a", "b"])
+        await connect(c)
+        await waitUntil("subs") { subs(socket).count == 2 }
         await waitUntil("tree") { c.layoutTree != nil }
+        socket.emit(bootstrapResponse(id: socket.requests[0].id, seq: 0))
+        for seq in 1...20 { socket.emit(eventText(seq: UInt64(seq))) }
+        await waitUntil("refetches") { layout.fetches >= 2 }
+        // An older revision arriving late must be ignored.
+        layout.tree = layoutTree(revision: 6, block: "b")
+        socket.emit(eventText(seq: 21))
+        let fetched = layout.fetches
+        await waitUntil("the stale fetch") { layout.fetches > fetched }
         await settle()
         let before = socket.calls.count
         for _ in 0..<5 {
@@ -223,11 +234,12 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
     }
 
     /// The app (WorkspaceModel.connect/startTerminalStream) creates a new
-    /// controller with the same per-process identity on every connect. The
-    /// counter lives in the controller, so it restarts at 1.
-    func testNewControllerUsesFreshIdentitySoRestartedSeqsAreNotDeduped() async throws {
+    /// controller on every connect, with the per-process identity. The
+    /// counters live in the shared ledger, so they keep counting.
+    func testNewControllerWithTheSameIdentityKeepsCounting() async throws {
         let shared = KoreClientIdentity(clientID: "macos-shared-1")
-        let c1 = makeController(identity: shared)
+        let ledger = KoreClientSeqLedger()
+        let c1 = makeController(identity: shared, clientSeqs: ledger)
         c1.setTrackedBlocks(["b1"])
         c1.start()
         await waitUntil("open") { sockets.last?.calls.contains(.open) == true }
@@ -237,20 +249,21 @@ final class KoreTerminalStreamRegressionTests: XCTestCase {
         await waitUntil("2 inputs") { inputs(socket).count == 2 }
         c1.stop()
 
-        // WorkspaceModel gives every controller a fresh identity, so its
-        // counters restarting at 1 cannot hit the daemon's dedup cache.
-        let fresh = KoreClientIdentity.generate(kind: "macos")
-        XCTAssertNotEqual(fresh.clientID, shared.clientID)
-        let c2 = makeController(identity: fresh)
+        let c2 = makeController(identity: shared, clientSeqs: ledger)
         c2.setTrackedBlocks(["b1"])
         c2.start()
         await waitUntil("open") { sockets.last?.calls.contains(.open) == true }
-        socket.emit(hello(fresh.clientID))
+        XCTAssertEqual(socket.hello?.client.instanceID, shared.clientID, "same dedup key")
+        socket.emit(hello(shared.clientID))
         await waitUntil("sub") { subs(socket).count == 1 }
         c2.sendText("z", blockID: "b1")
         await waitUntil("input") { inputs(socket).count == 1 }
-        XCTAssertEqual(inputs(socket), [1])
-        XCTAssertEqual(c2.identity.clientID, fresh.clientID)
+        XCTAssertEqual(inputs(socket), [3], "a seq the daemon's dedup window holds is never reused")
+    }
+
+    func testProcessIdentityIsStable() {
+        XCTAssertEqual(KoreClientIdentity.process(kind: "macos"), KoreClientIdentity.process(kind: "macos"))
+        XCTAssertTrue(KoreControl.isValidInstanceID(KoreClientIdentity.process(kind: "macos").clientID))
     }
 
     // MARK: 6. Data before snapshot and before resume ack
