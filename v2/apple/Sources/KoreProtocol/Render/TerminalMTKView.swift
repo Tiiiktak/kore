@@ -58,6 +58,29 @@ public final class KoreTerminalMTKView: MTKView {
         set { renderer.theme = newValue; requestDraw() }
     }
 
+    /// False lets content behind the view show through the default
+    /// background (`KoreMetalRenderer.isOpaque`, `theme.backgroundOpacity`):
+    /// the layer becomes non-opaque and frames clear with that alpha. True,
+    /// the default, keeps an opaque layer and opaque frames.
+    public var drawsOpaqueBackground = true {
+        didSet {
+            guard drawsOpaqueBackground != oldValue else { return }
+            applyOpacity()
+            requestDraw()
+        }
+    }
+
+    private func applyOpacity() {
+        renderer.isOpaque = drawsOpaqueBackground
+        #if canImport(AppKit)
+        layer?.isOpaque = drawsOpaqueBackground
+        #else
+        isOpaque = drawsOpaqueBackground
+        layer.isOpaque = drawsOpaqueBackground
+        backgroundColor = drawsOpaqueBackground ? nil : .clear
+        #endif
+    }
+
     public var fontName: String? {
         didSet { if fontName != oldValue, !settingFont { applyFont() } }
     }
