@@ -1,0 +1,4062 @@
+//! Kore v2.1 object model and ordered event stream (draft contract).
+//!
+//! These types mirror the Rex control API 1:1 where Rex has the concept
+//! (`rex api describe <method>`), and add a small number of clearly marked
+//! Kore-only fields for multi-node federation. `PROTOCOL_V2.md`, section
+//! "Object model and event stream (v2.1 draft)", is the prose contract; this
+//! module is its machine-checked shape.
+//!
+//! Nothing in the daemon uses this module yet. It exists so that the daemon,
+//! the CLI, and the Apple and Web clients can be built against one schema.
+//!
+//! Conventions:
+//! - Request types use `deny_unknown_fields`, as Rex rejects unknown request
+//!   fields with `bad_request`.
+//! - Response, view, and event types accept unknown fields, and enums that Rex
+//!   documents as "treat a value you don't know as X" deserialize unknown
+//!   strings as X.
+//! - IDs are transparent strings. Serde does not validate them, so golden
+//!   examples with `<uuid>` placeholders parse; the daemon validates with
+//!   `parse()` at the trust boundary.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+// ---------------------------------------------------------------------------
+// Limits and constants
+// ---------------------------------------------------------------------------
+
+/// Creator name of Kore's terminal blocks (Rex: `com.superlogical.terminal`).
+pub const TERMINAL_CREATOR: &str = "kore.terminal";
+/// The default terminal flavor (Rex: `com.superlogical.terminal.shell`).
+pub const TERMINAL_SHELL_FLAVOR: &str = "kore.terminal.shell";
+/// `data_ref_id` of a terminal's output stream (same as Rex).
+pub const DATA_REF_TERMINAL: &str = "terminal";
+/// Subprotocol for terminal data multiplexed on `/ws` binary frames.
+pub const SUBPROTOCOL_TERMINAL_WS: &str = "kore.data.terminal.v2";
+/// Subprotocol for terminal state sync over the mosh-style UDP transport.
+pub const SUBPROTOCOL_TERMINAL_SSP: &str = "kore.data.terminal.ssp1";
+
+/// Max characters in a session, window, or block label (rex-api/session.set_label.txt).
+pub const LABEL_MAX_CHARS: usize = 128;
+/// Max bytes in a client label (rex-api/client.set_label.txt).
+pub const CLIENT_LABEL_MAX_BYTES: usize = 64;
+/// Hex digits in a short ID (rex-api/target.complete.txt).
+pub const SHORT_ID_HEX_DIGITS: usize = 6;
+/// Accepted length range of an ID-suffix query (rex-api/target.resolve.txt).
+pub const ID_SUFFIX_MIN_HEX: usize = 4;
+pub const ID_SUFFIX_MAX_HEX: usize = 32;
+/// A connection that falls this far behind is closed (rex-api/session.attach_all.txt).
+pub const EVENT_BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Largest control message; a larger event is replaced by `event_dropped`.
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+/// A dropped client keeps its ID and attachments this long (rex-api/session.list_clients.txt).
+pub const CLIENT_GRACE_SECS: u64 = 60;
+/// Undoable closes hold blocks about this long (rex-api/client.undo_close.txt).
+pub const UNDO_HOLD_SECS: u64 = 60;
+/// Data tickets expire after this long (rex-cli-study/03 section 2.2).
+pub const DATA_TICKET_TTL_MS: u32 = 60_000;
+/// Max entries in `session.bootstrap` `data_tickets` (rex-api/session.bootstrap.txt).
+pub const BOOTSTRAP_DATA_TICKET_KINDS_MAX: usize = 8;
+/// Max `idempotency_key` length in bytes (rex-api/session.create.txt).
+pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 128;
+/// Kore choice: how long a repeated `idempotency_key` returns the earlier response.
+pub const IDEMPOTENCY_TTL_SECS: u64 = 15;
+/// Kore choice: a restored session's revision is the persisted one plus this.
+pub const REVISION_RESTORE_JUMP: u64 = 1024;
+/// Kore choice: the daemon flushes the store before this many unpersisted revisions.
+pub const REVISION_FLUSH_EVERY: u64 = 512;
+/// Version of the persisted `object_model.json` document.
+pub const STORE_SCHEMA_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// IDs
+// ---------------------------------------------------------------------------
+
+/// The entity kind named by an ID's prefix, as in `block:<uuid>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdKind {
+    Session,
+    Window,
+    Layer,
+    Split,
+    Block,
+    Client,
+    /// An entry in the host list (`host:<uuid>`), not a machine identity.
+    Host,
+}
+
+impl IdKind {
+    pub const ALL: [IdKind; 7] = [
+        IdKind::Session,
+        IdKind::Window,
+        IdKind::Layer,
+        IdKind::Split,
+        IdKind::Block,
+        IdKind::Client,
+        IdKind::Host,
+    ];
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            IdKind::Session => "session",
+            IdKind::Window => "window",
+            IdKind::Layer => "layer",
+            IdKind::Split => "split",
+            IdKind::Block => "block",
+            IdKind::Client => "client",
+            IdKind::Host => "host",
+        }
+    }
+
+    /// The kind an ID's prefix names, without checking the body.
+    pub fn of(id: &str) -> Option<IdKind> {
+        let (p, _) = id.split_once(':')?;
+        Self::ALL.into_iter().find(|k| k.prefix() == p)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum IdError {
+    #[error("id {0:?} has no known `<kind>:` prefix")]
+    NoPrefix(String),
+    #[error("id {id:?} is a {found} id, expected a {expected} id")]
+    WrongKind { id: String, expected: &'static str, found: &'static str },
+    #[error("id {0:?} has a malformed body")]
+    BadBody(String),
+}
+
+fn is_lower_hex(c: u8) -> bool {
+    c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+}
+
+/// A well-formed body is a lowercase hyphenated UUID (36 chars) or, for IDs
+/// minted before v2.1, exactly 8 lowercase hex digits (`block:abcd1234`).
+fn body_is_well_formed(body: &str) -> bool {
+    let b = body.as_bytes();
+    match b.len() {
+        8 => b.iter().copied().all(is_lower_hex),
+        36 => b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                is_lower_hex(c)
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// Parses a full ID into its kind and body.
+pub fn parse_full_id(id: &str) -> Result<(IdKind, &str), IdError> {
+    let kind = IdKind::of(id).ok_or_else(|| IdError::NoPrefix(id.to_string()))?;
+    let body = &id[kind.prefix().len() + 1..];
+    if !body_is_well_formed(body) {
+        return Err(IdError::BadBody(id.to_string()));
+    }
+    Ok((kind, body))
+}
+
+/// The hex digits of an ID's body, lowercased, without hyphens.
+pub fn id_hex_digits(id: &str) -> String {
+    let body = id.split_once(':').map_or(id, |(_, b)| b);
+    body.chars().filter(char::is_ascii_hexdigit).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// The short ID: the last six hex digits of the ID (rex-api/target.complete.txt).
+pub fn short_id(id: &str) -> String {
+    let hex = id_hex_digits(id);
+    hex[hex.len().saturating_sub(SHORT_ID_HEX_DIGITS)..].to_string()
+}
+
+/// True if `q` can be an ID-suffix query: 4 to 32 hex digits (rex-api/target.resolve.txt).
+pub fn is_id_suffix_query(q: &str) -> bool {
+    (ID_SUFFIX_MIN_HEX..=ID_SUFFIX_MAX_HEX).contains(&q.len()) && q.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// True if `q` is a suffix query that matches the end of `id`'s hex digits.
+pub fn id_matches_suffix(id: &str, q: &str) -> bool {
+    is_id_suffix_query(q) && id_hex_digits(id).ends_with(&q.to_ascii_lowercase())
+}
+
+/// Formats a 128-bit value as a lowercase hyphenated UUID.
+pub fn format_uuid(v: u128) -> String {
+    let h = format!("{v:032x}");
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// Builds a UUIDv7 (RFC 9562) from a Unix-milliseconds timestamp and random bits.
+/// Rex IDs are UUIDv7, so IDs sort by creation time.
+pub fn uuid_v7(unix_ms: u64, random: u128) -> u128 {
+    let ms = (unix_ms as u128) & 0xFFFF_FFFF_FFFF;
+    let rand_a = (random >> 62) & 0xFFF;
+    let rand_b = random & ((1u128 << 62) - 1);
+    (ms << 80) | (0x7u128 << 76) | (rand_a << 64) | (0b10u128 << 62) | rand_b
+}
+
+/// The default label made from an ID, such as `Window 89abcdef`: the prefix
+/// and the last eight hex digits (Kore's reading of rex-api/session.set_window_label.txt).
+pub fn default_label(prefix: &str, id: &str) -> String {
+    let hex = id_hex_digits(id);
+    format!("{prefix} {}", &hex[hex.len().saturating_sub(8)..])
+}
+
+macro_rules! typed_id {
+    ($(#[$m:meta])* $name:ident, $kind:expr) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub const KIND: IdKind = $kind;
+
+            /// Wraps a string without validating it.
+            pub fn new(s: impl Into<String>) -> Self {
+                Self(s.into())
+            }
+
+            /// Mints the ID for a UUID value, such as one from [`uuid_v7`].
+            pub fn from_uuid(v: u128) -> Self {
+                Self(format!("{}:{}", Self::KIND.prefix(), format_uuid(v)))
+            }
+
+            /// Validates the prefix and body.
+            pub fn parse(s: &str) -> Result<Self, IdError> {
+                let (kind, _) = parse_full_id(s)?;
+                if kind != Self::KIND {
+                    return Err(IdError::WrongKind {
+                        id: s.to_string(),
+                        expected: Self::KIND.prefix(),
+                        found: kind.prefix(),
+                    });
+                }
+                Ok(Self(s.to_string()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            pub fn short(&self) -> String {
+                short_id(&self.0)
+            }
+
+            pub fn is_well_formed(&self) -> bool {
+                Self::parse(&self.0).is_ok()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl From<&str> for $name {
+            fn from(s: &str) -> Self {
+                Self(s.to_string())
+            }
+        }
+    };
+}
+
+typed_id!(/// `session:<uuid>`
+    SessionId, IdKind::Session);
+typed_id!(/// `window:<uuid>`
+    WindowId, IdKind::Window);
+typed_id!(/// `layer:<uuid>`
+    LayerId, IdKind::Layer);
+typed_id!(/// `split:<uuid>`
+    SplitId, IdKind::Split);
+typed_id!(/// `block:<uuid>` (or a pre-v2.1 `block:<8hex>`)
+    BlockId, IdKind::Block);
+typed_id!(/// `client:<uuid>`
+    ClientId, IdKind::Client);
+typed_id!(/// `host:<uuid>`, an entry in the host list
+    HostEntryId, IdKind::Host);
+
+/// Any typed ID, used where Rex accepts several kinds (`session.new_split` `anchor_id`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AnyId(pub String);
+
+impl AnyId {
+    pub fn kind(&self) -> Option<IdKind> {
+        IdKind::of(&self.0)
+    }
+}
+
+impl From<&str> for AnyId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+/// Identifies the machine and account a server or block runs as: a bare UUID,
+/// no prefix (rex-api/session.view.txt `host_id`). Kore routes federated
+/// block traffic by this value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostId(pub String);
+
+impl HostId {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for HostId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serde helpers
+// ---------------------------------------------------------------------------
+
+/// Accepts `null` as the default value (Rex arrays are typed `null | array`).
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Keeps an explicit JSON `null` as `Some(Value::Null)`, so "absent" and "null" differ.
+fn present_value<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// "Draw a direction you don't know as 'horizontal'" (rex-api/session.view.txt).
+fn lenient_direction<'de, D: Deserializer<'de>>(d: D) -> Result<SplitDirection, D::Error> {
+    let s = Option::<String>::deserialize(d)?;
+    Ok(if s.as_deref() == Some("vertical") { SplitDirection::Vertical } else { SplitDirection::Horizontal })
+}
+
+/// "Draw a state you don't know as normal"; normal is left out (rex-api/session.view.txt).
+fn lenient_layer_state<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LayerState>, D::Error> {
+    let s = Option::<String>::deserialize(d)?;
+    Ok(if s.as_deref() == Some("minimized") { Some(LayerState::Minimized) } else { None })
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// `horizontal` puts `before` left of `after`; `vertical` puts it above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// Which part of a new split the new blocks take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// "Draw a kind you don't know as 'floating'" (rex-api/session.view.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    Tiled,
+    #[serde(other)]
+    Floating,
+}
+
+/// Request-side layer state; unknown values fail with `bad_request`
+/// (rex-api/session.set_layer_state.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerState {
+    Normal,
+    Minimized,
+}
+
+/// "Treat a value you don't know as 'detached'" (rex-api/session.list_blocks.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Placed,
+    #[serde(other)]
+    Detached,
+}
+
+/// `session` or `all` (rex-api/session.attach_all.txt). Other values fail with `bad_request`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventScope {
+    Session,
+    All,
+}
+
+/// `take` or `request` (rex-api/session.own_block.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnMode {
+    Take,
+    Request,
+}
+
+/// "Treat a missing or unknown value as connected" (rex-api/session.list_clients.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Lost,
+    #[serde(other)]
+    Connected,
+}
+
+/// What sort of program a client is (rex-api/session.list_clients.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    App,
+    Cli,
+    Agent,
+    #[serde(other)]
+    Other,
+}
+
+/// What a client runs on (rex-api/session.list_clients.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Macos,
+    Ios,
+    Linux,
+    Windows,
+    Freebsd,
+    Web,
+    #[serde(other)]
+    Other,
+}
+
+/// What a target query may name (rex-api/target.resolve.txt). The daemon
+/// rejects `unknown` in requests; clients skip candidates of unknown kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Session,
+    Window,
+    Block,
+    Client,
+    #[serde(other)]
+    Unknown,
+}
+
+/// "Treat a value you don't know as 'not_found'" (rex-api/target.resolve.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveStatus {
+    Resolved,
+    Ambiguous,
+    #[serde(other)]
+    NotFound,
+}
+
+/// What a completion value is (rex-api/target.complete.txt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionForm {
+    Label,
+    Ordinal,
+    Id,
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// `[x, y, w, h]` as fractions of the window's width and height.
+pub type Rect = [f64; 4];
+
+/// The whole window.
+pub const FULL_RECT: Rect = [0.0, 0.0, 1.0, 1.0];
+
+/// Floating-layer bounds as either `[x, y, w, h]` or `{x, y, w, h}`
+/// (rex-api/session.new_layer.txt). Kore always answers with the array form.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BoundsInput {
+    Array(Rect),
+    Object { x: f64, y: f64, w: f64, h: f64 },
+}
+
+impl BoundsInput {
+    pub fn rect(&self) -> Rect {
+        match *self {
+            BoundsInput::Array(r) => r,
+            BoundsInput::Object { x, y, w, h } => [x, y, w, h],
+        }
+    }
+
+    /// Bounds must be finite, have positive size, and fit inside the window.
+    pub fn validate(&self) -> Result<Rect, &'static str> {
+        const EPS: f64 = 1e-9;
+        let r = self.rect();
+        let [x, y, w, h] = r;
+        if !r.iter().all(|v| v.is_finite()) {
+            return Err("bounds must be finite numbers");
+        }
+        if w <= 0.0 || h <= 0.0 {
+            return Err("bounds width and height must be greater than 0");
+        }
+        if x < -EPS || y < -EPS || x + w > 1.0 + EPS || y + h > 1.0 + EPS {
+            return Err("bounds must fit inside the window");
+        }
+        Ok(r)
+    }
+}
+
+/// Divides `rect` between a split's `before` and `after` sides.
+pub fn split_rect(rect: Rect, direction: SplitDirection, ratio: f64) -> (Rect, Rect) {
+    let [x, y, w, h] = rect;
+    match direction {
+        SplitDirection::Horizontal => ([x, y, w * ratio, h], [x + w * ratio, y, w * (1.0 - ratio), h]),
+        SplitDirection::Vertical => ([x, y, w, h * ratio], [x, y + h * ratio, w, h * (1.0 - ratio)]),
+    }
+}
+
+/// A split ratio is valid when it is strictly between 0 and 1.
+pub fn ratio_is_valid(r: f64) -> bool {
+    r.is_finite() && r > 0.0 && r < 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Layout specs (request input)
+// ---------------------------------------------------------------------------
+
+/// A node of a layout to create: `{"block": {...}}` or `{"split": {...}}`
+/// (rex-api/session.new_window.txt).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayoutSpec {
+    Block(BlockSpec),
+    Split(Box<SplitSpec>),
+}
+
+/// One new block in a layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockSpec {
+    pub flavor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+    /// Kore-only: the federated host to run the block on, by host label,
+    /// `host_id`, or node address. Left out runs it on the session's own host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// A split of two layout nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSpec {
+    pub direction: SplitDirection,
+    pub before: LayoutSpec,
+    pub after: LayoutSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+}
+
+impl LayoutSpec {
+    /// A one-block layout of the given flavor.
+    pub fn block(flavor: impl Into<String>) -> Self {
+        LayoutSpec::Block(BlockSpec { flavor: flavor.into(), label: None, options: None, host: None })
+    }
+
+    /// The block specs in layout order: each split's `before` ahead of its `after`.
+    pub fn blocks(&self) -> Vec<&BlockSpec> {
+        let mut out = Vec::new();
+        fn walk<'a>(n: &'a LayoutSpec, out: &mut Vec<&'a BlockSpec>) {
+            match n {
+                LayoutSpec::Block(b) => out.push(b),
+                LayoutSpec::Split(s) => {
+                    walk(&s.before, out);
+                    walk(&s.after, out);
+                }
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
+
+    /// The checks Rex makes before creating any block (`bad_request` on failure).
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            LayoutSpec::Block(b) => {
+                if b.flavor.trim().is_empty() {
+                    return Err("layout block needs a flavor".into());
+                }
+                if let Some(l) = &b.label {
+                    validate_label(l, LABEL_MAX_CHARS)?;
+                }
+                Ok(())
+            }
+            LayoutSpec::Split(s) => {
+                if let Some(r) = s.ratio {
+                    if !ratio_is_valid(r) {
+                        return Err(format!("split ratio {r} must be greater than 0 and less than 1"));
+                    }
+                }
+                s.before.validate()?;
+                s.after.validate()
+            }
+        }
+    }
+}
+
+/// Label rules shared by sessions, windows, and blocks: trimmed, at most
+/// `max_chars` characters, no control characters (rex-api/session.set_label.txt).
+pub fn validate_label(label: &str, max_chars: usize) -> Result<String, String> {
+    let t = label.trim();
+    if t.chars().count() > max_chars {
+        return Err(format!("label is longer than {max_chars} characters"));
+    }
+    if t.chars().any(char::is_control) {
+        return Err("label contains a control character".into());
+    }
+    Ok(t.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Authoritative entities (daemon state and the persisted store)
+// ---------------------------------------------------------------------------
+
+/// A split-tree node as the daemon stores it. Geometry is derived, not stored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeNode {
+    Block {
+        block_id: BlockId,
+    },
+    Split {
+        split_id: SplitId,
+        direction: SplitDirection,
+        ratio: f64,
+        before: Box<TreeNode>,
+        after: Box<TreeNode>,
+    },
+}
+
+impl TreeNode {
+    /// Block IDs in layout order.
+    pub fn block_ids(&self) -> Vec<&BlockId> {
+        let mut out = Vec::new();
+        fn walk<'a>(n: &'a TreeNode, out: &mut Vec<&'a BlockId>) {
+            match n {
+                TreeNode::Block { block_id } => out.push(block_id),
+                TreeNode::Split { before, after, .. } => {
+                    walk(before, out);
+                    walk(after, out);
+                }
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
+
+    /// Split IDs in layout order (each split ahead of its children).
+    pub fn split_ids(&self) -> Vec<&SplitId> {
+        let mut out = Vec::new();
+        fn walk<'a>(n: &'a TreeNode, out: &mut Vec<&'a SplitId>) {
+            if let TreeNode::Split { split_id, before, after, .. } = n {
+                out.push(split_id);
+                walk(before, out);
+                walk(after, out);
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
+
+    pub fn contains_block(&self, id: &BlockId) -> bool {
+        self.block_ids().into_iter().any(|b| b == id)
+    }
+
+    /// Projects the node into the view form, with each node's rect.
+    pub fn to_view(&self, rect: Rect) -> ViewLayoutNode {
+        match self {
+            TreeNode::Block { block_id } => ViewLayoutNode { rect, block_id: Some(block_id.clone()), split: None },
+            TreeNode::Split { split_id, direction, ratio, before, after } => {
+                let (rb, ra) = split_rect(rect, *direction, *ratio);
+                ViewLayoutNode {
+                    rect,
+                    block_id: None,
+                    split: Some(Box::new(ViewSplit {
+                        split_id: split_id.clone(),
+                        direction: *direction,
+                        ratio: *ratio,
+                        before: before.to_view(rb),
+                        after: after.to_view(ra),
+                    })),
+                }
+            }
+        }
+    }
+}
+
+/// A layer: the window's tiled layout (always first) or a floating layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerEntity {
+    pub layer_id: LayerId,
+    pub kind: LayerKind,
+    /// `[0,0,1,1]` for the tiled layer.
+    pub bounds: Rect,
+    /// `None` is normal. Only a floating layer can be minimized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<LayerState>,
+    /// `None` when the layer is empty (only the tiled layer may be empty).
+    #[serde(default)]
+    pub root: Option<TreeNode>,
+    /// The block focus returns to when this layer regains focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_focused_block_id: Option<BlockId>,
+}
+
+impl LayerEntity {
+    pub fn block_ids(&self) -> Vec<&BlockId> {
+        self.root.as_ref().map(TreeNode::block_ids).unwrap_or_default()
+    }
+}
+
+/// A window (a tab): a tiled layer plus floating layers, back to front.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowEntity {
+    pub window_id: WindowId,
+    pub label: String,
+    pub layers: Vec<LayerEntity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiled_zoomed_block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_block_id: Option<BlockId>,
+    /// Layers in the order they last had focus, most recent last. Closing or
+    /// minimizing the focused layer returns focus to the one before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_focus_order: Vec<LayerId>,
+}
+
+impl WindowEntity {
+    /// Every block in the window in layout order: tiled layout, then floating layers back to front.
+    pub fn block_ids(&self) -> Vec<&BlockId> {
+        self.layers.iter().flat_map(LayerEntity::block_ids).collect()
+    }
+
+    pub fn layer_of(&self, id: &BlockId) -> Option<&LayerEntity> {
+        self.layers.iter().find(|l| l.root.as_ref().is_some_and(|r| r.contains_block(id)))
+    }
+}
+
+/// A session: ordered windows, the active window, and detached blocks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEntity {
+    pub session_id: SessionId,
+    pub label: String,
+    /// The label the server chose at creation; an empty `set_label` restores it.
+    pub auto_label: String,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window_id: Option<WindowId>,
+    #[serde(default)]
+    pub windows: Vec<WindowEntity>,
+    /// Running blocks that are in no window, sorted by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_block_ids: Vec<BlockId>,
+}
+
+impl SessionEntity {
+    /// Projects the session into its `session.view` snapshot. `block` supplies
+    /// each block's summary, including runtime-only fields such as `owner`.
+    pub fn view(&self, block: &dyn Fn(&BlockId) -> BlockView) -> SessionView {
+        SessionView {
+            revision: self.revision,
+            session_id: self.session_id.clone(),
+            label: self.label.clone(),
+            active_window_id: self.active_window_id.clone(),
+            windows: self
+                .windows
+                .iter()
+                .map(|w| WindowView {
+                    window_id: w.window_id.clone(),
+                    label: w.label.clone(),
+                    focused_block_id: w.focused_block_id.clone(),
+                    layers: w
+                        .layers
+                        .iter()
+                        .map(|l| LayerView {
+                            layer_id: l.layer_id.clone(),
+                            kind: l.kind,
+                            bounds: l.bounds,
+                            layout: l.root.as_ref().map(|r| r.to_view(l.bounds)),
+                            blocks: l.block_ids().into_iter().map(block).collect(),
+                            state: l.state.filter(|s| *s == LayerState::Minimized),
+                        })
+                        .collect(),
+                    tiled_zoomed_block_id: w.tiled_zoomed_block_id.clone(),
+                    zoomed_block_id: w.zoomed_block_id.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The window holding a block, if it is placed.
+    pub fn window_of(&self, id: &BlockId) -> Option<&WindowEntity> {
+        self.windows.iter().find(|w| w.block_ids().contains(&id))
+    }
+
+    /// One-based window position, as `target.resolve` uses it.
+    pub fn window_ordinal(&self, id: &WindowId) -> Option<usize> {
+        self.windows.iter().position(|w| &w.window_id == id).map(|i| i + 1)
+    }
+}
+
+/// A block's persisted identity. Ownership, clients, and held undo state are
+/// runtime-only and are not persisted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockEntity {
+    pub block_id: BlockId,
+    pub session_id: SessionId,
+    pub label: String,
+    pub creator_name: String,
+    pub flavor: String,
+    /// Kore federation: the host running the block. Equal to the store's
+    /// `host_id` for local blocks.
+    pub host_id: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+/// The daemon's persisted object model (`<state_dir>/object_model.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectModelStore {
+    pub schema: u32,
+    pub host_id: HostId,
+    /// Sessions in `session.list` order.
+    #[serde(default)]
+    pub sessions: Vec<SessionEntity>,
+    /// Every block of every session, sorted by ID.
+    #[serde(default)]
+    pub blocks: Vec<BlockEntity>,
+}
+
+impl ObjectModelStore {
+    pub fn new(host_id: HostId) -> Self {
+        Self { schema: STORE_SCHEMA_VERSION, host_id, sessions: Vec::new(), blocks: Vec::new() }
+    }
+
+    /// Applied once when a restarted daemon loads the store: every revision
+    /// jumps ahead so clients see restored views as newer (rex-api/session.view.txt).
+    pub fn restore_revisions(&mut self) {
+        for s in &mut self.sessions {
+            s.revision = s.revision.saturating_add(REVISION_RESTORE_JUMP);
+        }
+    }
+
+    pub fn block(&self, id: &BlockId) -> Option<&BlockEntity> {
+        self.blocks.iter().find(|b| &b.block_id == id)
+    }
+
+    /// Checks the model invariants listed in PROTOCOL_V2.md. Returns the first violation.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let known: BTreeMap<&BlockId, &BlockEntity> = self.blocks.iter().map(|b| (&b.block_id, b)).collect();
+        if known.len() != self.blocks.len() {
+            return Err("duplicate block in store".into());
+        }
+        let mut seen_blocks: BTreeSet<&BlockId> = BTreeSet::new();
+        let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut session_ids = BTreeSet::new();
+        for s in &self.sessions {
+            if !session_ids.insert(&s.session_id) {
+                return Err(format!("duplicate session {}", s.session_id));
+            }
+            match (&s.active_window_id, s.windows.is_empty()) {
+                (None, false) => return Err(format!("{}: has windows but no active window", s.session_id)),
+                (Some(a), _) if !s.windows.iter().any(|w| &w.window_id == a) => {
+                    return Err(format!("{}: active window {a} is not in the session", s.session_id))
+                }
+                _ => {}
+            }
+            for w in &s.windows {
+                if !seen_ids.insert(w.window_id.as_str()) {
+                    return Err(format!("duplicate window {}", w.window_id));
+                }
+                let Some(first) = w.layers.first() else {
+                    return Err(format!("{}: window has no layers", w.window_id));
+                };
+                if first.kind != LayerKind::Tiled || first.bounds != FULL_RECT || first.state == Some(LayerState::Minimized) {
+                    return Err(format!("{}: first layer must be a normal tiled layer at [0,0,1,1]", w.window_id));
+                }
+                for l in &w.layers {
+                    if !seen_ids.insert(l.layer_id.as_str()) {
+                        return Err(format!("duplicate layer {}", l.layer_id));
+                    }
+                }
+                for l in &w.layers[1..] {
+                    if l.kind != LayerKind::Floating {
+                        return Err(format!("{}: only the first layer may be tiled", l.layer_id));
+                    }
+                    if l.root.is_none() {
+                        return Err(format!("{}: an empty floating layer must be removed", l.layer_id));
+                    }
+                    BoundsInput::Array(l.bounds).validate().map_err(|e| format!("{}: {e}", l.layer_id))?;
+                }
+                if w.layers.iter().all(|l| l.state == Some(LayerState::Minimized) || l.root.is_none()) {
+                    return Err(format!("{}: a window must keep a visible block", w.window_id));
+                }
+                for l in &w.layers {
+                    if let Some(root) = &l.root {
+                        for sp in root.split_ids() {
+                            if !seen_ids.insert(sp.as_str()) {
+                                return Err(format!("duplicate split {sp}"));
+                            }
+                        }
+                        check_ratios(root)?;
+                    }
+                }
+                let ids = w.block_ids();
+                for id in &ids {
+                    let Some(b) = known.get(id) else {
+                        return Err(format!("{}: block {id} is not in the store", w.window_id));
+                    };
+                    if b.session_id != s.session_id {
+                        return Err(format!("block {id} is placed in {} but belongs to {}", s.session_id, b.session_id));
+                    }
+                    if !seen_blocks.insert(id) {
+                        return Err(format!("block {id} is placed twice"));
+                    }
+                }
+                for (name, f) in [("focused_block_id", &w.focused_block_id), ("zoomed_block_id", &w.zoomed_block_id)] {
+                    if let Some(f) = f {
+                        if !ids.contains(&f) {
+                            return Err(format!("{}: {name} {f} is not in the window", w.window_id));
+                        }
+                    }
+                }
+                if let Some(z) = &w.zoomed_block_id {
+                    if w.focused_block_id.as_ref() != Some(z) {
+                        return Err(format!("{}: zoomed_block_id must be the focused block", w.window_id));
+                    }
+                }
+                if let Some(t) = &w.tiled_zoomed_block_id {
+                    if !first.root.as_ref().is_some_and(|r| r.contains_block(t)) {
+                        return Err(format!("{}: tiled_zoomed_block_id {t} is not in the tiled layer", w.window_id));
+                    }
+                }
+            }
+            for id in &s.detached_block_ids {
+                let Some(b) = known.get(id) else {
+                    return Err(format!("detached block {id} is not in the store"));
+                };
+                if b.session_id != s.session_id {
+                    return Err(format!("detached block {id} belongs to {}", b.session_id));
+                }
+                if !seen_blocks.insert(id) {
+                    return Err(format!("block {id} is both placed and detached"));
+                }
+            }
+        }
+        for b in &self.blocks {
+            if !session_ids.contains(&b.session_id) {
+                return Err(format!("block {} belongs to unknown session {}", b.block_id, b.session_id));
+            }
+            if !seen_blocks.contains(&b.block_id) {
+                return Err(format!("block {} is neither placed nor detached", b.block_id));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_ratios(n: &TreeNode) -> Result<(), String> {
+    if let TreeNode::Split { split_id, ratio, before, after, .. } = n {
+        if !ratio_is_valid(*ratio) {
+            return Err(format!("{split_id}: ratio {ratio} out of range"));
+        }
+        check_ratios(before)?;
+        check_ratios(after)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// session.view snapshot (rex-api/session.view.txt)
+// ---------------------------------------------------------------------------
+
+/// The revisioned structural snapshot of one session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionView {
+    pub revision: u64,
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_window_id: Option<WindowId>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub windows: Vec<WindowView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowView {
+    pub window_id: WindowId,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_block_id: Option<BlockId>,
+    /// Back to front; the first is the tiled layer.
+    #[serde(default, deserialize_with = "null_default")]
+    pub layers: Vec<LayerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiled_zoomed_block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_block_id: Option<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerView {
+    pub layer_id: LayerId,
+    pub kind: LayerKind,
+    pub bounds: Rect,
+    /// `null` when the layer is empty.
+    #[serde(default)]
+    pub layout: Option<ViewLayoutNode>,
+    /// The layer's blocks in layout order.
+    #[serde(default, deserialize_with = "null_default")]
+    pub blocks: Vec<BlockView>,
+    /// Left out for a normal layer.
+    #[serde(default, deserialize_with = "lenient_layer_state", skip_serializing_if = "Option::is_none")]
+    pub state: Option<LayerState>,
+}
+
+/// A layout node with its rect. Exactly one of `block_id` and `split` is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewLayoutNode {
+    pub rect: Rect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Box<ViewSplit>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewSplit {
+    pub split_id: SplitId,
+    #[serde(deserialize_with = "lenient_direction")]
+    pub direction: SplitDirection,
+    pub ratio: f64,
+    pub before: ViewLayoutNode,
+    pub after: ViewLayoutNode,
+}
+
+/// A block as the view shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlockView {
+    pub block_id: BlockId,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flavor: String,
+    #[serde(default, skip_serializing_if = "HostId::is_empty")]
+    pub host_id: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ClientId>,
+    /// Kore-only: `false` while the block's federated host is unreachable.
+    /// Left out when the host is reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachable: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Listings shared by several methods
+// ---------------------------------------------------------------------------
+
+/// `{session_id, label}` as `session.list` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub label: String,
+}
+
+/// A block as `session.list_blocks` and `session.describe_block` return it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockListing {
+    pub block_id: BlockId,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flavor: String,
+    #[serde(default, skip_serializing_if = "HostId::is_empty")]
+    pub host_id: HostId,
+    pub placement: Placement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ClientId>,
+    /// Kore-only, as in [`BlockView::reachable`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachable: Option<bool>,
+}
+
+/// A block and its owner after an ownership call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockOwner {
+    pub block_id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ClientId>,
+}
+
+/// Who a client is, as the server identified it (rex-api/session.list_clients.txt).
+/// Kore principal kinds: `peer` (Unix socket), `token` (bearer token over TCP),
+/// `share` (share link), `node` (a federated peer daemon), `anonymous`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Principal {
+    pub kind: String,
+    pub transport: String,
+    pub display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+/// What a client says about itself in `hello`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSelfInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ClientKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// A connected client (rex-api/client.list.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub client_id: ClientId,
+    pub principal: Principal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<ClientSelfInfo>,
+    pub connected_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_state: Option<ConnectionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_lost_at: Option<String>,
+    /// Sessions the client attached to (`client.list` and `client.inspect` only).
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub session_ids: Vec<SessionId>,
+}
+
+/// An action a client declared (rex-api/client.inspect.txt).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientActionInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// The methods and events a block or creator provides (rex-api/block_creator.list.txt).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlockApi {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub methods: BTreeMap<String, BlockMethodSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlockMethodSpec {
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<BlockActionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockActionSpec {
+    pub name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockCreator {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub flavors: Vec<Flavor>,
+    #[serde(default)]
+    pub api: BlockApi,
+    #[serde(default, skip_serializing_if = "HostId::is_empty")]
+    pub host_id: HostId,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flavor {
+    pub name: String,
+    pub flavor: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_schema: Option<Value>,
+}
+
+/// One entry of the host list (rex-api/hosts.list.txt). Kore maps its
+/// federation peers onto this list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<HostEntryId>,
+    pub label: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Kore-only: whether the federation link to this host is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Requests and responses
+// ---------------------------------------------------------------------------
+
+/// `{}`: the request of parameterless methods and the result of many others.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+/// `{revision}`: the session's revision after the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionResponse {
+    pub revision: u64,
+}
+
+/// `{session_id}`: session.attach, detach, view, list_blocks, list_clients, help.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRequest {
+    pub session_id: SessionId,
+}
+
+/// `{session_id, wrap?}`: session.focus_{next,previous}_{pane,window}.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WrapRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
+}
+
+// --- session lifecycle -----------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub initial_windows: Vec<InitialWindowSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialWindowSpec {
+    pub layout: LayoutSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateResponse {
+    pub session_id: SessionId,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub initial_windows: Vec<CreatedWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedWindow {
+    pub window_id: WindowId,
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<BlockId>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDestroyRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoable: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMoveRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSetLabelRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub sessions: Vec<SessionSummary>,
+}
+
+// --- attachment and bootstrap ----------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAttachResponse {
+    pub client_id: ClientId,
+    pub view: SessionView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachAllRequest {
+    pub event_scope: EventScope,
+}
+
+/// What `session.attach_all` returns: the sessions when events started.
+pub type AttachAllResponse = SessionListResponse;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapRequest {
+    pub event_scope: EventScope,
+    /// `None` lets the server pick one session; `Some(vec![])` attaches none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_session_ids: Option<Vec<SessionId>>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub data_tickets: Vec<DataTicketRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataTicketRequest {
+    pub creator_name: String,
+    pub data_ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subprotocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BootstrapResponse {
+    pub client_id: ClientId,
+    pub server_status: ServerStatus,
+    pub attach_all: AttachAllResponse,
+    /// Null when `attach_session_ids` was sent or no session could be attached.
+    pub selected_session: Option<AttachedSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_sessions: Option<Vec<AttachedSession>>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub data_tickets: Vec<DataTicket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttachedSession {
+    pub session: SessionSummary,
+    pub view: SessionView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataTicket {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub data_ref_id: String,
+    pub ticket: String,
+    pub expires_in_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subprotocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataConnectRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub data_ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subprotocol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataConnectResponse {
+    pub ticket: String,
+    pub expires_in_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBlocksResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub blocks: Vec<BlockListing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListClientsResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub clients: Vec<ClientInfo>,
+}
+
+// --- windows ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewWindowRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Required; a missing layout fails with `bad_request`.
+    #[serde(default)]
+    pub layout: Option<LayoutSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+}
+
+/// The result of creating blocks in a new window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewWindowResponse {
+    pub window_id: WindowId,
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<BlockId>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseWindowRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoable: Option<bool>,
+    /// Left out closes the active window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusWindowRequest {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveWindowRequest {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetWindowLabelRequest {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferWindowRequest {
+    pub session_id: SessionId,
+    pub window_id: WindowId,
+    pub to_session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_window_id: Option<WindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferWindowResponse {
+    pub revision: u64,
+    pub to_revision: u64,
+}
+
+// --- splits, blocks, panes -------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewSplitRequest {
+    pub session_id: SessionId,
+    /// A block or split ID. Don't send it with `window_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_id: Option<AnyId>,
+    pub direction: SplitDirection,
+    pub side: Side,
+    pub layout: LayoutSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSplitResponse {
+    pub anchor_id: AnyId,
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<BlockId>,
+    /// The split at the anchor first, then the layout's own splits in layout order.
+    #[serde(default, deserialize_with = "null_default")]
+    pub split_ids: Vec<SplitId>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewBlockRequest {
+    pub session_id: SessionId,
+    pub flavor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+    /// Kore-only, as in [`BlockSpec::host`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewBlockResponse {
+    pub block_id: BlockId,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+}
+
+/// `session.describe_block` result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribeBlockResponse {
+    pub block: BlockListing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<BlockApi>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveBlockRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub anchor_block_id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<SplitDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveBlockResponse {
+    pub created_split_id: SplitId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_split_id: Option<SplitId>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapBlocksRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub other_block_id: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResizePaneRequest {
+    pub session_id: SessionId,
+    pub direction: SplitDirection,
+    pub before_block_id: BlockId,
+    pub after_block_id: BlockId,
+    pub ratio: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZoomBlockRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+    /// `None` toggles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoomBlockResponse {
+    pub block_id: BlockId,
+    pub zoomed: bool,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetBlockLabelRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnBlockRequest {
+    pub session_id: SessionId,
+    /// Empty claims every block in the session.
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub block_ids: Vec<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OwnMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisownBlockRequest {
+    pub session_id: SessionId,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub block_ids: Vec<BlockId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockOwnersResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub blocks: Vec<BlockOwner>,
+}
+
+// --- floating layers -------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewLayerRequest {
+    pub session_id: SessionId,
+    pub bounds: BoundsInput,
+    pub layout: LayoutSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewLayerResponse {
+    pub layer_id: LayerId,
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<BlockId>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloatBlockRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub bounds: BoundsInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerResponse {
+    pub layer_id: LayerId,
+    pub revision: u64,
+}
+
+/// `{session_id, layer_id}`: session.close_layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerRequest {
+    pub session_id: SessionId,
+    pub layer_id: LayerId,
+}
+
+/// session.raise_layer and session.lower_layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestackLayerRequest {
+    pub session_id: SessionId,
+    pub layer_id: LayerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_layer_id: Option<LayerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResizeLayerRequest {
+    pub session_id: SessionId,
+    pub layer_id: LayerId,
+    pub bounds: BoundsInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetLayerStateRequest {
+    pub session_id: SessionId,
+    pub layer_id: LayerId,
+    pub state: LayerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<bool>,
+}
+
+// --- focus -----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusDirectionRequest {
+    pub session_id: SessionId,
+    pub direction: FocusDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FocusHistoryReverseRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_window_id: Option<WindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusHistoryReverseResponse {
+    pub reversed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+// --- block.* ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockCloseRequest {
+    pub session_id: SessionId,
+    /// Send this or `window_id`, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoable: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockCloseResponse {
+    pub block_id: BlockId,
+    pub revision: u64,
+}
+
+/// An input event: `key`, `paste`, `mouse`, `wheel`, or `focus` (rex-api/block.event.txt).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+impl InputEvent {
+    pub const CLIENT_TYPES: [&'static str; 5] = ["key", "paste", "mouse", "wheel", "focus"];
+
+    pub fn paste(text: impl Into<String>) -> Self {
+        Self { kind: "paste".into(), payload: Some(serde_json::json!({ "text": text.into() })) }
+    }
+
+    pub fn focus(focused: bool) -> Self {
+        Self { kind: "focus".into(), payload: Some(serde_json::json!({ "action": if focused { "in" } else { "out" } })) }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockEventRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub event: InputEvent,
+    /// Kore-only: at-most-once input dedup, shared with `TERM_INPUT` `client_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockMethodRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+}
+
+/// The body of a full-name block method call such as `kore.terminal.write`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedBlockMethodRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockCreatorListResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub creators: Vec<BlockCreator>,
+}
+
+// --- clients ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientListRequest {
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<ClientKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInspectRequest {
+    pub client_id: ClientId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientInspectResponse {
+    pub client: ClientInfo,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ClientActionInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientSetLabelRequest {
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoCloseResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientPerformRequest {
+    pub client_id: ClientId,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientPerformResponse {
+    pub performed_by: ClientId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientReplyRequest {
+    pub call_id: String,
+    /// `Some(Value::Null)` is an explicit `"result": null`.
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReplyError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyError {
+    pub code: String,
+    pub message: String,
+}
+
+// --- target resolution -----------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<ClientId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetResolveRequest {
+    pub kinds: Vec<TargetKind>,
+    pub queries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<TargetContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<TargetScope>,
+}
+
+/// A session, window, block, or client that a query named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetRef {
+    pub kind: TargetKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<ClientId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<u32>,
+    #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveResult {
+    pub query: String,
+    pub status: ResolveStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetRef>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<TargetRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetResolveResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub results: Vec<ResolveResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetCompleteRequest {
+    pub kinds: Vec<TargetKind>,
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<TargetContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<TargetScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Completion {
+    pub value: String,
+    pub form: CompletionForm,
+    pub target: TargetRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetCompleteResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub completions: Vec<Completion>,
+}
+
+// --- server ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerStatus {
+    pub pid: i64,
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "HostId::is_empty")]
+    pub host_id: HostId,
+    pub started_at: String,
+    pub exit_empty: bool,
+    pub session_count: u64,
+    pub config: ConfigStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_min_revision: Option<u32>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<Listener>,
+    /// Rex-only; Kore never sets it. Kept so Rex payloads parse unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<Value>,
+    /// Rex-only; Kore never sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<Value>,
+    /// Kore-only: the daemon version, such as `2.1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Kore-only: the per-boot ID also sent in `hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigStatus {
+    pub generation: u64,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listener {
+    pub endpoint: String,
+    pub transport: String,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostsListResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub hosts: Vec<HostEntry>,
+    pub hash: String,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Event stream
+// ---------------------------------------------------------------------------
+
+/// The payload of a `{"t":"event"}` frame: a server-wide event, or a
+/// `session_event` wrapping one session's event
+/// (rex-cli-study/03 section 4.3, live frames).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Wire messages are built once and sent; boxing variants buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[serde(remote = "Self", tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum Event {
+    SessionEvent(SessionEventEnvelope),
+    SessionCreated(SessionSummary),
+    SessionDestroyed(SessionRef),
+    SessionMoved(SessionMovedPayload),
+    HostsChanged(HostsChangedPayload),
+    KeymapChanged(KeymapChangedPayload),
+    /// Replaces an event larger than the message limit, keeping its `seq`.
+    EventDropped(EventDroppedPayload),
+    // Client events: delivered only with `event_scope: all`.
+    ClientJoined(ClientPayload),
+    ClientLeft(ClientRef),
+    ClientChanged(ClientPayload),
+    ClientPerformed(ClientPerformedPayload),
+    ClientScriptEventsDropped(ClientScriptEventsDroppedPayload),
+    // Requests addressed to this connection's client. Answer with `client.reply`.
+    ClientPerformRequested(ClientPerformRequestedPayload),
+    ClientCallRequested(ClientCallRequestedPayload),
+    ClientPromptRequested(ClientPromptRequestedPayload),
+    ClientPromptEnded(ClientPromptEndedPayload),
+    /// Kore-only: a federated host's link went up or down.
+    HostReachabilityChanged(HostReachabilityPayload),
+    /// An event type this build doesn't know. Skip it; its `seq` still counts.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEventEnvelope {
+    pub session_id: SessionId,
+    pub event: SessionEvent,
+}
+
+/// One session's event. Structural events arrive before the
+/// `session_view_changed` of the same change (rex-api/session.view.txt).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Wire messages are built once and sent; boxing variants buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[serde(remote = "Self", tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum SessionEvent {
+    /// Carries only the new revision. Re-fetch `session.view` when it is
+    /// higher than the view you hold.
+    SessionViewChanged(RevisionPayload),
+    SessionLabelChanged(LabelPayload),
+    WindowCreated(WindowLabelPayload),
+    WindowClosed(WindowRef),
+    WindowLabelChanged(WindowLabelPayload),
+    ActiveWindowChanged(ActiveWindowPayload),
+    BlockCreated(BlockListing),
+    BlockClosed(BlockRef),
+    BlockOwnerChanged(BlockOwner),
+    /// An event a block emitted, such as `kore.terminal` `title_changed`.
+    /// Sent only with `event_scope: all` or a `session.attach` attachment.
+    BlockEvent(BlockEventPayload),
+    ClientConnected(ClientPayload),
+    ClientDisconnected(ClientRef),
+    ClientConnectionChanged(ClientConnectionPayload),
+    CreatorChanged(CreatorChangedPayload),
+    Unknown,
+}
+
+/// The `type` values [`Event`] knows. Any other type reads as `Event::Unknown`.
+pub const EVENT_TYPES: &[&str] = &[
+    "session_event",
+    "session_created",
+    "session_destroyed",
+    "session_moved",
+    "hosts_changed",
+    "keymap_changed",
+    "event_dropped",
+    "client_joined",
+    "client_left",
+    "client_changed",
+    "client_performed",
+    "client_script_events_dropped",
+    "client_perform_requested",
+    "client_call_requested",
+    "client_prompt_requested",
+    "client_prompt_ended",
+    "host_reachability_changed",
+];
+
+/// The `type` values [`SessionEvent`] knows.
+pub const SESSION_EVENT_TYPES: &[&str] = &[
+    "session_view_changed",
+    "session_label_changed",
+    "window_created",
+    "window_closed",
+    "window_label_changed",
+    "active_window_changed",
+    "block_created",
+    "block_closed",
+    "block_owner_changed",
+    "block_event",
+    "client_connected",
+    "client_disconnected",
+    "client_connection_changed",
+    "creator_changed",
+];
+
+/// Reads a `{type, payload}` object, mapping a type outside `known` to `unknown`
+/// whatever its payload is.
+fn lenient_tagged<'de, D, T>(
+    d: D,
+    known: &[&str],
+    parse: fn(Value) -> Result<T, serde_json::Error>,
+    unknown: T,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = Value::deserialize(d)?;
+    let t = v.get("type").and_then(Value::as_str).ok_or_else(|| D::Error::custom("event has no type"))?;
+    if !known.contains(&t) {
+        return Ok(unknown);
+    }
+    parse(v).map_err(D::Error::custom)
+}
+
+impl Serialize for Event {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Event::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        lenient_tagged(d, EVENT_TYPES, Event::deserialize, Event::Unknown)
+    }
+}
+
+impl Serialize for SessionEvent {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        SessionEvent::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionEvent {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        lenient_tagged(d, SESSION_EVENT_TYPES, SessionEvent::deserialize, SessionEvent::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMovedPayload {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostsChangedPayload {
+    pub hash: String,
+}
+
+/// The reloaded configuration's `generation` and `hash` (rex-api/server.config_reload.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeymapChangedPayload {
+    pub generation: u64,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventDroppedPayload {
+    /// The `type` of the event that was too large (the inner type for a `session_event`).
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientPayload {
+    pub client: ClientInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientRef {
+    pub client_id: ClientId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientConnectionPayload {
+    pub client_id: ClientId,
+    pub connection_state: ConnectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_lost_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientPerformedPayload {
+    pub client_id: ClientId,
+    pub requested_by: ClientId,
+    pub action: String,
+    /// Left out on success; otherwise the error code the caller got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorCode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientScriptEventsDroppedPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientPerformRequestedPayload {
+    pub call_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    pub requested_by: ClientId,
+    pub timeout_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientCallRequestedPayload {
+    pub call_id: String,
+    pub server: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+/// Kore keeps today's `ui_prompt` shape (`title`, `message`, `kind`) inside the prompt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientPromptRequestedPayload {
+    pub call_id: String,
+    pub prompt: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientPromptEndedPayload {
+    pub call_id: String,
+    /// `answered`, `cancelled`, or `timeout`. Close the prompt whatever it is.
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostReachabilityPayload {
+    pub host_id: HostId,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionPayload {
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelPayload {
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRef {
+    pub window_id: WindowId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowLabelPayload {
+    pub window_id: WindowId,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWindowPayload {
+    /// Left out when the session has no windows left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<WindowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockRef {
+    pub block_id: BlockId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockEventPayload {
+    pub block_id: BlockId,
+    pub creator_name: String,
+    pub name: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatorChangedPayload {
+    pub creator_name: String,
+}
+
+impl Event {
+    /// Whether a connection receives this event. `attached` lists the
+    /// sessions it joined with `session.attach` or `session.bootstrap`;
+    /// `scope` is its `session.attach_all` scope, if it called one
+    /// (rex-api/session.attach_all.txt). Requests addressed to the
+    /// connection's own client (`client_*_requested`) bypass this filter.
+    pub fn delivered_to(&self, scope: Option<EventScope>, attached: &BTreeSet<SessionId>) -> bool {
+        match self {
+            Event::SessionEvent(e) => {
+                if attached.contains(&e.session_id) {
+                    return true;
+                }
+                match scope {
+                    Some(EventScope::All) => true,
+                    Some(EventScope::Session) => !matches!(e.event, SessionEvent::BlockEvent(_)),
+                    None => false,
+                }
+            }
+            Event::SessionCreated(_)
+            | Event::SessionDestroyed(_)
+            | Event::SessionMoved(_)
+            | Event::HostReachabilityChanged(_) => scope.is_some(),
+            Event::ClientJoined(_)
+            | Event::ClientLeft(_)
+            | Event::ClientChanged(_)
+            | Event::ClientPerformed(_)
+            | Event::ClientScriptEventsDropped(_) => scope == Some(EventScope::All),
+            // Every connection hears these.
+            Event::HostsChanged(_) | Event::KeymapChanged(_) | Event::EventDropped(_) => true,
+            Event::ClientPerformRequested(_)
+            | Event::ClientCallRequested(_)
+            | Event::ClientPromptRequested(_)
+            | Event::ClientPromptEnded(_) => true,
+            Event::Unknown => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control frames on `/ws` (text). Rex frames with `type` renamed to `t`.
+// ---------------------------------------------------------------------------
+
+/// Client -> server frames of the v2.1 control protocol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello(ControlHello),
+    Request(RequestFrame),
+}
+
+/// Server -> client frames of the v2.1 control protocol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Wire messages are built once and sent; boxing variants buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Welcome(ControlWelcome),
+    Response(ResponseFrame),
+    Event(EventFrame),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlHello {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_min_revision: Option<u32>,
+    /// From an earlier welcome, to resume the same client within the grace period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_token: Option<String>,
+    /// Kore-only: the last event `seq` the client applied, to replay the rest on resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientSelfInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlWelcome {
+    pub protocol: String,
+    pub api_revision: u32,
+    pub api_min_revision: u32,
+    pub limits: Limits,
+    pub client: WelcomeClient,
+    pub host_id: HostId,
+    pub boot_id: String,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub carriers: Vec<Carrier>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub max_message_bytes: u32,
+    pub event_backlog_bytes: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_message_bytes: MAX_MESSAGE_BYTES as u32, event_backlog_bytes: EVENT_BACKLOG_MAX_BYTES as u32 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeClient {
+    pub id: ClientId,
+    pub reconnect_token: String,
+    pub resumed: bool,
+    /// Kore-only: set when `resumed`. Events with `seq` above `last_seq`
+    /// follow at once; the next new event has `next_seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_seq: Option<u64>,
+}
+
+/// An extra transport the server offers, such as the mosh-style UDP carrier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Carrier {
+    pub carrier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub subprotocols: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestFrame {
+    pub id: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
+/// Exactly one of `payload` and `error` is set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseFrame {
+    pub id: String,
+    /// The `seq` of the last event queued to this connection before the
+    /// server read the state the response describes. Apply the response,
+    /// then only events with a higher `seq`.
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventFrame {
+    /// Starts at 1 and goes up by one per event on this client, with no gaps.
+    pub seq: u64,
+    pub payload: Event,
+}
+
+/// Tracks the gapless `seq` contract on the receiving side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeqTracker {
+    /// The highest `seq` applied.
+    pub applied: u64,
+    /// Events at or below this came before the latest snapshot.
+    pub snapshot_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqVerdict {
+    /// Apply the event.
+    Apply,
+    /// Already covered by the snapshot or applied before. Drop it.
+    Stale,
+    /// A gap: the contract was broken. Reconnect and bootstrap again.
+    Gap { expected: u64, got: u64 },
+}
+
+impl SeqTracker {
+    /// Records a snapshot read at `seq` (a response's `seq`).
+    pub fn snapshot(&mut self, seq: u64) {
+        self.snapshot_seq = self.snapshot_seq.max(seq);
+    }
+
+    pub fn observe(&mut self, seq: u64) -> SeqVerdict {
+        if seq <= self.applied {
+            return SeqVerdict::Stale;
+        }
+        if self.applied != 0 && seq != self.applied + 1 {
+            return SeqVerdict::Gap { expected: self.applied + 1, got: seq };
+        }
+        self.applied = seq;
+        if seq <= self.snapshot_seq {
+            SeqVerdict::Stale
+        } else {
+            SeqVerdict::Apply
+        }
+    }
+}
+
+/// WebSocket close codes the control protocol uses.
+pub mod close_code {
+    /// `event backlog exceeded`, `hello` timeout, or no common API revision.
+    pub const POLICY: u16 = 1008;
+    /// `keepalive timeout`.
+    pub const GOING_AWAY: u16 = 1001;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Error codes (rex-cli-study/03 section 2.1), plus Kore's `unauthorized`
+/// and `host_unreachable`. Unknown codes read as `internal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    NotSupported,
+    RevisionTooLow,
+    Unauthorized,
+    Refused,
+    NotFound,
+    MethodNotFound,
+    SessionNotFound,
+    Conflict,
+    ClientUnavailable,
+    TooLarge,
+    HostUnreachable,
+    Timeout,
+    #[serde(other)]
+    Internal,
+}
+
+impl ErrorCode {
+    pub const ALL: [ErrorCode; 14] = [
+        ErrorCode::BadRequest,
+        ErrorCode::NotSupported,
+        ErrorCode::RevisionTooLow,
+        ErrorCode::Unauthorized,
+        ErrorCode::Refused,
+        ErrorCode::NotFound,
+        ErrorCode::MethodNotFound,
+        ErrorCode::SessionNotFound,
+        ErrorCode::Conflict,
+        ErrorCode::ClientUnavailable,
+        ErrorCode::TooLarge,
+        ErrorCode::HostUnreachable,
+        ErrorCode::Timeout,
+        ErrorCode::Internal,
+    ];
+
+    /// HTTP status, as on Rex's error objects and Kore's REST responses.
+    pub fn http_status(self) -> u16 {
+        match self {
+            ErrorCode::BadRequest | ErrorCode::NotSupported | ErrorCode::RevisionTooLow => 400,
+            ErrorCode::Unauthorized => 401,
+            ErrorCode::Refused => 403,
+            ErrorCode::NotFound | ErrorCode::MethodNotFound | ErrorCode::SessionNotFound => 404,
+            ErrorCode::Conflict | ErrorCode::ClientUnavailable => 409,
+            ErrorCode::TooLarge => 413,
+            ErrorCode::Internal => 500,
+            ErrorCode::HostUnreachable => 502,
+            ErrorCode::Timeout => 504,
+        }
+    }
+
+    /// The `kore` CLI exit code (kore-cli/src/exit.rs): 1 runtime,
+    /// 2 usage, 3 not found, 4 unreachable/auth/timeout.
+    pub fn cli_exit_code(self) -> i32 {
+        match self {
+            ErrorCode::BadRequest
+            | ErrorCode::NotSupported
+            | ErrorCode::RevisionTooLow
+            | ErrorCode::MethodNotFound
+            | ErrorCode::TooLarge => 2,
+            ErrorCode::NotFound | ErrorCode::SessionNotFound => 3,
+            ErrorCode::Unauthorized
+            | ErrorCode::Refused
+            | ErrorCode::ClientUnavailable
+            | ErrorCode::HostUnreachable
+            | ErrorCode::Timeout => 4,
+            ErrorCode::Conflict | ErrorCode::Internal => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("{code:?}: {message}")]
+pub struct RpcError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub status: u16,
+}
+
+impl RpcError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), status: code.http_status() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method registry
+// ---------------------------------------------------------------------------
+
+/// What attachment a method needs on the calling connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attach {
+    /// None.
+    None,
+    /// Attached to `session_id` by `session.attach`, `session.bootstrap`, or
+    /// `session.attach_all`; otherwise `conflict`.
+    Any,
+    /// Joined `session_id` with `session.attach` or `session.bootstrap`
+    /// (`data.connect`: `conflict`; `own_block`, `disown_block`: `bad_request`).
+    Joined,
+}
+
+/// Where a method can be called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// `/ws` request frame and `POST /api/v2/call/<method>`.
+    Both,
+    /// `/ws` only: the method needs a connection's identity or event stream.
+    WsOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodSpec {
+    pub name: &'static str,
+    /// Runs in arrival order with the other ordered methods on one connection.
+    pub ordered: bool,
+    pub attach: Attach,
+    pub surface: Surface,
+    /// Same name and contract as the Rex method.
+    pub rex: bool,
+}
+
+const fn m(name: &'static str, ordered: bool, attach: Attach, surface: Surface, rex: bool) -> MethodSpec {
+    MethodSpec { name, ordered, attach, surface, rex }
+}
+
+use Attach::{Any as A, Joined as J, None as N};
+use Surface::{Both as B, WsOnly as W};
+
+/// Every control method Kore v2.1 defines. Block methods of the
+/// `kore.terminal` creator are listed separately in [`TERMINAL_METHODS`].
+pub const METHODS: &[MethodSpec] = &[
+    // session lifecycle
+    m("session.create", false, N, B, true),
+    m("session.destroy", false, A, B, true),
+    m("session.list", false, N, B, true),
+    m("session.move", false, A, B, true),
+    m("session.set_label", false, A, B, true),
+    m("session.view", false, A, B, true),
+    m("session.list_blocks", false, A, B, true),
+    m("session.list_clients", false, A, B, true),
+    m("session.help", false, A, B, true),
+    // attachment
+    m("session.attach", false, N, W, true),
+    m("session.attach_all", false, N, W, true),
+    m("session.bootstrap", false, N, W, true),
+    m("session.detach", false, N, W, true),
+    // windows
+    m("session.new_window", true, A, B, true),
+    m("session.close_window", true, A, B, true),
+    m("session.focus_window", true, A, B, true),
+    m("session.focus_next_window", true, A, B, true),
+    m("session.focus_previous_window", true, A, B, true),
+    m("session.move_window", true, A, B, true),
+    m("session.set_window_label", false, A, B, true),
+    m("session.transfer_window", true, A, B, true),
+    // splits, blocks, panes
+    m("session.new_split", true, A, B, true),
+    m("session.new_block", false, A, B, true),
+    m("session.describe_block", false, A, B, true),
+    m("session.detach_block", true, A, B, true),
+    m("session.move_block", true, A, B, true),
+    m("session.swap_blocks", true, A, B, true),
+    m("session.resize_pane", false, A, B, true),
+    m("session.zoom_block", true, A, B, true),
+    m("session.set_block_label", false, A, B, true),
+    m("session.own_block", true, J, W, true),
+    m("session.disown_block", true, J, W, true),
+    // focus
+    m("session.focus_block", true, A, B, true),
+    m("session.focus_direction", true, A, B, true),
+    m("session.focus_next_pane", true, A, B, true),
+    m("session.focus_previous_pane", true, A, B, true),
+    m("focus_history.reverse", true, N, W, true),
+    // floating layers
+    m("session.new_layer", true, A, B, true),
+    m("session.float_block", true, A, B, true),
+    m("session.close_layer", true, A, B, true),
+    m("session.raise_layer", false, A, B, true),
+    m("session.lower_layer", false, A, B, true),
+    m("session.resize_layer", false, A, B, true),
+    m("session.set_layer_state", true, A, B, true),
+    // blocks
+    m("block.close", true, A, B, true),
+    m("block.event", true, A, B, true),
+    m("block.method", false, A, B, true),
+    m("block_creator.list", false, N, B, true),
+    m("data.connect", false, J, W, true),
+    // clients
+    m("client.list", false, N, B, true),
+    m("client.inspect", false, N, B, true),
+    m("client.set_label", false, N, W, true),
+    m("client.undo_close", true, N, W, true),
+    m("client.perform", false, N, B, true),
+    m("client.reply", false, N, W, true),
+    m("client.keymap", false, N, W, true),
+    m("client.action", true, N, W, true),
+    m("client.key", true, A, W, true),
+    m("client.set_script", false, N, W, true),
+    // targets
+    m("target.resolve", false, N, B, true),
+    m("target.complete", false, N, B, true),
+    // server and hosts
+    m("server.status", false, N, B, true),
+    m("server.version", false, N, B, true),
+    m("server.whoami", false, N, B, true),
+    m("server.config_reload", false, N, B, true),
+    m("server.stop", false, N, B, true),
+    m("hosts.list", false, N, B, true),
+    m("hosts.put", false, N, B, true),
+    m("hosts.remove", false, N, B, true),
+    m("help.all", false, N, B, true),
+];
+
+/// Block methods of `kore.terminal` (Rex: `com.superlogical.terminal.*`).
+/// Called as `kore.terminal.<name>` or through `block.method`.
+pub const TERMINAL_METHODS: &[&str] = &[
+    "blob_read",
+    "clear",
+    "clipboard_read",
+    "download_begin",
+    "format",
+    "input_mode",
+    "list_dir",
+    "modes",
+    "ports",
+    "process",
+    "program_resume_records",
+    "program_status",
+    "pwd",
+    "reset",
+    "resize",
+    "set_theme",
+    "size",
+    "title",
+    "upload_begin",
+    "write",
+    // Kore-only
+    "wake",
+    "set_ephemeral",
+];
+
+/// Looks up a control method. Full block-method names (`kore.terminal.write`)
+/// are not in this table; see [`TERMINAL_METHODS`].
+pub fn method(name: &str) -> Option<&'static MethodSpec> {
+    METHODS.iter().find(|m| m.name == name)
+}
+
+/// The REST path for a method callable over HTTP.
+pub fn rest_path(name: &str) -> Option<String> {
+    method(name).filter(|m| m.surface == Surface::Both).map(|m| format!("/api/v2/call/{}", m.name))
+}
+
+// ---------------------------------------------------------------------------
+// Migration from the v2.0 single global layout tree
+// ---------------------------------------------------------------------------
+
+/// A block the v2.0 daemon knows about, as the migration needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyBlock {
+    pub block_id: BlockId,
+    pub label: String,
+    pub host_id: HostId,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MigrationError {
+    #[error("layout_tree.json: {0}")]
+    Malformed(String),
+}
+
+/// Converts v2.0 `layout_tree.json` (`{revision, root, focused_block,
+/// zoomed_block}`, nodes `{"type":"leaf",block_id}` and
+/// `{"type":"split",id,dir:"row"|"col",ratio,a,b}`) into a store with one
+/// session holding one window. Blocks the tree doesn't place become detached.
+/// Leaves naming unknown blocks are dropped. `mint` returns fresh UUIDs.
+pub fn migrate_layout_tree(
+    old: Option<&Value>,
+    host_id: HostId,
+    blocks: &[LegacyBlock],
+    session_label: &str,
+    mint: &mut dyn FnMut() -> u128,
+) -> Result<ObjectModelStore, MigrationError> {
+    let mut store = ObjectModelStore::new(host_id);
+    let session_id = SessionId::from_uuid(mint());
+    let known: BTreeMap<&BlockId, &LegacyBlock> = blocks.iter().map(|b| (&b.block_id, b)).collect();
+
+    fn convert(
+        v: &Value,
+        known: &BTreeMap<&BlockId, &LegacyBlock>,
+        mint: &mut dyn FnMut() -> u128,
+    ) -> Result<Option<TreeNode>, MigrationError> {
+        match v.get("type").and_then(Value::as_str) {
+            Some("leaf") => {
+                let id = v.get("block_id").and_then(Value::as_str).ok_or_else(|| MigrationError::Malformed("leaf without block_id".into()))?;
+                let id = BlockId::new(id);
+                Ok(known.contains_key(&id).then_some(TreeNode::Block { block_id: id }))
+            }
+            Some("split") => {
+                let dir = match v.get("dir").and_then(Value::as_str) {
+                    Some("col") => SplitDirection::Vertical,
+                    _ => SplitDirection::Horizontal,
+                };
+                let ratio = v.get("ratio").and_then(Value::as_f64).filter(|r| ratio_is_valid(*r)).unwrap_or(0.5);
+                let a = convert(v.get("a").ok_or_else(|| MigrationError::Malformed("split without a".into()))?, known, mint)?;
+                let b = convert(v.get("b").ok_or_else(|| MigrationError::Malformed("split without b".into()))?, known, mint)?;
+                Ok(match (a, b) {
+                    (Some(a), Some(b)) => Some(TreeNode::Split {
+                        split_id: SplitId::from_uuid(mint()),
+                        direction: dir,
+                        ratio,
+                        before: Box::new(a),
+                        after: Box::new(b),
+                    }),
+                    (one, other) => one.or(other),
+                })
+            }
+            other => Err(MigrationError::Malformed(format!("unknown node type {other:?}"))),
+        }
+    }
+
+    let (root, old_revision, focused, zoomed) = match old {
+        None | Some(Value::Null) => (None, 0, None, None),
+        Some(v) => {
+            let root = match v.get("root") {
+                None | Some(Value::Null) => None,
+                Some(r) => convert(r, &known, mint)?,
+            };
+            let id_field = |k: &str| v.get(k).and_then(Value::as_str).map(BlockId::new);
+            (root, v.get("revision").and_then(Value::as_u64).unwrap_or(0), id_field("focused_block"), id_field("zoomed_block"))
+        }
+    };
+
+    let placed: BTreeSet<BlockId> = root.as_ref().map(|r| r.block_ids().into_iter().cloned().collect()).unwrap_or_default();
+    let mut windows = Vec::new();
+    let mut active_window_id = None;
+    if let Some(root) = root {
+        let window_id = WindowId::from_uuid(mint());
+        let first = root.block_ids()[0].clone();
+        let focused_block_id = focused.filter(|f| placed.contains(f)).unwrap_or(first);
+        windows.push(WindowEntity {
+            label: default_label("Window", window_id.as_str()),
+            window_id: window_id.clone(),
+            layers: vec![LayerEntity {
+                layer_id: LayerId::from_uuid(mint()),
+                kind: LayerKind::Tiled,
+                bounds: FULL_RECT,
+                state: None,
+                root: Some(root),
+                last_focused_block_id: Some(focused_block_id.clone()),
+            }],
+            tiled_zoomed_block_id: zoomed.filter(|z| placed.contains(z)),
+            zoomed_block_id: None,
+            focused_block_id: Some(focused_block_id),
+            layer_focus_order: Vec::new(),
+        });
+        active_window_id = Some(window_id);
+    }
+    let mut entities: Vec<BlockEntity> = blocks
+        .iter()
+        .map(|b| BlockEntity {
+            block_id: b.block_id.clone(),
+            session_id: session_id.clone(),
+            label: b.label.clone(),
+            creator_name: TERMINAL_CREATOR.into(),
+            flavor: TERMINAL_SHELL_FLAVOR.into(),
+            host_id: b.host_id.clone(),
+            options: None,
+            created_at_ms: b.created_at_ms,
+        })
+        .collect();
+    entities.sort_by(|a, b| a.block_id.cmp(&b.block_id));
+    entities.dedup_by(|a, b| a.block_id == b.block_id);
+    let detached_block_ids = entities.iter().map(|b| b.block_id.clone()).filter(|id| !placed.contains(id)).collect();
+
+    store.sessions.push(SessionEntity {
+        session_id,
+        label: session_label.to_string(),
+        auto_label: session_label.to_string(),
+        revision: old_revision.saturating_add(REVISION_RESTORE_JUMP),
+        active_window_id,
+        windows,
+        detached_block_ids,
+    });
+    store.blocks = entities;
+    Ok(store)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    /// Numbers compare as f64 so `0` and `0.0` match.
+    fn norm(v: Value) -> Value {
+        match v {
+            Value::Number(n) => json!(n.as_f64().unwrap()),
+            Value::Array(a) => Value::Array(a.into_iter().map(norm).collect()),
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, norm(v))).collect()),
+            other => other,
+        }
+    }
+
+    /// Serialize, parse back, and require equality.
+    fn roundtrip<T: Serialize + DeserializeOwned + PartialEq + fmt::Debug>(v: &T) -> Value {
+        let s = serde_json::to_string(v).unwrap();
+        let back: T = serde_json::from_str(&s).unwrap_or_else(|e| panic!("reparse {s}: {e}"));
+        assert_eq!(&back, v, "roundtrip changed the value: {s}");
+        serde_json::from_str(&s).unwrap()
+    }
+
+    /// Parse a Rex example, require it to serialize back to the same JSON, and round-trip it.
+    fn golden<T: Serialize + DeserializeOwned + PartialEq + fmt::Debug>(src: &str) -> T {
+        let original: Value = serde_json::from_str(src).unwrap();
+        let parsed: T = serde_json::from_value(original.clone()).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+        let again = roundtrip(&parsed);
+        assert_eq!(norm(again), norm(original), "re-serialized JSON differs from the Rex example");
+        parsed
+    }
+
+    fn b(n: u128) -> BlockId {
+        BlockId::from_uuid(n)
+    }
+
+    // --- golden: Rex describe examples (rex-api/*.txt) ---------------------
+
+    const VIEW_EXAMPLE: &str = r#"{
+      "revision": 7,
+      "session_id": "session:<uuid>",
+      "label": "work",
+      "active_window_id": "window:<uuid>",
+      "windows": [{
+        "window_id": "window:<uuid>",
+        "label": "editor",
+        "focused_block_id": "block:01234567-89ab-cdef-0123-456789abcde1",
+        "layers": [{
+          "layer_id": "layer:<uuid>",
+          "kind": "tiled",
+          "bounds": [0, 0, 1, 1],
+          "layout": {
+            "rect": [0, 0, 1, 1],
+            "split": {
+              "split_id": "split:<uuid>",
+              "direction": "horizontal",
+              "ratio": 0.5,
+              "before": {"rect": [0, 0, 0.5, 1], "block_id": "block:01234567-89ab-cdef-0123-456789abcde1"},
+              "after": {"rect": [0.5, 0, 0.5, 1], "block_id": "block:01234567-89ab-cdef-0123-456789abcde2"}
+            }
+          },
+          "blocks": [
+            {"block_id": "block:01234567-89ab-cdef-0123-456789abcde1", "label": "shell",
+             "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell",
+             "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10", "owner": "client:<uuid>"},
+            {"block_id": "block:01234567-89ab-cdef-0123-456789abcde2", "label": "logs",
+             "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell",
+             "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10", "owner": "client:<uuid>"}
+          ]
+        }]
+      }]
+    }"#;
+
+    #[test]
+    fn golden_session_view() {
+        let v: SessionView = golden(VIEW_EXAMPLE);
+        assert_eq!(v.revision, 7);
+        let layer = &v.windows[0].layers[0];
+        assert_eq!(layer.kind, LayerKind::Tiled);
+        let split = layer.layout.as_ref().unwrap().split.as_ref().unwrap();
+        assert_eq!(split.direction, SplitDirection::Horizontal);
+        assert_eq!(layer.blocks.len(), 2);
+        assert_eq!(layer.blocks[1].label, "logs");
+        golden::<SessionRequest>(r#"{"session_id": "session:<uuid>"}"#);
+    }
+
+    #[test]
+    fn golden_session_attach() {
+        let r: SessionAttachResponse = golden(
+            r#"{"client_id": "client:<uuid>", "view": {"revision": 3, "session_id": "session:<uuid>", "label": "work",
+              "active_window_id": "window:<uuid>", "windows": [{"window_id": "window:<uuid>", "label": "editor",
+              "focused_block_id": "block:<uuid>", "layers": [{"layer_id": "layer:<uuid>", "kind": "tiled",
+              "bounds": [0, 0, 1, 1], "layout": {"rect": [0, 0, 1, 1], "block_id": "block:<uuid>"},
+              "blocks": [{"block_id": "block:<uuid>", "label": "shell", "creator_name": "com.superlogical.terminal",
+              "flavor": "com.superlogical.terminal.shell", "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10"}]}]}]}}"#,
+        );
+        assert_eq!(r.view.windows[0].layers[0].blocks[0].owner, None);
+    }
+
+    #[test]
+    fn golden_attach_all_and_list() {
+        golden::<AttachAllRequest>(r#"{"event_scope": "session"}"#);
+        let l: SessionListResponse = golden(r#"{"sessions": [{"session_id": "session:<uuid>", "label": "work"}]}"#);
+        assert_eq!(l.sessions[0].label, "work");
+        assert!(serde_json::from_str::<AttachAllRequest>(r#"{"event_scope": "blocks"}"#).is_err());
+        let null_list: SessionListResponse = serde_json::from_str(r#"{"sessions": null}"#).unwrap();
+        assert!(null_list.sessions.is_empty());
+    }
+
+    #[test]
+    fn golden_session_bootstrap() {
+        golden::<BootstrapRequest>(r#"{"event_scope": "session", "preferred_session_id": "session:<uuid>"}"#);
+        let r: BootstrapResponse = golden(
+            r#"{"client_id": "client:<uuid>",
+              "server_status": {"pid": 4242, "instance_id": "7d7e9aca-9a92-41b1-b849-418e76d8f84b",
+                "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10", "started_at": "2026-10-17T09:00:00Z",
+                "exit_empty": false, "session_count": 1,
+                "config": {"generation": 1, "hash": "a3f1c0de5b7e2a94c6d8f0e1b2a3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5"}},
+              "attach_all": {"sessions": [{"session_id": "session:<uuid>", "label": "work"}]},
+              "selected_session": {"session": {"session_id": "session:<uuid>", "label": "work"},
+                "view": {"revision": 3, "session_id": "session:<uuid>", "label": "work", "active_window_id": "window:<uuid>",
+                  "windows": [{"window_id": "window:<uuid>", "label": "editor", "focused_block_id": "block:<uuid>",
+                    "layers": [{"layer_id": "layer:<uuid>", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                      "layout": {"rect": [0, 0, 1, 1], "block_id": "block:<uuid>"},
+                      "blocks": [{"block_id": "block:<uuid>", "label": "shell", "creator_name": "com.superlogical.terminal",
+                        "flavor": "com.superlogical.terminal.shell", "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10"}]}]}]}}}"#,
+        );
+        assert!(r.selected_session.is_some());
+        assert!(r.attached_sessions.is_none());
+        // An explicit empty list attaches none, which differs from leaving it out.
+        let none: BootstrapRequest = serde_json::from_str(r#"{"event_scope": "all", "attach_session_ids": []}"#).unwrap();
+        assert_eq!(none.attach_session_ids, Some(vec![]));
+        roundtrip(&none);
+        roundtrip(&BootstrapRequest {
+            event_scope: EventScope::All,
+            attach_session_ids: None,
+            data_tickets: vec![DataTicketRequest {
+                creator_name: TERMINAL_CREATOR.into(),
+                data_ref_id: DATA_REF_TERMINAL.into(),
+                subprotocol: Some(SUBPROTOCOL_TERMINAL_WS.into()),
+            }],
+            preferred_session_id: None,
+        });
+        roundtrip(&DataTicket {
+            session_id: "session:<uuid>".into(),
+            block_id: "block:<uuid>".into(),
+            data_ref_id: "terminal".into(),
+            ticket: "AAECAwQFBgcICQoLDA0ODw".into(),
+            expires_in_ms: DATA_TICKET_TTL_MS,
+            subprotocol: None,
+        });
+    }
+
+    #[test]
+    fn golden_session_create() {
+        let req: SessionCreateRequest = golden(
+            r#"{"label": "work", "initial_windows": [{"window_label": "editor",
+              "layout": {"block": {"flavor": "com.superlogical.terminal.shell"}}}]}"#,
+        );
+        assert_eq!(req.initial_windows[0].layout.blocks()[0].flavor, "com.superlogical.terminal.shell");
+        golden::<SessionCreateResponse>(
+            r#"{"session_id": "session:<uuid>", "initial_windows": [{"window_id": "window:<uuid>", "block_ids": ["block:<uuid>"], "revision": 1}]}"#,
+        );
+        let empty: SessionCreateRequest = golden("{}");
+        assert_eq!(empty, SessionCreateRequest::default());
+        assert!(serde_json::from_str::<SessionCreateRequest>(r#"{"labels": "x"}"#).is_err());
+    }
+
+    #[test]
+    fn golden_destroy_detach_move_label() {
+        golden::<SessionDestroyRequest>(r#"{"session_id": "session:<uuid>"}"#);
+        golden::<Empty>("{}");
+        golden::<SessionMoveRequest>(
+            r#"{"session_id": "session:01234567-89ab-cdef-0123-456789abcde1", "before_session_id": "session:01234567-89ab-cdef-0123-456789abcde2"}"#,
+        );
+        golden::<SessionSetLabelRequest>(r#"{"session_id": "session:<uuid>", "label": "work"}"#);
+        golden::<RevisionResponse>(r#"{"revision": 42}"#);
+    }
+
+    #[test]
+    fn golden_new_window() {
+        let req: NewWindowRequest = golden(
+            r#"{"session_id": "session:<uuid>", "window_label": "server", "layout": {"split": {"direction": "horizontal",
+              "before": {"block": {"flavor": "com.superlogical.terminal.shell", "label": "shell"}},
+              "after": {"block": {"flavor": "com.superlogical.terminal.shell", "label": "logs"}}}}}"#,
+        );
+        let layout = req.layout.unwrap();
+        layout.validate().unwrap();
+        let labels: Vec<_> = layout.blocks().iter().map(|b| b.label.clone().unwrap()).collect();
+        assert_eq!(labels, ["shell", "logs"]);
+        golden::<NewWindowResponse>(
+            r#"{"window_id": "window:<uuid>", "block_ids": ["block:01234567-89ab-cdef-0123-456789abcde1", "block:01234567-89ab-cdef-0123-456789abcde2"], "revision": 42}"#,
+        );
+    }
+
+    #[test]
+    fn golden_window_methods() {
+        golden::<CloseWindowRequest>(r#"{"session_id": "session:<uuid>", "window_id": "window:<uuid>"}"#);
+        golden::<FocusWindowRequest>(r#"{"session_id": "session:<uuid>", "window_id": "window:<uuid>"}"#);
+        golden::<WrapRequest>(r#"{"session_id": "session:<uuid>", "wrap": true}"#);
+        golden::<MoveWindowRequest>(
+            r#"{"session_id": "session:<uuid>", "window_id": "window:01234567-89ab-cdef-0123-456789abcde1", "before_window_id": "window:01234567-89ab-cdef-0123-456789abcde2"}"#,
+        );
+        golden::<SetWindowLabelRequest>(r#"{"session_id": "session:<uuid>", "window_id": "window:<uuid>", "label": "editor"}"#);
+        golden::<TransferWindowRequest>(
+            r#"{"session_id": "session:01234567-89ab-cdef-0123-456789abcde1", "window_id": "window:01234567-89ab-cdef-0123-456789abcde3", "to_session_id": "session:01234567-89ab-cdef-0123-456789abcde2"}"#,
+        );
+        golden::<TransferWindowResponse>(r#"{"revision": 42, "to_revision": 7}"#);
+    }
+
+    #[test]
+    fn golden_new_split() {
+        let req: NewSplitRequest = golden(
+            r#"{"session_id": "session:<uuid>", "anchor_id": "block:01234567-89ab-cdef-0123-456789abcde1",
+              "direction": "horizontal", "side": "after",
+              "layout": {"block": {"flavor": "com.superlogical.terminal.shell", "label": "logs"}}, "focus": true}"#,
+        );
+        assert_eq!(req.anchor_id.unwrap().kind(), Some(IdKind::Block));
+        assert_eq!(req.side, Side::After);
+        golden::<NewSplitResponse>(
+            r#"{"anchor_id": "block:01234567-89ab-cdef-0123-456789abcde1", "block_ids": ["block:01234567-89ab-cdef-0123-456789abcde2"], "split_ids": ["split:<uuid>"], "revision": 42}"#,
+        );
+    }
+
+    #[test]
+    fn golden_blocks() {
+        golden::<NewBlockRequest>(r#"{"session_id": "session:<uuid>", "flavor": "com.superlogical.terminal.shell", "label": "logs"}"#);
+        golden::<NewBlockResponse>(r#"{"block_id": "block:<uuid>", "revision": 7}"#);
+        golden::<BlockRequest>(r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>"}"#);
+        let list: ListBlocksResponse = golden(
+            r#"{"blocks": [
+              {"block_id": "block:01234567-89ab-cdef-0123-456789abcde1", "label": "shell", "creator_name": "com.superlogical.terminal",
+               "flavor": "com.superlogical.terminal.shell", "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
+               "placement": "placed", "window_id": "window:<uuid>", "owner": "client:<uuid>"},
+              {"block_id": "block:01234567-89ab-cdef-0123-456789abcde2", "label": "logs", "creator_name": "com.superlogical.terminal",
+               "flavor": "com.superlogical.terminal.shell", "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10", "placement": "detached"}]}"#,
+        );
+        assert_eq!(list.blocks[1].placement, Placement::Detached);
+        let odd: BlockListing = serde_json::from_str(r#"{"block_id": "block:x", "label": "", "placement": "parked"}"#).unwrap();
+        assert_eq!(odd.placement, Placement::Detached);
+        let d: DescribeBlockResponse = golden(
+            r#"{"block": {"block_id": "block:<uuid>", "label": "shell", "creator_name": "com.superlogical.terminal",
+              "flavor": "com.superlogical.terminal.shell", "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
+              "placement": "placed", "window_id": "window:<uuid>", "owner": "client:<uuid>"},
+              "api": {"methods": {"title": {"description": "Get the terminal's title and the process that set it.",
+                "input_schema": {"type": "object"}, "output_schema": {"type": "object", "properties": {"title": {"type": "string"}}}}},
+                "events": {"bell": {"type": "object"}}}}"#,
+        );
+        assert!(d.api.unwrap().methods.contains_key("title"));
+        golden::<MoveBlockRequest>(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:01234567-89ab-cdef-0123-456789abcde1", "anchor_block_id": "block:01234567-89ab-cdef-0123-456789abcde2", "direction": "vertical"}"#,
+        );
+        golden::<MoveBlockResponse>(
+            r#"{"created_split_id": "split:01234567-89ab-cdef-0123-456789abcde1", "removed_split_id": "split:01234567-89ab-cdef-0123-456789abcde2", "revision": 42}"#,
+        );
+        golden::<SwapBlocksRequest>(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:01234567-89ab-cdef-0123-456789abcde1", "other_block_id": "block:01234567-89ab-cdef-0123-456789abcde2"}"#,
+        );
+        golden::<ResizePaneRequest>(
+            r#"{"session_id": "session:<uuid>", "direction": "horizontal", "before_block_id": "block:01234567-89ab-cdef-0123-456789abcde1", "after_block_id": "block:01234567-89ab-cdef-0123-456789abcde2", "ratio": 0.65}"#,
+        );
+        golden::<ZoomBlockRequest>(r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "zoom": true}"#);
+        golden::<ZoomBlockResponse>(r#"{"block_id": "block:<uuid>", "zoomed": true, "revision": 42}"#);
+        golden::<SetBlockLabelRequest>(r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "label": "shell"}"#);
+    }
+
+    #[test]
+    fn golden_ownership() {
+        let r: OwnBlockRequest = golden(r#"{"session_id": "session:<uuid>", "block_ids": ["block:<uuid>"], "mode": "request"}"#);
+        assert_eq!(r.mode, Some(OwnMode::Request));
+        golden::<DisownBlockRequest>(r#"{"session_id": "session:<uuid>", "block_ids": ["block:<uuid>"]}"#);
+        golden::<BlockOwnersResponse>(r#"{"blocks": [{"block_id": "block:<uuid>", "owner": "client:<uuid>"}]}"#);
+        assert!(serde_json::from_str::<OwnBlockRequest>(r#"{"session_id": "s", "mode": "steal"}"#).is_err());
+    }
+
+    #[test]
+    fn golden_layers() {
+        let r: NewLayerRequest = golden(
+            r#"{"session_id": "session:<uuid>", "bounds": [0.1, 0.1, 0.8, 0.6],
+              "layout": {"block": {"flavor": "com.superlogical.terminal.shell", "label": "shell"}}, "focus": true}"#,
+        );
+        assert_eq!(r.bounds.validate().unwrap(), [0.1, 0.1, 0.8, 0.6]);
+        golden::<NewLayerResponse>(r#"{"layer_id": "layer:<uuid>", "block_ids": ["block:<uuid>"], "revision": 42}"#);
+        golden::<FloatBlockRequest>(r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "bounds": [0.1, 0.1, 0.6, 0.5]}"#);
+        golden::<LayerResponse>(r#"{"layer_id": "layer:<uuid>", "revision": 42}"#);
+        golden::<LayerRequest>(r#"{"session_id": "session:<uuid>", "layer_id": "layer:<uuid>"}"#);
+        golden::<RestackLayerRequest>(r#"{"session_id": "session:<uuid>", "layer_id": "layer:<uuid>"}"#);
+        golden::<ResizeLayerRequest>(r#"{"session_id": "session:<uuid>", "layer_id": "layer:<uuid>", "bounds": [0.2, 0.15, 0.5, 0.6]}"#);
+        golden::<SetLayerStateRequest>(r#"{"session_id": "session:<uuid>", "layer_id": "layer:<uuid>", "state": "minimized"}"#);
+        // The object form that earlier clients send.
+        let obj: ResizeLayerRequest =
+            serde_json::from_str(r#"{"session_id": "s", "layer_id": "l", "bounds": {"x": 0.2, "y": 0.1, "w": 0.5, "h": 0.5}}"#).unwrap();
+        assert_eq!(obj.bounds.rect(), [0.2, 0.1, 0.5, 0.5]);
+        roundtrip(&obj);
+        assert!(BoundsInput::Array([0.6, 0.0, 0.5, 0.5]).validate().is_err());
+        assert!(BoundsInput::Array([0.0, 0.0, 0.0, 0.5]).validate().is_err());
+        assert!(serde_json::from_str::<SetLayerStateRequest>(r#"{"session_id": "s", "layer_id": "l", "state": "hidden"}"#).is_err());
+    }
+
+    #[test]
+    fn golden_focus() {
+        golden::<FocusDirectionRequest>(r#"{"session_id": "session:<uuid>", "direction": "right", "wrap": true}"#);
+        golden::<BlockRequest>(r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>"}"#);
+        roundtrip(&FocusHistoryReverseRequest { cursor: Some(3), not_window_id: Some("window:<uuid>".into()), ..Default::default() });
+        roundtrip(&FocusHistoryReverseResponse {
+            reversed: true,
+            block_id: Some("block:<uuid>".into()),
+            cursor: Some(2),
+            session_id: Some("session:<uuid>".into()),
+            window_id: Some("window:<uuid>".into()),
+        });
+        let none: FocusHistoryReverseResponse = golden(r#"{"reversed": false}"#);
+        assert!(!none.reversed);
+    }
+
+    #[test]
+    fn golden_block_close_event_method() {
+        golden::<BlockCloseRequest>(r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>"}"#);
+        golden::<BlockCloseResponse>(r#"{"block_id": "block:<uuid>", "revision": 42}"#);
+        let ev: BlockEventRequest = golden(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "event": {"type": "paste", "payload": {"text": "echo hello\n"}}}"#,
+        );
+        assert_eq!(ev.event, InputEvent::paste("echo hello\n"));
+        roundtrip(&InputEvent::focus(false));
+        golden::<BlockMethodRequest>(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "method": "write", "args": {"data": "echo hello\n"}}"#,
+        );
+        roundtrip(&NamedBlockMethodRequest { session_id: "s".into(), block_id: "b".into(), args: Some(json!({"data": "ls\n"})) });
+        golden::<DataConnectRequest>(
+            r#"{"session_id": "session:<uuid>", "block_id": "block:<uuid>", "data_ref_id": "terminal", "subprotocol": "rex.data.terminal.v1"}"#,
+        );
+        golden::<DataConnectResponse>(r#"{"ticket": "AAECAwQFBgcICQoLDA0ODw", "expires_in_ms": 60000}"#);
+    }
+
+    #[test]
+    fn golden_block_creator_list() {
+        let r: BlockCreatorListResponse = golden(
+            r#"{"creators": [{"name": "com.superlogical.terminal", "title": "Terminal",
+              "description": "A terminal that runs a shell or any other command-line program.",
+              "flavors": [{"name": "shell", "flavor": "com.superlogical.terminal.shell", "title": "Shell",
+                "description": "A terminal that runs the user's shell, or a command you choose.",
+                "options_schema": {"type": "object", "properties": {"cwd": {"type": "string"}}}}],
+              "api": {"methods": {
+                "reset": {"description": "Reset the terminal.", "input_schema": {"type": "object"}, "output_schema": {"type": "object"},
+                  "actions": [{"name": "reset", "title": "Reset Terminal", "category": "Pane"}]},
+                "title": {"description": "Get the terminal's title.", "input_schema": {"type": "object"},
+                  "output_schema": {"type": "object", "properties": {"title": {"type": "string"}}}}},
+                "events": {"bell": {"type": "object"}}}}]}"#,
+        );
+        assert_eq!(r.creators[0].api.methods["reset"].actions[0].title, "Reset Terminal");
+    }
+
+    const PRINCIPAL: &str = r#"{"kind": "peer", "transport": "unix", "display": "uid 501", "uid": 501, "gid": 20}"#;
+    const INFO: &str = r#"{"kind": "app", "platform": "macos", "name": "Rex.app", "version": "1.6.0", "label": "studio"}"#;
+
+    #[test]
+    fn golden_clients() {
+        let lc: ListClientsResponse = golden(&format!(
+            r#"{{"clients": [{{"client_id": "client:<uuid>", "principal": {PRINCIPAL}, "info": {INFO},
+              "connected_at": "2026-09-27T09:30:00Z", "connection_state": "connected"}}]}}"#
+        ));
+        assert_eq!(lc.clients[0].info.as_ref().unwrap().kind, Some(ClientKind::App));
+        golden::<ClientListRequest>(r#"{"kinds": ["app"]}"#);
+        golden::<ListClientsResponse>(&format!(
+            r#"{{"clients": [{{"client_id": "client:<uuid>", "info": {INFO}, "principal": {PRINCIPAL},
+              "connected_at": "2026-09-27T09:30:00Z", "connection_state": "connected", "session_ids": ["session:<uuid>"]}}]}}"#
+        ));
+        golden::<ClientInspectRequest>(r#"{"client_id": "client:<uuid>"}"#);
+        let ins: ClientInspectResponse = golden(&format!(
+            r#"{{"client": {{"client_id": "client:<uuid>", "info": {INFO}, "principal": {PRINCIPAL},
+              "connected_at": "2026-09-27T09:30:00Z", "connection_state": "connected", "session_ids": ["session:<uuid>"]}},
+              "actions": [{{"name": "pane.split", "kind": "client", "title": "Split Pane"}}]}}"#
+        ));
+        assert_eq!(ins.actions[0].name, "pane.split");
+        golden::<ClientSetLabelRequest>(r#"{"label": "studio"}"#);
+        golden::<UndoCloseResponse>("{}");
+        golden::<ClientPerformRequest>(
+            r#"{"client_id": "client:<uuid>", "action": "pane.split", "args": {"direction": "right"}, "origin": "cli"}"#,
+        );
+        golden::<ClientPerformResponse>(r#"{"performed_by": "client:<uuid>"}"#);
+        let reply: ClientReplyRequest = golden(r#"{"call_id": "1", "result": {"revision": 7}}"#);
+        assert!(reply.error.is_none());
+        let null_reply: ClientReplyRequest = serde_json::from_str(r#"{"call_id": "2", "result": null}"#).unwrap();
+        assert_eq!(null_reply.result, Some(Value::Null));
+        roundtrip(&ClientReplyRequest {
+            call_id: "3".into(),
+            result: None,
+            error: Some(ReplyError { code: "refused".into(), message: "no".into() }),
+        });
+        let unknown: ClientInfo = serde_json::from_str(
+            r#"{"client_id": "c", "principal": {"kind": "x", "transport": "y", "display": "z"}, "connected_at": "t",
+               "connection_state": "reconnecting", "info": {"kind": "robot", "platform": "plan9"}}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.connection_state, Some(ConnectionState::Connected));
+        assert_eq!(unknown.info.unwrap().platform, Some(Platform::Other));
+    }
+
+    #[test]
+    fn golden_targets() {
+        let req: TargetResolveRequest = golden(r#"{"kinds": ["block"], "queries": ["shell", "build"], "scope": {"session": "work"}}"#);
+        assert_eq!(req.kinds, [TargetKind::Block]);
+        let r: TargetResolveResponse = golden(
+            r#"{"results": [
+              {"query": "shell", "status": "resolved", "target": {"kind": "block", "session_id": "session:<uuid>",
+                "window_id": "window:<uuid>", "block_id": "block:<uuid>", "label": "shell", "where": "window 1"}},
+              {"query": "build", "status": "not_found"}]}"#,
+        );
+        assert_eq!(r.results[0].target.as_ref().unwrap().location.as_deref(), Some("window 1"));
+        assert_eq!(r.results[1].status, ResolveStatus::NotFound);
+        golden::<TargetCompleteRequest>(r#"{"kinds": ["block", "window"], "prefix": "s", "context": {"block_id": "block:<uuid>"}}"#);
+        let c: TargetCompleteResponse = golden(
+            r#"{"completions": [
+              {"value": "shell", "form": "label", "target": {"kind": "block", "session_id": "session:<uuid>",
+                "window_id": "window:01234567-89ab-cdef-0123-456789abcde1", "block_id": "block:<uuid>", "label": "shell", "where": "window 1"}},
+              {"value": "server", "form": "label", "target": {"kind": "window", "session_id": "session:<uuid>",
+                "window_id": "window:01234567-89ab-cdef-0123-456789abcde2", "label": "server", "ordinal": 2}}]}"#,
+        );
+        assert_eq!(c.completions[1].target.ordinal, Some(2));
+        let amb: ResolveResult = serde_json::from_str(r#"{"query": "x", "status": "fuzzy", "candidates": null}"#).unwrap();
+        assert_eq!(amb.status, ResolveStatus::NotFound);
+        roundtrip(&ResolveResult {
+            query: "2".into(),
+            status: ResolveStatus::Ambiguous,
+            target: None,
+            candidates: vec![TargetRef {
+                kind: TargetKind::Window,
+                label: "2".into(),
+                session_id: Some("session:a".into()),
+                window_id: Some("window:a".into()),
+                block_id: None,
+                client_id: None,
+                ordinal: Some(1),
+                location: Some("in work".into()),
+            }],
+            reason: Some("several windows match".into()),
+        });
+    }
+
+    #[test]
+    fn golden_server_and_hosts() {
+        let s: ServerStatus = golden(
+            r#"{"pid": 1234, "instance_id": "7d7e9aca-9a92-41b1-b849-418e76d8f84b", "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
+              "started_at": "2026-08-13T12:00:00Z", "exit_empty": false, "session_count": 2,
+              "tailscale": {"state": "running", "dns_name": "rex.tail1234.ts.net", "allow_tailnet_members": false},
+              "config": {"generation": 1, "hash": ""},
+              "listeners": [{"endpoint": "unix:///run/rex.sock", "transport": "unix", "primary": true, "admission": "peer_credentials"}]}"#,
+        );
+        assert_eq!(s.listeners[0].primary, Some(true));
+        let h: HostsListResponse = golden(
+            r#"{"hosts": [
+              {"id": "host:0199abcd-1234-7abc-8def-0123456789ab", "label": "studio", "endpoints": ["studio.tail1234.ts.net", "studio.lan:7297"],
+               "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10", "added_from": "laptop", "updated_at": "2026-10-03T12:00:00Z"},
+              {"id": "host:6f1c1d4e-2b7a-5c39-8e0f-3a9b7c5d1e2f", "label": "attic", "endpoints": ["attic.example-tailnet.ts.net"], "source": "init.lua:4"}],
+              "hash": "9f2c4e1a0b3d5f7e9a1c3e5f7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3f5b",
+              "diagnostics": [{"severity": "warning", "source": "init.lua:9", "message": "label already used"}]}"#,
+        );
+        assert!(h.hosts[0].id.as_ref().unwrap().is_well_formed());
+    }
+
+    // --- golden: live event frame (rex-cli-study/03 section 4.3) ------------
+
+    #[test]
+    fn golden_live_block_event_frame() {
+        let ev: Event = golden(
+            r#"{"type":"session_event","payload":{"session_id":"session:01a282c8-f4f2-7da5-ba72-7d05a87efdc9",
+              "event":{"type":"block_event","payload":{"block_id":"block:01a282c8-f4f3-71a5-97c8-95bb9ec0ad03",
+              "creator_name":"com.superlogical.terminal","name":"process_changed",
+              "payload":{"generation":1,"foreground":{"pid":3729125,"name":"bash","cwd":"/tmp/sandbox"}}}}}}"#,
+        );
+        let Event::SessionEvent(env) = &ev else { panic!("not a session event") };
+        let SessionEvent::BlockEvent(be) = &env.event else { panic!("not a block event") };
+        assert_eq!(be.name, "process_changed");
+        assert!(SessionId::parse(env.session_id.as_str()).is_ok());
+        assert!(BlockId::parse(be.block_id.as_str()).is_ok());
+        let mut attached = BTreeSet::new();
+        assert!(!ev.delivered_to(Some(EventScope::Session), &attached));
+        assert!(ev.delivered_to(Some(EventScope::All), &attached));
+        attached.insert(env.session_id.clone());
+        assert!(ev.delivered_to(None, &attached));
+    }
+
+    // --- round trips of Kore-defined types ----------------------------------
+
+    fn sample_view() -> SessionView {
+        serde_json::from_str(VIEW_EXAMPLE).unwrap()
+    }
+
+    fn client_info() -> ClientInfo {
+        ClientInfo {
+            client_id: "client:<uuid>".into(),
+            principal: Principal { kind: "token".into(), transport: "tcp".into(), display: "token".into(), ..Default::default() },
+            info: Some(ClientSelfInfo {
+                kind: Some(ClientKind::Cli),
+                platform: Some(Platform::Linux),
+                name: Some("kore".into()),
+                version: Some("2.1.0".into()),
+                label: None,
+            }),
+            connected_at: "2026-12-19T00:00:00Z".into(),
+            connection_state: Some(ConnectionState::Lost),
+            connection_lost_at: Some("2026-12-19T00:01:00Z".into()),
+            session_ids: vec![],
+        }
+    }
+
+    fn listing() -> BlockListing {
+        BlockListing {
+            block_id: b(1),
+            label: "shell".into(),
+            creator_name: TERMINAL_CREATOR.into(),
+            flavor: TERMINAL_SHELL_FLAVOR.into(),
+            host_id: "h-1".into(),
+            placement: Placement::Placed,
+            window_id: Some(WindowId::from_uuid(9)),
+            owner: None,
+            reachable: Some(false),
+        }
+    }
+
+    #[test]
+    fn every_event_variant_roundtrips() {
+        let s = SessionId::from_uuid(1);
+        let session_events = vec![
+            SessionEvent::SessionViewChanged(RevisionPayload { revision: 8 }),
+            SessionEvent::SessionLabelChanged(LabelPayload { label: "work".into() }),
+            SessionEvent::WindowCreated(WindowLabelPayload { window_id: WindowId::from_uuid(2), label: "w".into() }),
+            SessionEvent::WindowClosed(WindowRef { window_id: WindowId::from_uuid(2) }),
+            SessionEvent::WindowLabelChanged(WindowLabelPayload { window_id: WindowId::from_uuid(2), label: "x".into() }),
+            SessionEvent::ActiveWindowChanged(ActiveWindowPayload { window_id: None }),
+            SessionEvent::BlockCreated(listing()),
+            SessionEvent::BlockClosed(BlockRef { block_id: b(1) }),
+            SessionEvent::BlockOwnerChanged(BlockOwner { block_id: b(1), owner: Some(ClientId::from_uuid(3)) }),
+            SessionEvent::BlockEvent(BlockEventPayload {
+                block_id: b(1),
+                creator_name: TERMINAL_CREATOR.into(),
+                name: "title_changed".into(),
+                payload: json!({"title": "vim"}),
+            }),
+            SessionEvent::ClientConnected(ClientPayload { client: client_info() }),
+            SessionEvent::ClientDisconnected(ClientRef { client_id: ClientId::from_uuid(3) }),
+            SessionEvent::ClientConnectionChanged(ClientConnectionPayload {
+                client_id: ClientId::from_uuid(3),
+                connection_state: ConnectionState::Lost,
+                connection_lost_at: Some("t".into()),
+            }),
+            SessionEvent::CreatorChanged(CreatorChangedPayload { creator_name: TERMINAL_CREATOR.into() }),
+            SessionEvent::Unknown,
+        ];
+        let mut events: Vec<Event> = session_events
+            .into_iter()
+            .map(|event| Event::SessionEvent(SessionEventEnvelope { session_id: s.clone(), event }))
+            .collect();
+        events.extend([
+            Event::SessionCreated(SessionSummary { session_id: s.clone(), label: "work".into() }),
+            Event::SessionDestroyed(SessionRef { session_id: s.clone() }),
+            Event::SessionMoved(SessionMovedPayload { session_id: s.clone(), before_session_id: None }),
+            Event::HostsChanged(HostsChangedPayload { hash: "ab".into() }),
+            Event::KeymapChanged(KeymapChangedPayload { generation: 2, hash: "cd".into() }),
+            Event::EventDropped(EventDroppedPayload {
+                event_type: "block_event".into(),
+                session_id: Some(s.clone()),
+                block_id: Some(b(1)),
+                size_bytes: 2_000_000,
+            }),
+            Event::ClientJoined(ClientPayload { client: client_info() }),
+            Event::ClientLeft(ClientRef { client_id: ClientId::from_uuid(3) }),
+            Event::ClientChanged(ClientPayload { client: client_info() }),
+            Event::ClientPerformed(ClientPerformedPayload {
+                client_id: ClientId::from_uuid(3),
+                requested_by: ClientId::from_uuid(4),
+                action: "pane.split".into(),
+                error: Some(ErrorCode::Timeout),
+            }),
+            Event::ClientScriptEventsDropped(ClientScriptEventsDroppedPayload { session_id: None, count: 3 }),
+            Event::ClientPerformRequested(ClientPerformRequestedPayload {
+                call_id: "9".into(),
+                action: "client.url.open".into(),
+                args: Some(json!({"url": "https://example.com"})),
+                origin: Some("cli".into()),
+                session_id: None,
+                block_id: None,
+                requested_by: ClientId::from_uuid(4),
+                timeout_ms: 10_000,
+            }),
+            Event::ClientCallRequested(ClientCallRequestedPayload {
+                call_id: "10".into(),
+                server: "studio".into(),
+                method: "session.list".into(),
+                payload: None,
+            }),
+            Event::ClientPromptRequested(ClientPromptRequestedPayload {
+                call_id: "11".into(),
+                prompt: json!({"title": "Confirm", "message": "Close?", "kind": "confirm"}),
+            }),
+            Event::ClientPromptEnded(ClientPromptEndedPayload { call_id: "11".into(), reason: "answered".into() }),
+            Event::HostReachabilityChanged(HostReachabilityPayload { host_id: "h-2".into(), online: false, label: Some("gpu".into()) }),
+            Event::Unknown,
+        ]);
+        for (i, payload) in events.into_iter().enumerate() {
+            let frame = ServerFrame::Event(EventFrame { seq: i as u64 + 1, payload });
+            let v = roundtrip(&frame);
+            assert_eq!(v["t"], "event");
+        }
+    }
+
+    #[test]
+    fn unknown_event_types_are_skipped_not_rejected() {
+        let ev: Event = serde_json::from_str(r#"{"type":"tailscale_status_changed","payload":{"state":"running"}}"#).unwrap();
+        assert_eq!(ev, Event::Unknown);
+        let se: SessionEvent = serde_json::from_str(r#"{"type":"layer_shuffled","payload":{"x":1}}"#).unwrap();
+        assert_eq!(se, SessionEvent::Unknown);
+        let f: ServerFrame = serde_json::from_str(r#"{"t":"event","seq":5,"payload":{"type":"future_thing"}}"#).unwrap();
+        assert_eq!(f, ServerFrame::Event(EventFrame { seq: 5, payload: Event::Unknown }));
+    }
+
+    #[test]
+    fn control_frames_roundtrip() {
+        roundtrip(&ClientFrame::Hello(ControlHello {
+            api_revision: Some(1),
+            api_min_revision: Some(1),
+            reconnect_token: Some("tok".into()),
+            last_seq: Some(41),
+            client: Some(ClientSelfInfo { kind: Some(ClientKind::App), platform: Some(Platform::Web), ..Default::default() }),
+        }));
+        roundtrip(&ClientFrame::Request(RequestFrame {
+            id: "7".into(),
+            method: "session.view".into(),
+            payload: Some(json!({"session_id": "session:<uuid>"})),
+        }));
+        let welcome = ServerFrame::Welcome(ControlWelcome {
+            protocol: "kore.control.v2".into(),
+            api_revision: 1,
+            api_min_revision: 1,
+            limits: Limits::default(),
+            client: WelcomeClient { id: ClientId::from_uuid(5), reconnect_token: "new".into(), resumed: true, next_seq: Some(42) },
+            host_id: "h-1".into(),
+            boot_id: "boot_0123456789ab".into(),
+            carriers: vec![Carrier { carrier: "mosh-udp".into(), port: Some(60001), subprotocols: vec![SUBPROTOCOL_TERMINAL_SSP.into()] }],
+            features: vec!["federation".into()],
+        });
+        assert_eq!(roundtrip(&welcome)["t"], "welcome");
+        let ok = ServerFrame::Response(ResponseFrame {
+            id: "7".into(),
+            seq: 40,
+            payload: Some(serde_json::to_value(sample_view()).unwrap()),
+            error: None,
+        });
+        roundtrip(&ok);
+        let err = ServerFrame::Response(ResponseFrame {
+            id: "8".into(),
+            seq: 40,
+            payload: None,
+            error: Some(RpcError::new(ErrorCode::SessionNotFound, "no session")),
+        });
+        let v = roundtrip(&err);
+        assert_eq!(v["error"]["status"], 404);
+        assert_eq!(v["error"]["code"], "session_not_found");
+    }
+
+    #[test]
+    fn seq_tracker_applies_snapshot_then_replay() {
+        let mut t = SeqTracker::default();
+        assert_eq!(t.observe(1), SeqVerdict::Apply);
+        // Events 2 and 3 arrive before the response that read the view at seq 3.
+        assert_eq!(t.observe(2), SeqVerdict::Apply);
+        t.snapshot(3);
+        assert_eq!(t.observe(3), SeqVerdict::Stale);
+        assert_eq!(t.observe(4), SeqVerdict::Apply);
+        assert_eq!(t.observe(4), SeqVerdict::Stale);
+        assert_eq!(t.observe(6), SeqVerdict::Gap { expected: 5, got: 6 });
+    }
+
+    #[test]
+    fn errors_map_to_status_and_exit_codes() {
+        for code in ErrorCode::ALL {
+            let e = RpcError::new(code, "m");
+            roundtrip(&e);
+            assert!((1..=4).contains(&code.cli_exit_code()));
+        }
+        assert_eq!(ErrorCode::NotFound.cli_exit_code(), 3);
+        assert_eq!(ErrorCode::SessionNotFound.cli_exit_code(), 3);
+        assert_eq!(ErrorCode::BadRequest.cli_exit_code(), 2);
+        assert_eq!(ErrorCode::Conflict.cli_exit_code(), 1);
+        assert_eq!(ErrorCode::Timeout.cli_exit_code(), 4);
+        assert_eq!(ErrorCode::Conflict.http_status(), 409);
+        let unknown: ErrorCode = serde_json::from_str(r#""quota_exceeded""#).unwrap();
+        assert_eq!(unknown, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn method_registry_matches_rex_ordering_rules() {
+        let mut names = BTreeSet::new();
+        for spec in METHODS {
+            assert!(names.insert(spec.name), "duplicate method {}", spec.name);
+        }
+        // The 28 methods Rex runs in arrival order per connection (rex-cli-study/03 section 2.1).
+        let rex_ordered: BTreeSet<&str> = [
+            "block.close", "block.event", "client.action", "client.key", "client.undo_close", "focus_history.reverse",
+            "session.close_layer", "session.close_window", "session.detach_block", "session.disown_block",
+            "session.float_block", "session.focus_block", "session.focus_direction", "session.focus_next_pane",
+            "session.focus_next_window", "session.focus_previous_pane", "session.focus_previous_window",
+            "session.focus_window", "session.move_block", "session.move_window", "session.new_layer",
+            "session.new_split", "session.new_window", "session.own_block", "session.set_layer_state",
+            "session.swap_blocks", "session.transfer_window", "session.zoom_block",
+        ]
+        .into_iter()
+        .collect();
+        let ordered: BTreeSet<&str> = METHODS.iter().filter(|m| m.ordered).map(|m| m.name).collect();
+        assert_eq!(ordered, rex_ordered);
+        assert_eq!(rest_path("session.view").as_deref(), Some("/api/v2/call/session.view"));
+        assert_eq!(rest_path("data.connect"), None);
+        assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
+        assert!(method("session.nope").is_none());
+        assert!(TERMINAL_METHODS.contains(&"format"));
+    }
+
+    // --- IDs ----------------------------------------------------------------
+
+    #[test]
+    fn ids_parse_short_and_suffix() {
+        let id = "block:01a282c8-f4f3-71a5-97c8-95bb9ec0ad03";
+        assert_eq!(BlockId::parse(id).unwrap().short(), "c0ad03");
+        assert!(BlockId::parse("block:abcd1234").is_ok(), "pre-v2.1 IDs stay valid");
+        assert!(matches!(BlockId::parse("window:abcd1234"), Err(IdError::WrongKind { .. })));
+        assert!(matches!(BlockId::parse("block:<uuid>"), Err(IdError::BadBody(_))));
+        assert!(matches!(BlockId::parse("abcd1234"), Err(IdError::NoPrefix(_))));
+        assert!(BlockId::parse("block:01A282C8-F4F3-71A5-97C8-95BB9EC0AD03").is_err(), "IDs are lowercase");
+        assert!(id_matches_suffix(id, "ad03"));
+        assert!(id_matches_suffix(id, "9EC0AD03"));
+        assert!(!id_matches_suffix(id, "d03"), "suffix queries need at least 4 digits");
+        assert!(!is_id_suffix_query("shell"));
+        assert_eq!(IdKind::of("split:x"), Some(IdKind::Split));
+        let v7 = uuid_v7(1_797_612_000_000, 0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let minted = SessionId::from_uuid(v7);
+        assert!(minted.is_well_formed());
+        assert_eq!(&minted.as_str()["session:".len() + 14..][..1], "7", "version nibble");
+        assert!(uuid_v7(2, 0) > uuid_v7(1, u128::MAX), "v7 IDs sort by time");
+        assert_eq!(default_label("Window", "window:01234567-89ab-cdef-0123-456789abcdef"), "Window 89abcdef");
+        assert_eq!(roundtrip(&minted), json!(minted.as_str()));
+        roundtrip(&AnyId::from("split:x"));
+        roundtrip(&HostEntryId::from_uuid(1));
+    }
+
+    #[test]
+    fn labels_and_layout_validation() {
+        assert_eq!(validate_label("  work ", LABEL_MAX_CHARS).unwrap(), "work");
+        assert!(validate_label("a\tb", LABEL_MAX_CHARS).is_err());
+        assert!(validate_label(&"x".repeat(129), LABEL_MAX_CHARS).is_err());
+        let bad = LayoutSpec::Split(Box::new(SplitSpec {
+            direction: SplitDirection::Vertical,
+            before: LayoutSpec::block("kore.terminal.shell"),
+            after: LayoutSpec::block(""),
+            ratio: Some(1.0),
+        }));
+        assert!(bad.validate().is_err());
+        roundtrip(&bad);
+        assert!(serde_json::from_str::<LayoutSpec>(r#"{"block": {"flavor": "f"}, "split": null}"#).is_err());
+        assert!(serde_json::from_str::<LayoutSpec>(r#"{"pane": {}}"#).is_err());
+        let remote: LayoutSpec = serde_json::from_str(r#"{"block": {"flavor": "kore.terminal.shell", "host": "gpu-box"}}"#).unwrap();
+        assert_eq!(remote.blocks()[0].host.as_deref(), Some("gpu-box"));
+    }
+
+    // --- store, projection, invariants, migration ----------------------------
+
+    fn sample_store() -> ObjectModelStore {
+        let s = SessionId::from_uuid(100);
+        let w = WindowId::from_uuid(200);
+        let tree = TreeNode::Split {
+            split_id: SplitId::from_uuid(300),
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            before: Box::new(TreeNode::Block { block_id: b(1) }),
+            after: Box::new(TreeNode::Split {
+                split_id: SplitId::from_uuid(301),
+                direction: SplitDirection::Vertical,
+                ratio: 0.25,
+                before: Box::new(TreeNode::Block { block_id: b(2) }),
+                after: Box::new(TreeNode::Block { block_id: b(3) }),
+            }),
+        };
+        let block = |n: u128, host: &str| BlockEntity {
+            block_id: b(n),
+            session_id: s.clone(),
+            label: format!("b{n}"),
+            creator_name: TERMINAL_CREATOR.into(),
+            flavor: TERMINAL_SHELL_FLAVOR.into(),
+            host_id: host.into(),
+            options: None,
+            created_at_ms: n as u64,
+        };
+        ObjectModelStore {
+            schema: STORE_SCHEMA_VERSION,
+            host_id: "h-local".into(),
+            sessions: vec![SessionEntity {
+                session_id: s.clone(),
+                label: "work".into(),
+                auto_label: "quiet-meadow".into(),
+                revision: 5,
+                active_window_id: Some(w.clone()),
+                windows: vec![WindowEntity {
+                    window_id: w,
+                    label: "editor".into(),
+                    layers: vec![
+                        LayerEntity {
+                            layer_id: LayerId::from_uuid(400),
+                            kind: LayerKind::Tiled,
+                            bounds: FULL_RECT,
+                            state: None,
+                            root: Some(tree),
+                            last_focused_block_id: Some(b(2)),
+                        },
+                        LayerEntity {
+                            layer_id: LayerId::from_uuid(401),
+                            kind: LayerKind::Floating,
+                            bounds: [0.1, 0.1, 0.5, 0.5],
+                            state: Some(LayerState::Minimized),
+                            root: Some(TreeNode::Block { block_id: b(4) }),
+                            last_focused_block_id: None,
+                        },
+                    ],
+                    focused_block_id: Some(b(2)),
+                    tiled_zoomed_block_id: Some(b(2)),
+                    zoomed_block_id: Some(b(2)),
+                    layer_focus_order: vec![LayerId::from_uuid(400)],
+                }],
+                detached_block_ids: vec![b(5)],
+            }],
+            blocks: vec![block(1, "h-local"), block(2, "h-gpu"), block(3, "h-local"), block(4, "h-local"), block(5, "h-local")],
+        }
+    }
+
+    #[test]
+    fn store_roundtrips_and_holds_invariants() {
+        let store = sample_store();
+        store.check_invariants().unwrap();
+        roundtrip(&store);
+        let mut restored = store.clone();
+        restored.restore_revisions();
+        assert_eq!(restored.sessions[0].revision, 5 + REVISION_RESTORE_JUMP);
+
+        let mut twice = store.clone();
+        twice.sessions[0].detached_block_ids.push(b(1));
+        assert!(twice.check_invariants().unwrap_err().contains("both placed and detached"));
+
+        let mut orphan = store.clone();
+        orphan.sessions[0].detached_block_ids.clear();
+        assert!(orphan.check_invariants().unwrap_err().contains("neither placed nor detached"));
+
+        let mut zoom = store.clone();
+        zoom.sessions[0].windows[0].zoomed_block_id = Some(b(1));
+        assert!(zoom.check_invariants().is_err());
+
+        let mut hidden = store.clone();
+        hidden.sessions[0].windows[0].layers[0].root = None;
+        hidden.sessions[0].windows[0].focused_block_id = Some(b(4));
+        hidden.sessions[0].windows[0].zoomed_block_id = None;
+        hidden.sessions[0].windows[0].tiled_zoomed_block_id = None;
+        hidden.sessions[0].detached_block_ids.extend([b(1), b(2), b(3)]);
+        hidden.sessions[0].detached_block_ids.sort();
+        assert!(hidden.check_invariants().unwrap_err().contains("visible block"));
+
+        let mut ratio = store;
+        if let Some(TreeNode::Split { ratio: r, .. }) = &mut ratio.sessions[0].windows[0].layers[0].root {
+            *r = 0.0;
+        }
+        assert!(ratio.check_invariants().unwrap_err().contains("ratio"));
+    }
+
+    #[test]
+    fn projection_builds_the_view_rex_describes() {
+        let store = sample_store();
+        let view = store.sessions[0].view(&|id| {
+            let e = store.block(id).unwrap();
+            BlockView {
+                block_id: id.clone(),
+                label: e.label.clone(),
+                creator_name: e.creator_name.clone(),
+                flavor: e.flavor.clone(),
+                host_id: e.host_id.clone(),
+                owner: None,
+                reachable: None,
+            }
+        });
+        roundtrip(&view);
+        let w = &view.windows[0];
+        let order: Vec<_> = w.layers[0].blocks.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(order, ["b1", "b2", "b3"], "blocks in layout order");
+        let root = w.layers[0].layout.as_ref().unwrap();
+        let after = &root.split.as_ref().unwrap().after;
+        assert_eq!(after.rect, [0.5, 0.0, 0.5, 1.0]);
+        let inner = after.split.as_ref().unwrap();
+        assert_eq!(inner.before.rect, [0.5, 0.0, 0.5, 0.25]);
+        assert_eq!(inner.after.rect, [0.5, 0.25, 0.5, 0.75]);
+        assert_eq!(w.layers[1].state, Some(LayerState::Minimized));
+        assert_eq!(w.layers[1].layout.as_ref().unwrap().rect, [0.1, 0.1, 0.5, 0.5]);
+        assert_eq!(store.sessions[0].window_ordinal(&w.window_id), Some(1));
+        assert_eq!(store.sessions[0].window_of(&b(4)).unwrap().window_id, w.window_id);
+        assert!(store.sessions[0].window_of(&b(5)).is_none(), "detached blocks are in no window");
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json["windows"][0]["layers"][0].get("state").is_none(), "normal state is left out");
+    }
+
+    #[test]
+    fn view_reading_is_lenient_about_unknown_values() {
+        let v: LayerView = serde_json::from_str(
+            r#"{"layer_id": "layer:a", "kind": "sidecar", "bounds": [0, 0, 1, 1], "state": "shaded",
+               "layout": {"rect": [0, 0, 1, 1], "split": {"split_id": "split:a", "direction": "diagonal", "ratio": 0.5,
+                 "before": {"rect": [0, 0, 0.5, 1], "block_id": "block:a"}, "after": {"rect": [0.5, 0, 0.5, 1], "block_id": "block:b"}}},
+               "blocks": null}"#,
+        )
+        .unwrap();
+        assert_eq!(v.kind, LayerKind::Floating);
+        assert_eq!(v.state, None);
+        assert_eq!(v.layout.unwrap().split.unwrap().direction, SplitDirection::Horizontal);
+        assert!(v.blocks.is_empty());
+    }
+
+    #[test]
+    fn migrates_v2_0_layout_tree() {
+        let old = json!({
+            "revision": 17,
+            "root": {"type": "split", "id": "sp-3", "dir": "row", "ratio": 0.6,
+                "a": {"type": "leaf", "block_id": "block:aaaa0001"},
+                "b": {"type": "split", "id": "sp-4", "dir": "col", "ratio": 0.5,
+                    "a": {"type": "leaf", "block_id": "block:aaaa0002"},
+                    "b": {"type": "leaf", "block_id": "block:gone0000"}}},
+            "focused_block": "block:aaaa0002",
+            "zoomed_block": null
+        });
+        let legacy = |id: &str, host: &str| LegacyBlock {
+            block_id: BlockId::new(id),
+            label: id.trim_start_matches("block:").into(),
+            host_id: host.into(),
+            created_at_ms: 1,
+        };
+        let blocks = [legacy("block:aaaa0002", "h-gpu"), legacy("block:aaaa0001", "h-local"), legacy("block:aaaa0003", "h-local")];
+        let mut n = 0u128;
+        let mut mint = || {
+            n += 1;
+            uuid_v7(1_797_612_000_000, n)
+        };
+        let store = migrate_layout_tree(Some(&old), "h-local".into(), &blocks, "default", &mut mint).unwrap();
+        store.check_invariants().unwrap();
+        roundtrip(&store);
+        let s = &store.sessions[0];
+        assert_eq!(s.revision, 17 + REVISION_RESTORE_JUMP);
+        let w = &s.windows[0];
+        assert_eq!(s.active_window_id.as_ref(), Some(&w.window_id));
+        assert_eq!(w.focused_block_id, Some(BlockId::new("block:aaaa0002")));
+        // The unknown leaf is dropped and its parent split collapses.
+        let TreeNode::Split { direction, ratio, before, after, .. } = w.layers[0].root.as_ref().unwrap() else { panic!() };
+        assert_eq!((*direction, *ratio), (SplitDirection::Horizontal, 0.6));
+        assert_eq!(**before, TreeNode::Block { block_id: BlockId::new("block:aaaa0001") });
+        assert_eq!(**after, TreeNode::Block { block_id: BlockId::new("block:aaaa0002") });
+        assert_eq!(s.detached_block_ids, [BlockId::new("block:aaaa0003")]);
+        assert_eq!(store.block(&BlockId::new("block:aaaa0002")).unwrap().host_id, HostId::from("h-gpu"));
+
+        let empty = migrate_layout_tree(None, "h-local".into(), &blocks[2..], "default", &mut mint).unwrap();
+        empty.check_invariants().unwrap();
+        assert!(empty.sessions[0].windows.is_empty());
+        assert_eq!(empty.sessions[0].revision, REVISION_RESTORE_JUMP);
+        assert!(migrate_layout_tree(Some(&json!({"root": {"type": "tab"}})), "h".into(), &[], "d", &mut mint).is_err());
+    }
+}

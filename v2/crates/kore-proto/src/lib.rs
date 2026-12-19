@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod model;
+pub mod object_model;
 pub mod terminal_event;
 pub mod snapshot;
 pub mod wire;

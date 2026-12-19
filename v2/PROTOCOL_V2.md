@@ -206,3 +206,468 @@ Server-owned binary split tree (`{ revision, root: Leaf{block_id} | Split{id, di
 - `POST /api/v2/layout/move` -> `{ block_id, target_block_id, dir?: "right"|"down"|"left"|"up" }` -> `{ ok, tree }`
 - `POST /api/v2/layout/swap` -> `{ block_a, block_b }` -> `{ ok, tree }`
 - `POST /api/v2/layout/resize` -> `{ block_id?, dir?, delta?, ratio? }` (adjusts nearest matching ancestor split ratio clamped `[0.1, 0.9]`) -> `{ ok, tree }`
+
+---
+
+## Object model and event stream (v2.1 draft)
+
+Status: draft for the server team. Nothing in this section is implemented yet. The daemon still serves sections 1 to 3 above. The machine-checked shape of everything below is `kore_proto::object_model` (`crates/kore-proto/src/object_model.rs`). Its tests parse the Rex examples quoted here.
+
+Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same request and response JSON, same error codes, same ordering rules. Differences are listed explicitly under "Kore-only differences". Each Rex fact cites its source:
+
+- `rex-api/<method>.txt` is the exact `rex api describe <method>` output of Rex 1.0.1 (API revision 31). These are ground truth.
+- `rex-cli-study/03` is `rex-cli-study/03-api-actions-lua-protocol.md`, an earlier study of the Rex binary and live frames. It is unverified. Facts that rest only on it are marked "(study)".
+
+### Entities and IDs
+
+| Entity | ID | Label | Position | Holds |
+|---|---|---|---|---|
+| Host | `host_id`: a bare UUID naming a machine and account, no prefix (rex-api/session.view.txt `host_id`). Host-list entries have their own `host:<uuid>` ID (rex-api/hosts.list.txt). | host-list `label`, at most 64 chars, unique ignoring case (rex-api/hosts.list.txt) | host list sorted by label | blocks that run on it |
+| Session | `session:<uuid>` | at most 128 chars; server picks a unique one such as `quiet-meadow` if none (rex-api/session.create.txt) | order of `session.list`; new sessions go last; `session.move` reorders (rex-api/session.list.txt) | ordered windows, active window, detached blocks |
+| Window | `window:<uuid>` | at most 128 chars; default `Window 89abcdef` from its ID (rex-api/session.new_window.txt) | 1-based position in `windows` order, the tab order (rex-api/target.resolve.txt) | one tiled layer, then floating layers back to front |
+| Layer | `layer:<uuid>` | none | z-order in `layers` | one split tree; `kind` `tiled` or `floating`; `bounds`; `state` (rex-api/session.view.txt) |
+| Split | `split:<uuid>` | none | none | `direction`, `ratio`, `before`, `after`; ID stable while the split exists (rex-api/session.view.txt) |
+| Block | `block:<uuid>` | at most 128 chars; starts as the flavor's short name such as `shell`; an empty set restores `Block 89abcdef` (rex-api/session.new_block.txt, rex-api/session.set_block_label.txt) | layout order within a layer | one running program made by a creator and flavor |
+| Client | `client:<uuid>`, one per connection, the same for every session it attaches to (rex-api/session.attach.txt) | at most 64 bytes, not unique, removable (rex-api/client.set_label.txt) | connection order (rex-api/client.list.txt) | attachments, owned blocks, undo history, focus history |
+
+ID rules:
+
+- Rex IDs are `<kind>:<uuid>`. Rex mints UUIDv7, so IDs sort by creation time (study: live IDs such as `block:01a282c8-f4f3-71a5-...`). Kore mints lowercase hyphenated UUIDv7 bodies (`object_model::uuid_v7`). Kore also accepts its pre-v2.1 8-hex bodies (`block:abcd1234`) so existing `KORE_BLOCK` values keep working.
+- The short ID is the last six hex digits of an ID, such as `12bef5` (rex-api/target.complete.txt).
+- An ID-suffix query is 4 to 32 hex digits matched against the end of an ID (rex-api/target.resolve.txt).
+- Blocks are typed by creator and flavor. Rex's terminal is creator `com.superlogical.terminal`, flavor `com.superlogical.terminal.shell` (rex-api/block_creator.list.txt). Kore's are `kore.terminal` and `kore.terminal.shell`. The terminal's data source is `data_ref_id` `terminal` in both.
+- Label rules for sessions, windows, and blocks: whitespace trimmed at both ends, at most 128 characters, no control characters, else `bad_request` (rex-api/session.set_label.txt, rex-api/session.set_window_label.txt, rex-api/session.set_block_label.txt).
+
+### Invariants
+
+`ObjectModelStore::check_invariants` checks these:
+
+1. Every block belongs to exactly one session and is either placed in exactly one layer of one window of that session, or listed in the session's detached set (rex-api/session.list_blocks.txt `placement`).
+2. A window's first layer is the tiled layer with bounds `[0,0,1,1]` and is never minimized. Every other layer is floating (rex-api/session.view.txt `layers`; rex-api/session.set_layer_state.txt).
+3. The tiled layer may be empty (`layout: null`) while floating layers remain; it keeps its `layer_id` (rex-api/session.float_block.txt). An empty floating layer is removed (rex-api/session.move_block.txt). A window with no blocks at all is closed (rex-api/session.detach_block.txt).
+4. A window keeps at least one visible block, so minimizing the layer holding the last visible blocks fails with `bad_request` (rex-api/session.set_layer_state.txt).
+5. Floating bounds are fractions of the window, width and height greater than 0, inside the window (rex-api/session.new_layer.txt). Split ratios are strictly between 0 and 1 (rex-api/session.new_split.txt).
+6. A session with windows has an active window; a session without windows has none (rex-api/session.view.txt `active_window_id`).
+7. A window's `focused_block_id` is in the window. `zoomed_block_id`, when set, is the focused block. `tiled_zoomed_block_id`, when set, is in the tiled layer (rex-api/session.view.txt, rex-api/session.zoom_block.txt).
+8. Session IDs, window IDs, layer IDs, and split IDs are unique; splits that already existed keep their IDs across `new_split` and `move_block` (rex-api/session.new_split.txt, rex-api/session.move_block.txt).
+9. Revisions only go up within a session, including across daemon restart (rex-api/session.view.txt).
+
+### Lifecycle per entity
+
+Session
+- Create: `session.create` with optional `label`, `initial_windows`, `idempotency_key`. All windows are created or none; `session_created` is sent only once every initial window is ready. Initial blocks have no owner, and the call does not attach the caller (rex-api/session.create.txt).
+- Rename: `session.set_label`. An empty label restores the server-chosen label, even if the session was created with one. A change sends `session_label_changed` then `session_view_changed` (rex-api/session.set_label.txt).
+- Reorder: `session.move` with `before_session_id`; sends `session_moved` (rex-api/session.move.txt).
+- Destroy: `session.destroy` closes every window and block; `session_destroyed` is the last event about the session. With `undoable: true` from an attached client and a session that has a window, the server hides the session for about a minute with its blocks running. To every client it is destroyed: clients are detached, `session_destroyed` goes out, no `block_closed` is sent then or later (rex-api/session.destroy.txt).
+
+Window
+- Create: `session.new_window` with a layout of new blocks, created atomically. It becomes active unless `focus: false`; a session with no active window always activates it. The first new block has focus (rex-api/session.new_window.txt).
+- Close: `session.close_window`, the active window if `window_id` is left out. If it was active, the next window becomes active, or the previous one if it was last. The window leaves the session as soon as the close starts, so a second close fails with `not_found` (rex-api/session.close_window.txt).
+- Undoable close: with `undoable: true` from an attached client, the window's blocks keep running out of every window for about a minute; `block_closed` arrives for each block only once it is freed (rex-api/session.close_window.txt).
+- Move: `session.move_window` reorders without changing focus (rex-api/session.move_window.txt). `session.transfer_window` re-parents to another session, keeping window, block, and split IDs, programs, and scrollback. The source sends `window_closed` and a `block_closed` per block; the destination sends a `block_created` per block and then `window_created`. Data streams opened through the source end (rex-api/session.transfer_window.txt).
+- Rename: `session.set_window_label`; sends `window_label_changed` then `session_view_changed` (rex-api/session.set_window_label.txt).
+
+Layer
+- Create: `session.new_layer` (new blocks) or `session.float_block` (moves a tiled block). The new layer goes in front of every other floating layer (rex-api/session.new_layer.txt, rex-api/session.float_block.txt).
+- Close: `session.close_layer`, floating layers only; closes its blocks; focus returns to the layer that had it before; closing the window's last blocks closes the window (rex-api/session.close_layer.txt).
+- Restack: `session.raise_layer` and `session.lower_layer`, optionally relative to another floating layer of the same window. A floating layer never goes behind the tiled layer (rex-api/session.lower_layer.txt).
+- Move or resize: `session.resize_layer` (rex-api/session.resize_layer.txt).
+- Minimize or restore: `session.set_layer_state` with `state` `normal` or `minimized`, and `focus: true` to raise, focus, and activate in one revision (rex-api/session.set_layer_state.txt).
+
+Split
+- Created by `session.new_split` (anchor on a block, or on a split to span it), by `session.move_block`, or inside a layout. Removed when one side empties. `session.resize_pane` sets an absolute `ratio` on the innermost split in `direction` with `before_block_id` on its before side and `after_block_id` on its after side; it always raises the revision (rex-api/session.resize_pane.txt).
+
+Block
+- Create placed: inside `new_window`, `new_split`, `new_layer`, or `session.create` layouts. Create detached: `session.new_block`, which doesn't change the revision; an attached caller becomes owner (rex-api/session.new_block.txt).
+- Place or move: `session.move_block` beside an anchor in any window or layer; returns `created_split_id` and `removed_split_id` (rex-api/session.move_block.txt). `session.swap_blocks` swaps two placed blocks; splits keep their IDs (rex-api/session.swap_blocks.txt).
+- Detach: `session.detach_block`; idempotent; if it was the last block the window closes (rex-api/session.detach_block.txt).
+- Close: `block.close` with exactly one of `block_id` and `window_id` (that window's focused block). `keep_last: true` fails with `bad_request` instead of closing the only block left in a window, counting floating layers. `undoable: true` holds the block for about a minute; the view changes at once and `block_closed` comes when it is freed. A block still starting closes at once all the same (rex-api/block.close.txt).
+- Rename: `session.set_block_label`. Relabeling a detached block sends no event and keeps the revision (rex-api/session.set_block_label.txt).
+- Ownership: `session.own_block` (`take` or `request`) and `session.disown_block`. The block follows its owner's size and theme; ownership passes to the most recent `take`, then `request`, claimant still connected; a reconnecting owner gets its blocks back unless they changed hands since (rex-api/session.own_block.txt).
+
+Client
+- Created by the control-connection handshake. Joins a session with `session.attach` or `session.bootstrap`, which sends `client_connected` (rex-api/session.attach.txt). Leaves with `session.detach`, which sends `client_disconnected` and passes owned blocks on (rex-api/session.detach.txt).
+- A dropped connection keeps the client ID, attachments, and scripts for 60 seconds with `connection_state: lost`; reconnecting with the `reconnect_token` resumes it (rex-api/session.list_clients.txt; study for the token).
+
+Undo
+- Each client has one server-wide stack of undoable closes (block, window, session). `client.undo_close` reopens the newest one with the same IDs, owned by the caller, at its old place, and moves focus there for every attached client. There is no redo. Leaving the session frees the caller's held blocks there at once. Nothing left fails with `not_found` (rex-api/client.undo_close.txt).
+- Kore keeps the PTY running during the hold. Today's undo (`/api/v2/undo-close`) respawns a new shell in the same cwd and is removed.
+
+### `session.view`: revisioned snapshot
+
+`SessionView` (rex-api/session.view.txt):
+
+```json
+{
+  "revision": 7,
+  "session_id": "session:<uuid>",
+  "label": "work",
+  "active_window_id": "window:<uuid>",
+  "windows": [{
+    "window_id": "window:<uuid>",
+    "label": "editor",
+    "focused_block_id": "block:...e1",
+    "tiled_zoomed_block_id": "block:...e1",
+    "zoomed_block_id": "block:...e1",
+    "layers": [{
+      "layer_id": "layer:<uuid>",
+      "kind": "tiled",
+      "bounds": [0, 0, 1, 1],
+      "layout": {
+        "rect": [0, 0, 1, 1],
+        "split": {
+          "split_id": "split:<uuid>", "direction": "horizontal", "ratio": 0.5,
+          "before": {"rect": [0, 0, 0.5, 1], "block_id": "block:...e1"},
+          "after":  {"rect": [0.5, 0, 0.5, 1], "block_id": "block:...e2"}
+        }
+      },
+      "blocks": [
+        {"block_id": "block:...e1", "label": "shell", "creator_name": "kore.terminal",
+         "flavor": "kore.terminal.shell", "host_id": "<uuid>", "owner": "client:<uuid>"},
+        {"block_id": "block:...e2", "label": "logs", "creator_name": "kore.terminal",
+         "flavor": "kore.terminal.shell", "host_id": "<uuid of another node>", "reachable": false}
+      ]
+    }]
+  }]
+}
+```
+
+Rules (rex-api/session.view.txt unless noted):
+- `revision` starts at 0, goes up by one per visible change, and is compared only within one session. A restored session's revision jumps ahead. Kore adds 1024 on restore (`REVISION_RESTORE_JUMP`) and flushes the store at least every 512 revisions (`REVISION_FLUSH_EVERY`), so a restart can never reuse a revision.
+- `session_view_changed` carries only the revision. It can arrive out of order; re-fetch `session.view` only when its revision is higher than the one you hold.
+- `window_created`, `window_closed`, `window_label_changed`, `active_window_changed`, and `session_label_changed` arrive before the `session_view_changed` of the same change.
+- Only placed blocks appear. `session.list_blocks` lists detached ones too.
+- Optional fields are left out when unset: `active_window_id`, `focused_block_id`, both zoom fields, `owner`, `state` (normal). `layout` is `null` for an empty layer.
+- Readers draw an unknown layer `kind` as floating, an unknown `direction` as horizontal, an unknown `state` as normal.
+- `rect` and `bounds` are `[x, y, w, h]` fractions of the window. Request `bounds` also accept `{"x","y","w","h"}`; responses always use the array (rex-api/session.new_layer.txt).
+- The view is structure only. Content comes from block methods such as `kore.terminal.format`.
+- Kore-only: `reachable: false` on a block whose federated host is down. Left out otherwise.
+
+### Control protocol and event stream
+
+Transport. v2.1 control traffic runs on the existing `/ws` endpoint as text frames. The frames are Rex's control frames with `type` renamed to `t`, to share `/ws` with the binary terminal frames of section 2 (study: Rex `/api/control`, `rex.control.v1`, rex-cli-study/03 §2.1). The v2.0 control messages of section 2.3 other than `term_input`, `sub`, `unsub`, `focus`, `term_pause`, `term_resume`, `resize`, and `ping` are removed (see Migration).
+
+Handshake (within 5 seconds of opening, study):
+
+```json
+{"t":"hello","api_revision":1,"api_min_revision":1,"reconnect_token":"<optional>","last_seq":41,
+ "client":{"kind":"app","platform":"web","name":"kore-web","version":"2.1.0","label":"studio"}}
+```
+```json
+{"t":"welcome","protocol":"kore.control.v2","api_revision":1,"api_min_revision":1,
+ "limits":{"max_message_bytes":1048576,"event_backlog_bytes":8388608},
+ "client":{"id":"client:<uuid>","reconnect_token":"<new>","resumed":true,"next_seq":42},
+ "host_id":"<uuid>","boot_id":"boot_0123456789ab",
+ "carriers":[{"carrier":"mosh-udp","port":60001,"subprotocols":["kore.data.terminal.ssp1"]}],
+ "features":["federation"]}
+```
+
+`hello.client.kind` is `app`, `cli`, `agent`, or `other`; `platform` is `macos`, `ios`, `linux`, `windows`, `freebsd`, `web`, or `other` (rex-api/session.list_clients.txt). Kore's v2.0 `client_kind` values map as `macos|ios|web` to `kind: app` with that platform, and `cli` to `kind: cli`. The input-dedup identity of section 2.1.1 becomes the `client_id`.
+
+Requests and responses (study, rex-cli-study/03 §2.1):
+
+```json
+{"t":"request","id":"7","method":"session.new_split","payload":{"session_id":"session:<uuid>","direction":"horizontal","side":"after","layout":{"block":{"flavor":"kore.terminal.shell"}}}}
+{"t":"response","id":"7","seq":41,"payload":{"anchor_id":"block:...","block_ids":["block:..."],"split_ids":["split:..."],"revision":12}}
+{"t":"response","id":"8","seq":41,"error":{"code":"session_not_found","message":"no session session:...","status":404}}
+```
+
+Events:
+
+```json
+{"t":"event","seq":42,"payload":{"type":"session_created","payload":{"session_id":"session:<uuid>","label":"work"}}}
+{"t":"event","seq":43,"payload":{"type":"session_event","payload":{"session_id":"session:<uuid>",
+  "event":{"type":"block_event","payload":{"block_id":"block:<uuid>","creator_name":"kore.terminal","name":"title_changed","payload":{"title":"vim"}}}}}}
+```
+
+The inner `session_event` wrapper is copied from live Rex frames (study, rex-cli-study/03 §4.3).
+
+Ordering contract:
+1. `seq` starts at 1 and goes up by one per event delivered to the client, with no gaps (rex-api/session.attach_all.txt; study for the start value).
+2. A response's `seq` is the `seq` of the last event queued to the connection before the server read the state the response describes. Apply the response first, then only events whose `seq` is higher, including ones that arrived before the response (rex-api/session.attach.txt, rex-api/session.bootstrap.txt). `SeqTracker` implements the client side.
+3. A connection starts receiving a session's events before the server reads the view it returns (rex-api/session.attach.txt).
+4. On one connection, the 28 ordered methods (focus, layout, input, and close methods; `MethodSpec::ordered`) run one at a time in arrival order. Others run concurrently (study, rex-cli-study/03 §2.1; rex-api/client.action.txt; rex-api/block.close.txt).
+
+Overflow and gaps:
+- If a client falls more than 8 MiB of events behind, the server closes the connection with WebSocket status 1008 `event backlog exceeded` rather than skip events. The client opens a new connection and calls `session.bootstrap` again (rex-api/session.attach_all.txt; study for the close code).
+- An event larger than `max_message_bytes` (1 MiB) is replaced, at the same `seq`, by `event_dropped` naming its type (study). The client re-fetches what it describes, such as the view or a block method result.
+- A client that sees a gap in `seq` must treat its state as unknown, close, and bootstrap again. This should never happen.
+
+Resume (Kore-only). Rex resumes the client identity on reconnect (study) but documents no event replay. Kore keeps each client's delivered events in a ring for the 60-second grace period. A `hello` with a valid `reconnect_token` and `last_seq` gets `resumed: true` and the events after `last_seq`, then new events from `next_seq`. If the token is unknown or expired, or the ring no longer holds `last_seq + 1`, or the connection was closed for backlog overflow, the server mints a new client with `resumed: false` and `seq` restarts at 1; the client must bootstrap. Attachments, owned blocks, and undo history survive a successful resume.
+
+Event scope (rex-api/session.attach_all.txt, rex-api/session.bootstrap.txt; `Event::delivered_to`):
+
+| Connection state | Receives |
+|---|---|
+| `session.attach` / `bootstrap` to session S | every event of S, including `block_event` |
+| `attach_all` with `event_scope: session` | every session's events except `block_event`, plus `session_created`, `session_destroyed`, `session_moved` (and Kore's `host_reachability_changed`) |
+| `attach_all` with `event_scope: all` | the above plus `block_event` and the client events `client_joined`, `client_left`, `client_changed`, `client_performed`, `client_script_events_dropped` |
+| any connection | `hosts_changed`, `keymap_changed`, `event_dropped`, and the `client_*_requested` / `client_prompt_ended` events addressed to its own client |
+
+Calling `attach_all` again replaces the scope. A value other than `session` or `all` fails with `bad_request`.
+
+Event catalog. Names are from the live frames (study, rex-cli-study/03 §4.3) and the describe files. The describe files give few payload fields, so the payloads marked "Kore" are Kore's proposal (open question 1).
+
+| Event | Where | Payload | Source |
+|---|---|---|---|
+| `session_created` | top | `{session_id, label}` | rex-api/session.create.txt; payload Kore |
+| `session_destroyed` | top | `{session_id}` | rex-api/session.destroy.txt; payload Kore |
+| `session_moved` | top | `{session_id, before_session_id?}` | rex-api/session.move.txt |
+| `hosts_changed` | top | `{hash}` | rex-api/hosts.list.txt |
+| `keymap_changed` | top | `{generation, hash}` | rex-api/server.config_reload.txt |
+| `event_dropped` | top | `{event_type, session_id?, block_id?, size_bytes}` | study; payload Kore |
+| `client_joined`, `client_changed` | top, scope `all` | `{client: ClientInfo}` | rex-api/client.list.txt; payload Kore |
+| `client_left` | top, scope `all` | `{client_id}` | rex-api/client.list.txt; payload Kore |
+| `client_performed` | top, scope `all` | `{client_id, requested_by, action, error?}` | rex-api/client.perform.txt; payload Kore |
+| `client_script_events_dropped` | top, scope `all` | `{session_id?, count}` | rex-api/session.destroy.txt; payload Kore |
+| `client_perform_requested` | top, addressee | `{call_id, action, args?, origin?, session_id?, block_id?, requested_by, timeout_ms}` | rex-api/client.perform.txt, rex-api/client.reply.txt; payload Kore |
+| `client_call_requested` | top, addressee | `{call_id, server, method, payload?}` | rex-api/client.action.txt; payload Kore |
+| `client_prompt_requested` | top, addressee | `{call_id, prompt}` | rex-api/client.reply.txt; payload Kore |
+| `client_prompt_ended` | top, addressee | `{call_id, reason}` | rex-api/client.reply.txt |
+| `host_reachability_changed` | top | `{host_id, online, label?}` | Kore-only |
+| `session_view_changed` | session | `{revision}` | rex-api/session.view.txt |
+| `session_label_changed` | session | `{label}` | rex-api/session.set_label.txt |
+| `window_created`, `window_label_changed` | session | `{window_id, label}` | rex-api/session.set_window_label.txt; payload Kore |
+| `window_closed` | session | `{window_id}` | rex-api/block.close.txt; payload Kore |
+| `active_window_changed` | session | `{window_id?}` | rex-api/session.view.txt; payload Kore |
+| `block_created` | session | `BlockListing` | rex-api/session.transfer_window.txt; payload Kore |
+| `block_closed` | session | `{block_id}` | rex-api/block.close.txt; payload Kore |
+| `block_owner_changed` | session | `{block_id, owner?}` | rex-api/session.own_block.txt |
+| `block_event` | session | `{block_id, creator_name, name, payload}` | study (live frame) |
+| `client_connected` | session | `{client: ClientInfo}` | rex-api/session.attach.txt; payload Kore |
+| `client_disconnected` | session | `{client_id}` | rex-api/session.detach.txt; payload Kore |
+| `client_connection_changed` | session | `{client_id, connection_state, connection_lost_at?}` | study; payload Kore |
+| `creator_changed` | session | `{creator_name}` | study; payload Kore |
+
+Readers skip event types they don't know; their `seq` still counts (`Event::Unknown`). Rex's `tailscale_status_changed` is never sent by Kore.
+
+Terminal metadata on the event stream. The `TERM_EVENT` (`0x08`) payloads of section 2.1.2 also go out as `block_event` with `creator_name: "kore.terminal"`: `program_status` as `program_status_changed` (a `clear` record as `program_status_removed`), `title` as `title_changed`, `notification` as `desktop_notification`, `progress` as `progress_report`, `child_exited` as `child_exited`, `resize` as `size_changed`. These are Rex's terminal event names (study, rex-cli-study/03 §3.2). `semantic_prompt` stays Kore-only (`semantic_prompt`); Rex doesn't expose OSC 133 (study). `TERM_EVENT` keeps carrying them on data subscriptions.
+
+### Focus model and focus history
+
+- Focus is shared session state, not per client. Each window remembers its own focused block; the session has one active window. Typing goes to the active window's focused block (rex-api/session.focus_next_window.txt, rex-api/session.view.txt).
+- `session.focus_block` makes the block's window active. `session.focus_window` restores the block that window last had focused (rex-api/session.focus_block.txt, rex-api/session.focus_window.txt).
+- Pane order for next/previous is the tiled layout (each split's `before` ahead of `after`), then floating layers back to front. Without `wrap: true`, there is no wrap-around and the call still succeeds (rex-api/session.focus_next_pane.txt). Kore's current `/layout/focus next` always wraps; v2.1 defaults to no wrap.
+- `session.focus_direction` searches every block of the active window, floating layers included, by on-screen position; ties go to the front layer; `wrap` defaults to false (rex-api/session.focus_direction.txt).
+- Zoom: a window has a tiled zoom and a floating zoom. A zoomed tiled block stays zoomed behind a floating layer that takes focus, and ends when focus moves to a different tiled block. A zoomed floating block ends its zoom when focus moves anywhere else. Layout changes don't end a zoom unless they move focus or remove the block from the tiled layer (rex-api/session.zoom_block.txt, rex-api/session.focus_block.txt).
+- Closing or minimizing the focused layer returns focus to the layer focused before it (`WindowEntity::layer_focus_order`), at its last focused block (rex-api/session.close_layer.txt, rex-api/session.set_layer_state.txt).
+- Focus history is per principal, across sessions and windows. `focus_history.reverse` steps back, filtered by `session_id`, `window_id`, `not_session_id`, `not_window_id`, and returns `{reversed, block_id?, window_id?, session_id?, cursor?}`; pass `cursor` to keep stepping back. The window it lands in becomes that session's active window (rex-api/focus_history.reverse.txt). Undo makes the reopened place the newest history entry (rex-api/client.undo_close.txt).
+
+### Client attach, detach, and bootstrap
+
+- `session.bootstrap` is the first request on a new connection: it starts events with `event_scope`, lists sessions, attaches, and can issue data tickets for up to 8 creator/data kinds. With `attach_session_ids` left out, the server attaches `preferred_session_id` or the first session and returns it in `selected_session` (null when there are no sessions). With `attach_session_ids` set, even to `[]`, it returns `attached_sessions` and `selected_session` is null. If the call fails, close the connection and start over (rex-api/session.bootstrap.txt).
+- `session.attach` joins one session and returns `{client_id, view}`; repeating it is safe (rex-api/session.attach.txt).
+- `session.attach_all` receives events without joining: the connection can call methods on every session but isn't listed by `session.list_clients`, can't call `data.connect`, and can't own blocks (rex-api/session.attach_all.txt).
+- `session.detach` leaves a session; detaching from a session it isn't attached to succeeds (rex-api/session.detach.txt).
+- Methods that take a `session_id` need an attachment of either kind, else `conflict` (rex-api/session.attach.txt). `data.connect` needs a join (`conflict`); `own_block` and `disown_block` need a join (`bad_request`) (rex-api/data.connect.txt, rex-api/session.own_block.txt). `MethodSpec::attach` records this per method.
+- Data connections: `data.connect` returns a single-use ticket valid for `expires_in_ms` (60 s) and bound to the user. In Kore the ticket goes in the existing `/ws` `sub` message as `ticket` instead of `name`/`node_ip`, and a ticket may be bound to `subprotocol` `kore.data.terminal.v2` (binary frames of section 2) or `kore.data.terminal.ssp1` (mosh carrier) (rex-api/data.connect.txt).
+
+### Target resolution
+
+`target.resolve` takes `kinds` (`session`, `window`, `block`, or `client`, each once, `client` only alone), `queries`, optional `context` `{block_id, client_id, session_id}` and `scope` `{session, window}`. Each query gets a result with `status` `resolved` (with `target`), `not_found`, or `ambiguous` (with `candidates`); a query that doesn't match never fails the call (rex-api/target.resolve.txt).
+
+Each query is tried in this order, stopping at the first step that matches anything:
+1. Full ID. A query that starts like an ID (`block:`) is only tried as an ID. When `kinds` has `session` but not `block`, a full block ID names the session holding it, searched across every session.
+2. Label, ignoring case.
+3. Window position, 1-based in tab order. Only windows have positions.
+4. ID suffix of 4 to 32 hex digits.
+
+If the winning step matches several things, the result is `ambiguous`. So a window labeled `2` wins over the second window. An empty query asks for the default: the context block, else the focused block of the active window; an empty session query picks the caller's session or the only one. Without `scope.session`, windows and blocks are searched only in the caller's session, found from `context.block_id` first, then `context.session_id`. `scope` with `kinds` including `session`, `scope.window` with kinds other than just `block`, or a control character fails with `bad_request` (rex-api/target.resolve.txt).
+
+`target.complete` lists labels (sorted ignoring case), window positions, and short IDs starting with a prefix, grouped by kind in `kinds` order (rex-api/target.complete.txt).
+
+CLI mapping: the `kore` CLI resolves every `-s`, `-w`, `-b`, and `-C` argument through `target.resolve` with `context.block_id = $KORE_BLOCK`. `not_found` exits 3. `ambiguous` exits 2 and prints the candidates with their `where`.
+
+### Errors and CLI exit codes
+
+Errors are `{"code","message","status"}` (study, rex-cli-study/03 §2.1). `ErrorCode::http_status` and `ErrorCode::cli_exit_code` encode this table. The exit codes are the CLI's existing five levels (`kore-cli/src/exit.rs`): 0 success, 1 runtime, 2 usage, 3 not found, 4 unreachable/auth/timeout.
+
+| Code | HTTP | Exit | Typical cause |
+|---|---|---|---|
+| `bad_request` | 400 | 2 | malformed layout, bad ratio or bounds, both or neither of two exclusive fields, `keep_last` refusal |
+| `not_supported` | 400 | 2 | client declined an action it doesn't offer |
+| `revision_too_low` | 400 | 2 | API revision mismatch |
+| `unauthorized` (Kore) | 401 | 4 | missing or wrong token |
+| `refused` | 403 | 4 | client refused an action |
+| `not_found` | 404 | 3 | window, layer, block, client, or flavor unknown |
+| `method_not_found` | 404 | 2 | unknown method or block method |
+| `session_not_found` | 404 | 3 | unknown session |
+| `conflict` | 409 | 1 | not attached; limits; session has no windows; wrong creator for a full-name block method |
+| `client_unavailable` | 409 | 4 | target client reconnecting, queue full, or gone |
+| `too_large` | 413 | 2 | message over the limit |
+| `host_unreachable` (Kore) | 502 | 4 | a federated block's host is down |
+| `timeout` | 504 | 4 | `client.perform` or Lua action timed out |
+| `internal` (and unknown codes) | 500 | 1 | server bug |
+
+Commands that wait for a program (`kore run --wait`, `kore wait`) exit with the program's exit code instead, as Rex's `rex wait` does (study, rex-cli-study/03 §4.3).
+
+### Kore surface
+
+Every method is a `/ws` request frame `{"t":"request","id","method":"<name>","payload":<request>}`. Methods marked REST are also `POST /api/v2/call/<name>` with the request as the JSON body; the response body is the method's result, and an error is `{"error":{"code","message","status"}}` with that HTTP status. A REST call has no connection, so it acts as a short-lived `kind: cli` client attached with `attach_all` for the duration of the call: `undoable` has no effect and ownership is unchanged. Read-only aliases: `GET /api/v2/sessions` (`session.list`), `GET /api/v2/sessions/:session_id/view`, `GET /api/v2/sessions/:session_id/blocks`, `GET /api/v2/clients` (`client.list`), `GET /api/v2/help` (`help.all`), `GET /api/v2/status` (`server.status`).
+
+The request and response JSON of each method is exactly the cited Rex file's, plus the Kore-only fields named in the notes. `?` marks optional fields. The Rust types are in `kore_proto::object_model`. "WS" means `/ws` only. "O" marks an ordered method.
+
+Session lifecycle and attachment
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `session.create` | REST | `{label?, initial_windows?: [{layout, window_label?}], idempotency_key?}` -> `{session_id, initial_windows?: [{window_id, block_ids, revision}]}` | `bad_request` (2) malformed layout; `not_found` (3) flavor; `conflict` (1) session limit | rex-api/session.create.txt |
+| `session.destroy` | REST | `{session_id, undoable?}` -> `{}` | `session_not_found` (3); `conflict` (1) not attached | rex-api/session.destroy.txt |
+| `session.list` | REST | `{}` -> `{sessions: [{session_id, label}]}` | none | rex-api/session.list.txt |
+| `session.move` | REST | `{session_id, before_session_id?}` -> `{}` | `bad_request` (2) before itself; `session_not_found` (3); `conflict` (1) | rex-api/session.move.txt |
+| `session.set_label` | REST | `{session_id, label?}` -> `{revision}` | `bad_request` (2) label rules | rex-api/session.set_label.txt |
+| `session.view` | REST | `{session_id}` -> `SessionView` | `session_not_found` (3); `conflict` (1) | rex-api/session.view.txt |
+| `session.list_blocks` | REST | `{session_id}` -> `{blocks: [{block_id, label, creator_name, flavor, host_id, placement, window_id?, owner?, reachable?}]}` sorted by `block_id` | `session_not_found` (3) | rex-api/session.list_blocks.txt |
+| `session.list_clients` | REST | `{session_id}` -> `{clients: [ClientInfo]}` in attach order | `session_not_found` (3) | rex-api/session.list_clients.txt |
+| `session.help` | REST | `{session_id}` -> `help.all` document with an `http` field, limited to the session | `session_not_found` (3) | rex-api/session.help.txt |
+| `session.attach` | WS | `{session_id}` -> `{client_id, view}` | `session_not_found` (3) | rex-api/session.attach.txt |
+| `session.attach_all` | WS | `{event_scope}` -> `{sessions}` | `bad_request` (2) scope | rex-api/session.attach_all.txt |
+| `session.bootstrap` | WS | `{event_scope, attach_session_ids?, preferred_session_id?, data_tickets?: [{creator_name, data_ref_id, subprotocol?}]}` -> `{client_id, server_status, attach_all, selected_session, attached_sessions?, data_tickets?}` | `bad_request` (2); `session_not_found` (3) selected session destroyed mid-call | rex-api/session.bootstrap.txt |
+| `session.detach` | WS | `{session_id}` -> `{}` | none | rex-api/session.detach.txt |
+
+Windows
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `session.new_window` O | REST | `{session_id, layout, window_label?, focus?, idempotency_key?}` -> `{window_id, block_ids, revision}` | `bad_request` (2) missing or malformed layout; `not_found` (3) flavor; `conflict` (1) limits; `host_unreachable` (4) remote `host` | rex-api/session.new_window.txt |
+| `session.close_window` O | REST | `{session_id, window_id?, undoable?}` -> `{revision}` | `not_found` (3); `conflict` (1) no windows | rex-api/session.close_window.txt |
+| `session.focus_window` O | REST | `{session_id, window_id}` -> `{revision}` | `not_found` (3) | rex-api/session.focus_window.txt |
+| `session.focus_next_window` O, `session.focus_previous_window` O | REST | `{session_id, wrap?}` -> `{revision}` | `conflict` (1) no windows | rex-api/session.focus_next_window.txt, rex-api/session.focus_previous_window.txt |
+| `session.move_window` O | REST | `{session_id, window_id, before_window_id?}` -> `{revision}` | `bad_request` (2) before itself; `not_found` (3) | rex-api/session.move_window.txt |
+| `session.set_window_label` | REST | `{session_id, window_id, label?}` -> `{revision}` | `bad_request` (2); `not_found` (3) | rex-api/session.set_window_label.txt |
+| `session.transfer_window` O | REST | `{session_id, window_id, to_session_id, before_window_id?, focus?}` -> `{revision, to_revision}` | `bad_request` (2) same session; `not_found` (3); `session_not_found` (3); `conflict` (1) limit or block busy | rex-api/session.transfer_window.txt |
+
+Splits, blocks, and panes
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `session.new_split` O | REST | `{session_id, direction, side, layout, anchor_id?, window_id?, ratio?, focus?, idempotency_key?}` -> `{anchor_id, block_ids, split_ids, revision}` | `bad_request` (2) both anchors, ratio, layout; `not_found` (3) anchor or flavor; `conflict` (1) no windows or limits | rex-api/session.new_split.txt |
+| `session.new_block` | REST | `{session_id, flavor, label?, options?, idempotency_key?, host?}` -> `{block_id, revision}` | `bad_request` (2); `not_found` (3) flavor; `conflict` (1) limit; `host_unreachable` (4) | rex-api/session.new_block.txt |
+| `session.describe_block` | REST | `{session_id, block_id}` -> `{block: BlockListing, api?: {methods, events}}` | `not_found` (3) | rex-api/session.describe_block.txt |
+| `session.detach_block` O | REST | `{session_id, block_id}` -> `{revision}` | `not_found` (3) | rex-api/session.detach_block.txt |
+| `session.move_block` O | REST | `{session_id, block_id, anchor_block_id, direction?, side?, ratio?}` -> `{created_split_id, removed_split_id?, revision}` | `bad_request` (2) same block or ratio; `not_found` (3); `conflict` (1) limit | rex-api/session.move_block.txt |
+| `session.swap_blocks` O | REST | `{session_id, block_id, other_block_id}` -> `{revision}` | `bad_request` (2) same block; `not_found` (3) detached | rex-api/session.swap_blocks.txt |
+| `session.resize_pane` | REST | `{session_id, direction, before_block_id, after_block_id, ratio}` -> `{revision}` | `bad_request` (2) same block, ratio, no matching split; `not_found` (3) | rex-api/session.resize_pane.txt |
+| `session.zoom_block` O | REST | `{session_id, block_id?, window_id?, zoom?}` -> `{block_id, zoomed, revision}` | `bad_request` (2) both; `not_found` (3); `conflict` (1) no windows | rex-api/session.zoom_block.txt |
+| `session.set_block_label` | REST | `{session_id, block_id, label?}` -> `{revision}` | `bad_request` (2) missing `block_id` or label rules; `not_found` (3) | rex-api/session.set_block_label.txt |
+| `session.own_block` O | WS | `{session_id, block_ids?, mode?: take\|request}` -> `{blocks: [{block_id, owner?}]}` | `bad_request` (2) mode, unknown block, not joined | rex-api/session.own_block.txt |
+| `session.disown_block` O | WS | `{session_id, block_ids?}` -> `{blocks: [{block_id, owner?}]}` | `bad_request` (2) | rex-api/session.disown_block.txt |
+
+Focus
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `session.focus_block` O | REST | `{session_id, block_id}` -> `{revision}` | `not_found` (3) detached or unknown | rex-api/session.focus_block.txt |
+| `session.focus_direction` O | REST | `{session_id, direction: left\|right\|up\|down, wrap?}` -> `{revision}` | `conflict` (1) no windows | rex-api/session.focus_direction.txt |
+| `session.focus_next_pane` O, `session.focus_previous_pane` O | REST | `{session_id, wrap?}` -> `{revision}` | `conflict` (1) no windows | rex-api/session.focus_next_pane.txt, rex-api/session.focus_previous_pane.txt |
+| `focus_history.reverse` O | WS | `{cursor?, session_id?, window_id?, not_session_id?, not_window_id?}` -> `{reversed, block_id?, window_id?, session_id?, cursor?}` | `conflict` (1) `session_id` not attached | rex-api/focus_history.reverse.txt |
+
+Floating layers
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `session.new_layer` O | REST | `{session_id, bounds, layout, window_id?, focus?, idempotency_key?}` -> `{layer_id, block_ids, revision}` | `bad_request` (2) bounds or layout; `not_found` (3); `conflict` (1) | rex-api/session.new_layer.txt |
+| `session.float_block` O | REST | `{session_id, block_id, bounds}` -> `{layer_id, revision}` | `bad_request` (2) already floating or bounds; `not_found` (3) | rex-api/session.float_block.txt |
+| `session.close_layer` O | REST | `{session_id, layer_id}` -> `{revision}` | `bad_request` (2) tiled layer; `not_found` (3) | rex-api/session.close_layer.txt |
+| `session.raise_layer`, `session.lower_layer` | REST | `{session_id, layer_id, relative_layer_id?}` -> `{revision}` | `bad_request` (2) tiled, same, other window; `not_found` (3) | rex-api/session.raise_layer.txt, rex-api/session.lower_layer.txt |
+| `session.resize_layer` | REST | `{session_id, layer_id, bounds}` -> `{revision}` | `bad_request` (2); `not_found` (3) | rex-api/session.resize_layer.txt |
+| `session.set_layer_state` O | REST | `{session_id, layer_id, state: normal\|minimized, focus?}` -> `{revision}` | `bad_request` (2) tiled minimize, last visible, bad combination; `not_found` (3) | rex-api/session.set_layer_state.txt |
+
+Blocks, data, and creators
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `block.close` O | REST | `{session_id, block_id? \| window_id?, keep_last?, undoable?}` -> `{block_id, revision}` | `bad_request` (2) both or neither, keep_last; `not_found` (3) | rex-api/block.close.txt |
+| `block.event` O | REST | `{session_id, block_id, event: {type: key\|paste\|mouse\|wheel\|focus, payload?}, client_seq?}` -> `{}` | `bad_request` (2) type or payload; `not_found` (3) | rex-api/block.event.txt |
+| `block.method` | REST | `{session_id, block_id, method, args?}` -> the block method's result | `method_not_found` (2); `bad_request` (2) args; `not_found` (3); `host_unreachable` (4) | rex-api/block.method.txt |
+| `<creator>.<method>` | REST | `{session_id, block_id, args?}` -> result | as `block.method`, plus `conflict` (1) wrong creator | rex-api/block.method.txt |
+| `block_creator.list` | REST | `{}` -> `{creators: [{name, title, description, flavors, api, host_id?, features?}]}` | none | rex-api/block_creator.list.txt |
+| `data.connect` | WS | `{session_id, block_id, data_ref_id, subprotocol?}` -> `{ticket, expires_in_ms}` | `conflict` (1) not joined; `bad_request` (2); `not_found` (3) | rex-api/data.connect.txt |
+
+Clients
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `client.list` | REST | `{kinds?, session_id?}` -> `{clients: [ClientInfo + session_ids]}` | none | rex-api/client.list.txt |
+| `client.inspect` | REST | `{client_id}` -> `{client, actions?}` | `bad_request` (2); `not_found` (3) | rex-api/client.inspect.txt |
+| `client.set_label` | WS | `{label}` -> `{}` | `bad_request` (2) over 64 bytes, control char, `client_id` sent | rex-api/client.set_label.txt |
+| `client.undo_close` O | WS | `{}` -> `{session_id?, window_id?, block_id?}` | `not_found` (3) nothing to undo | rex-api/client.undo_close.txt |
+| `client.perform` | REST | `{client_id, action, args?, origin?, session_id?, block_id?, timeout_ms?}` -> `{performed_by, result?}` | `bad_request` (2); `not_found` (3); `not_supported` (2); `refused` (4); `client_unavailable` (4); `timeout` (4) | rex-api/client.perform.txt |
+| `client.reply` | WS | `{call_id, result? \| error?: {code, message}}` -> `{}` | `bad_request` (2) both or neither; `not_found` (3) unknown call | rex-api/client.reply.txt |
+| `client.keymap`, `client.action` O, `client.key` O, `client.set_script` | WS | as Rex | `not_supported` (2) until open question 6 is decided | rex-api/client.keymap.txt, rex-api/client.action.txt, rex-api/client.key.txt, rex-api/client.set_script.txt |
+
+Targets, server, and hosts
+
+| Method | Surface | Request -> Response | Errors (exit) | Source |
+|---|---|---|---|---|
+| `target.resolve` | REST | `{kinds, queries, context?, scope?}` -> `{results: [{query, status, target?, candidates?, reason?}]}` | `bad_request` (2) | rex-api/target.resolve.txt |
+| `target.complete` | REST | `{kinds, prefix, context?, scope?}` -> `{completions: [{value, form, target}]}` | `bad_request` (2) | rex-api/target.complete.txt |
+| `server.status` | REST | `{}` -> `{pid, instance_id, host_id, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?}` | none | rex-api/server.status.txt |
+| `server.version`, `server.whoami` | REST | as Rex | none | rex-api/server.version.txt, rex-api/server.whoami.txt |
+| `server.config_reload` | REST | `{}` -> `{generation, diagnostics?}`; sends `keymap_changed` to every client, and `hosts_changed` if the host list changed | none | rex-api/server.config_reload.txt |
+| `server.stop` | REST | `{if_idle?}` -> `{}` | `conflict` (1) busy with `if_idle` | study |
+| `hosts.list` | REST | `{}` -> `{hosts: [HostEntry], hash, diagnostics?}` | `conflict` (1) broken store | rex-api/hosts.list.txt |
+| `hosts.put`, `hosts.remove` | REST | as Rex; replace `POST /api/v2/peers` | `bad_request` (2) | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
+| `help.all` | REST | `{}` -> `{methods, block_types}` generated from `METHODS` and creator schemas | none | rex-api/help.all.txt |
+
+Not provided by Kore: `server.pairing.*`, `server.tailscale.*`, `server.apple.*`. Kore pairs through the relay (`/api/v2/remote/pair`) and has no built-in tailnet. Calls fail with `method_not_found`.
+
+Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com.superlogical.terminal.*.txt), and the v2.0 route each replaces:
+
+| Kore method | Replaces | Notes |
+|---|---|---|
+| `kore.terminal.write` | `POST /api/v2/blocks/input` | `{data}`; Kore adds `client_seq` dedup |
+| `kore.terminal.format` | `GET /api/v2/blocks/capture` | `{format: text\|html\|vt, trim?, unwrap?, max_bytes?}` |
+| `kore.terminal.resize` | `POST /api/v2/blocks/resize`, `own_block` WS lease | applies at once only for the owner or an unowned block |
+| `kore.terminal.size`, `title`, `pwd`, `process`, `modes`, `input_mode`, `clear`, `reset`, `set_theme`, `program_status`, `program_resume_records`, `ports`, `list_dir`, `clipboard_read`, `blob_read`, `upload_begin`, `download_begin` | `GET /api/v2/ports`, `/api/v2/fs/*` for terminal-relative paths, `/api/v2/upload` | same arguments and results as Rex |
+| `kore.terminal.wake` (Kore) | `POST /api/v2/blocks/wake` | wakes a dormant block |
+| `kore.terminal.set_ephemeral` (Kore) | `POST /api/v2/blocks/promote` | `{ephemeral}` |
+
+`DELETE /api/v2/blocks/:id` and `POST /api/v2/blocks/kill` become `block.close`. `POST /api/v2/blocks/title` becomes `session.set_block_label`. `POST /api/v2/blocks` becomes `session.new_block` or a layout method. `GET /api/v2/blocks` becomes `session.list_blocks`.
+
+### Kore-only differences
+
+Multi-node federation. Rex has one server per machine; clients connect to each host separately, and a session's blocks all run on its server, while `host_id` only tells a client whether a block sees the same files (rex-api/session.view.txt, rex-api/hosts.list.txt). Kore keeps its hub federation:
+- A session lives on exactly one daemon, its home. The home owns the session's structure, revision, events, focus, ownership, and undo. Other daemons never hold a copy.
+- A block may run on another node. `BlockSpec.host` and `NewBlockRequest.host` pick the node by host label, `host_id`, or node address. The home asks that node to start the PTY over the authenticated peer link and records the block with the node's `host_id`.
+- Block IDs are UUIDv7 minted by the home, globally unique, so no node prefix is needed. The home keeps `block_id -> host_id -> peer endpoint`. `block.method`, `block.event`, `data.connect` streams, and `kore.terminal.*` are routed by that table through the existing `RemoteBridge`. Clients never send `node_ip` in v2.1; the `node_ip` routing of section 1 is removed for object-model calls.
+- When a node is down: its blocks stay in the view with `reachable: false`, `host_reachability_changed` goes out, and calls routed to them fail with `host_unreachable`. Closing such a block removes it from the view at once and the node reaps the PTY when it returns.
+- The host list (`hosts.*`) is the federation peer list: each peer is a `HostEntry` with `endpoints` in dial order and Kore's `online`. `hosts_changed` replaces today's `roster` push for peer changes.
+- A client can still connect to any node directly and see that node's own sessions, as Rex clients do.
+
+Web client. The Web UI is a regular client: `kind: app`, `platform: web`. It bootstraps over `/ws` with a bearer token or share ticket instead of peer credentials. Its principal is `{kind: "token" | "share", transport: "tcp"}`. Share links get a client whose methods are limited to `session.view`, `session.list_blocks`, data on the shared block, and `kore.terminal.format` (open question 8). The opaque `layout_sync` profile blob is removed; tabs and panes render from `session.view`.
+
+mosh transport hooks.
+- `welcome.carriers` advertises a `mosh-udp` carrier, port, and subprotocols, following Rex's `carriers` field (study).
+- `data.connect` and `session.bootstrap` `data_tickets` accept `subprotocol: "kore.data.terminal.ssp1"`. The client presents the ticket on the UDP carrier, which carries viewport snapshots (`KORESNP1`) and `client_seq` input. The keys are exchanged over the SSH channel that bootstraps the carrier.
+- The control stream stays on WebSocket, typically through an SSH tunnel, because the ordered event stream needs a reliable, ordered transport. A mosh-attached client still resumes the control stream with `reconnect_token` and `last_seq` after roaming.
+
+### Migration from the v2.0 layout tree
+
+Today the daemon has one global `LayoutTree` (`layout_tree.rs`), persisted to `<state_dir>/layout_tree.json`, plus flat blocks from `PtyManager` and the client-owned `layouts.json` profile blobs.
+
+What v2.1 persists: one document, `<state_dir>/object_model.json` (`ObjectModelStore`), written atomically like the other state files. It holds `schema`, the daemon's `host_id`, sessions in list order with windows, layers, split trees, focus and zoom, labels and `auto_label`, revisions, detached block IDs, and every block's identity (`block_id`, `session_id`, `label`, `creator_name`, `flavor`, `host_id`, `options`, `created_at_ms`). Runtime-only state is not persisted: clients, ownership, attachments, event rings, undo holds, focus history, idempotency keys. PTY content stays in the existing VT checkpoints.
+
+First start of a v2.1 daemon (`migrate_layout_tree`):
+1. If `object_model.json` exists, load it, run `check_invariants`, and add `REVISION_RESTORE_JUMP` to every revision.
+2. Otherwise read `layout_tree.json` and create one session labeled `default` with one window. Its tiled layer is the old tree: `leaf` becomes a block node, `split` keeps `ratio`, `dir: row` becomes `horizontal` and `col` becomes `vertical`, `a` becomes `before` and `b` becomes `after`, and every `sp-N` split gets a new `split:<uuid>`. `focused_block` becomes the window's focused block; `zoomed_block` becomes `tiled_zoomed_block_id`. The revision is the old revision plus the jump.
+3. Leaves naming blocks that no longer exist are dropped and their parent split collapses. Remote leaves the hub kept for peers become blocks with the peer's `host_id`.
+4. Every other known block, including ephemeral ones, becomes a detached block of `default`. v2.1 never auto-places blocks: the reconcile step of `server.rs` that re-inserts every running block into the tree is deleted.
+5. Block IDs are kept, including 8-hex ones, so `KORE_BLOCK` in running shells stays valid. The per-block `session:<8hex>` value of `BlockInfo.session_id` is replaced by the real session ID, and new shells get `KORE_SESSION=<session_id>`.
+6. After `object_model.json` is written, `layout_tree.json` is renamed to `layout_tree.json.v2_0` and `layouts.json` is left untouched for rollback. Neither is read again.
+
+No backward-compatible API is kept. Removed in v2.1: `/api/v2/layout/*`, `GET/POST /api/v2/layout`, `/api/v2/undo-close`, `/api/v2/labels` for sessions, the `layout_sync`, `layout_tree`, `roster_sub`, `events_sub`, and `own_block` WS messages, and the `layout`/`name`/`node_ip` fields of `sub`. Terminal frames (section 2.1), input dedup (2.1.1), and the outbox tiers (2.4) stay. Control responses and events go on Tier 0 and Tier 2 respectively, and the outbox must never drop or reorder them; a full tier closes the connection as the backlog rule says.
+
+### Open questions for the server team
+
+1. Event payload fields. The describe files name most events but give no payload shapes. Payloads marked "Kore" in the catalog are a proposal. Should we capture live Rex frames for each event before freezing them?
+2. Resume. Is a per-client replay ring worth its memory, or should Kore copy Rex exactly (no replay; reconnect means bootstrap)? If kept, is 60 seconds and the 8 MiB backlog the right bound for the ring?
+3. Revision persistence. Is "persist at least every 512 revisions, jump 1024 on restore" acceptable, or should every revision change be written through (layout changes are rare, `resize_pane` drags are not)?
+4. Session home and federation. Should a session be pinned to the node that created it, or can its home move? What happens to a hub session when the hub itself goes down while its blocks run on live nodes?
+5. Detached blocks on a remote node whose home session is destroyed: reap at once, or keep for undo when `undoable` is set?
+6. Keymaps and Lua. `client.keymap`, `client.action`, `client.key`, and `client.set_script` need a scripting runtime (mlua) or a declarative replacement. Until then they return `not_supported`. Which way?
+7. Limits. Rex enforces windows per session, blocks per window, and blocks per server, but the describe files don't give the numbers. Proposed: 64 windows, 32 blocks per window, 512 blocks per daemon.
+8. Principals for the Web client and share links: which methods may a `share` principal call, and should `token` principals be per device (ties into pairing)?
+9. REST calls act as transient `attach_all` clients. Should `undoable` work over REST (with a server-side owner such as the CLI's stable client ID), so `kore kill` can be undone?
+10. `TERM_EVENT` duplication. Terminal metadata goes out both as `TERM_EVENT` on data subscriptions and as `block_event`. Keep both, or drop `TERM_EVENT` metadata once clients use `block_event`?
+11. `kore.terminal` creator name. Keep `kore.terminal`, or reuse Rex's `com.superlogical.terminal` so Rex clients and scripts work against Kore unchanged?
