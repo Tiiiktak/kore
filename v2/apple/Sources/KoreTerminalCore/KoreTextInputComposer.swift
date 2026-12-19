@@ -1,4 +1,5 @@
 import Foundation
+import KoreProtocol
 
 /// The input-method state behind a terminal's text input view, shared by
 /// the macOS `NSTextInputClient` and iOS `UITextInput` adapters so the
@@ -131,6 +132,35 @@ public final class KoreTextInputComposer {
         case .arrowLeft: return !event.modifiers.core.isEmpty
         default: return false
         }
+    }
+
+    /// Forgets the key begun with `beginKey` without sending anything:
+    /// the key switched the input source (Ghostty drops such keys).
+    public func abandonKey() {
+        accumulator = nil
+        markedBeforeKey = false
+    }
+
+    /// The grid cell of the caret `utf16Offset` units into the marked
+    /// text, laid out as the renderer draws the preedit
+    /// (`KoreOverlayBuilder.preeditLayout`: shifted left to fit the row,
+    /// wide characters on two cells), so candidate windows open where the
+    /// text is.
+    public static func caretCell(markedText: String, utf16Offset: Int, cursor: KoreGridPoint, cols: Int) -> KoreGridPoint {
+        let cols = max(1, cols)
+        guard !markedText.isEmpty else { return KoreGridPoint(row: cursor.row, col: min(max(0, cursor.col), cols - 1)) }
+        let cells = KoreOverlayBuilder.preeditLayout(
+            KorePreedit(text: markedText, cursorCol: cursor.col, cursorRow: cursor.row), cols: cols)
+        let index = characterOffset(utf16: max(0, utf16Offset), in: markedText)
+        let col: Int
+        if index < cells.count {
+            col = cells[index].col
+        } else if let last = cells.last {
+            col = min(last.col + last.span, cols - 1)
+        } else {
+            col = min(max(0, cursor.col), cols - 1)
+        }
+        return KoreGridPoint(row: cursor.row, col: col)
     }
 
     // MARK: Input method callbacks

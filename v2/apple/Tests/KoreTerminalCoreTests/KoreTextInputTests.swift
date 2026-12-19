@@ -443,3 +443,42 @@ final class KoreHardwareKeyRoutingTests: XCTestCase {
         XCTAssertFalse(KoreHardwareKeyRouting.isComposingLanguage("zu"))
     }
 }
+
+final class KoreTextInputGeometryAndPasteTests: XCTestCase {
+    func testCaretCellFollowsThePreeditLayout() {
+        let cursor = KoreGridPoint(row: 3, col: 6)
+        // Room to spare: the caret moves by cell widths.
+        XCTAssertEqual(KoreTextInputComposer.caretCell(markedText: "中a", utf16Offset: 0, cursor: cursor, cols: 20).col, 6)
+        XCTAssertEqual(KoreTextInputComposer.caretCell(markedText: "中a", utf16Offset: 1, cursor: cursor, cols: 20).col, 8)
+        XCTAssertEqual(KoreTextInputComposer.caretCell(markedText: "中a", utf16Offset: 2, cursor: cursor, cols: 20).col, 9)
+        // At the right edge the preedit shifts left; the caret goes with it
+        // (cursor.col + cells would put it past the edge).
+        let edge = KoreGridPoint(row: 0, col: 7)
+        let start = KoreTextInputComposer.caretCell(markedText: "中文", utf16Offset: 0, cursor: edge, cols: 8)
+        XCTAssertEqual(start.col, 4)
+        XCTAssertEqual(KoreTextInputComposer.caretCell(markedText: "中文", utf16Offset: 1, cursor: edge, cols: 8).col, 6)
+        XCTAssertEqual(KoreTextInputComposer.caretCell(markedText: "中文", utf16Offset: 2, cursor: edge, cols: 8).col, 7)
+        XCTAssertEqual(KoreTextInputComposer.caretCell(markedText: "", utf16Offset: 0, cursor: edge, cols: 8), edge)
+    }
+
+    func testAbandonedKeySendsNothing() {
+        var outputs: [KoreTextInputComposer.Output] = []
+        let composer = KoreTextInputComposer { outputs.append($0) }
+        composer.beginKey()
+        composer.insertText("x")
+        composer.abandonKey()
+        XCTAssertTrue(outputs.isEmpty)
+        XCTAssertFalse(composer.isHandlingKey)
+    }
+
+    func testUnsafePasteNeedsConfirmation() {
+        XCTAssertFalse(KoreTerminalPaste.needsConfirmation("ls -la", bracketed: false))
+        XCTAssertTrue(KoreTerminalPaste.needsConfirmation("rm -rf /tmp/x\n", bracketed: false))
+        XCTAssertTrue(KoreTerminalPaste.needsConfirmation("a\r\nb", bracketed: false))
+        XCTAssertFalse(KoreTerminalPaste.needsConfirmation("a\nb\n", bracketed: true), "bracketed: lines do not run")
+        XCTAssertTrue(KoreTerminalPaste.needsConfirmation("x\u{1B}[201~y", bracketed: true))
+        XCTAssertTrue(KoreTerminalPaste.needsConfirmation("x\u{03}y", bracketed: true))
+        XCTAssertTrue(KoreTerminalPaste.needsConfirmation("x\u{1B}]52;c;Zm9v\u{07}", bracketed: true))
+        XCTAssertFalse(KoreTerminalPaste.needsConfirmation("tab\there", bracketed: false))
+    }
+}

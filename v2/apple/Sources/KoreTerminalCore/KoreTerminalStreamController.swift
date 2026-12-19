@@ -525,9 +525,34 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// Where the cursor is drawn: the published grid's cursor cell, or the
     /// viewport's for panes without an engine. Nil for an unknown pane.
     public func cursorCell(blockID: String) -> KoreGridPoint? {
+        // The engine's cursor is on the live screen even while the view is
+        // scrolled back, where a published grid's cursor is not.
+        if let engine = streams[blockID]?.render?.engine {
+            let cursor = engine.cursorPosition
+            return KoreGridPoint(row: cursor.row, col: cursor.col)
+        }
         if let cursor = screens[blockID]?.grid?.cursor { return KoreGridPoint(row: cursor.row, col: cursor.col) }
         guard let viewport = panes[blockID]?.viewport else { return nil }
         return KoreGridPoint(row: viewport.cursorY, col: viewport.cursorX)
+    }
+
+    /// Columns of the pane's screen, for laying out a preedit.
+    public func gridColumns(blockID: String) -> Int? {
+        if let render = streams[blockID]?.render { return render.cols }
+        let cols = panes[blockID]?.viewport.cols ?? 0
+        return cols > 0 ? cols : nil
+    }
+
+    /// Whether pasting `text` into the pane needs the person's go-ahead,
+    /// by Ghostty's rule (`KoreTerminalPaste.needsConfirmation`).
+    public func pasteNeedsConfirmation(blockID: String, _ text: String) -> Bool {
+        let bracketed: Bool
+        if let engine = streams[blockID]?.render?.engine {
+            bracketed = engine.modeBits & KoreTerminalMode.bracketedPaste != 0
+        } else {
+            bracketed = (panes[blockID]?.viewport.modeBits ?? 0) & KoreTerminalMode.bracketedPaste != 0
+        }
+        return KoreTerminalPaste.needsConfirmation(text, bracketed: bracketed)
     }
 
     // MARK: - Mouse (engine panes)

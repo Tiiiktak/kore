@@ -58,6 +58,17 @@ public enum KoreTerminalPaste {
         #endif
     }
 
+    /// Whether a paste should be confirmed before it is sent, as Ghostty
+    /// and Rex ask ("Paste Unsafe Text?"): a line break without bracketed
+    /// paste would run a command at once; the bracketed-paste end marker
+    /// could close the bracket early; and control characters (which the
+    /// encoder blanks) mean the text is not what it looks like.
+    public static func needsConfirmation(_ text: String, bracketed: Bool) -> Bool {
+        if text.contains("\u{1B}[201~") { return true }
+        if !bracketed, text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }) { return true }
+        return text.utf8.contains { KoreTerminalInput.pasteStrippedBytes.contains($0) }
+    }
+
     /// The same rules in Swift (`KoreTerminalInput.paste`), for builds
     /// without libghostty-vt.
     static func fallback(_ input: [UInt8], bracketed: Bool) -> Data {

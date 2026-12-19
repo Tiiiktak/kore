@@ -29,6 +29,15 @@ public enum KoreMacKeyInput {
         return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
     }
 
+    /// The ID of the selected input source (a layout or an input method's
+    /// mode). A key that changes it switched input sources and is not
+    /// sent, as Ghostty checks around `interpretKeyEvents`.
+    public static func currentInputSourceID() -> String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
+    }
+
     public static func modifiers(_ flags: NSEvent.ModifierFlags) -> KoreKeyModifiers {
         var mods: KoreKeyModifiers = []
         let raw = flags.rawValue
