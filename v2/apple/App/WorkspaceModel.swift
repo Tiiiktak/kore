@@ -357,6 +357,61 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    /// Moves the divider of split `id` to `ratio` (the share of its first
+    /// child). The v2.0 daemon resizes "the nearest ancestor split of a
+    /// block in a direction", so this picks a block whose nearest split in
+    /// that direction is this one. Returns false when no block qualifies
+    /// (both children are splits in the same direction).
+    @discardableResult
+    func resizeSplit(id: String, ratio: Double) async -> Bool {
+        guard let resources, let root = effectiveLayoutTree?.root,
+              let (direction, anchor) = Self.resizeAnchor(in: root, splitID: id) else { return false }
+        do {
+            let tree = try await resources.resizeLayout(blockID: anchor, dir: direction, ratio: ratio)
+            if tree.revision >= (terminalLayoutTree?.revision ?? 0) { terminalLayoutTree = tree }
+            return true
+        } catch {
+            self.error = Self.message(error)
+            return false
+        }
+    }
+
+    /// The direction of split `splitID` and a block it is the nearest
+    /// split of in that direction.
+    static func resizeAnchor(in node: KoreLayoutNode, splitID: String) -> (String, String)? {
+        func anchor(_ node: KoreLayoutNode, _ direction: String) -> String? {
+            switch node {
+            case .leaf(let id): return id
+            case let .split(_, d, _, a, b): return d == direction ? nil : (anchor(a, direction) ?? anchor(b, direction))
+            case .unknown: return nil
+            }
+        }
+        switch node {
+        case let .split(id, direction, _, a, b):
+            if id == splitID { return (anchor(a, direction) ?? anchor(b, direction)).map { (direction, $0) } }
+            return resizeAnchor(in: a, splitID: splitID) ?? resizeAnchor(in: b, splitID: splitID)
+        default:
+            return nil
+        }
+    }
+
+    /// Starts a new shell. The v2.0 daemon has one layout per host, so
+    /// this is how New Tab and New Session behave until v2.1 windows land.
+    func createBlock(cwd: String? = nil) async {
+        guard let resources else { return }
+        do {
+            let block = try await resources.createBlock(KoreCreateBlock(cwd: cwd))
+            blocks.removeAll { $0.id == block.id }
+            blocks.append(block)
+            selectedSession = block.sessionID
+            selectedBlock = block.id
+            synchronizeTerminalStream()
+            await refresh()
+        } catch {
+            self.error = Self.message(error)
+        }
+    }
+
     func closeBlock(_ id: String) async {
         guard let resources else { return }
         do {
@@ -506,7 +561,16 @@ final class WorkspaceModel: ObservableObject {
         let sessionIDs = Set(sessionBlocks.map(\.id))
         var blocks: [String] = []
         if let root = effectiveLayoutTree?.root {
-            blocks = Self.leaves(of: root).filter { sessionIDs.contains($0) }
+            let leaves = Self.leaves(of: root)
+            if let selected = selectedBlock, leaves.contains(selected) {
+                // The v2.0 tree is one per host and holds blocks of many
+                // sessions; the shell draws it whole, and every visible
+                // pane streams (Rex: all visible panes are live).
+                let known = Set(self.blocks.map(\.id))
+                blocks = leaves.filter { known.contains($0) }
+            } else {
+                blocks = leaves.filter { sessionIDs.contains($0) }
+            }
         }
         if blocks.isEmpty { blocks = sessionBlocks.map(\.id) }
         if let zoomed = effectiveZoomedBlock, sessionIDs.contains(zoomed), !blocks.contains(zoomed) { blocks.append(zoomed) }

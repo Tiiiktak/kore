@@ -13,7 +13,7 @@ struct KoreApp: App {
             if showMetalDemo {
                 KoreMetalTerminalDemoView()
             } else {
-                WorkspaceView()
+                root
                     .environmentObject(model)
                     .task { await model.autoConnectFromLaunchArguments() }
                     #if DEBUG && os(macOS)
@@ -21,5 +21,17 @@ struct KoreApp: App {
                     #endif
             }
         }
+        #if os(macOS)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        #endif
+    }
+
+    @ViewBuilder private var root: some View {
+        #if os(macOS)
+        WorkspaceShellView()
+        #else
+        WorkspaceView()
+        #endif
     }
 }

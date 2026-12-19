@@ -137,7 +137,7 @@ private struct TerminalMetalScreenView: View {
         VStack(spacing: 8) {
             Image(systemName: "terminal")
                 .font(.title2)
-            Text(pane?.started == true ? "正在等待终端输出" : "正在连接终端")
+            Text(pane?.started == true ? "Waiting for Output" : "Connecting…")
                 .font(.callout.weight(.medium))
             if let error = pane?.lastError, !error.isEmpty {
                 Text(error)

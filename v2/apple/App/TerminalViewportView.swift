@@ -34,7 +34,7 @@ struct TerminalViewportView: View {
                     Image(systemName: "terminal")
                         .font(.title2)
                         .foregroundStyle(.secondary)
-                    Text(pane?.started == true ? "正在等待终端输出" : "正在连接终端")
+                    Text(pane?.started == true ? "Waiting for Output" : "Connecting…")
                         .font(.callout.weight(.medium))
                     if let error = pane?.lastError, !error.isEmpty {
                         Text(error)
@@ -87,6 +87,14 @@ struct TerminalStatusBadge: View {
     let pane: KoreTerminalPaneState?
 
     var body: some View {
+        // Rex shows a badge only while a pane is reconnecting
+        // (`ReconnectingBadge`), never a steady status dot.
+        if pane?.started != true || pane?.input.pending.isEmpty == false {
+            badge
+        }
+    }
+
+    private var badge: some View {
         HStack(spacing: 6) {
             if let pane, !pane.input.pending.isEmpty {
                 Label("\(pane.input.pending.count)", systemImage: "arrow.triangle.2.circlepath")
