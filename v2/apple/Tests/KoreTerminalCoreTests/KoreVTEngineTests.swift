@@ -494,6 +494,37 @@ final class KoreVTEngineTests: XCTestCase {
         XCTAssertEqual(engine.historyRows(0..<6).map(rowText), (0..<6).map { "old \($0)" })
     }
 
+    func testSeedRestoresKittyKeyboard() throws {
+        for screen in [0, KoreTerminalMode.altScreen] {
+            let bits = screen | KoreTerminalMode.cursorVisible | KoreTerminalMode.kittyKeyboard
+            let engine = KoreVTEngine(snapshot: try snapshot(["mode_bits": bits, "viewport_ansi": "x"]))
+            XCTAssertEqual(engine.modeBits, bits, "screen bit \(screen)")
+            XCTAssertNotEqual(engine.snapshotGrid().modeBits & KoreTerminalMode.kittyKeyboard, 0)
+        }
+
+        // A replay without the bit drops flags pushed before it.
+        let engine = KoreVTEngine(cols: 20, rows: 4)
+        engine.feed("\(esc)[>1u")
+        engine.apply(try snapshot(["mode_bits": KoreTerminalMode.cursorVisible]))
+        XCTAssertEqual(engine.modeBits & KoreTerminalMode.kittyKeyboard, 0)
+    }
+
+    func testSeedRoundTripsEveryModeBit() throws {
+        // Snapshot taken from one engine and applied to another reproduces
+        // the same mode bits (canonicalEcho is termios, not VT state).
+        let source = KoreVTEngine(cols: 20, rows: 4)
+        source.feed("\(esc)[?1049h\(esc)[?2004h\(esc)[?1h\(esc)[?1004h\(esc)[?2026h\(esc)[?1003h\(esc)[?1006h\(esc)[>5u")
+        let bits = source.modeBits
+        for mode in [KoreTerminalMode.altScreen, KoreTerminalMode.cursorVisible, KoreTerminalMode.mouseAny,
+                     KoreTerminalMode.bracketedPaste, KoreTerminalMode.appCursorKeys, KoreTerminalMode.focusEvents,
+                     KoreTerminalMode.syncOutput, KoreTerminalMode.mouseSGR, KoreTerminalMode.autoWrap,
+                     KoreTerminalMode.kittyKeyboard] {
+            XCTAssertNotEqual(bits & mode, 0, "source mode \(mode)")
+        }
+        let seeded = KoreVTEngine(snapshot: try snapshot(["mode_bits": bits]))
+        XCTAssertEqual(seeded.modeBits, bits)
+    }
+
     func testSeedingFromWireFrame() throws {
         let body = Data(#"{"size":{"cols":12,"rows":3},"cursor":{"x":5,"y":0,"visible":true,"style":0},"mode_bits":2,"seq":7,"scrollback_lines":0,"title":"t","viewport_ansi":"hello"}"#.utf8)
         var frame = Data("KORESNP1".utf8)

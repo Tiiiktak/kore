@@ -176,8 +176,16 @@ public final class KoreVTEngine {
         setMode(.synchronizedOutput, bits & KoreTerminalMode.syncOutput != 0)
         setMode(.mouseFormatSGR, bits & KoreTerminalMode.mouseSGR != 0)
         setMode(.wraparound, bits & KoreTerminalMode.autoWrap != 0)
+        // `mouseAny` does not say which tracking mode (1000/1002/1003) the
+        // program enabled, so normal tracking is the only safe choice.
         if bits & KoreTerminalMode.mouseAny != 0 {
             setMode(.mouseEventNormal, true)
+        }
+        // `kittyKeyboard` only says the flags were non-zero. Push the
+        // disambiguate flag (1), the base level every kitty-aware program
+        // requests; it lands on the active screen's stack, as on the daemon.
+        if bits & KoreTerminalMode.kittyKeyboard != 0 {
+            feed("\u{1B}[>1u")
         }
 
         if !snapshot.title.isEmpty { setString(GHOSTTY_TERMINAL_OPT_TITLE, snapshot.title) }
