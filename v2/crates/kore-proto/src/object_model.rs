@@ -4212,18 +4212,55 @@ pub enum Attach {
     IfGiven,
 }
 
-/// Which principals may call a method.
+/// Which principals may call a method. A caller the level doesn't allow
+/// fails with `refused` (403), as Rex fails a non-local
+/// `server.config_reload` "with status 403".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Any authenticated principal the method's other rules allow.
+    /// Kore: every authenticated principal, share links included. For a
+    /// share principal the call is limited to the shared session and block:
+    /// any other `session_id` or `block_id` is `refused`, and session lists
+    /// name only the shared session.
+    Share,
+    /// Every authenticated principal except share links.
     Any,
     /// Kore: the local Unix socket or a bearer-token principal; never a
-    /// share link. Otherwise `refused` (403).
+    /// share link or a peer daemon.
     Owner,
-    /// Rex `Local: true`: only over the local Unix socket. Otherwise
-    /// `refused` (403), as Rex fails "with status 403".
+    /// Rex `Local: true`: only over the local Unix socket.
     Local,
 }
+
+/// How the server authenticated the caller of a method, for [`Access::allows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerKind {
+    /// The local Unix socket (principal kind `peer`).
+    LocalSocket,
+    /// A bearer token over TCP (`token`).
+    Token,
+    /// A federated peer daemon (`node`).
+    Node,
+    /// A share link (`share`).
+    Share,
+    /// Not identified (`anonymous`): Kore lets it call nothing.
+    Anonymous,
+}
+
+impl Access {
+    pub fn allows(self, caller: CallerKind) -> bool {
+        use CallerKind::*;
+        match self {
+            Access::Share => caller != Anonymous,
+            Access::Any => !matches!(caller, Share | Anonymous),
+            Access::Owner => matches!(caller, LocalSocket | Token),
+            Access::Local => caller == LocalSocket,
+        }
+    }
+}
+
+/// The `kore.terminal` block methods a share principal may call, on the
+/// shared block only (directly or through `block.method`).
+pub const SHARE_TERMINAL_METHODS: &[&str] = &["format"];
 
 /// Where a method can be called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4266,15 +4303,15 @@ pub const METHODS: &[MethodSpec] = &[
     m("session.list", false, N, B, true),
     m("session.move", false, A, B, true),
     m("session.set_label", false, A, B, true),
-    m("session.view", false, A, B, true),
-    m("session.list_blocks", false, A, B, true),
+    restricted(m("session.view", false, A, B, true), Access::Share),
+    restricted(m("session.list_blocks", false, A, B, true), Access::Share),
     m("session.list_clients", false, A, B, true),
     m("session.help", false, A, B, true),
     // attachment
-    m("session.attach", false, N, W, true),
+    restricted(m("session.attach", false, N, W, true), Access::Share),
     m("session.attach_all", false, N, W, true),
-    m("session.bootstrap", false, N, W, true),
-    m("session.detach", false, N, W, true),
+    restricted(m("session.bootstrap", false, N, W, true), Access::Share),
+    restricted(m("session.detach", false, N, W, true), Access::Share),
     // windows
     m("session.new_window", true, A, B, true),
     m("session.close_window", true, A, B, true),
@@ -4313,9 +4350,9 @@ pub const METHODS: &[MethodSpec] = &[
     // blocks
     m("block.close", true, A, B, true),
     m("block.event", true, A, B, true),
-    m("block.method", false, A, B, true),
+    restricted(m("block.method", false, A, B, true), Access::Share),
     m("block_creator.list", false, N, B, true),
-    m("data.connect", false, J, W, true),
+    restricted(m("data.connect", false, J, W, true), Access::Share),
     // clients
     m("client.list", false, N, B, true),
     m("client.inspect", false, N, B, true),
@@ -5916,8 +5953,26 @@ mod tests {
         assert_eq!(rest_path("data.connect"), None);
         assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
         assert_eq!(method("server.config_reload").unwrap().access, Access::Local, "Rex: Local: true");
-        let restricted: Vec<_> = METHODS.iter().filter(|m| m.access != Access::Any).map(|m| m.name).collect();
-        assert_eq!(restricted, ["server.config_reload", "server.stop", "hosts.put", "hosts.remove"]);
+        let by = |a: Access| -> Vec<&str> { METHODS.iter().filter(|m| m.access == a).map(|m| m.name).collect() };
+        assert_eq!(by(Access::Local), ["server.config_reload"]);
+        assert_eq!(by(Access::Owner), ["server.stop", "hosts.put", "hosts.remove"]);
+        // The share allowlist: join the shared session, read its view and
+        // blocks, and stream and read the shared block.
+        assert_eq!(
+            by(Access::Share),
+            ["session.view", "session.list_blocks", "session.attach", "session.bootstrap", "session.detach", "block.method", "data.connect"]
+        );
+        assert_eq!(SHARE_TERMINAL_METHODS, ["format"]);
+        assert!(SHARE_TERMINAL_METHODS.iter().all(|m| TERMINAL_METHODS.contains(m)));
+        let share = CallerKind::Share;
+        for name in ["session.destroy", "session.new_window", "hosts.list", "block.close", "client.perform", "session.list"] {
+            assert!(!method(name).unwrap().access.allows(share), "{name} is outside the share allowlist");
+        }
+        assert!(method("session.view").unwrap().access.allows(share));
+        assert!(method("session.destroy").unwrap().access.allows(CallerKind::Node));
+        assert!(!Access::Owner.allows(CallerKind::Node) && Access::Owner.allows(CallerKind::Token));
+        assert!(!Access::Local.allows(CallerKind::Token) && Access::Local.allows(CallerKind::LocalSocket));
+        assert!(!Access::Share.allows(CallerKind::Anonymous));
         assert!(method("session.nope").is_none());
         assert!(TERMINAL_METHODS.contains(&"format"));
     }
