@@ -613,11 +613,13 @@ private func writePNG(_ bgra: [UInt8], width: Int, height: Int, to url: URL) thr
 }
 
 /// Offscreen render target that reads back BGRA pixels on unified and
-/// discrete GPUs alike.
+/// discrete GPUs alike: the target is `.private` and each frame blits it
+/// into a shared buffer.
 private final class OffscreenTarget {
     let width: Int
     let height: Int
     let texture: MTLTexture
+    let readback: MTLBuffer
 
     init(device: MTLDevice, width: Int, height: Int) throws {
         self.width = width
@@ -625,8 +627,9 @@ private final class OffscreenTarget {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: KoreMetalRenderer.colorPixelFormat,
                                                                   width: width, height: height, mipmapped: false)
         descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = KoreMetalRenderer.atlasStorageMode(for: device)
+        descriptor.storageMode = .private
         texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        readback = try XCTUnwrap(device.makeBuffer(length: width * height * 4, options: .storageModeShared))
     }
 
     convenience init(renderer: KoreMetalRenderer, cols: Int, rows: Int) throws {
@@ -634,36 +637,96 @@ private final class OffscreenTarget {
                       height: Int(renderer.metrics.cellHeight) * rows)
     }
 
-    func render(_ renderer: KoreMetalRenderer) throws -> [UInt8] {
+    /// Encodes and commits one frame plus its readback without waiting.
+    func submit(_ renderer: KoreMetalRenderer) throws -> MTLCommandBuffer {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         let commandBuffer = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
         XCTAssertTrue(renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(width), Float(height))))
-        #if os(macOS)
-        if texture.storageMode == .managed, let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.synchronize(resource: texture)
-            blit.endEncoding()
-        }
-        #endif
+        let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                  sourceSize: MTLSize(width: width, height: height, depth: 1),
+                  to: readback, destinationOffset: 0, destinationBytesPerRow: width * 4,
+                  destinationBytesPerImage: width * height * 4)
+        blit.endEncoding()
         commandBuffer.commit()
+        return commandBuffer
+    }
+
+    /// Pixels of the last submitted frame; call after it completed.
+    func pixels() -> [UInt8] {
+        Array(UnsafeRawBufferPointer(start: readback.contents(), count: readback.length))
+    }
+
+    func render(_ renderer: KoreMetalRenderer) throws -> [UInt8] {
+        let commandBuffer = try submit(renderer)
         commandBuffer.waitUntilCompleted()
         XCTAssertNil(commandBuffer.error)
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        texture.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-        return pixels
+        return pixels()
     }
 }
 
 final class MetalRendererTests: XCTestCase {
-    func testAtlasStorageModeMatchesMemoryArchitecture() throws {
+    func testAtlasTexturesArePrivate() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
-        let mode = KoreMetalRenderer.atlasStorageMode(for: device)
-        #if os(macOS)
-        XCTAssertEqual(mode, device.hasUnifiedMemory ? .shared : .managed,
-                       "shared 2D textures are invalid on discrete-memory GPUs")
-        #else
-        XCTAssertEqual(mode, .shared)
-        #endif
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.update(grid: KoreSampleGrid.make(cols: 20, rows: 6))
+        let target = try OffscreenTarget(renderer: renderer, cols: 20, rows: 6)
+        _ = try target.render(renderer)
+        XCTAssertEqual(renderer.coverageTexture?.storageMode, .private)
+        XCTAssertEqual(renderer.colorTexture?.storageMode, .private)
+        _ = try target.render(renderer)
+        XCTAssertEqual(renderer.lastAtlasUploadBytes, 0, "nothing new to stage")
+    }
+
+    /// Frames are queued back to back without waiting, as MTKView does, and
+    /// each adds glyphs (growing the atlas on the way) while earlier frames
+    /// may still be sampling the atlas. Every frame must match a fresh
+    /// render of its own grid.
+    func testQueuedFramesAddingGlyphsMatchFreshRenders() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let limits = KoreMetalRenderer.AtlasLimits(initialSize: 64, maxSize: 512, maxColorSize: 64)
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2, atlasLimits: limits)
+        let cols = 12, rows = 3
+        var grid = KoreTerminalGrid(cols: cols, rows: rows)
+        grid.sourceID = KoreTerminalGrid.makeSourceID()
+        renderer.update(grid: grid)
+
+        var scalar = 0x4E00
+        var grids: [KoreTerminalGrid] = []
+        var targets: [OffscreenTarget] = []
+        var buffers: [MTLCommandBuffer] = []
+        var textures: Set<ObjectIdentifier> = []
+        for frame in 0..<8 {
+            let row = frame % rows
+            for col in stride(from: 0, to: cols, by: 2) {
+                grid[row, col] = KoreCell(text: String(UnicodeScalar(UInt32(scalar))!), width: 2)
+                grid[row, col + 1] = KoreCell(text: "", width: 0)
+                scalar += 1
+            }
+            grid.generation += 1
+            grid.dirtyRows = IndexSet([row])
+            renderer.update(grid: grid)
+            let target = try OffscreenTarget(renderer: renderer, cols: cols, rows: rows)
+            buffers.append(try target.submit(renderer))
+            XCTAssertGreaterThan(renderer.lastAtlasUploadBytes, 0, "frame \(frame) staged new glyphs")
+            textures.insert(ObjectIdentifier(try XCTUnwrap(renderer.coverageTexture)))
+            grids.append(grid)
+            targets.append(target)
+        }
+        XCTAssertEqual(renderer.atlas.resetCount, 0)
+        XCTAssertGreaterThan(textures.count, 1, "the atlas grew while frames were queued")
+
+        for buffer in buffers {
+            buffer.waitUntilCompleted()
+            XCTAssertNil(buffer.error)
+        }
+        for (index, grid) in grids.enumerated() {
+            let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2, atlasLimits: limits)
+            fresh.update(grid: grid)
+            let expected = try OffscreenTarget(renderer: fresh, cols: cols, rows: rows).render(fresh)
+            XCTAssertEqual(targets[index].pixels(), expected, "frame \(index) matches a fresh render")
+        }
     }
 
     func testDirtyRowsAreTrustedOnlyForTheNextGeneration() throws {

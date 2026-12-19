@@ -16,7 +16,8 @@ public enum KoreRendererError: Error {
 /// All geometry is instanced quads expanded from a 4-vertex triangle strip.
 ///
 /// Thread model: call every method on one thread (the main thread for the
-/// platform views). The GPU reads per-frame buffer copies, so up to
+/// platform views). The GPU reads per-frame instance buffers and staged
+/// atlas copies, never memory the CPU is still writing, so up to
 /// `maxFramesInFlight` frames can overlap with CPU updates.
 public final class KoreMetalRenderer {
     public static let maxFramesInFlight = 3
@@ -49,8 +50,9 @@ public final class KoreMetalRenderer {
     private var frames: [FrameBuffers] = []
     private var frameIndex = 0
     private let inFlight = DispatchSemaphore(value: KoreMetalRenderer.maxFramesInFlight)
-    private var coverageTexture: MTLTexture?
-    private var colorTexture: MTLTexture?
+    /// Internal so tests can check the storage mode.
+    private(set) var coverageTexture: MTLTexture?
+    private(set) var colorTexture: MTLTexture?
     private var coverageGeneration = -1
     private var colorGeneration = -1
 
@@ -204,8 +206,15 @@ public final class KoreMetalRenderer {
     /// Encodes one frame into `commandBuffer`. Blocks while
     /// `maxFramesInFlight` earlier frames are still on the GPU.
     ///
-    /// Returns `false` without encoding anything, and without holding a
-    /// frame slot, when no render encoder could be created. After it returns
+    /// `commandBuffer` must come from `commandQueue`. New atlas texels are
+    /// copied into the `.private` atlas textures by a blit at the start of
+    /// this command buffer; because every frame uses the same queue, Metal
+    /// orders that copy after earlier frames' reads of the textures, and
+    /// the CPU only ever writes staging buffers that no queued frame uses.
+    ///
+    /// Returns `false` without holding a frame slot, and without marking any
+    /// atlas pixels as uploaded, when no blit or render encoder could be
+    /// created; the caller then discards `commandBuffer`. After it returns
     /// `true` the caller must commit `commandBuffer`: the frame slot is
     /// released by the buffer's completion handler.
     @discardableResult
@@ -216,17 +225,25 @@ public final class KoreMetalRenderer {
         pass.colorAttachments[0].storeAction = .store
 
         inFlight.wait()
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
-            // Nothing references the slot, so give it back right away.
+        guard let upload = planAtlasUpload(), encodeAtlasUpload(upload, into: commandBuffer),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            // Nothing references the slot, so give it back right away. The
+            // upload was not committed, so the next frame plans it again.
             inFlight.signal()
             return false
         }
         let semaphore = inFlight
-        commandBuffer.addCompletedHandler { _ in semaphore.signal() }
+        // Holding the staging buffers here keeps them alive until the GPU
+        // has copied them, even for a command buffer with unretained
+        // references.
+        let staging = upload.copies.map(\.buffer)
+        commandBuffer.addCompletedHandler { _ in
+            withExtendedLifetime(staging) { semaphore.signal() }
+        }
         let slot = frameIndex % Self.maxFramesInFlight
         frameIndex &+= 1
 
-        uploadAtlases()
+        commitAtlasUpload(upload)
         uploadRows(slot: slot)
         let overlays = buildOverlays()
         let overlayBuffer = uploadOverlays(overlays.rects, slot: slot)
@@ -338,50 +355,107 @@ public final class KoreMetalRenderer {
         return buffer
     }
 
-    private func uploadAtlases() {
-        if coverageGeneration != atlas.grayscale.generation || coverageTexture == nil {
-            coverageTexture = makeTexture(atlas.grayscale, format: .r8Unorm)
-            coverageGeneration = atlas.grayscale.generation
-            replace(coverageTexture, with: atlas.grayscale, region: .init(x: 0, y: 0, width: atlas.grayscale.width, height: atlas.grayscale.height))
-        } else if let region = atlas.grayscale.dirtyRegion {
-            replace(coverageTexture, with: atlas.grayscale, region: region)
+    // MARK: Atlas upload
+
+    /// One rectangle of atlas pixels on its way to a texture.
+    private struct AtlasCopy {
+        var buffer: MTLBuffer
+        var bytesPerRow: Int
+        var region: KoreAtlasBitmap.Region
+        var texture: MTLTexture
+    }
+
+    /// Atlas textures and copies for one frame. Nothing is applied to the
+    /// renderer until `commitAtlasUpload`.
+    private struct AtlasUpload {
+        var coverage: MTLTexture?
+        var color: MTLTexture?
+        var coverageGeneration: Int
+        var colorGeneration: Int
+        var copies: [AtlasCopy] = []
+    }
+
+    /// Bytes staged for the atlases by the most recent `encode`, for tests.
+    public private(set) var lastAtlasUploadBytes = 0
+
+    /// `nil` when a staging buffer could not be allocated.
+    private func planAtlasUpload() -> AtlasUpload? {
+        guard let coverage = plan(atlas.grayscale, texture: coverageTexture, generation: coverageGeneration, format: .r8Unorm),
+              let color = plan(atlas.color, texture: colorTexture, generation: colorGeneration, format: .rgba8Unorm)
+        else { return nil }
+        return AtlasUpload(coverage: coverage.texture, color: color.texture,
+                           coverageGeneration: coverage.generation, colorGeneration: color.generation,
+                           copies: [coverage.copy, color.copy].compactMap { $0 })
+    }
+
+    private func plan(_ bitmap: KoreAtlasBitmap, texture current: MTLTexture?, generation currentGeneration: Int,
+                      format: MTLPixelFormat) -> (texture: MTLTexture?, generation: Int, copy: AtlasCopy?)? {
+        var texture = current
+        var region = bitmap.dirtyRegion
+        if currentGeneration != bitmap.generation || texture == nil {
+            // A new size or a reset: frames in flight keep sampling the old
+            // texture, the new one starts from the whole bitmap.
+            texture = makeTexture(bitmap, format: format)
+            region = KoreAtlasBitmap.Region(x: 0, y: 0, width: bitmap.width, height: bitmap.height)
         }
-        if colorGeneration != atlas.color.generation || colorTexture == nil {
-            colorTexture = makeTexture(atlas.color, format: .rgba8Unorm)
-            colorGeneration = atlas.color.generation
-            replace(colorTexture, with: atlas.color, region: .init(x: 0, y: 0, width: atlas.color.width, height: atlas.color.height))
-        } else if let region = atlas.color.dirtyRegion {
-            replace(colorTexture, with: atlas.color, region: region)
+        guard let target = texture, let region, region.width > 0, region.height > 0 else {
+            return (texture, bitmap.generation, nil)
         }
+        guard let copy = stage(bitmap, region: region, into: target) else { return nil }
+        return (texture, bitmap.generation, copy)
+    }
+
+    /// Copies `region` of the CPU bitmap into a new shared staging buffer.
+    /// A fresh buffer per upload means the CPU never writes memory a queued
+    /// frame may still read.
+    private func stage(_ bitmap: KoreAtlasBitmap, region: KoreAtlasBitmap.Region, into texture: MTLTexture) -> AtlasCopy? {
+        let rowBytes = region.width * bitmap.bytesPerPixel
+        guard let buffer = device.makeBuffer(length: rowBytes * region.height, options: .storageModeShared) else { return nil }
+        buffer.label = "KoreAtlasStaging"
+        bitmap.bytes.withUnsafeBytes { bytes in
+            let target = buffer.contents()
+            for row in 0..<region.height {
+                let source = (region.y + row) * bitmap.bytesPerRow + region.x * bitmap.bytesPerPixel
+                (target + row * rowBytes).copyMemory(from: bytes.baseAddress! + source, byteCount: rowBytes)
+            }
+        }
+        return AtlasCopy(buffer: buffer, bytesPerRow: rowBytes, region: region, texture: texture)
+    }
+
+    private func encodeAtlasUpload(_ upload: AtlasUpload, into commandBuffer: MTLCommandBuffer) -> Bool {
+        guard !upload.copies.isEmpty else { return true }
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+        blit.label = "KoreAtlasUpload"
+        for copy in upload.copies {
+            blit.copy(from: copy.buffer, sourceOffset: 0, sourceBytesPerRow: copy.bytesPerRow,
+                      sourceBytesPerImage: copy.bytesPerRow * copy.region.height,
+                      sourceSize: MTLSize(width: copy.region.width, height: copy.region.height, depth: 1),
+                      to: copy.texture, destinationSlice: 0, destinationLevel: 0,
+                      destinationOrigin: MTLOrigin(x: copy.region.x, y: copy.region.y, z: 0))
+        }
+        blit.endEncoding()
+        return true
+    }
+
+    private func commitAtlasUpload(_ upload: AtlasUpload) {
+        coverageTexture = upload.coverage
+        colorTexture = upload.color
+        coverageGeneration = upload.coverageGeneration
+        colorGeneration = upload.colorGeneration
+        lastAtlasUploadBytes = upload.copies.reduce(0) { $0 + $1.buffer.length }
         atlas.markUploaded()
     }
 
+    /// Atlas textures live in GPU memory and are only written by blits, so
+    /// one storage mode works on unified and discrete GPUs alike.
     private func makeTexture(_ bitmap: KoreAtlasBitmap, format: MTLPixelFormat) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: bitmap.width,
                                                                   height: bitmap.height, mipmapped: false)
         descriptor.usage = .shaderRead
-        descriptor.storageMode = Self.atlasStorageMode(for: device)
-        return device.makeTexture(descriptor: descriptor)
-    }
-
-    /// Storage for textures filled with `replace(region:)`. Shared textures
-    /// need unified memory; discrete GPUs (Intel/AMD Macs) need `.managed`,
-    /// which `replace(region:)` keeps in sync with the GPU copy.
-    static func atlasStorageMode(for device: MTLDevice) -> MTLStorageMode {
-        #if os(macOS)
-        return device.hasUnifiedMemory ? .shared : .managed
-        #else
-        return .shared
-        #endif
-    }
-
-    private func replace(_ texture: MTLTexture?, with bitmap: KoreAtlasBitmap, region: KoreAtlasBitmap.Region) {
-        guard let texture, region.width > 0, region.height > 0 else { return }
-        bitmap.bytes.withUnsafeBytes { bytes in
-            let start = region.y * bitmap.bytesPerRow + region.x * bitmap.bytesPerPixel
-            texture.replace(region: MTLRegionMake2D(region.x, region.y, region.width, region.height), mipmapLevel: 0,
-                            withBytes: bytes.baseAddress! + start, bytesPerRow: bitmap.bytesPerRow)
-        }
+        descriptor.storageMode = .private
+        let texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = format == .r8Unorm ? "KoreCoverageAtlas" : "KoreColorAtlas"
+        return texture
     }
 
     private static func makePipeline(device: MTLDevice, library: MTLLibrary, vertex: String, fragment: String) throws -> MTLRenderPipelineState {
