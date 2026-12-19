@@ -221,7 +221,7 @@ public final class KoreKeyEncoder {
 }
 #else
 /// The x86_64 iOS simulator has no libghostty-vt: a legacy-only encoder
-/// over `KoreTerminalInput.key` so the hardware keyboard still works.
+/// (`KoreFallbackKeyEncoding`) so the hardware keyboard still works.
 public final class KoreKeyEncoder {
     public var optionAsAlt: KoreOptionAsAlt = .none
     public var options = KoreKeyEncoderOptions()
@@ -232,43 +232,28 @@ public final class KoreKeyEncoder {
     }
 
     public func encode(_ key: KoreKeyEvent) -> Data {
+        KoreFallbackKeyEncoding.encode(key, options: options, optionAsAlt: optionAsAlt)
+    }
+}
+#endif
+
+/// Legacy key encoding in Swift over `KoreTerminalInput.key`, for builds
+/// without libghostty-vt (the x86_64 iOS simulator). Compiled everywhere
+/// so it is tested.
+enum KoreFallbackKeyEncoding {
+    static func encode(_ key: KoreKeyEvent, options: KoreKeyEncoderOptions, optionAsAlt: KoreOptionAsAlt) -> Data {
         guard key.action != .release, !key.composing, !key.key.isModifier else { return Data() }
         let control = key.modifiers.contains(.control)
         let alt = optionAsAlt.treatsOptionAsAlt(key.modifiers)
-        let cursor = options.cursorKeyApplication
-        let special: KoreTerminalKey?
-        switch key.key {
-        case .enter, .numpadEnter: special = .enter
-        case .tab: special = .tab
-        case .backspace: special = .backspace
-        case .escape: special = .escape
-        case .arrowUp: special = .arrowUp
-        case .arrowDown: special = .arrowDown
-        case .arrowLeft: special = .arrowLeft
-        case .arrowRight: special = .arrowRight
-        case .home: special = .home
-        case .end: special = .end
-        case .pageUp: special = .pageUp
-        case .pageDown: special = .pageDown
-        case .delete: special = .deleteForward
-        case .insert: special = .insert
-        case .f1: special = .f1
-        case .f2: special = .f2
-        case .f3: special = .f3
-        case .f4: special = .f4
-        case .f5: special = .f5
-        case .f6: special = .f6
-        case .f7: special = .f7
-        case .f8: special = .f8
-        case .f9: special = .f9
-        case .f10: special = .f10
-        case .f11: special = .f11
-        case .f12: special = .f12
-        default: special = nil
-        }
         var data: Data
-        if let special {
-            data = KoreTerminalInput.key(special, control: control, applicationCursorKeys: cursor)
+        if !key.text.isEmpty, !control {
+            // Text the key typed comes first: a key that carries text is
+            // that text (Option composing, a layout character).
+            data = Data(key.text.utf8)
+        } else if let special = special(key.key) {
+            data = KoreTerminalInput.key(special, control: control, applicationCursorKeys: options.cursorKeyApplication)
+        } else if control, let byte = KoreLegacyControlKey.byte(for: key) {
+            data = Data([byte])
         } else if control, let scalar = key.key.usCharacter {
             data = KoreTerminalInput.key(.character(String(scalar)), control: true)
         } else {
@@ -277,5 +262,36 @@ public final class KoreKeyEncoder {
         if alt, !data.isEmpty, options.altEscPrefix { data.insert(0x1B, at: 0) }
         return data
     }
+
+    private static func special(_ key: KorePhysicalKey) -> KoreTerminalKey? {
+        switch key {
+        case .enter, .numpadEnter: return .enter
+        case .tab: return .tab
+        case .backspace: return .backspace
+        case .escape: return .escape
+        case .arrowUp: return .arrowUp
+        case .arrowDown: return .arrowDown
+        case .arrowLeft: return .arrowLeft
+        case .arrowRight: return .arrowRight
+        case .home: return .home
+        case .end: return .end
+        case .pageUp: return .pageUp
+        case .pageDown: return .pageDown
+        case .delete: return .deleteForward
+        case .insert: return .insert
+        case .f1: return .f1
+        case .f2: return .f2
+        case .f3: return .f3
+        case .f4: return .f4
+        case .f5: return .f5
+        case .f6: return .f6
+        case .f7: return .f7
+        case .f8: return .f8
+        case .f9: return .f9
+        case .f10: return .f10
+        case .f11: return .f11
+        case .f12: return .f12
+        default: return nil
+        }
+    }
 }
-#endif

@@ -64,7 +64,8 @@ final class KoreTextInputComposerTests: XCTestCase {
         XCTAssertEqual(bytes, "你")
         XCTAssertFalse(composer.hasMarkedText)
         XCTAssertEqual(preedits, ["n", "ni", ""])
-        XCTAssertEqual(outputs.last, .key(KoreKeyEvent(key: .space, text: "你", unshiftedCodepoint: 0x20)))
+        XCTAssertEqual(outputs.last, .key(KoreTextInputComposer.committedText("你")),
+                       "an IME commit is its own text event, not the Space key")
     }
 
     func testBackspaceAndEscapeInsideACompositionAreNotSent() {
@@ -130,11 +131,125 @@ final class KoreTextInputComposerTests: XCTestCase {
         XCTAssertEqual(KoreTextInputComposer.characterOffset(utf16: 3, in: "👍🏽x"), 0, "inside a grapheme")
     }
 
+    /// Under kitty report-all (Neovim, Helix) the key that commits a
+    /// composition must not be encoded: `CSI 13 u` would replace the text.
+    func testCommitUnderKittyReportAllSendsTheTextOnly() {
+        let reportAll = KoreKeyEncoder(options: KoreKeyEncoderOptions(kittyFlags: [.disambiguate, .reportAll]))
+        for (key, text) in [(KorePhysicalKey.enter, ""), (.space, " "), (.digit1, "1")] {
+            var sent = Data()
+            let composer = KoreTextInputComposer {
+                switch $0 {
+                case .key(let event): sent.append(reportAll.encode(event))
+                case .text(let text): sent.append(Data(text.utf8))
+                case .preedit: break
+                }
+            }
+            composer.beginKey()
+            composer.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+            composer.endKey(KoreKeyEvent(key: .o, text: "o"))
+            XCTAssertTrue(sent.isEmpty, "composing sends nothing")
+            composer.beginKey()
+            composer.insertText("你好")
+            composer.endKey(KoreKeyEvent(key: key, text: text))
+            XCTAssertEqual(String(decoding: sent, as: UTF8.self), "你好", "\(key)")
+        }
+        // Plain typing still goes through the encoder: report-all reports it.
+        var sent = Data()
+        let composer = KoreTextInputComposer { if case let .key(event) = $0 { sent.append(reportAll.encode(event)) } }
+        composer.beginKey()
+        composer.insertText("a")
+        composer.endKey(KoreKeyEvent(key: .a, text: "a"))
+        XCTAssertEqual(String(decoding: sent, as: UTF8.self), "\u{1B}[97u")
+    }
+
+    func testTextCommittedWithoutACompositionIsTheKeysText() {
+        // A layout or text service that inserts more than one character
+        // with no composition open: the key carries it, as in Ghostty.
+        key(.a, "a") { composer.insertText("ab") }
+        XCTAssertEqual(bytes, "ab")
+        guard case let .key(event)? = outputs.last else { return XCTFail("expected a key") }
+        XCTAssertEqual(event.key, .a)
+        XCTAssertEqual(event.text, "ab")
+    }
+
+    /// The commit cases the review probed with the real encoder, under
+    /// legacy, kitty disambiguate and disambiguate + report-all (and
+    /// report-associated, which would attach the text to the key): the
+    /// committed text arrives once, the committing key is dropped, and an
+    /// arrow is replayed after the text. The Swift fallback encoder (x86_64
+    /// simulator) gives the same bytes.
+    func testCommitMatrixAcrossKittyFlags() {
+        struct Case { let name: String; let marked: String; let commit: String
+                      let key: KorePhysicalKey; let keyText: String; let mods: KoreKeyModifiers; let expected: [UInt8: String] }
+        let right: [UInt8: String] = [0: "\u{1B}[C", 1: "\u{1B}[C", 9: "\u{1B}[C", 25: "\u{1B}[C"]
+        let cases = [
+            Case(name: "Korean + Right", marked: "한", commit: "한", key: .arrowRight, keyText: "", mods: [],
+                 expected: right.mapValues { "한" + $0 }),
+            Case(name: "Korean + Tab", marked: "한", commit: "한", key: .tab, keyText: "\t", mods: [],
+                 expected: [0: "한", 1: "한", 9: "한", 25: "한"]),
+            Case(name: "Pinyin + Space", marked: "zhong", commit: "中", key: .space, keyText: " ", mods: [],
+                 expected: [0: "中", 1: "中", 9: "中", 25: "中"]),
+            Case(name: "Pinyin + 1", marked: "zhong", commit: "中", key: .digit1, keyText: "1", mods: [],
+                 expected: [0: "中", 1: "中", 9: "中", 25: "中"]),
+            Case(name: "Kana + Enter", marked: "か", commit: "か", key: .enter, keyText: "\r", mods: [],
+                 expected: [0: "か", 1: "か", 9: "か", 25: "か"]),
+        ]
+        for test in cases {
+            for (flags, expected) in test.expected {
+                let options = KoreKeyEncoderOptions(kittyFlags: KoreKittyKeyFlags(rawValue: flags))
+                let encoder = KoreKeyEncoder(options: options)
+                var sent = Data(), fallback = Data()
+                let composer = KoreTextInputComposer {
+                    switch $0 {
+                    case .key(let event):
+                        sent.append(encoder.encode(event))
+                        fallback.append(KoreFallbackKeyEncoding.encode(event, options: options, optionAsAlt: .none))
+                    case .text(let text):
+                        sent.append(Data(text.utf8))
+                        fallback.append(Data(text.utf8))
+                    case .preedit: break
+                    }
+                }
+                composer.beginKey()
+                composer.setMarkedText(test.marked, selectedRange: NSRange(location: (test.marked as NSString).length, length: 0))
+                composer.endKey(KoreKeyEvent(key: .g, text: "g"))
+                XCTAssertTrue(sent.isEmpty, "\(test.name) flags \(flags): nothing while composing")
+                composer.beginKey()
+                composer.insertText(test.commit)
+                composer.endKey(KoreKeyEvent(key: test.key, modifiers: test.mods, text: test.keyText))
+                XCTAssertEqual(String(decoding: sent, as: UTF8.self), expected, "\(test.name) flags \(flags)")
+                if flags == 0 {
+                    XCTAssertEqual(String(decoding: fallback, as: UTF8.self), expected, "\(test.name) fallback")
+                }
+            }
+        }
+    }
+
+    func testArrowThatEndsACompositionIsSentAfterTheText() {
+        key(.g, "g") { composer.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.arrowUp, "") { composer.insertText("한") }
+        XCTAssertEqual(bytes, "한\u{1B}[A")
+        outputs = []
+        key(.g, "g") { composer.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.arrowLeft, "") { composer.insertText("한") }
+        XCTAssertEqual(bytes, "한", "a plain Left is not replayed (Korean leaves the caret)")
+        outputs = []
+        key(.g, "g") { composer.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.arrowLeft, "", mods: .shift) { composer.insertText("한") }
+        XCTAssertEqual(bytes, "한\u{1B}[1;2D")
+        outputs = []
+        // Enter commits without being sent.
+        key(.g, "g") { composer.setMarkedText("한", selectedRange: NSRange(location: 1, length: 0)) }
+        key(.enter, "") { composer.insertText("한") }
+        XCTAssertEqual(bytes, "한")
+    }
+
     func testKittyKeysCarryCommittedText() {
         let kitty = KoreKeyEncoder(options: KoreKeyEncoderOptions(kittyFlags: .disambiguate))
         var sent = Data()
         let composer = KoreTextInputComposer {
             if case let .key(key) = $0 { sent.append(kitty.encode(key)) }
+            if case let .text(text) = $0 { sent.append(Data(text.utf8)) }
         }
         composer.beginKey()
         composer.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))

@@ -340,3 +340,34 @@ final class KoreKeyEncoderTests: XCTestCase {
         XCTAssertEqual(options.kittyFlags, .disambiguate)
     }
 }
+
+/// The Swift encoder used where libghostty-vt has no slice (x86_64 iOS
+/// simulator).
+final class KoreFallbackKeyEncodingTests: XCTestCase {
+    private func encode(_ key: KorePhysicalKey, _ text: String = "", mods: KoreKeyModifiers = [],
+                        options: KoreKeyEncoderOptions = KoreKeyEncoderOptions(),
+                        optionAsAlt: KoreOptionAsAlt = .none) -> String {
+        String(decoding: KoreFallbackKeyEncoding.encode(KoreKeyEvent(key: key, modifiers: mods, text: text),
+                                                        options: options, optionAsAlt: optionAsAlt), as: UTF8.self)
+    }
+
+    func testTextComesBeforeTheKey() {
+        // A key that carries text sends it, whatever the key is.
+        XCTAssertEqual(encode(.enter, "か"), "か")
+        XCTAssertEqual(encode(.space, "你好"), "你好")
+        XCTAssertEqual(encode(.a, "a"), "a")
+        XCTAssertEqual(encode(.a, "å", mods: .option), "å")
+    }
+
+    func testSpecialAndControlKeys() {
+        XCTAssertEqual(encode(.enter), "\r")
+        XCTAssertEqual(encode(.arrowUp), "\u{1B}[A")
+        XCTAssertEqual(encode(.arrowUp, options: KoreKeyEncoderOptions(cursorKeyApplication: true)), "\u{1B}OA")
+        XCTAssertEqual(encode(.c, "c", mods: .control), "\u{03}")
+        XCTAssertEqual(encode(.bracketLeft, "[", mods: .control), "\u{1B}")
+        XCTAssertEqual(encode(.i, "i", mods: .control), "\u{09}")
+        XCTAssertEqual(encode(.a, "a", mods: .option, optionAsAlt: .both), "\u{1B}a")
+        XCTAssertEqual(KoreFallbackKeyEncoding.encode(KoreKeyEvent(action: .release, key: .a, text: "a"),
+                                                      options: KoreKeyEncoderOptions(), optionAsAlt: .none), Data())
+    }
+}

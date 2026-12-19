@@ -7,11 +7,21 @@ import Foundation
 ///
 /// - Marked text (an IME preedit, or a pending dead key) is never sent to
 ///   the PTY; it is shown as an overlay through `.preedit`.
-/// - Text the input method commits while a key is being handled
-///   (`beginKey`...`endKey`) is sent as that key's text through the key
-///   encoder; text committed outside a key (a candidate picked with the
+/// - Text committed while a composition was open (an IME candidate, a
+///   dead key's character) is sent as its own key event with no physical
+///   key, no modifiers and no unshifted character, which every encoder
+///   mode writes as plain text. The key that committed it (Enter, Space,
+///   a digit picking a candidate, Tab) is not sent, so kitty report-all
+///   cannot turn it into `CSI 13 u` and lose the text. Only an arrow is
+///   sent after the text, as Ghostty replays it: Up, Down and Right
+///   always, Left only with a modifier (Korean input methods commit on an
+///   arrow and leave the caret in place for a plain Left). This is
+///   Ghostty's `committedTextAction` / `shouldReplayCommittedPreeditKey`.
+/// - Text committed with no composition open (plain layout typing,
+///   Option-composed characters) goes through the encoder as the key's
+///   text. Text committed outside a key (a candidate picked with the
 ///   mouse, dictation, the iOS software keyboard) is sent as typed text.
-///   Neither is ever a bracketed paste.
+///   None of it is ever a bracketed paste.
 /// - A key that changed or ended a composition without committing text
 ///   (Backspace inside a Japanese preedit, Escape cancelling it) is
 ///   encoded as composing, which sends nothing.
@@ -68,8 +78,21 @@ public final class KoreTextInputComposer {
         accumulator = nil
         let wasComposing = markedBeforeKey
         markedBeforeKey = false
+        let composing = hasMarkedText || wasComposing
+        if wasComposing, !committed.isEmpty {
+            for text in committed where !Self.isControlInput(text, composing: composing) {
+                output(.key(Self.committedText(text, action: event.action)))
+            }
+            if Self.replaysAfterCommit(event) {
+                var key = event
+                key.composing = false
+                key.text = ""
+                output(.key(key))
+            }
+            return true
+        }
         if !committed.isEmpty {
-            for text in committed {
+            for text in committed where !Self.isControlInput(text, composing: composing) {
                 var key = event
                 key.composing = false
                 // The encoder drops control characters and works from the key.
@@ -82,6 +105,32 @@ public final class KoreTextInputComposer {
         key.composing = hasMarkedText || wasComposing
         output(.key(key))
         return !key.composing
+    }
+
+    /// Committed text as Ghostty's `committedTextAction` sends it: a key
+    /// event with no physical key, modifiers or unshifted character, which
+    /// the encoder writes as the text in every mode.
+    public static func committedText(_ text: String, action: KoreKeyAction = .press) -> KoreKeyEvent {
+        KoreKeyEvent(action: action == .release ? .press : action, key: .unidentified, text: text, unshiftedCodepoint: 0)
+    }
+
+    /// A lone C0 control character typed while composing belongs to the
+    /// input method (Ghostty's `shouldSuppressComposingControlInput`).
+    static func isControlInput(_ text: String, composing: Bool) -> Bool {
+        guard composing, text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first else { return false }
+        return scalar.value < 0x20
+    }
+
+    /// Keys Ghostty's macOS view sends again after they committed a
+    /// composition (`shouldReplayCommittedPreeditKey`).
+    static func replaysAfterCommit(_ event: KoreKeyEvent) -> Bool {
+        guard event.action != .release else { return false }
+        switch event.key {
+        case .arrowUp, .arrowDown, .arrowRight: return true
+        // Korean input methods leave the caret in place for a plain Left.
+        case .arrowLeft: return !event.modifiers.core.isEmpty
+        default: return false
+        }
     }
 
     // MARK: Input method callbacks
