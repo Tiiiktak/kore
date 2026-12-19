@@ -3507,6 +3507,10 @@ pub struct ServerStatus {
     /// Kore-only: the daemon's federation node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
+    /// Kore-only: count of foreign PTYs/checkpoints preserved for absent home daemons
+    /// (boot step 4; omitted when zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_blocks: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -738,6 +738,34 @@ impl EventBus {
         Self::publish_locked(&mut g, event, addressee, call_id);
     }
 
+    /// Publish an ordered burst of broadcast events atomically under one lock so
+    /// multi-event transitions (e.g. `block_created` -> `window_created` ->
+    /// `active_window_changed` -> `session_view_changed`) never interleave.
+    pub fn publish_batch(&self, events: impl IntoIterator<Item = Event>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            Self::publish_locked(&mut g, ev, None, None);
+        }
+    }
+
+    /// Return whether `client_id` currently has an active (non-Lost) connection.
+    pub fn is_client_connected(&self, client_id: &kore_proto::object_model::ClientId) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.clients
+            .get(client_id)
+            .is_some_and(|r| r.connection_state == ConnectionState::Connected)
+    }
+
+    /// Remove `session_id` from every client's `joined` set without emitting
+    /// `client_disconnected` (used by `session.destroy`, where `session_destroyed`
+    /// is the last event about the session).
+    pub fn detach_all_from_session(&self, session_id: &SessionId) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for rec in g.clients.values_mut() {
+            rec.joined.remove(session_id);
+        }
+    }
+
     fn publish_locked(
         g: &mut EventBusInner,
         event: Event,

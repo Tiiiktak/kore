@@ -35,11 +35,13 @@ use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
 use crate::boot;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
 use crate::event_bus::EventBus;
+use crate::hosts_store::HostsStore;
 use crate::identity::NodeIdentity;
 use crate::layout_tree::LayoutTree;
 use crate::model_store::{object_model_path, ModelStore};
 use crate::notify::NotifyDispatcher;
 use crate::relay_client::RelayController;
+use crate::runtime_state::RuntimeState;
 use crate::share_store::unix_now;
 use crate::state_store::WorkbenchStore;
 use crate::sysinfo::detect_self_ip;
@@ -229,6 +231,14 @@ pub struct DaemonState {
     pub event_bus: EventBus,
     /// Short-lived 15s idempotency cache for v2.1 create RPCs.
     pub rpc_idempotency: RpcIdempotencyCache,
+    /// Runtime-only v2.1 state (ownership, focus history, undo holds, perform broker).
+    pub runtime: RuntimeState,
+    /// Persistent v2.1 host list store (`hosts.json`).
+    pub hosts_store: HostsStore,
+    /// Configurable server limits (64 sessions / 64 windows / 64 panes / 1024 blocks).
+    pub limits: kore_proto::object_model::ServerLimits,
+    /// Shutdown signal triggered by `server.stop`.
+    pub shutdown_notify: Arc<tokio::sync::Notify>,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
@@ -351,6 +361,10 @@ impl DaemonState {
             model_store,
             event_bus: EventBus::new(),
             rpc_idempotency: RpcIdempotencyCache::new(),
+            runtime: RuntimeState::new(),
+            hosts_store: HostsStore::open(runtime_dir),
+            limits: kore_proto::object_model::ServerLimits::default(),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             pty,
             store,
             cluster,
@@ -544,6 +558,16 @@ impl DaemonState {
         }
         let st = self.clone();
         let _ = tokio::task::spawn_blocking(move || st.model_remove_block(&block_id)).await;
+    }
+
+    pub fn with_limits(mut self, limits: kore_proto::object_model::ServerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_runtime(mut self, runtime: RuntimeState) -> Self {
+        self.runtime = runtime;
+        self
     }
 
     pub fn notify_roster(&self) {
@@ -938,11 +962,31 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     let global_bridge = state.spawn_global_event_bridge();
     let grace_state = state.clone();
     let grace_reaper = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
             let expired = grace_state.event_bus.sweep_expired_clients();
+            let mut kill_ids = Vec::new();
             for (cid, blocks) in expired {
+                let fail_calls = grace_state.runtime.fail_performs_for_client(&cid);
+                for call_id in fail_calls {
+                    grace_state.event_bus.mark_call_ended(&cid, &call_id);
+                }
+                let (hold_kills, hold_events) = grace_state.runtime.release_all_client_holds(&cid);
+                kill_ids.extend(hold_kills);
+                let owner_events = grace_state.model_store.read_locked(|store| {
+                    grace_state.runtime.release_client_ownership(
+                        &cid,
+                        |bid| store.block(bid).map(|b| b.session_id.clone()),
+                        |c| grace_state.event_bus.is_client_connected(c),
+                    )
+                });
+                if !hold_events.is_empty() {
+                    grace_state.event_bus.publish_batch(hold_events);
+                }
+                if !owner_events.is_empty() {
+                    grace_state.event_bus.publish_batch(owner_events);
+                }
                 for bid in blocks {
                     let _ = grace_state.pty.own_block(
                         bid.as_str(),
@@ -952,6 +996,20 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
                     );
                 }
             }
+            let (exp_kills, exp_events) = grace_state.runtime.sweep_expired_holds();
+            if !exp_events.is_empty() {
+                grace_state.event_bus.publish_batch(exp_events);
+            }
+            kill_ids.extend(exp_kills);
+            for bid in kill_ids {
+                let _ = grace_state.pty.kill_block(bid.as_str());
+                grace_state.model_store.set_local_pty(bid.clone(), None);
+                grace_state
+                    .input_dedup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .purge_block(bid.as_str());
+            }
         }
     });
     let uds_handle =
@@ -960,6 +1018,7 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     let shutdown_pty = Arc::clone(&pty);
     let shutdown_model = Arc::clone(&boot.model_store);
     let shutdown_sock = sock_path.clone();
+    let shutdown_sig = Arc::clone(&state.shutdown_notify);
 
     if let Some(listener) = tcp_listener {
         let bound_addr = listener.local_addr()?;
@@ -967,7 +1026,10 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         let app = build_router(state);
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_sig.notified() => {}
+                }
                 info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
                 let _ = shutdown_model.flush_sync();
                 shutdown_pty.flush_checkpoints();
@@ -976,7 +1038,10 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             .await?;
     } else {
         info!(uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening (local UDS only)");
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown_sig.notified() => {}
+        }
         info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
         let _ = shutdown_model.flush_sync();
         shutdown_pty.flush_checkpoints();

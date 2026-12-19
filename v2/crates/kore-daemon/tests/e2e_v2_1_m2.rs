@@ -585,7 +585,9 @@ async fn e2e_m2_rpc_rest_aliases_access_levels_and_ghostsnp_negotiation() {
     uds.read_to_end(&mut raw_uds).await.unwrap();
     let uds_txt = String::from_utf8_lossy(&raw_uds);
     assert!(
-        uds_txt.contains("not_supported") && !uds_txt.contains("refused"),
+        uds_txt.contains("200 OK")
+            && uds_txt.contains("\"generation\"")
+            && !uds_txt.contains("refused"),
         "local UDS must pass Access::Local check, got: {uds_txt}"
     );
 

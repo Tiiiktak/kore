@@ -152,6 +152,7 @@ pub async fn run_ws_session_with_hello_timeout(
     let ord_auth = auth.clone();
     let ord_cid = hs.client_id.clone();
     let ord_conn = hs.conn_id;
+    let ord_dedup = hs.dedup_key.clone();
     let ordered_worker = tokio::spawn(async move {
         while let Some(job) = ordered_rx.recv().await {
             dispatch_ws_request(
@@ -159,10 +160,12 @@ pub async fn run_ws_session_with_hello_timeout(
                 &ord_auth,
                 &ord_cid,
                 ord_conn,
+                &ord_dedup,
                 job.id,
                 &job.method,
                 job.payload.as_ref(),
-            );
+            )
+            .await;
         }
     });
 
@@ -199,6 +202,14 @@ pub async fn run_ws_session_with_hello_timeout(
     let _ = tokio::time::timeout(Duration::from_millis(200), ordered_worker).await;
     ctx.cleanup().await;
     ctx.st.event_bus.on_disconnect(&ctx.client_id, ctx.conn_id);
+    // Fail any in-flight `client.perform` calls addressed to this client if it is now Lost,
+    // replacing their events in the replay ring with `call_ended` tombstones (§Resume).
+    if !ctx.st.event_bus.is_client_connected(&ctx.client_id) {
+        let ended = ctx.st.runtime.fail_performs_for_client(&ctx.client_id);
+        for call_id in ended {
+            ctx.st.event_bus.mark_call_ended(&ctx.client_id, &call_id);
+        }
+    }
     ctx.outbox.close();
 }
 
@@ -541,6 +552,7 @@ impl SessionCtx {
                     let auth = self.auth.clone();
                     let cid = self.client_id.clone();
                     let conn = self.conn_id;
+                    let dedup = self.dedup_key.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         dispatch_ws_request(
@@ -548,10 +560,12 @@ impl SessionCtx {
                             &auth,
                             &cid,
                             conn,
+                            &dedup,
                             req.id,
                             &req.method,
                             req.payload.as_ref(),
-                        );
+                        )
+                        .await;
                     });
                 }
             }

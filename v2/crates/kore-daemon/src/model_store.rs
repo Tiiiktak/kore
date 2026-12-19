@@ -223,6 +223,114 @@ impl ModelStore {
         f(g.booted.store())
     }
 
+    /// Atomically mutate, check invariants, persist per [`StoreChange`] / [`FlushTracker`],
+    /// swap in memory ONLY if disk persistence succeeded, and run `on_committed`
+    /// while STILL holding `store_lock` (Ordering Rule 2).
+    ///
+    /// On `Err(RpcError)` from `mutate`, or on invariant/disk failure, in-memory state
+    /// and `FlushTracker` remain completely untouched and `on_committed` is NOT called;
+    /// instead `on_err` runs under `store_lock` (for WS `ResponseFrame` enqueueing).
+    pub fn mutate_and_commit<R, M, C, E>(
+        &self,
+        change: StoreChange,
+        mutate: M,
+        on_committed: C,
+        on_err: E,
+    ) -> Result<R, kore_proto::object_model::RpcError>
+    where
+        M: FnOnce(&mut ObjectModelStore) -> Result<R, kore_proto::object_model::RpcError>,
+        C: FnOnce(&ObjectModelStore, &R),
+        E: FnOnce(&kore_proto::object_model::RpcError),
+    {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut booted_copy = g.booted.clone();
+        let mut tracker_copy = g.tracker;
+
+        let out = match mutate(booted_copy.store_mut()) {
+            Ok(v) => v,
+            Err(err) => {
+                on_err(&err);
+                return Err(err);
+            }
+        };
+
+        if let Err(violation) = booted_copy.store().check_invariants() {
+            let err = kore_proto::object_model::RpcError::new(
+                kore_proto::object_model::ErrorCode::Internal,
+                format!("store invariant violation after mutation: {violation}"),
+            );
+            on_err(&err);
+            return Err(err);
+        }
+
+        let action = tracker_copy.record(change);
+        let need_sync = matches!(change, StoreChange::Unrevisioned | StoreChange::SyncRevision)
+            || action == FlushAction::Sync;
+
+        if need_sync {
+            let ticket = tracker_copy.begin_write();
+            let bytes = match serde_json::to_vec_pretty(booted_copy.store()) {
+                Ok(b) => b,
+                Err(e) => {
+                    let err = kore_proto::object_model::RpcError::new(
+                        kore_proto::object_model::ErrorCode::Internal,
+                        format!("serialize object_model.json: {e}"),
+                    );
+                    on_err(&err);
+                    return Err(err);
+                }
+            };
+            match commit_bytes_fenced(&self.path, &bytes, &self.writer_lock, &ticket) {
+                Ok(true) => tracker_copy.finish_write(ticket),
+                Ok(false) => tracker_copy.superseded(ticket),
+                Err(e) => {
+                    let err = kore_proto::object_model::RpcError::new(
+                        kore_proto::object_model::ErrorCode::Internal,
+                        format!("persist object_model.json: {e}"),
+                    );
+                    on_err(&err);
+                    return Err(err);
+                }
+            }
+            g.booted = booted_copy;
+            g.tracker = tracker_copy;
+            on_committed(g.booted.store(), &out);
+            return Ok(out);
+        }
+
+        g.booted = booted_copy;
+        g.tracker = tracker_copy;
+        on_committed(g.booted.store(), &out);
+
+        if action == FlushAction::Background {
+            let ticket = g.tracker.begin_write();
+            if let Ok(bytes) = serde_json::to_vec_pretty(g.booted.store()) {
+                let path = self.path.clone();
+                let writer_lock = Arc::clone(&self.writer_lock);
+                let inner = Arc::clone(&self.inner);
+                drop(g);
+                tokio::task::spawn_blocking(move || {
+                    match commit_bytes_fenced(&path, &bytes, &writer_lock, &ticket) {
+                        Ok(true) => {
+                            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.tracker.finish_write(ticket);
+                        }
+                        Ok(false) => {
+                            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.tracker.superseded(ticket);
+                        }
+                        Err(e) => {
+                            warn!(path = %path.display(), error = %e, "background object_model.json flush failed");
+                            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.tracker.abandon_write(ticket);
+                        }
+                    }
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Snapshot the current [`ObjectModelStore`] under `store_lock`.
     pub fn snapshot(&self) -> ObjectModelStore {
         self.inner
