@@ -71,7 +71,6 @@ public struct KoreHTTPClient: Sendable {
         self.session = session
     }
 
-    @available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *)
     public func send(path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
         let request = try endpoint.request(path: path, method: method, body: body)
         let (data, response) = try await session.data(for: request)

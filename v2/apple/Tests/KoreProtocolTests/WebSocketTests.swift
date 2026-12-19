@@ -28,7 +28,6 @@ private actor MockSocket: KoreSocketTransport {
 }
 private enum TestError: Error { case failed }
 
-@available(macOS 12.0, iOS 15.0, tvOS 15.0, watchOS 8.0, *)
 final class WebSocketTests: XCTestCase {
     let hello = #"{"t":"hello","version":"v2","host_id":"host","node_ip":"10.0.0.1","proto":2,"client_id":"client"}"#
 

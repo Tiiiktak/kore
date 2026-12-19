@@ -1,10 +1,11 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "KoreProtocol",
-    // Rex's minimums. Tools 5.9 has no .v15/.v26 constants, hence strings.
-    platforms: [.macOS("15.0"), .iOS("26.0")],
+    // Rex's minimums. Without them SwiftPM targets macOS 10.13, where the
+    // renderer's CoreText/AppKit/Metal calls are unavailable.
+    platforms: [.macOS(.v15), .iOS(.v26)],
     products: [
         .library(name: "KoreProtocol", targets: ["KoreProtocol"]),
         // Separate product so protocol-only consumers do not fetch or link
@@ -22,5 +23,6 @@ let package = Package(
         .target(name: "KoreTerminalCore", dependencies: ["KoreProtocol", "GhosttyVt"]),
         .testTarget(name: "KoreProtocolTests", dependencies: ["KoreProtocol"], linkerSettings: [.linkedLibrary("z")]),
         .testTarget(name: "KoreTerminalCoreTests", dependencies: ["KoreTerminalCore", "KoreProtocol"])
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )
