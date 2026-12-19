@@ -550,11 +550,19 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
     let _ = http.delete(format!("{base2}/api/v2/blocks/{b2}")).bearer_auth(token)
         .send().await.unwrap().error_for_status().unwrap();
     let _ = state2.pty.write_input(&b1, bytes::Bytes::from_static(b"exit\r")).unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let _ = http.get(format!("{base2}/api/v2/roster")).bearer_auth(token)
-        .send().await.unwrap().error_for_status().unwrap();
-    let after_exit: Value = http.get(format!("{base2}/api/v2/layout/tree")).bearer_auth(token)
-        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    // Shell exit is observed asynchronously; poll the roster refresh until the
+    // leaf collapses instead of assuming a fixed delay.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let after_exit: Value = loop {
+        let _ = http.get(format!("{base2}/api/v2/roster")).bearer_auth(token)
+            .send().await.unwrap().error_for_status().unwrap();
+        let tree: Value = http.get(format!("{base2}/api/v2/layout/tree")).bearer_auth(token)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        if tree["tree"]["root"].is_null() || std::time::Instant::now() >= deadline {
+            break tree;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(after_exit["tree"]["root"].is_null(), "exited block must leave the layout: {after_exit}");
 
     // A persisted dormant checkpoint must rejoin the layout when woken.
