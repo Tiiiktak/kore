@@ -460,7 +460,9 @@ impl VtEngine for GhosttyVtEngine {
         }
         if !snap.scrollback_ansi.is_empty() {
             self.feed(snap.scrollback_ansi.as_bytes());
-            self.feed(b"\r\n");
+            // One CRLF per screen row pushes every history line above the
+            // screen; the ED 2 below would otherwise drop the ones still on it.
+            self.feed(&b"\r\n".repeat(usize::from(self.size.rows)));
         }
         if (snap.mode_bits & mode_bits::ALT_SCREEN) != 0 {
             self.feed(b"\x1b[?1049h");
@@ -689,6 +691,80 @@ mod tests {
             &events[0],
             TerminalMetadataEvent::Progress(event) if event.state == ProgressState::Remove
         ));
+    }
+
+    #[test]
+    fn restore_snapshot_keeps_every_history_line_across_the_viewport_erase() {
+        // Six history lines on a four-row screen: after feeding them, the
+        // last four still sit on the screen. restore_snapshot must push all
+        // of them into scrollback before its ED 2 clears the screen.
+        let snap = ViewportSnapshot {
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                pixel_w: 0,
+                pixel_h: 0,
+            },
+            cursor: CursorState {
+                x: 3,
+                y: 1,
+                visible: true,
+                style: 0,
+            },
+            mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
+            seq: 42,
+            scrollback_lines: 6,
+            title: String::new(),
+            cwd: String::new(),
+            viewport_ansi: "top\r\nnow".to_string(),
+            scrollback_ansi: (0..6)
+                .map(|i| format!("old {i}"))
+                .collect::<Vec<_>>()
+                .join("\r\n"),
+        };
+        let mut engine = GhosttyVtEngine::new(PaneSize::default(), 100);
+        engine.restore_snapshot(&snap);
+
+        assert_eq!(engine.scrollback_len(), 6);
+        let (start, total, lines) = engine.scrollback_slice(None, 6);
+        assert_eq!((start, total), (0, 6));
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|line| strip_ansi(line).trim_end().to_string())
+            .collect();
+        assert_eq!(
+            plain,
+            (0..6).map(|i| format!("old {i}")).collect::<Vec<_>>()
+        );
+
+        let screen = engine.plain_text_tail(4, true);
+        let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert_eq!(rows.first().copied(), Some("top"));
+        assert_eq!(rows.get(1).copied(), Some("now"));
+        assert_eq!(engine.cursor().y, 1);
+        assert_eq!(engine.cursor().x, 3);
+    }
+
+    fn strip_ansi(value: &str) -> String {
+        let mut out = String::new();
+        let mut chars = value.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                } else {
+                    chars.next();
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 
     #[test]

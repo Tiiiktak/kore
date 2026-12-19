@@ -150,7 +150,7 @@ public final class KoreVTEngine {
             feed(snapshot.scrollbackANSI)
             // One line feed per screen row pushes every history line above
             // the screen; the erase below would otherwise drop the ones still
-            // on it. (kore-vt's restore_snapshot feeds a single CRLF.)
+            // on it. kore-vt's restore_snapshot does the same.
             feed(String(repeating: "\r\n", count: rows))
         }
         if snapshot.modeBits & KoreTerminalMode.altScreen != 0 {
