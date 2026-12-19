@@ -2554,6 +2554,75 @@ pub struct Listener {
     pub primary: Option<bool>,
 }
 
+/// `server.config_reload` result (rex-api/server.config_reload.txt).
+/// `diagnostics` is required and empty when there are none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigReloadResponse {
+    pub generation: u64,
+    #[serde(deserialize_with = "null_default")]
+    pub diagnostics: Vec<Value>,
+}
+
+/// `kore.terminal.format` arguments (rex-api/com.superlogical.terminal.format.txt).
+/// The `extra_*` flags apply only to the `vt` format.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalFormatArgs {
+    /// `text` (default), `html`, or `vt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwrap: Option<bool>,
+    /// Zero or left out: the whole output, or `too_large` if it doesn't fit
+    /// in one reply. Values above [`FORMAT_MAX_BYTES`] are lowered to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_charsets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_cursor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_hyperlink: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_keyboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_kitty_keyboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_modes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_palette: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_protection: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_pwd: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_scrolling_region: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_style: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_tabstops: Option<bool>,
+}
+
+/// The cap on `format` and `blob_read` `max_bytes` (960 KiB).
+pub const FORMAT_MAX_BYTES: u64 = 983_040;
+
+/// `kore.terminal.format` result. With `id` set, `content` is the first
+/// part; read the rest with `blob_read` from offset `content.len()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalFormatResult {
+    pub content: String,
+    /// Sent only when the request set `max_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eof: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Sent only when the request set `max_bytes`; left out when 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostsListResponse {
     #[serde(default, deserialize_with = "null_default")]
@@ -3458,6 +3527,19 @@ pub enum Attach {
     Joined,
 }
 
+/// Which principals may call a method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Any authenticated principal the method's other rules allow.
+    Any,
+    /// Kore: the local Unix socket or a bearer-token principal; never a
+    /// share link. Otherwise `refused` (403).
+    Owner,
+    /// Rex `Local: true`: only over the local Unix socket. Otherwise
+    /// `refused` (403), as Rex fails "with status 403".
+    Local,
+}
+
 /// Where a method can be called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
@@ -3476,10 +3558,15 @@ pub struct MethodSpec {
     pub surface: Surface,
     /// Same name and contract as the Rex method.
     pub rex: bool,
+    pub access: Access,
 }
 
 const fn m(name: &'static str, ordered: bool, attach: Attach, surface: Surface, rex: bool) -> MethodSpec {
-    MethodSpec { name, ordered, attach, surface, rex }
+    MethodSpec { name, ordered, attach, surface, rex, access: Access::Any }
+}
+
+const fn restricted(spec: MethodSpec, access: Access) -> MethodSpec {
+    MethodSpec { access, ..spec }
 }
 
 use Attach::{Any as A, Joined as J, None as N};
@@ -3562,11 +3649,11 @@ pub const METHODS: &[MethodSpec] = &[
     m("server.status", false, N, B, true),
     m("server.version", false, N, B, true),
     m("server.whoami", false, N, B, true),
-    m("server.config_reload", false, N, B, true),
-    m("server.stop", false, N, B, true),
+    restricted(m("server.config_reload", false, N, B, true), Access::Local),
+    restricted(m("server.stop", false, N, B, true), Access::Owner),
     m("hosts.list", false, N, B, true),
-    m("hosts.put", false, N, B, true),
-    m("hosts.remove", false, N, B, true),
+    restricted(m("hosts.put", false, N, B, true), Access::Owner),
+    restricted(m("hosts.remove", false, N, B, true), Access::Owner),
     m("help.all", false, N, B, true),
 ];
 
@@ -4781,8 +4868,30 @@ mod tests {
         assert_eq!(rest_path("session.view").as_deref(), Some("/api/v2/call/session.view"));
         assert_eq!(rest_path("data.connect"), None);
         assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
+        assert_eq!(method("server.config_reload").unwrap().access, Access::Local, "Rex: Local: true");
+        let restricted: Vec<_> = METHODS.iter().filter(|m| m.access != Access::Any).map(|m| m.name).collect();
+        assert_eq!(restricted, ["server.config_reload", "server.stop", "hosts.put", "hosts.remove"]);
         assert!(method("session.nope").is_none());
         assert!(TERMINAL_METHODS.contains(&"format"));
+    }
+
+    #[test]
+    fn golden_terminal_format_and_config_reload() {
+        let all: TerminalFormatArgs = golden(
+            r#"{"format": "vt", "trim": true, "unwrap": false, "max_bytes": 65536, "extra_charsets": true, "extra_cursor": true,
+              "extra_hyperlink": true, "extra_keyboard": true, "extra_kitty_keyboard": true, "extra_modes": true,
+              "extra_palette": true, "extra_protection": true, "extra_pwd": true, "extra_scrolling_region": true,
+              "extra_style": true, "extra_tabstops": true}"#,
+        );
+        assert_eq!(all.max_bytes, Some(65536));
+        let none: TerminalFormatArgs = golden("{}");
+        assert_eq!(none.format, None, "format is optional and defaults to text");
+        assert!(serde_json::from_str::<TerminalFormatArgs>(r#"{"extra_sixel": true}"#).is_err());
+        golden::<TerminalFormatResult>(r#"{"content": "$ ls"}"#);
+        let part: TerminalFormatResult = golden(r#"{"content": "abc", "eof": false, "id": 7, "total": 9000}"#);
+        assert_eq!(part.id, Some(7));
+        golden::<ConfigReloadResponse>(r#"{"generation": 2, "diagnostics": []}"#);
+        assert!(serde_json::from_str::<ConfigReloadResponse>(r#"{"generation": 2}"#).is_err(), "diagnostics is required");
     }
 
     #[test]

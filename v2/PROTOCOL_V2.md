@@ -215,7 +215,7 @@ Status: draft for the server team. Nothing in this section is implemented yet. T
 
 Kore mirrors Rex 1:1 wherever Rex has the concept: same method names, same request and response JSON, same error codes, same ordering rules. Differences are listed explicitly under "Kore-only differences". Each Rex fact cites its source:
 
-- `rex-api/<method>.txt` is the exact `rex api describe <method>` output of Rex 1.0.1 (API revision 31). These are ground truth.
+- `rex-api/<method>.txt` is the exact `rex api describe <method>` output of Rex. These are ground truth. The version, Rex 1.0.1 with API revision 31, comes from the study, not from the describe files.
 - `rex-cli-study/03` is `rex-cli-study/03-api-actions-lua-protocol.md`, an earlier study of the Rex binary and live frames. It is unverified. Facts that rest only on it are marked "(study)". `rex-cli-study/01` and `/02` are the same study's hook and CLI chapters.
 - `rex-agent-guide` is `specs/rex-mac-src/rex-agent-guide.md`, the agent guide shipped with Rex, and `rex-cli-help/<command>.txt` is `rex <command> --help`. Both are secondary sources.
 
@@ -304,7 +304,9 @@ Client
 - A dropped connection keeps the client ID, attachments, and scripts for 60 seconds with `connection_state: lost`, so it can reconnect. A client that wasn't attached to anything and had no scripts leaves at once, as short-lived CLI clients usually do (rex-api/client.list.txt). Kore counts an `attach_all` as an attachment for this rule (Kore reading; Rex doesn't say). Reconnecting with the `reconnect_token` within the grace period keeps the client (see Resume; study for the token).
 
 Undo
-- Each client has one server-wide stack of undoable closes (block, window, session). `client.undo_close` reopens the newest one with the same IDs, owned by the caller, at its old place, and moves focus there for every attached client. There is no redo. Leaving the session frees the caller's held blocks there at once. Nothing left fails with `not_found` (rex-api/client.undo_close.txt).
+- Each client has one server-wide stack of undoable closes (block, window, session). `client.undo_close` reopens the newest one with the same IDs at its old place, and moves focus there for every attached client. There is no redo. Leaving the session frees the caller's held blocks there at once. Nothing left fails with `not_found` (rex-api/client.undo_close.txt).
+- A reopened block or window comes back owned by the caller, its block the window's focused block, its window active.
+- A reopened session comes back at its place in the session list with the same ID, as it was destroyed, with its active window and focus. `session_created` announces it, then `session_moved` unless it is last. No client is attached to it, the caller included, and its blocks have no owner: attach to it as to a new session. The caller's own undoable closes in that session stay on its stack; other clients' are freed (rex-api/client.undo_close.txt).
 - Kore keeps the PTY running during the hold. Today's undo (`/api/v2/undo-close`) respawns a new shell in the same cwd and is removed.
 
 ### `session.view`: revisioned snapshot
@@ -576,7 +578,7 @@ Commands that wait for a program (`kore run --wait`, `kore wait`) exit with the 
 
 Every method is a `/ws` request frame `{"t":"request","id","method":"<name>","payload":<request>}`. Methods marked REST are also `POST /api/v2/call/<name>` with the request as the JSON body; the response body is the method's result, and an error is `{"error":{"code","message","status"}}` with that HTTP status. A REST call has no connection, so it acts as a short-lived `kind: cli` client attached with `attach_all` for the duration of the call: `undoable` has no effect and ownership is unchanged. Read-only aliases: `GET /api/v2/sessions` (`session.list`), `GET /api/v2/sessions/:session_id/view`, `GET /api/v2/sessions/:session_id/blocks`, `GET /api/v2/clients` (`client.list`), `GET /api/v2/help` (`help.all`), `GET /api/v2/status` (`server.status`).
 
-The request and response JSON of each method is exactly the cited Rex file's, plus the Kore-only fields named in the notes. `?` marks optional fields. The Rust types are in `kore_proto::object_model`. "WS" means `/ws` only. "O" marks an ordered method (ordering rule 6).
+The request and response JSON of each method is exactly the cited Rex file's, plus the Kore-only fields named in the notes. `?` marks optional fields. "Local only" means the local Unix socket only (Rex `Local: true`); "owner only" means the local socket or a bearer-token principal, never a share link (Kore choice, open question 8). `MethodSpec::access` records both. The Rust types are in `kore_proto::object_model`. "WS" means `/ws` only. "O" marks an ordered method (ordering rule 6).
 
 Session lifecycle and attachment
 
@@ -673,12 +675,12 @@ Targets, server, and hosts
 |---|---|---|---|---|
 | `target.resolve` | REST | `{kinds, queries, context?, scope?}` -> `{results: [{query, status, target?, candidates?, reason?}]}` | `bad_request` (2) | rex-api/target.resolve.txt |
 | `target.complete` | REST | `{kinds, prefix, context?, scope?}` -> `{completions: [{value, form, target}]}` | `bad_request` (2) | rex-api/target.complete.txt |
-| `server.status` | REST | `{}` -> `{pid, instance_id, host_id?, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?, node_id?}` | none | rex-api/server.status.txt |
+| `server.status` | REST | `{}` -> `{pid, instance_id, host_id?, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?, node_id?}`. `host_id` is optional, as in Rex. Kore never sends Rex's `tailscale` and `pairing`; `version`, `boot_id`, and `node_id` are Kore-only | none | rex-api/server.status.txt |
 | `server.version`, `server.whoami` | REST | as Rex | none | rex-api/server.version.txt, rex-api/server.whoami.txt |
-| `server.config_reload` | REST | `{}` -> `{generation, diagnostics?}`; sends `keymap_changed` to every client, and `hosts_changed` if the host list changed | none | rex-api/server.config_reload.txt |
-| `server.stop` | REST | `{if_idle?}` -> `{}` | `conflict` (1) busy with `if_idle` | study |
+| `server.config_reload` | REST, local only | `{}` -> `{generation, diagnostics}` (`diagnostics` required, empty when none); a file that fails to load doesn't fail the call. Sends `keymap_changed` to every client, and `hosts_changed` if the host list changed. Rex accepts it only over the local socket (`Local: true`); elsewhere, including Kore's TCP REST, it fails with `refused` (403) | `refused` (1) | rex-api/server.config_reload.txt |
+| `server.stop` | REST, owner only | `{if_idle?}` -> `{}` | `conflict` (1) busy with `if_idle`; `refused` (1) share principal | study |
 | `hosts.list` | REST | `{}` -> `{hosts: [HostEntry], hash, diagnostics?}` | `conflict` (1) broken store | rex-api/hosts.list.txt |
-| `hosts.put`, `hosts.remove` | REST | as Rex; replace `POST /api/v2/peers` | `bad_request` (2) | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
+| `hosts.put`, `hosts.remove` | REST, owner only | as Rex; replace `POST /api/v2/peers`. A put or remove that changes the list sends `hosts_changed` to every client; removing an absent host is not an error | `bad_request` (2) a field fails a check or a malformed `id`; `conflict` (1) duplicate label ignoring case, or a broken host store; `not_supported` (2) no state directory; `too_large` (2) the store would exceed 1 MiB; `refused` (1) share principal | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
 | `help.all` | REST | `{}` -> `{methods, block_types}` generated from `METHODS` and creator schemas | none | rex-api/help.all.txt |
 
 Not provided by Kore. Calls fail with `method_not_found`; flavors of a missing creator aren't in `block_creator.list`, so creating one fails with `not_found`.
@@ -692,7 +694,7 @@ Block methods of `kore.terminal` (Rex `com.superlogical.terminal.*`, rex-api/com
 | Kore method | Replaces | Notes |
 |---|---|---|
 | `kore.terminal.write` | `POST /api/v2/blocks/input` | `{data}`; Kore adds `client_seq` dedup |
-| `kore.terminal.format` | `GET /api/v2/blocks/capture` | `{format: text\|html\|vt, trim?, unwrap?, max_bytes?}` |
+| `kore.terminal.format` | `GET /api/v2/blocks/capture` | `{format?: text\|html\|vt, trim?, unwrap?, max_bytes?, extra_charsets?, extra_cursor?, extra_hyperlink?, extra_keyboard?, extra_kitty_keyboard?, extra_modes?, extra_palette?, extra_protection?, extra_pwd?, extra_scrolling_region?, extra_style?, extra_tabstops?}` -> `{content, eof?, id?, total?}` (`TerminalFormatArgs`, `TerminalFormatResult`). `format` defaults to `text`; the `extra_*` flags apply to `vt` only. With `max_bytes` (capped at 983040), a longer output returns its first part with `id`, read on with `blob_read`; without it, output that doesn't fit one reply fails with `too_large` (rex-api/com.superlogical.terminal.format.txt) |
 | `kore.terminal.resize` | `POST /api/v2/blocks/resize`, `own_block` WS lease | applies at once only for the owner or an unowned block |
 | `kore.terminal.size`, `title`, `pwd`, `process`, `modes`, `input_mode`, `clear`, `reset`, `set_theme`, `program_status`, `program_resume_records`, `ports`, `list_dir`, `clipboard_read`, `blob_read`, `upload_begin`, `download_begin` | `GET /api/v2/ports`, `/api/v2/fs/*` for terminal-relative paths, `/api/v2/upload` | same arguments and results as Rex |
 | `kore.terminal.wake` (Kore) | `POST /api/v2/blocks/wake` | wakes a dormant block |
