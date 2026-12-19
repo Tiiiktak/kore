@@ -354,22 +354,70 @@ final class KoreInputFlowControllerTests: XCTestCase {
         await settle()
         XCTAssertEqual(pendingSeqs(controller), [first, first + 1], "in_flight input stays pending")
         XCTAssertNil(controller.panes["b1"]?.lastError, "in_flight is not shown as an error")
-        // The next ack triggers the resend at once.
+        // An ack of other input does not resend it: only the timer does.
+        let before = sequenced(socket).count
         ack(first + 1)
-        await waitUntil("resent") { sequenced(socket).filter { $0.seq == first }.count == 2 }
+        await settle()
+        XCTAssertEqual(sequenced(socket).count, before, "no resend on an unrelated ack")
+        await waitUntil("timer resend", timeout: 5) { sequenced(socket).filter { $0.seq == first }.count == 2 }
         XCTAssertEqual(sequenced(socket).last?.seq, first)
         XCTAssertEqual(sequenced(socket).last?.bytes, Data("a".utf8))
         ack(first)
         await waitUntil("acked") { pendingSeqs(controller).isEmpty }
+    }
 
-        // With no ack to trigger it, the timer resends.
-        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "c"))
-        await waitUntil("c sent") { sequenced(socket).last?.bytes == Data("c".utf8) }
-        let third = sequenced(socket).last!.seq
-        let before = sequenced(socket).count
-        socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":\#(third),"ok":false,"error":"in_flight"}"#))
-        await waitUntil("timer resend", timeout: 5) { sequenced(socket).count == before + 1 }
-        XCTAssertEqual(sequenced(socket).last?.seq, third)
+    /// The daemon answers `in_flight` to every copy (the original is stuck
+    /// on a half-open old connection): the retries back off.
+    func testInputFlowInFlightRetriesBackOff() async {
+        let controller = await connectedPane()
+        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "a"))
+        await waitUntil("sent") { sequenced(socket).count == 1 }
+        let seq = sequenced(socket)[0].seq
+        let start = ContinuousClock.now
+        var answered = 0
+        while ContinuousClock.now - start < .milliseconds(1600) {
+            let copies = sequenced(socket).filter { $0.seq == seq }.count
+            while answered < copies {
+                socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":\#(seq),"ok":false,"error":"in_flight"}"#))
+                answered += 1
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let copies = sequenced(socket).filter { $0.seq == seq }.count
+        // 100 + 200 + 400 + 800 ms: the original and at most 4 retries.
+        XCTAssertLessThanOrEqual(copies, 5, "retries back off instead of repeating every 100 ms")
+        XCTAssertGreaterThanOrEqual(copies, 4)
+        XCTAssertEqual(Controller.inputRetryDelay(attempt: 0), .milliseconds(100))
+        XCTAssertEqual(Controller.inputRetryDelay(attempt: 3), .milliseconds(800))
+        XCTAssertEqual(Controller.inputRetryDelay(attempt: 20), Controller.inputRetryMaxDelay)
+        ack(seq)
+        await waitUntil("acked") { pendingSeqs(controller).isEmpty }
+    }
+
+    /// A new subscription replays every pending item, so retries from the
+    /// old connection must not send it a second time.
+    func testInputFlowInFlightRetryDoesNotOutliveItsConnection() async {
+        let controller = await connectedPane()
+        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "a"))
+        await waitUntil("sent") { sequenced(socket).count == 1 }
+        let seq = sequenced(socket)[0].seq
+        socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":\#(seq),"ok":false,"error":"in_flight"}"#))
+        await settle()
+        socket.finish()
+        await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(hello())
+        await waitUntil("the replay") { sequenced(socket).count >= 1 }
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(sequenced(socket).filter { $0.seq == seq }.count, 1, "only the replay, no stale retry")
+        ack(seq)
+        await waitUntil("acked") { pendingSeqs(controller).isEmpty }
+    }
+
+    func testInputFlowInFlightForUnknownInputIsNotAnError() async {
+        let controller = await connectedPane()
+        socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":999,"ok":false,"error":"in_flight"}"#))
+        await settle()
+        XCTAssertNil(controller.panes["b1"]?.lastError)
     }
 
     func testInputFlowReconnectMidPasteReplaysInFlightChunksThenContinues() async {
