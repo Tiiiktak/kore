@@ -24,6 +24,8 @@ final class ShellState: ObservableObject {
 struct WorkspaceShellView: View {
     @EnvironmentObject private var model: WorkspaceModel
     @StateObject private var shell = ShellState()
+    /// The Settings window's store; its choices drive the shell live.
+    @ObservedObject private var settings = KoreSettingsWindowController.shared.store
     @Environment(\.colorScheme) private var scheme
     @Environment(\.koreAppearanceStyle) private var style
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -52,6 +54,7 @@ struct WorkspaceShellView: View {
         .background(WorkspaceWindowChrome())
         .environmentObject(shell)
         .environment(\.koreTheme, scheme == .dark ? .koreDark : .merinoLight)
+        .modifier(ShellSettingsEnvironment(settings: settings))
         .sheet(isPresented: $shell.showConnection) { ConnectionView() }
         .overlay(alignment: .top) { banners }
         .frame(minWidth: 520, minHeight: 360)
@@ -175,6 +178,39 @@ private struct SidebarResizeHandle: View {
                 }
                 .onEnded { _ in start = nil })
             .offset(x: 3)
+    }
+}
+#endif
+
+#if os(macOS)
+/// Maps the Settings store's Rex setting values onto KoreDesign's
+/// environment (`interface.panes.density`, `interface.panes.headers`,
+/// `interface.appearance.style`, `interface.appearance.scheme`).
+struct ShellSettingsEnvironment: ViewModifier {
+    @ObservedObject var settings: KoreSettingsStore
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.korePaneDensity, settings.choice(forKey: "interface.panes.density") == "compact" ? .compact : .comfortable)
+            .environment(\.korePaneHeaderVisibility, headers)
+            .environment(\.koreAppearanceStyle, settings.choice(forKey: "interface.appearance.style") == "classic" ? .classic : .glass)
+            .preferredColorScheme(scheme)
+    }
+
+    private var headers: KorePaneHeaderVisibility {
+        switch settings.choice(forKey: "interface.panes.headers") {
+        case "on_hover": return .onHover
+        case "hidden": return .hidden
+        default: return .always
+        }
+    }
+
+    private var scheme: ColorScheme? {
+        switch settings.choice(forKey: "interface.appearance.scheme") {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
     }
 }
 #endif

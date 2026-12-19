@@ -1,5 +1,8 @@
 import SwiftUI
 import KoreProtocol
+#if os(macOS)
+import KoreDesign
+#endif
 
 @main
 struct KoreApp: App {
@@ -17,13 +20,26 @@ struct KoreApp: App {
                     .environmentObject(model)
                     .task { await model.autoConnectFromLaunchArguments() }
                     #if DEBUG && os(macOS)
-                    .onAppear { KoreInputSelfTest.runIfRequested(model: model) }
+                    .onAppear {
+                        KoreInputSelfTest.runIfRequested(model: model)
+                        // Debug: `-KoreOpenSettings interface` opens Settings on that tab.
+                        if let tab = UserDefaults.standard.string(forKey: "KoreOpenSettings") {
+                            KoreSettingsWindowController.shared.show(tab: KoreSettingsTab(rawValue: tab))
+                        }
+                    }
                     #endif
             }
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
+        .commands {
+            // Rex: Settings… (client.settings, cmd+,), in the app menu.
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { KoreSettingsWindowController.shared.show() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+        }
         #endif
     }
 
