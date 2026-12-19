@@ -30,6 +30,10 @@ struct WorkspaceWindowChrome: NSViewRepresentable {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = false
+        // Glass needs a see-through window; Classic draws an opaque canvas
+        // over it, so this costs nothing visible there.
+        window.isOpaque = false
+        window.backgroundColor = .clear
         if window.toolbar == nil {
             let toolbar = NSToolbar(identifier: "kore.workspace")
             toolbar.showsBaselineSeparator = false

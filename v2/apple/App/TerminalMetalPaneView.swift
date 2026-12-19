@@ -52,6 +52,12 @@ private struct TerminalMetalScreenView: View {
     @State private var markedText = ""
     @State private var markedCaret: Int?
     @Environment(\.koreTerminalFont) private var font
+    #if os(macOS)
+    @Environment(\.korePaneFill) private var fill
+    private var clearBackground: Bool { fill.terminalIsClear }
+    #else
+    private let clearBackground = false
+    #endif
 
     init(id: String, screen: KoreTerminalPaneScreen?) {
         self.id = id
@@ -83,6 +89,8 @@ private struct TerminalMetalScreenView: View {
                 preedit: preedit,
                 fontName: font.name,
                 fontSize: font.size,
+                // In Glass the card behind draws the tinted background.
+                drawsOpaqueBackground: !clearBackground,
                 onLayoutChange: { next in
                     layout = next
                     reportSize(next)

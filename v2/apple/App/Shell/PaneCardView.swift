@@ -14,6 +14,7 @@ struct PaneCardView: View {
     @Environment(\.korePaneHeaderVisibility) private var headerVisibility
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.korePaneFill) private var fill
     let id: String
     @State private var hovering = false
 
@@ -37,7 +38,7 @@ struct PaneCardView: View {
                     .transition(.opacity)
             }
         }
-        .background(PaneChrome.background)
+        .background(PaneChrome.background.opacity(fill.opacity))
         .environment(\.colorScheme, PaneChrome.isDark ? .dark : .light)
         .clipShape(RoundedRectangle(cornerRadius: density.paneRadius, style: .continuous))
         .overlay(

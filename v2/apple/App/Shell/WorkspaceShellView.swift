@@ -33,7 +33,6 @@ struct WorkspaceShellView: View {
     /// The Settings window's store; its choices drive the shell live.
     @ObservedObject private var settings = KoreSettingsWindowController.shared.store
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.koreAppearanceStyle) private var style
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -54,7 +53,7 @@ struct WorkspaceShellView: View {
                     .padding(.leading, shell.sidebarVisible ? 0 : ShellMetrics.cardInset)
             }
         }
-        .background(backdrop.ignoresSafeArea())
+        .background(WindowBackdrop().ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .animation(KoreAnimationStyle.snappy.animation(reduceMotion: reduceMotion), value: shell.sidebarVisible)
         .background(WorkspaceWindowChrome { window in
@@ -69,16 +68,6 @@ struct WorkspaceShellView: View {
         .overlay { if shell.paletteVisible { CommandPaletteView(shell: shell).transition(.opacity) } }
         .overlay(alignment: .bottom) { SequenceHintView() }
         .frame(minWidth: 520, minHeight: 360)
-    }
-
-    /// Glass windows blend the desktop; Classic is an opaque canvas.
-    @ViewBuilder private var backdrop: some View {
-        if style == .glass {
-            ShellColors.canvas(scheme).opacity(0.86)
-                .background(.regularMaterial)
-        } else {
-            ShellColors.canvas(scheme)
-        }
     }
 
     private var collapsedTopRow: some View {
@@ -200,13 +189,19 @@ private struct SidebarResizeHandle: View {
 struct ShellSettingsEnvironment: ViewModifier {
     @ObservedObject var settings: KoreSettingsStore
     var fontSizeOffset: Double = 0
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var style: KoreAppearanceStyle {
+        settings.choice(forKey: "interface.appearance.style") == "classic" ? .classic : .glass
+    }
 
     func body(content: Content) -> some View {
         content
             .environment(\.koreTerminalFont, font)
             .environment(\.korePaneDensity, settings.choice(forKey: "interface.panes.density") == "compact" ? .compact : .comfortable)
             .environment(\.korePaneHeaderVisibility, headers)
-            .environment(\.koreAppearanceStyle, settings.choice(forKey: "interface.appearance.style") == "classic" ? .classic : .glass)
+            .environment(\.koreAppearanceStyle, style)
+            .environment(\.korePaneFill, PaneFill.resolve(style: style, reduceTransparency: reduceTransparency))
             .preferredColorScheme(scheme)
     }
 
