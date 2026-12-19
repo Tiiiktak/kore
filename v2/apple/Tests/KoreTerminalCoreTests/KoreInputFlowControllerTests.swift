@@ -246,25 +246,38 @@ final class KoreInputFlowControllerTests: XCTestCase {
                       "the key follows the paste's end marker")
     }
 
-    func testInputFlowReleaseDuringAPasteQueuesBehindItAndRepeatsAreDropped() async throws {
-        try XCTSkipUnless(Controller.usesEngine)
-        let controller = await connectedPane()
+    /// Kitty keyboard: disambiguate (1) and report event types (2).
+    private func enableKittyReportEvents(_ controller: Controller) async {
         let sub = controller.panes["b1"]!.subID
-        // Kitty keyboard: disambiguate (1) and report event types (2).
         let kitty = "\u{1B}[>3u"
         socket.emit(.binary(BinaryFrame(type: .termData, subID: sub, seq: 10 + UInt64(kitty.utf8.count),
                                         payload: Data(kitty.utf8)).encode()))
-        let release = KoreKeyEvent(action: .release, key: .a, text: "a")
+        let release = KoreKeyEvent(action: .release, key: .a, text: "")
         await waitUntil("report-events") { !controller.encodeKey(blockID: "b1", release).isEmpty }
-        let repeatKey = KoreKeyEvent(action: .repeat, key: .a, text: "a")
+    }
+
+    func testInputFlowDuringAPasteOnlyKittyRepeatReportsAreDropped() async throws {
+        try XCTSkipUnless(Controller.usesEngine)
+        let controller = await connectedPane()
+        await enableKittyReportEvents(controller)
+        let arrowRepeat = KoreKeyEvent(action: .repeat, key: .arrowRight, text: "")
+        XCTAssertTrue(Controller.isKittyRepeatReport(controller.encodeKey(blockID: "b1", arrowRepeat)))
+        let release = KoreKeyEvent(action: .release, key: .a, text: "")
         let releaseBytes = controller.encodeKey(blockID: "b1", release)
+        // Committed IME text on an auto-repeat keyDown, and a text key repeat.
+        let imeRepeat = KoreTextInputComposer.committedText("中", action: .repeat)
+        let textRepeat = KoreKeyEvent(action: .repeat, key: .a, text: "a")
+        let imeBytes = controller.encodeKey(blockID: "b1", imeRepeat)
+        let textBytes = controller.encodeKey(blockID: "b1", textRepeat)
 
         // A paste larger than the low-water mark of chunks.
         let paste = String(repeating: "x", count: Controller.maxInputChunkBytes * (Controller.keyEventLowWater + 4))
         XCTAssertTrue(controller.sendPaste(blockID: "b1", paste))
         XCTAssertGreaterThanOrEqual(controller.panes["b1"]!.input.backlog, Controller.keyEventLowWater)
         XCTAssertTrue(controller.sendKey(blockID: "b1", KoreKeyEvent(action: .press, key: .a, text: "a")))
-        XCTAssertFalse(controller.sendKey(blockID: "b1", repeatKey), "a repeat behind a queued paste is dropped")
+        XCTAssertFalse(controller.sendKey(blockID: "b1", arrowRepeat), "a repeat report behind a paste is dropped")
+        XCTAssertTrue(controller.sendKey(blockID: "b1", imeRepeat), "committed IME text is never dropped")
+        XCTAssertTrue(controller.sendKey(blockID: "b1", textRepeat), "a repeat that carries text is never dropped")
         XCTAssertTrue(controller.sendKey(blockID: "b1", release), "a release is never dropped")
 
         var acked = Set<UInt64>()
@@ -272,7 +285,38 @@ final class KoreInputFlowControllerTests: XCTestCase {
         let sent = inputs(socket)
         XCTAssertFalse(sent.contains { $0.seq == 0 }, "nothing overtook the paste")
         assertConsecutive(sent.map(\.seq))
-        XCTAssertEqual(sent.last?.bytes, releaseBytes, "the release follows its press")
+        XCTAssertEqual(Array(sent.suffix(3).map(\.bytes)), [imeBytes, textBytes, releaseBytes],
+                       "text and the release follow the press in order")
+    }
+
+    func testInputFlowKittyRepeatReportsBeyondTheLowWaterGoUnsequenced() async throws {
+        try XCTSkipUnless(Controller.usesEngine)
+        let controller = await connectedPane()
+        await enableKittyReportEvents(controller)
+        let arrowRepeat = KoreKeyEvent(action: .repeat, key: .arrowRight, text: "")
+        for _ in 0..<300 { XCTAssertTrue(controller.sendKey(blockID: "b1", arrowRepeat)) }
+        let release = KoreKeyEvent(action: .release, key: .arrowRight, text: "")
+        XCTAssertTrue(controller.sendKey(blockID: "b1", release))
+        await waitUntil("every key") { inputs(socket).count == 301 }
+
+        let sent = inputs(socket)
+        let low = Controller.keyEventLowWater
+        XCTAssertTrue(sent.prefix(low).allSatisfy { $0.seq != 0 }, "reports up to the low-water mark are sequenced")
+        XCTAssertTrue(sent[low..<300].allSatisfy { $0.seq == 0 }, "reports beyond it go out fire-and-forget")
+        XCTAssertNotEqual(sent.last?.seq, 0, "a release is always sequenced")
+        assertConsecutive(sequenced(socket).map(\.seq))
+    }
+
+    func testKittyRepeatReportRecognisesOnlyEventTypeTwo() {
+        func r(_ s: String) -> Bool { Controller.isKittyRepeatReport(Data(s.utf8)) }
+        XCTAssertTrue(r("\u{1B}[1;1:2C"))
+        XCTAssertTrue(r("\u{1B}[97;1:2u"))
+        XCTAssertTrue(r("\u{1B}[97;5:2;97u"))
+        XCTAssertFalse(r("\u{1B}[97;1:3u"), "release")
+        XCTAssertFalse(r("\u{1B}[97;1u"), "press")
+        XCTAssertFalse(r("\u{1B}[C"))
+        XCTAssertFalse(r("a"))
+        XCTAssertFalse(r("\u{1B}[1;1:22C"))
     }
 
     // MARK: Reconnect and restart
@@ -355,29 +399,23 @@ final class KoreInputFlowControllerTests: XCTestCase {
 
     // MARK: Bounded pending (key repeat)
 
-    func testInputFlowKeyRepeatsBeyondTheLowWaterGoUnsequenced() async {
+    func testInputFlowLegacyKeyRepeatsAreTextAndAllDelivered() async {
         let controller = await connectedPane()
         let repeatKey = KoreKeyEvent(action: .repeat, key: .a, text: "a")
         for _ in 0..<300 {
-            XCTAssertTrue(controller.sendKey(blockID: "b1", repeatKey))
+            XCTAssertTrue(controller.sendKey(blockID: "b1", repeatKey), "a text repeat is never dropped")
             XCTAssertLessThanOrEqual(controller.inFlightInputCount(blockID: "b1"), Controller.maxInFlightInputs)
         }
         XCTAssertTrue(controller.sendKey(blockID: "b1", KoreKeyEvent(key: .b, text: "b")))
-        await waitUntil("every key") { inputs(socket).count == 301 }
-
-        let sent = inputs(socket)
-        let low = Controller.keyEventLowWater
-        XCTAssertTrue(sent.prefix(low).allSatisfy { $0.seq != 0 && $0.bytes == Data("a".utf8) },
-                      "repeats up to the low-water mark are sequenced")
-        XCTAssertTrue(sent[low..<300].allSatisfy { $0.seq == 0 }, "repeats beyond it go out fire-and-forget")
-        XCTAssertEqual(sent.last?.bytes, Data("b".utf8))
-        XCTAssertNotEqual(sent.last?.seq, 0, "a press is always sequenced")
-        assertConsecutive(sequenced(socket).map(\.seq))
-        XCTAssertEqual(controller.inFlightInputCount(blockID: "b1"), low + 1)
 
         var acked = Set<UInt64>()
         await drain(controller, acked: &acked, maxInFlight: Controller.maxInFlightInputs)
-        XCTAssertEqual(acked.count, low + 1, "the press was delivered and acknowledged")
+        let sent = inputs(socket)
+        XCTAssertEqual(sent.count, 301)
+        XCTAssertTrue(sent.allSatisfy { $0.seq != 0 }, "every repeat is sequenced, so it survives a reconnect")
+        XCTAssertEqual(sent.last?.bytes, Data("b".utf8))
+        assertConsecutive(sent.map(\.seq))
+        XCTAssertEqual(acked.count, 301)
     }
 
     func testInputFlowPressesBeyondTheCapWaitInTheQueue() async {

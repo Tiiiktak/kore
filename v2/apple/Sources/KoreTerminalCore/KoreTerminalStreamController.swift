@@ -465,23 +465,40 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// daemon's mode bits) and sends it. Returns false when the key sends
     /// nothing in the current modes, or nothing could be sent.
     ///
-    /// Presses are always sequenced and never dropped; under a backlog they
-    /// wait in the send queue. Repeats and releases (kitty report-events)
-    /// can arrive faster than a stalled connection acks, so once the pane's
-    /// backlog reaches `keyEventLowWater` they stop taking `client_seq`s:
-    /// with nothing queued they go out fire-and-forget, which keeps their
-    /// order; with input queued a repeat is dropped (a later one carries the
-    /// same key) and a release joins the queue behind it, so it never
-    /// overtakes its press.
+    /// Anything that reaches the program as input (text, a legacy repeat,
+    /// which encodes like a press, committed IME text) and every release is
+    /// sequenced and never dropped; under a backlog it waits in the send
+    /// queue. Only a kitty repeat *report* (event type 2, sent because the
+    /// program asked for report-events) is disposable: a held key can make
+    /// these faster than a stalled connection acks, so once the pane's
+    /// backlog reaches `keyEventLowWater` they stop taking `client_seq`s.
+    /// With nothing queued one goes out fire-and-forget, which keeps its
+    /// order; with input queued it is dropped (the next repeat or the
+    /// release reports the same key).
     @discardableResult
     public func sendKey(blockID: String, _ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Bool {
         let bytes = encodeKey(blockID: blockID, event, optionAsAlt: optionAsAlt)
         guard !bytes.isEmpty else { return false }
-        if event.action != .press, let input = panes[blockID]?.input, input.backlog >= Self.keyEventLowWater {
-            if input.outgoing.isEmpty { return sendInput(blockID: blockID, bytes: bytes, sequenced: false) }
-            if event.action == .repeat { return false }
+        if event.action == .repeat, event.key != .unidentified, Self.isKittyRepeatReport(bytes),
+           let input = panes[blockID]?.input, input.backlog >= Self.keyEventLowWater {
+            guard input.outgoing.isEmpty else { return false }
+            return sendInput(blockID: blockID, bytes: bytes, sequenced: false)
         }
         return sendInput(blockID: blockID, bytes: bytes)
+    }
+
+    /// Whether `bytes` is one kitty keyboard CSI whose event type is repeat
+    /// (`CSI code;mods:2[;text] final`), as opposed to text.
+    nonisolated static func isKittyRepeatReport(_ bytes: Data) -> Bool {
+        let b = [UInt8](bytes)
+        guard b.count >= 4, b[0] == 0x1B, b[1] == UInt8(ascii: "["),
+              let final = b.last, (0x40...0x7E).contains(final) else { return false }
+        let params = b[2..<(b.count - 1)]
+        guard params.allSatisfy({ (0x30...0x3F).contains($0) }) else { return false }
+        let fields = params.split(separator: UInt8(ascii: ";"), omittingEmptySubsequences: false)
+        guard fields.count >= 2 else { return false }
+        let sub = fields[1].split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false)
+        return sub.count >= 2 && Array(sub[1]) == [UInt8(ascii: "2")]
     }
 
     /// The bytes `sendKey` would send.
@@ -567,7 +584,10 @@ public final class KoreTerminalStreamController: ObservableObject {
 
     /// Encodes a mouse event at a cell of the published grid with the
     /// engine's mouse encoder and sends it. Returns false when nothing was
-    /// sent (mouse not reported, or the mode ignores this event).
+    /// sent (mouse not reported, or the mode ignores this event). Mouse
+    /// reports go fire-and-forget, so while a paste is still queued they are
+    /// refused rather than landing inside it: clicks and wheel steps during a
+    /// large paste are dropped.
     @discardableResult
     public func sendMouse(blockID: String, _ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
                           modifiers: KoreMouseModifiers = [], buttonsHeld: Bool = false) -> Bool {

@@ -295,7 +295,8 @@ final class LiveDaemonE2ETests: XCTestCase {
         // raw and silent so neither the 4 KiB canonical line limit nor
         // echo is involved; the text has no line breaks or control bytes.
         let pasteSize = 10 * 1024 * 1024
-        type("stty -echo -icanon min 1; echo kore-ready-$((40+3)); head -c \(pasteSize) | wc -c | sed 's/^ */WC:/'; stty sane\r")
+        // The bytes land in a file, so a short count can be measured.
+        type("kf=$(mktemp); stty -echo -icanon min 1; echo kore-ready-$((40+3)); head -c \(pasteSize) > \"$kf\"; wc -c < \"$kf\" | sed 's/^ */WC:/'; stty sane\r")
         try await live.wait("wc reader", timeout: 10) {
             count("kore-ready-43") == 1 && live.render.engine.modeBits & KoreTerminalMode.bracketedPaste == 0
         }
@@ -313,7 +314,19 @@ final class LiveDaemonE2ETests: XCTestCase {
             peakQueued = max(peakQueued, controller.queuedInputCount(blockID: id))
             return controller.queuedInputCount(blockID: id) == 0 && controller.inFlightInputCount(blockID: id) == 0
         }
-        try await live.wait("wc count", timeout: 60) { live.allLines().contains { $0.hasPrefix("WC:") } }
+        // Every chunk is acked once the daemon wrote it, but under load the
+        // shell side can lag; allow 120 s, and on a timeout report how many
+        // bytes did arrive (Ctrl+C stops `head`; ISIG stays on).
+        do {
+            try await live.wait("wc count", timeout: 120, quiet: true) { live.allLines().contains { $0.hasPrefix("WC:") } }
+        } catch {
+            type("\u{03}")
+            type("stty sane; wc -c < \"$kf\" | sed 's/^ */GOT:/'\r")
+            try? await live.wait("byte count", timeout: 15, quiet: true) { live.allLines().contains { $0.hasPrefix("GOT:") } }
+            let got = live.allLines().last { $0.hasPrefix("GOT:") } ?? "unknown"
+            XCTFail("timed out waiting for wc count; PTY received \(got) of \(pasteSize) bytes; errors: \(live.errors)")
+            throw error
+        }
         let pasteSeconds = Date().timeIntervalSince(pasteStart)
         XCTAssertEqual(live.allLines().last { $0.hasPrefix("WC:") }, "WC:\(pasteSize)", "every pasted byte arrived")
         XCTAssertLessThanOrEqual(peakInFlight, KoreTerminalStreamController.maxInFlightBulkInputs)
@@ -447,13 +460,14 @@ private final class LiveSession {
     }
 
     /// Publishes once per 16 ms until the condition holds.
-    func wait(_ what: String, timeout: TimeInterval, _ condition: () -> Bool) async throws {
+    /// With `quiet` a timeout only throws, so the caller can report it.
+    func wait(_ what: String, timeout: TimeInterval, quiet: Bool = false, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             publish()
             if condition() { return }
             guard Date() < deadline else {
-                XCTFail("timed out waiting for \(what); errors: \(errors); screen:\n\(gridLines().joined(separator: "\n"))")
+                if !quiet { XCTFail("timed out waiting for \(what); errors: \(errors); screen:\n\(gridLines().joined(separator: "\n"))") }
                 throw CancellationError()
             }
             try await Task.sleep(nanoseconds: 16_000_000)
