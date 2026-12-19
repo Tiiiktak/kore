@@ -1662,17 +1662,99 @@ impl ClientSelfInfo {
 /// Max bytes of `hello.client.instance_id`.
 pub const INSTANCE_ID_MAX_BYTES: usize = 64;
 
-/// The key of the input-dedup cache (section 2.1.1) for one block: the
-/// principal plus the client's `instance_id`, so a reconnect that gets a new
-/// `client_id` still deduplicates, and one principal can't collide with
-/// another's key. Without a usable `instance_id`, the server-minted
-/// `client_id` is the key, and a client that gets `resumed: false` must drop
-/// its unacked input.
-pub fn input_dedup_key(principal: &Principal, instance_id: Option<&str>, client_id: &ClientId) -> String {
+/// Who a client is, as the server authenticated it: the stable identity
+/// behind a [`Principal`]. `Principal::display` can be out of date or shared
+/// (rex-api/client.list.txt), so it never identifies anyone. Server-side
+/// only: it is never sent, and it never holds a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PrincipalIdentity {
+    /// `peer`: a Unix socket client, by its uid.
+    Peer { uid: i64 },
+    /// `token`: a bearer token over TCP, by the token's ID, never its secret.
+    Token { token_id: String },
+    /// `share`: a share link, by the share's ID.
+    Share { share_id: String },
+    /// `node`: a federated peer daemon, by its `node_id`.
+    Node { node_id: NodeId },
+    /// `anonymous`: not identified, so never the same as anyone else.
+    Anonymous,
+}
+
+/// The key of the input-dedup cache (section 2.1.1), together with the
+/// `block_id`. One `client_seq` counter per key and block covers every
+/// input path: binary `TERM_INPUT`, the `term_input` message,
+/// `kore.terminal.write` (also through `block.method`), and `block.event`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum InputDedupKey {
+    /// A principal's client process or tab, across reconnects that end
+    /// with a new `client_id`.
+    Instance { principal: PrincipalIdentity, instance_id: String },
+    /// No usable `instance_id`, or an anonymous principal: the
+    /// server-minted `client_id`. A client that gets `resumed: false` must
+    /// drop its unacked input.
+    Client(ClientId),
+}
+
+impl InputDedupKey {
+    /// The `instance_id` the home sends in its `RemoteBridge` hello when it
+    /// forwards this key's input to the node running the block. The node
+    /// sees the hub as a `node` principal, so its own key is
+    /// `Instance { Node { hub }, forwarded }`: distinct per originating key,
+    /// at most [`INSTANCE_ID_MAX_BYTES`], and free of the originating
+    /// principal's details.
+    pub fn forwarded_instance_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut part = |s: &str| {
+            h.update((s.len() as u32).to_be_bytes());
+            h.update(s.as_bytes());
+        };
+        match self {
+            InputDedupKey::Client(c) => {
+                part("client");
+                part(c.as_str());
+            }
+            InputDedupKey::Instance { principal, instance_id } => {
+                part("instance");
+                match principal {
+                    PrincipalIdentity::Peer { uid } => {
+                        part("peer");
+                        part(&uid.to_string());
+                    }
+                    PrincipalIdentity::Token { token_id } => {
+                        part("token");
+                        part(token_id);
+                    }
+                    PrincipalIdentity::Share { share_id } => {
+                        part("share");
+                        part(share_id);
+                    }
+                    PrincipalIdentity::Node { node_id } => {
+                        part("node");
+                        part(&node_id.0);
+                    }
+                    PrincipalIdentity::Anonymous => part("anonymous"),
+                }
+                part(instance_id);
+            }
+        }
+        let digest = h.finalize();
+        let hex: String = digest[..24].iter().map(|b| format!("{b:02x}")).collect();
+        format!("fwd-{hex}")
+    }
+}
+
+/// The input-dedup key of a client: its principal's stable identity plus its
+/// `instance_id`, so a reconnect that gets a new `client_id` still
+/// deduplicates, and no principal shares a window with another. The key is
+/// structured, so no choice of `instance_id` can collide with another
+/// principal's key. Without a usable `instance_id`, or for an anonymous
+/// principal, the server-minted `client_id` is the key.
+pub fn input_dedup_key(principal: &PrincipalIdentity, instance_id: Option<&str>, client_id: &ClientId) -> InputDedupKey {
     let usable = instance_id.filter(|i| !i.is_empty() && i.len() <= INSTANCE_ID_MAX_BYTES && !i.chars().any(char::is_control));
-    match usable {
-        Some(i) => format!("{}/{}/{}#{i}", principal.kind, principal.transport, principal.display),
-        None => client_id.as_str().to_string(),
+    match (usable, principal) {
+        (Some(_), PrincipalIdentity::Anonymous) | (None, _) => InputDedupKey::Client(client_id.clone()),
+        (Some(i), p) => InputDedupKey::Instance { principal: p.clone(), instance_id: i.to_string() },
     }
 }
 
@@ -4998,15 +5080,40 @@ mod tests {
 
     #[test]
     fn input_dedup_key_survives_a_new_client_id() {
-        let p = Principal { kind: "token".into(), transport: "tcp".into(), display: "token".into(), ..Default::default() };
-        let other = Principal { kind: "share".into(), ..p.clone() };
+        let p = PrincipalIdentity::Token { token_id: "tok-1".into() };
+        let other = PrincipalIdentity::Share { share_id: "tok-1".into() };
         let (c1, c2) = (ClientId::from_uuid(1), ClientId::from_uuid(2));
+        let by_client = |c: &ClientId| InputDedupKey::Client(c.clone());
         let k1 = input_dedup_key(&p, Some("tab-7f3a"), &c1);
         assert_eq!(k1, input_dedup_key(&p, Some("tab-7f3a"), &c2), "a failed resume mints a new client_id; the key stays");
-        assert_ne!(k1, input_dedup_key(&other, Some("tab-7f3a"), &c1), "keys are per principal");
-        assert_eq!(input_dedup_key(&p, None, &c1), c1.as_str());
-        assert_eq!(input_dedup_key(&p, Some(""), &c1), c1.as_str());
-        assert_eq!(input_dedup_key(&p, Some(&"x".repeat(65)), &c1), c1.as_str());
+        assert_ne!(k1, input_dedup_key(&other, Some("tab-7f3a"), &c1), "keys are per principal kind");
+        assert_eq!(input_dedup_key(&p, None, &c1), by_client(&c1));
+        assert_eq!(input_dedup_key(&p, Some(""), &c1), by_client(&c1));
+        assert_eq!(input_dedup_key(&p, Some(&"x".repeat(65)), &c1), by_client(&c1));
+        // Two share links (or two peers) with the same display name are
+        // still two principals: the key never uses `display`.
+        let (s1, s2) = (PrincipalIdentity::Share { share_id: "s1".into() }, PrincipalIdentity::Share { share_id: "s2".into() });
+        assert_ne!(input_dedup_key(&s1, Some("tab-1"), &c1), input_dedup_key(&s2, Some("tab-1"), &c2));
+        let (u501, u502) = (PrincipalIdentity::Peer { uid: 501 }, PrincipalIdentity::Peer { uid: 502 });
+        assert_ne!(input_dedup_key(&u501, Some("tab-1"), &c1), input_dedup_key(&u502, Some("tab-1"), &c2));
+        // Separators in instance_id can't forge another principal's key.
+        let a = PrincipalIdentity::Token { token_id: "a#b".into() };
+        let a2 = PrincipalIdentity::Token { token_id: "a".into() };
+        assert_ne!(input_dedup_key(&a, Some("c"), &c1), input_dedup_key(&a2, Some("b#c"), &c1));
+        assert_ne!(
+            input_dedup_key(&a, Some("c"), &c1).forwarded_instance_id(),
+            input_dedup_key(&a2, Some("b#c"), &c1).forwarded_instance_id()
+        );
+        // Anonymous principals never share a window.
+        let anon = PrincipalIdentity::Anonymous;
+        assert_ne!(input_dedup_key(&anon, Some("tab-1"), &c1), input_dedup_key(&anon, Some("tab-1"), &c2));
+        // The forwarded instance_id is stable, valid as an instance_id, and per key.
+        let fwd = k1.forwarded_instance_id();
+        assert_eq!(fwd, input_dedup_key(&p, Some("tab-7f3a"), &c2).forwarded_instance_id());
+        assert!(fwd.len() <= INSTANCE_ID_MAX_BYTES && fwd.starts_with("fwd-"));
+        assert_ne!(fwd, input_dedup_key(&other, Some("tab-7f3a"), &c1).forwarded_instance_id());
+        let hub = PrincipalIdentity::Node { node_id: "n-hub".into() };
+        assert!(matches!(input_dedup_key(&hub, Some(&fwd), &c1), InputDedupKey::Instance { .. }));
         let hello: ControlHello =
             serde_json::from_str(r#"{"t":"hello","reconnect_token":"tok","client":{"kind":"app","platform":"web","instance_id":"tab-7f3a"}}"#)
                 .map(|f: ClientFrame| match f {
