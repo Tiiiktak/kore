@@ -531,6 +531,17 @@ final class GlyphAtlasTests: XCTestCase {
         XCTAssertGreaterThan(small.resetCount, 0, "a full colour atlas resets instead of growing")
     }
 
+    func testGlyphTooLargeForAtlasIsBlankAndDoesNotReset() throws {
+        let big = KoreTerminalFont(pointSize: 40, scale: 2)
+        let atlas = KoreGlyphAtlas(font: big, initialSize: 32, maxSize: 32, maxColorSize: 32)
+        let dot = try XCTUnwrap(atlas.glyph(for: KoreGlyphKey(text: ".")))
+        XCTAssertNil(atlas.glyph(for: KoreGlyphKey(text: "M")), "taller than the whole atlas")
+        XCTAssertNil(atlas.glyph(for: KoreGlyphKey(text: "M")))
+        XCTAssertEqual(atlas.resetCount, 0, "an unplaceable glyph must not empty the atlas")
+        XCTAssertEqual(atlas.rasterizedCount, 2, "the unplaceable key is cached as blank")
+        XCTAssertEqual(atlas.glyph(for: KoreGlyphKey(text: ".")), dot)
+    }
+
     func testRealAtlasBuildTime200x60() {
         let grid = KoreSampleGrid.dense(cols: 200, rows: 60)
         let atlas = KoreGlyphAtlas(font: font)
@@ -675,6 +686,93 @@ final class MetalRendererTests: XCTestCase {
         fresh.update(grid: b)
         let target = try OffscreenTarget(renderer: renderer, cols: 20, rows: 10)
         XCTAssertEqual(try target.render(renderer), try target.render(fresh), "row 3 matches a full render of B")
+    }
+
+    /// Checks that every glyph instance points at the atlas entry its cell
+    /// currently maps to.
+    private func assertGlyphsMatchAtlas(_ renderer: KoreMetalRenderer, _ grid: KoreTerminalGrid,
+                                        file: StaticString = #filePath, line: UInt = #line) {
+        let resets = renderer.atlas.resetCount
+        for row in 0..<grid.rows {
+            for col in 0..<grid.cols {
+                let cell = grid[row, col]
+                guard cell.width > 0 else { continue }
+                let span = min(Int(cell.width), grid.cols - col)
+                let key = KoreGlyphKey(text: cell.text, variant: KoreFontVariant(style: cell.style), span: UInt8(span))
+                let entry = renderer.atlas.glyph(for: key)
+                let instance = renderer.builder.glyphs[row * grid.cols + col]
+                XCTAssertEqual(instance.isEmpty ? nil : instance.atlasOrigin, entry?.atlasOrigin,
+                               "stale glyph at \(row),\(col)", file: file, line: line)
+            }
+        }
+        XCTAssertEqual(renderer.atlas.resetCount, resets, "verification lookups were all cache hits", file: file, line: line)
+    }
+
+    func testAtlasResetDuringIncrementalUpdateRebuildsAndUploadsEveryRow() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let limits = KoreMetalRenderer.AtlasLimits(initialSize: 128, maxSize: 128, maxColorSize: 64)
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2, atlasLimits: limits)
+        var grid = KoreTerminalGrid(cols: 10, rows: 4)
+        for col in 0..<10 {
+            grid[0, col] = KoreCell(text: String(UnicodeScalar(UInt8(65 + col))))
+            grid[1, col] = KoreCell(text: String(UnicodeScalar(UInt8(97 + col))))
+        }
+        grid.generation = 1
+        renderer.update(grid: grid)
+        let target = try OffscreenTarget(renderer: renderer, cols: 10, rows: 4)
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight { _ = try target.render(renderer) }
+
+        // Replace row 3 with new CJK glyphs until the atlas has to reset
+        // in the middle of a single-row update.
+        var scalar = 0x4E00
+        var resetSeen = false
+        for _ in 0..<40 {
+            let resets = renderer.atlas.resetCount
+            for col in stride(from: 0, to: 10, by: 2) {
+                grid[3, col] = KoreCell(text: String(UnicodeScalar(UInt32(scalar))!), width: 2)
+                grid[3, col + 1] = KoreCell(text: "", width: 0)
+                scalar += 1
+            }
+            grid.generation += 1
+            grid.dirtyRows = IndexSet([3])
+            renderer.update(grid: grid)
+            if renderer.atlas.resetCount != resets { resetSeen = true; break }
+            XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([3]))
+            for _ in 0..<KoreMetalRenderer.maxFramesInFlight { _ = try target.render(renderer) }
+        }
+        XCTAssertTrue(resetSeen, "the small atlas filled up")
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet(0..<4), "a reset rebuilds rows outside the hint")
+        assertGlyphsMatchAtlas(renderer, grid)
+
+        var pixels: [UInt8] = []
+        for _ in 0..<KoreMetalRenderer.maxFramesInFlight {
+            pixels = try target.render(renderer)
+            XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<4), "every in-flight slot receives every row")
+        }
+        _ = try target.render(renderer)
+        XCTAssertEqual(renderer.lastUploadedRows, IndexSet())
+
+        let fresh = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2, atlasLimits: limits)
+        fresh.update(grid: grid)
+        XCTAssertEqual(pixels, try target.render(fresh), "matches a renderer that never reset")
+    }
+
+    func testUnplaceableGlyphOnScreenDoesNotResetAtlasEachUpdate() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let limits = KoreMetalRenderer.AtlasLimits(initialSize: 32, maxSize: 32, maxColorSize: 32)
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 40, scale: 2, atlasLimits: limits)
+        var grid = KoreTerminalGrid(cols: 4, rows: 2)
+        grid[0, 0] = KoreCell(text: "M")
+        grid[0, 1] = KoreCell(text: ".")
+        grid.generation = 1
+        renderer.update(grid: grid)
+        grid[1, 0] = KoreCell(text: ".")
+        grid.generation = 2
+        grid.dirtyRows = IndexSet([0, 1])
+        renderer.update(grid: grid)
+        XCTAssertEqual(renderer.atlas.resetCount, 0)
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([0, 1]))
+        assertGlyphsMatchAtlas(renderer, grid)
     }
 
     func testRendersSampleGridOffscreen() throws {

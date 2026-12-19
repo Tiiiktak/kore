@@ -117,6 +117,7 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
     private var grayscalePacker: KoreAtlasPacker
     private var colorPacker: KoreAtlasPacker
     private var cache: [KoreGlyphKey: KoreGlyphEntry] = [:]
+    /// Keys that draw nothing: whitespace, no ink, or too large to place.
     private var blanks: Set<KoreGlyphKey> = []
 
     /// The CPU copies are kept because growing an atlas re-uploads its old
@@ -144,7 +145,12 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
             return nil
         }
         rasterizedCount += 1
-        guard let origin = place(raster) else { return nil }
+        guard let origin = place(raster) else {
+            // Larger than an empty atlas at its size limit: draw nothing
+            // rather than emptying the atlas on every lookup.
+            blanks.insert(key)
+            return nil
+        }
         let entry = KoreGlyphEntry(
             atlasOrigin: SIMD2(UInt16(origin.x), UInt16(origin.y)),
             size: SIMD2(UInt16(raster.width), UInt16(raster.height)),
@@ -162,6 +168,9 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
     }
 
     private func place(_ raster: KoreRasterizedGlyph) -> SIMD2<Int>? {
+        let limit = raster.isColor ? maxColorSize : maxSize
+        let padding = raster.isColor ? colorPacker.padding : grayscalePacker.padding
+        guard raster.width + padding * 2 <= limit, raster.height + padding * 2 <= limit else { return nil }
         var didReset = false
         while true {
             let packed = raster.isColor
@@ -200,8 +209,8 @@ public final class KoreGlyphAtlas: KoreGlyphSource {
     }
 
     private func reset() {
+        // `blanks` depends only on the font, so it survives a reset.
         cache.removeAll()
-        blanks.removeAll()
         grayscalePacker.reset()
         colorPacker.reset()
         grayscale.clear()

@@ -43,7 +43,8 @@ public final class KoreMetalRenderer {
     private let queue: MTLCommandQueue
     private let rectPipeline: MTLRenderPipelineState
     private let glyphPipeline: MTLRenderPipelineState
-    private let builder: KoreInstanceBuilder
+    /// Internal so tests can inspect the CPU-side instances.
+    let builder: KoreInstanceBuilder
     private var tracker = KoreRowUploadTracker(bufferCount: KoreMetalRenderer.maxFramesInFlight, rows: 0)
     private var frames: [FrameBuffers] = []
     private var frameIndex = 0
@@ -60,7 +61,24 @@ public final class KoreMetalRenderer {
         var overlays: MTLBuffer?
     }
 
-    public init(device: MTLDevice? = nil, fontName: String? = nil, fontSize: CGFloat = 13, scale: CGFloat = 2) throws {
+    /// Glyph atlas sizes; tests shrink them to force resets.
+    public struct AtlasLimits: Equatable, Sendable {
+        public var initialSize: Int
+        public var maxSize: Int
+        public var maxColorSize: Int
+
+        public init(initialSize: Int = 1024, maxSize: Int = KoreGlyphAtlas.defaultMaxSize,
+                    maxColorSize: Int = KoreGlyphAtlas.defaultMaxColorSize) {
+            self.initialSize = initialSize
+            self.maxSize = maxSize
+            self.maxColorSize = maxColorSize
+        }
+    }
+
+    public let atlasLimits: AtlasLimits
+
+    public init(device: MTLDevice? = nil, fontName: String? = nil, fontSize: CGFloat = 13, scale: CGFloat = 2,
+                atlasLimits: AtlasLimits = AtlasLimits()) throws {
         guard let device = device ?? MTLCreateSystemDefaultDevice() else { throw KoreRendererError.noDevice }
         guard let queue = device.makeCommandQueue() else { throw KoreRendererError.noCommandQueue }
         self.device = device
@@ -73,19 +91,25 @@ public final class KoreMetalRenderer {
         }
         rectPipeline = try Self.makePipeline(device: device, library: library, vertex: "rect_vertex", fragment: "rect_fragment")
         glyphPipeline = try Self.makePipeline(device: device, library: library, vertex: "glyph_vertex", fragment: "glyph_fragment")
+        self.atlasLimits = atlasLimits
         font = KoreTerminalFont(name: fontName, pointSize: fontSize, scale: scale)
-        atlas = KoreGlyphAtlas(font: font)
+        atlas = Self.makeAtlas(font: font, limits: atlasLimits)
         builder = KoreInstanceBuilder(metrics: font.metrics)
         frames = Array(repeating: FrameBuffers(), count: Self.maxFramesInFlight)
     }
 
     public var commandQueue: MTLCommandQueue { queue }
 
+    private static func makeAtlas(font: KoreTerminalFont, limits: AtlasLimits) -> KoreGlyphAtlas {
+        KoreGlyphAtlas(font: font, initialSize: limits.initialSize, maxSize: limits.maxSize,
+                       maxColorSize: limits.maxColorSize)
+    }
+
     /// Changes font or backing scale. Rebuilds the atlas and every row.
     public func setFont(name: String?, size: CGFloat, scale: CGFloat) {
         guard name != font.name || size != font.pointSize || scale != font.scale else { return }
         font = KoreTerminalFont(name: name, pointSize: size, scale: scale)
-        atlas = KoreGlyphAtlas(font: font)
+        atlas = Self.makeAtlas(font: font, limits: atlasLimits)
         builder.metrics = font.metrics
         coverageGeneration = -1
         colorGeneration = -1
@@ -125,13 +149,21 @@ public final class KoreMetalRenderer {
         rebuild(grid, rows: IndexSet(integersIn: 0..<grid.rows))
     }
 
+    /// Full rebuilds allowed after atlas resets within one update.
+    static let maxAtlasRebuilds = 3
+
     private func rebuild(_ grid: KoreTerminalGrid, rows: IndexSet) {
-        let resets = atlas.resetCount
+        var resets = atlas.resetCount
         var rebuilt = builder.build(grid, rows: rows, glyphs: atlas)
-        if atlas.resetCount != resets {
-            // The atlas was emptied mid-build, so glyph coordinates in rows
-            // outside `rows` are stale too.
+        var passes = 0
+        // The atlas was emptied mid-build, so glyph coordinates in every row
+        // are stale, including rows built earlier in this pass. Rebuild until
+        // a whole pass completes without a reset. The bound only matters when
+        // one screen needs more glyphs than a full atlas holds.
+        while atlas.resetCount != resets, passes < Self.maxAtlasRebuilds {
+            resets = atlas.resetCount
             rebuilt = builder.build(grid, rows: nil, glyphs: atlas)
+            passes += 1
         }
         tracker.markDirty(rebuilt)
         lastRebuiltRows = rebuilt
