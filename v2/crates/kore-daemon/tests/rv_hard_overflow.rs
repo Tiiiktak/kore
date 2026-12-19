@@ -1,0 +1,331 @@
+//! Adversarial review: force deterministic PriorityOutbox overflow on the real
+//! `PtyManager` + `run_ws_session` + `spawn_local_pump` stack and verify:
+//! 1. `seq_gap(reason="outbox_overflow")` + fresh `TERM_VIEWPORT`, with zero
+//!    duplicate `TERM_DATA` (`seq <= vp.seq`) and zero silent holes;
+//! 2. Paused subscription evicted by a noisy neighbor burns ~0% CPU (no
+//!    `wait_resync` busy-spin) and emits `seq_gap(outbox_overflow)` + fresh
+//!    `TERM_VIEWPORT` when later resumed with `term_resume(since_seq=0)`.
+mod common;
+
+use std::time::{Duration, Instant};
+
+use kore_daemon::server::DaemonState;
+use kore_daemon::ws::outbox::{PriorityOutbox, WsFrame};
+use kore_daemon::ws::session::run_ws_session;
+use kore_daemon::ws::{unpack_frame, FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_VIEWPORT};
+use kore_proto::model::PaneSize;
+use kore_pty::{CreateBlockOpts, PtyManager};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+async fn make_test_state(host_id: &str, runtime_dir: std::path::PathBuf) -> DaemonState {
+    let pty = PtyManager::boot(host_id.to_string(), runtime_dir.clone())
+        .await
+        .unwrap();
+    DaemonState::new(
+        host_id.to_string(),
+        host_id.to_string(),
+        "test-host".into(),
+        "127.0.0.1".into(),
+        0,
+        "tok-rvhard".into(),
+        None,
+        None,
+        pty,
+        &runtime_dir,
+    )
+}
+
+fn sh(name: &str) -> CreateBlockOpts {
+    CreateBlockOpts {
+        name: Some(name.into()),
+        session_id: None,
+        cwd: Some("/tmp".into()),
+        command: Some(vec!["/bin/sh".into()]),
+        size: Some(PaneSize::clamped(100, 30, 800, 480)),
+        env: Vec::new(),
+        ephemeral: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rv_hard_outbox_overflow_resync_no_dup_no_silent_hole() {
+    let rdir = std::env::temp_dir().join(format!(
+        "kore-rvhard-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let state = make_test_state("host-rvhard", rdir.clone()).await;
+    guard.track(state.pty.clone());
+
+    let blk = state.pty.create_block(sh("flood")).await.unwrap();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+
+    let _hello = out_rx.recv().await.unwrap();
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"sub","id":"f","sub_id":3,"name":blk.name,"since_seq":0}).to_string(),
+        ))
+        .unwrap();
+
+    // Wait for initial viewport.
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let WsFrame::Binary(raw) = frame {
+            if let Some((FTYPE_TERM_VIEWPORT, 3, _, _)) = unpack_frame(&raw) {
+                break;
+            }
+        }
+    }
+
+    // Stall out_rx while flooding PTY until PriorityOutbox deterministically overflows!
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(
+                b"yes 'ROW-abcdefghijklmnopqrstuvwxyz0123456789-0123456789' | head -n 80000; echo FLOOD_DONE\r",
+            ),
+        )
+        .unwrap();
+    let overflow_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < overflow_deadline {
+        let d = outbox.dropped_counts();
+        if d[1] + d[2] > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        outbox.dropped_counts()[1] + outbox.dropped_counts()[2] > 0,
+        "expected PriorityOutbox overflow while reader is stalled"
+    );
+
+    // Let pump enqueue overflow resync while we start draining frames.
+    let mut last_data_seq: Option<u64> = None;
+    let mut last_vp_seq: Option<u64> = None;
+    let mut gap_reasons: Vec<String> = Vec::new();
+    let mut gap_pending = false;
+    let mut dups_after_vp = 0usize;
+    let mut silent_holes = 0usize;
+    let mut data_frames = 0usize;
+    let mut viewports = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut idle = 0;
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+            Err(_) => {
+                idle += 1;
+                if idle >= 2 {
+                    break;
+                }
+                continue;
+            }
+            Ok(None) => break,
+            Ok(Some(WsFrame::Binary(raw))) => {
+                idle = 0;
+                let Some((ft, sid, seq, pl)) = unpack_frame(&raw) else {
+                    continue;
+                };
+                if sid != 3 {
+                    continue;
+                }
+                match ft {
+                    FTYPE_TERM_EVENT => {
+                        if let Ok(v) = serde_json::from_slice::<Value>(pl) {
+                            if v["type"] == "seq_gap" {
+                                gap_reasons.push(v["reason"].as_str().unwrap_or("").to_string());
+                                gap_pending = true;
+                            }
+                        }
+                    }
+                    FTYPE_TERM_VIEWPORT => {
+                        viewports += 1;
+                        last_vp_seq = Some(seq);
+                        last_data_seq = Some(seq);
+                        gap_pending = false;
+                    }
+                    FTYPE_TERM_DATA => {
+                        data_frames += 1;
+                        let start = seq.saturating_sub(pl.len() as u64);
+                        if let Some(vp) = last_vp_seq {
+                            if seq <= vp {
+                                dups_after_vp += 1;
+                            }
+                        }
+                        if let Some(prev) = last_data_seq {
+                            if start > prev && !gap_pending {
+                                silent_holes += 1;
+                            }
+                        }
+                        if last_data_seq.map_or(true, |p| seq > p) {
+                            last_data_seq = Some(seq);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(WsFrame::Text(_))) => {}
+        }
+    }
+    drop(in_tx);
+    let _ = sess_task.await;
+    eprintln!(
+        "data_frames={data_frames} viewports={viewports} gaps={gap_reasons:?} dups_after_vp={dups_after_vp} silent_holes={silent_holes} dropped={:?}",
+        outbox.dropped_counts()
+    );
+    assert!(
+        gap_reasons.iter().any(|r| r == "outbox_overflow"),
+        "no outbox_overflow seq_gap observed: {gap_reasons:?}"
+    );
+    assert!(viewports >= 1, "expected fresh TERM_VIEWPORT after outbox_overflow");
+    assert_eq!(silent_holes, 0, "TERM_DATA hole without seq_gap");
+    assert_eq!(
+        dups_after_vp, 0,
+        "TERM_DATA with seq <= resync TERM_VIEWPORT seq delivered after the viewport"
+    );
+}
+
+fn proc_cpu_ticks() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let rest = &s[s.rfind(')').unwrap() + 2..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_on_resume() {
+    let rdir = std::env::temp_dir().join(format!(
+        "kore-rvhard2-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let state = make_test_state("host-rvhard2", rdir.clone()).await;
+    guard.track(state.pty.clone());
+
+    let c = state.pty.create_block(sh("idle")).await.unwrap();
+    let a = state.pty.create_block(sh("quiet")).await.unwrap();
+    let b = state.pty.create_block(sh("noisy")).await.unwrap();
+
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let _hello = out_rx.recv().await.unwrap();
+
+    for (id, sid, name) in [("c", 1u16, &c.name), ("a", 2, &a.name), ("b", 3, &b.name)] {
+        in_tx
+            .send(WsFrame::Text(
+                json!({"t":"sub","id":id,"sub_id":sid,"name":name}).to_string(),
+            ))
+            .unwrap();
+    }
+    // Drain initial attach viewports for all 3 subs.
+    let mut seen_vps = 0usize;
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < init_deadline && seen_vps < 3 {
+        if let Ok(Some(WsFrame::Binary(raw))) =
+            tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await
+        {
+            if let Some((FTYPE_TERM_VIEWPORT, _, _, _)) = unpack_frame(&raw) {
+                seen_vps += 1;
+            }
+        }
+    }
+    assert_eq!(seen_vps, 3, "expected initial viewports for all 3 subs");
+
+    // Stop reading out_rx: queue frames for quiet sub A, pause A, then flood noisy sub B
+    // until A's queued frames are deterministically evicted from Tier 2 (Background)!
+    state
+        .pty
+        .write_input(
+            &a.id,
+            bytes::Bytes::from_static(b"for j in 1 2 3 4 5 6 7 8; do echo quiet-$j; done\r"),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    in_tx
+        .send(WsFrame::Text(json!({"t":"term_pause","id":"a"}).to_string()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    state
+        .pty
+        .write_input(
+            &b.id,
+            bytes::Bytes::from_static(
+                b"yes 'NOISY-abcdefghijklmnopqrstuvwxyz0123456789-0123456789'\r",
+            ),
+        )
+        .unwrap();
+    let evict_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < evict_deadline && !outbox.needs_resync(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        outbox.needs_resync(2),
+        "quiet paused sub A (sub_id=2) should be flagged for resync after noisy B overflows Tier 2"
+    );
+
+    // Stop B's flood so only a spinning pump would burn CPU.
+    let _ = state.pty.write_input(&b.id, bytes::Bytes::from_static(b"\x03"));
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let hz = 100u64;
+    let t0 = proc_cpu_ticks();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let used = proc_cpu_ticks() - t0;
+    eprintln!(
+        "idle-phase CPU over 2s: {:.0}%",
+        used as f64 * 100.0 / (2 * hz) as f64
+    );
+    assert!(
+        used < hz,
+        "paused pump busy-spins: {used} ticks in 2s ({}%)",
+        used * 100 / (2 * hz)
+    );
+
+    // Resume A with since_seq=0: because A was evicted while paused (`needs_resync(2) == true`),
+    // `handle_resume` MUST emit `seq_gap(outbox_overflow)` + fresh `TERM_VIEWPORT`.
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"term_resume","id":"a","since_seq":0}).to_string(),
+        ))
+        .unwrap();
+
+    let mut saw_a_gap = false;
+    let mut saw_a_vp = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !(saw_a_gap && saw_a_vp) {
+        match tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+            Ok(Some(WsFrame::Binary(raw))) => {
+                if let Some((ft, 2, _, pl)) = unpack_frame(&raw) {
+                    if ft == FTYPE_TERM_EVENT {
+                        if let Ok(v) = serde_json::from_slice::<Value>(pl) {
+                            if v["type"] == "seq_gap" && v["reason"] == "outbox_overflow" {
+                                saw_a_gap = true;
+                            }
+                        }
+                    } else if ft == FTYPE_TERM_VIEWPORT && saw_a_gap {
+                        saw_a_vp = true;
+                    }
+                }
+            }
+            Ok(Some(WsFrame::Text(_))) => {}
+            _ => break,
+        }
+    }
+    drop(in_tx);
+    let _ = sess_task.await;
+    assert!(
+        saw_a_gap && saw_a_vp,
+        "resuming an overflowed paused sub must emit seq_gap(outbox_overflow) + TERM_VIEWPORT (gap={saw_a_gap}, vp={saw_a_vp})"
+    );
+}

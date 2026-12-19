@@ -382,7 +382,7 @@ impl GhosttyVtEngine {
         }
     }
 
-    fn update_scrollback_tracking(&mut self, before_len: usize) {
+    fn update_scrollback_tracking(&mut self, before_len: usize, allow_active_pull: bool) {
         if self.cb.reset_seen {
             self.cb.reset_seen = false;
             self.bump_scrollback_epoch();
@@ -408,7 +408,11 @@ impl GhosttyVtEngine {
                     && ghostty_tracked_grid_ref_point(anchor, GHOSTTY_POINT_TAG_SCREEN, &mut pt)
                         == GHOSTTY_SUCCESS
             };
-            if ok && (pt.y as usize) < after_len && u64::from(pt.y) <= self.scrollback_anchor_abs {
+            // On a rows-only grow resize, Ghostty pulls the newest scrollback rows
+            // into the active viewport so `pt.y >= after_len` while the anchor
+            // remains valid and `pt.y <= scrollback_anchor_abs` — NOT an eviction.
+            let in_range = (pt.y as usize) < after_len || allow_active_pull;
+            if ok && in_range && u64::from(pt.y) <= self.scrollback_anchor_abs {
                 let new_base = self.scrollback_anchor_abs - u64::from(pt.y);
                 if new_base >= self.scrollback_base_line {
                     self.scrollback_base_line = new_base;
@@ -542,7 +546,7 @@ impl VtEngine for GhosttyVtEngine {
             unsafe {
                 ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
-            self.update_scrollback_tracking(before_len);
+            self.update_scrollback_tracking(before_len, false);
         }
     }
 
@@ -557,7 +561,7 @@ impl VtEngine for GhosttyVtEngine {
             self.bump_scrollback_epoch();
             self.repin_scrollback_anchor();
         } else {
-            self.update_scrollback_tracking(before_len);
+            self.update_scrollback_tracking(before_len, true);
         }
     }
 
@@ -710,7 +714,15 @@ impl VtEngine for GhosttyVtEngine {
             };
         }
         let abs_end_max = base.saturating_add(total);
-        let abs_end = before_line.unwrap_or(abs_end_max).clamp(base, abs_end_max);
+        // When `req_epoch` is supplied, `before_line` is a monotonic coordinate in
+        // `[base, base + total]`. When `req_epoch` is omitted (legacy client that
+        // initializes `before_line = vp.scrollback_lines`), interpret `before_line`
+        // relative to `base` (`0..=total`) so tail pagination never breaks after eviction.
+        let abs_end = match (req_epoch, before_line) {
+            (Some(_), Some(b)) => b.clamp(base, abs_end_max),
+            (None, Some(rel)) => base.saturating_add(rel.min(total)),
+            (_, None) => abs_end_max,
+        };
         let abs_start = abs_end.saturating_sub(count.clamp(1, 2000)).max(base);
         if abs_start >= abs_end {
             return ScrollbackChunk {

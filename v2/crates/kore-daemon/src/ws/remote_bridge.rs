@@ -251,6 +251,8 @@ async fn remote_bridge_loop(
     } = profile;
 
     let mut clean_shutdown = false;
+    let mut last_upstream_seq: u64 = 0;
+    let mut awaiting_resub_viewport = false;
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
@@ -262,15 +264,21 @@ async fn remote_bridge_loop(
                     clean_shutdown = true;
                     break;
                 }
+                // Use non-zero monotonic gap_seq (at least last_upstream_seq.max(1))
+                // so clients tracking lastAppliedSeq >= 0 never ignore seq_gap(seq=0),
+                // and suppress in-flight old upstream TERM_DATA until the resub
+                // TERM_VIEWPORT arrives.
+                let gap_seq = last_upstream_seq.max(1);
+                awaiting_resub_viewport = true;
                 let ev = serde_json::to_vec(&json!({
                     "type": "seq_gap",
-                    "seq": 0,
+                    "seq": gap_seq,
                     "reason": "outbox_overflow",
                 }))
                 .unwrap_or_default();
                 outbox.send_resync_frames(
                     local_sub_id,
-                    vec![WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, local_sub_id, 0, &ev))],
+                    vec![WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, local_sub_id, gap_seq, &ev))],
                 );
                 let resub = json!({
                     "t": "sub",
@@ -302,6 +310,18 @@ async fn remote_bridge_loop(
                     Some(Ok(TungMsg::Binary(mut raw))) => {
                         if raw.len() >= HEADER_LEN && raw[0] == WIRE_VERSION {
                             let ftype = raw[1];
+                            let hdr_seq = u64::from_be_bytes([
+                                raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+                            ]);
+                            if ftype == super::FTYPE_TERM_VIEWPORT {
+                                awaiting_resub_viewport = false;
+                                last_upstream_seq = last_upstream_seq.max(hdr_seq);
+                            } else if ftype == super::FTYPE_TERM_DATA {
+                                if awaiting_resub_viewport {
+                                    continue;
+                                }
+                                last_upstream_seq = last_upstream_seq.max(hdr_seq);
+                            }
                             let be = local_sub_id.to_be_bytes();
                             raw[2] = be[0];
                             raw[3] = be[1];
