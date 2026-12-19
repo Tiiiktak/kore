@@ -9,8 +9,9 @@ let package = Package(
     products: [
         .library(name: "KoreProtocol", targets: ["KoreProtocol"]),
         // Separate product so protocol-only consumers do not fetch or link
-        // the libghostty-vt xcframework.
-        .library(name: "KoreTerminalCore", targets: ["KoreTerminalCore"]),
+        // the libghostty-vt xcframework. Includes KoreDesign so KoreApp can
+        // import KoreDesign without editing KoreApp.xcodeproj.
+        .library(name: "KoreTerminalCore", targets: ["KoreTerminalCore", "KoreDesign"]),
         // Liquid Glass design system with a Classic fallback (docs/LIQUID_GLASS_DESIGN.md).
         .library(name: "KoreDesign", targets: ["KoreDesign"])
     ],
