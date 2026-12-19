@@ -2699,8 +2699,32 @@ pub struct ClientPerformRequest {
     pub session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<BlockId>,
+    /// Any non-negative integer; a negative one fails to parse, so the call
+    /// fails with `bad_request`. See [`Self::effective_timeout_ms`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u32>,
+    pub timeout_ms: Option<u64>,
+}
+
+/// `client.perform`'s default `timeout_ms` (rex-api/client.perform.txt).
+pub const PERFORM_TIMEOUT_DEFAULT_MS: u64 = 10_000;
+/// Larger `timeout_ms` values count as this.
+pub const PERFORM_TIMEOUT_MAX_MS: u64 = 30_000;
+
+impl ClientPerformRequest {
+    /// "Defaults to 10000. Values over 30000 count as 30000."
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(PERFORM_TIMEOUT_DEFAULT_MS).min(PERFORM_TIMEOUT_MAX_MS)
+    }
+}
+
+/// Reads a request payload as `method`'s request type. A missing payload is
+/// `{}`. Any payload that doesn't deserialize, whether for an unknown
+/// field, a missing required field, a wrong type, or an unknown enum value,
+/// fails with `bad_request` (400) carrying serde's message, over `/ws` and
+/// REST alike, before any lookup ("Errors and CLI exit codes", order of checks).
+pub fn parse_payload<T: serde::de::DeserializeOwned>(payload: Option<&Value>) -> Result<T, RpcError> {
+    let empty = Value::Object(serde_json::Map::new());
+    T::deserialize(payload.unwrap_or(&empty)).map_err(|e| RpcError::new(ErrorCode::BadRequest, e.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5544,6 +5568,36 @@ mod tests {
         assert_eq!(ErrorCode::Conflict.http_status(), 409);
         let unknown: ErrorCode = serde_json::from_str(r#""quota_exceeded""#).unwrap();
         assert_eq!(unknown, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn payloads_that_dont_parse_are_bad_request() {
+        let s = SessionId::from_uuid(1);
+        let bad = |r: Result<(), RpcError>| r.unwrap_err().code;
+        // Missing required field (rex-api/session.set_block_label.txt).
+        assert_eq!(bad(parse_payload::<SetBlockLabelRequest>(Some(&json!({"session_id": s.as_str()}))).map(|_| ())), ErrorCode::BadRequest);
+        // Unknown enum values.
+        let own = json!({"session_id": s.as_str(), "mode": "steal"});
+        assert_eq!(bad(parse_payload::<OwnBlockRequest>(Some(&own)).map(|_| ())), ErrorCode::BadRequest);
+        let state = json!({"session_id": s.as_str(), "layer_id": "layer:a", "state": "hidden"});
+        assert_eq!(bad(parse_payload::<SetLayerStateRequest>(Some(&state)).map(|_| ())), ErrorCode::BadRequest);
+        // Unknown field: client_id on client.set_label and client.undo_close.
+        let label = json!({"label": "x", "client_id": "client:a"});
+        assert_eq!(bad(parse_payload::<ClientSetLabelRequest>(Some(&label)).map(|_| ())), ErrorCode::BadRequest);
+        assert_eq!(bad(parse_payload::<Empty>(Some(&json!({"client_id": "client:a"}))).map(|_| ())), ErrorCode::BadRequest);
+        // Wrong type, and a negative timeout.
+        let perform = |t: Value| json!({"client_id": "client:a", "action": "client.url.open", "timeout_ms": t});
+        assert_eq!(bad(parse_payload::<ClientPerformRequest>(Some(&perform(json!(-1)))).map(|_| ())), ErrorCode::BadRequest);
+        assert_eq!(bad(parse_payload::<ClientPerformRequest>(Some(&perform(json!("5")))).map(|_| ())), ErrorCode::BadRequest);
+        let e = parse_payload::<ClientPerformRequest>(Some(&perform(json!(-1)))).unwrap_err();
+        assert_eq!(e.status, 400);
+        // A huge timeout parses and is clamped, as Rex does.
+        let huge: ClientPerformRequest = parse_payload(Some(&perform(json!(10_000_000_000u64)))).unwrap();
+        assert_eq!(huge.effective_timeout_ms(), PERFORM_TIMEOUT_MAX_MS);
+        let default: ClientPerformRequest = parse_payload(Some(&json!({"client_id": "client:a", "action": "x"}))).unwrap();
+        assert_eq!(default.effective_timeout_ms(), PERFORM_TIMEOUT_DEFAULT_MS);
+        // No payload reads as {}.
+        assert_eq!(parse_payload::<Empty>(None).unwrap(), Empty {});
     }
 
     #[test]

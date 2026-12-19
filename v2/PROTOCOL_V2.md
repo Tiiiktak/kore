@@ -577,7 +577,17 @@ CLI mapping: the `kore` CLI resolves every `-s`, `-w`, `-b`, and `-C` argument t
 
 Errors are `{"code","message","status"}` (study, rex-cli-study/03 §2.1). `ErrorCode::http_status` and `ErrorCode::cli_exit_code` encode this table. The exit codes use the CLI's existing five levels (`kore-cli/src/exit.rs`, matching Rex's, rex-cli-study/02 §5.3): 0 success, 1 runtime, 2 usage, 3 not found, 4 unreachable/auth/timeout.
 
-The CLI classifies a failed call by `error.code`, never by HTTP status alone: several codes share a status but not a level (404 is `not_found`, 3, and `method_not_found`, 2; 409 is `conflict`, 1, and `client_unavailable`, 4). Over REST it reads the `{"error":{"code","message","status"}}` body and calls `cli_exit_code_for_rest`, which falls back to the status (`cli_exit_code_for_status`, today's `exit.rs` table plus 502, 503 and 413) only when the body has no code, such as a proxy's error page or a v2.0 string error. Over `/ws` it uses the response's `error.code`. An unknown code exits 1. Today's `exit.rs` maps by status only, so it changes with v2.1: `HttpStatusError` must keep the body's code.
+The CLI classifies a failed call by `error.code`, never by HTTP status alone: several codes share a status but not a level (404 is `not_found`, 3, and `method_not_found`, 2; 409 is `conflict`, 1, and `client_unavailable`, 4). Over REST it reads the `{"error":{"code","message","status"}}` body and calls `cli_exit_code_for_rest`, which falls back to the status (`cli_exit_code_for_status`, today's `exit.rs` table plus 502, 503 and 413) only when the body has no code, such as a proxy's error page or a v2.0 string error. Over `/ws` it uses the response's `error.code`. An unknown code exits 1. Today's `exit.rs` maps by status only, so it changes with v2.1: `HttpStatusError` must keep the body's code. Every error Kore v2.1 itself returns has a code, so the status fallback only sees code-less bodies, such as a proxy's page or a v2.0 auth failure; that is why it keeps mapping 403 to 4 while Kore's own `refused` exits 1.
+
+Order of checks, the same over `/ws` and REST:
+1. An unknown method or block method fails with `method_not_found`.
+2. A caller the method's `MethodSpec::access` doesn't allow fails with `refused`.
+3. A payload that doesn't deserialize into the method's request type fails with `bad_request` (400) and serde's message (`parse_payload`): an unknown field (such as `client_id` on `client.set_label` or `client.undo_close`), a missing required field (`block_id` on `session.set_block_label`), a wrong type, a negative integer such as `timeout_ms`, or an unknown enum value (`mode`, `state`, `direction`, `event_scope`). REST never answers 422 and never maps a parse failure to `internal`.
+4. A `session_id` naming no session fails with `session_not_found`.
+5. A missing attachment fails per `MethodSpec::attach` (`conflict`, or `bad_request` for `own_block` and `disown_block`).
+6. Then the method's own checks, as its row lists.
+
+Every method that takes a `session_id` can fail with `session_not_found` (3) and, per `MethodSpec::attach`, `conflict` (1) or `bad_request` (2), and every method can fail with `bad_request` (2) for a payload that doesn't parse. The Errors columns below list only the method's own errors on top of these.
 
 | Code | HTTP | Exit | Typical cause |
 |---|---|---|---|
@@ -585,7 +595,7 @@ The CLI classifies a failed call by `error.code`, never by HTTP status alone: se
 | `not_supported` | 400 | 2 | client declined an action it doesn't offer |
 | `revision_too_low` | 400 | 2 | API revision mismatch |
 | `unauthorized` (Kore) | 401 | 4 | missing or wrong token |
-| `refused` | 403 | 1 | another client deliberately declined an action; a runtime outcome, not an auth failure |
+| `refused` | 403 | 1 | another client deliberately declined an action; or the caller's principal may not call the method (`MethodSpec::access`: a share principal outside its allowlist, `server.config_reload` off the local socket), which Rex also answers with 403. Both exit 1: a deliberate refusal, not a failed login |
 | `not_found` | 404 | 3 | window, layer, block, client, or flavor unknown |
 | `method_not_found` | 404 | 2 | unknown method or block method |
 | `session_not_found` | 404 | 3 | unknown session |
@@ -688,8 +698,8 @@ Clients
 | `client.list` | REST | `{kinds?, session_id?}` -> `{clients: [ClientInfo + session_ids]}` | none | rex-api/client.list.txt |
 | `client.inspect` | REST | `{client_id}` -> `{client, actions?}` | `bad_request` (2); `not_found` (3) | rex-api/client.inspect.txt |
 | `client.set_label` | WS | `{label}` -> `{}` | `bad_request` (2) over 64 bytes, control char, `client_id` sent | rex-api/client.set_label.txt |
-| `client.undo_close` O | WS | `{}` -> `{session_id?, window_id?, block_id?}` | `not_found` (3) nothing to undo | rex-api/client.undo_close.txt |
-| `client.perform` | REST | `{client_id, action, args?, origin?, session_id?, block_id?, timeout_ms?}` -> `{performed_by, result?}` | `bad_request` (2); `not_found` (3); `not_supported` (2); `refused` (1); `client_unavailable` (4); `timeout` (4) | rex-api/client.perform.txt |
+| `client.undo_close` O | WS | `{}` -> `{session_id?, window_id?, block_id?}` | `not_found` (3) nothing to undo; `bad_request` (2) `client_id` sent | rex-api/client.undo_close.txt |
+| `client.perform` | REST | `{client_id, action, args?, origin?, session_id?, block_id?, timeout_ms?}` -> `{performed_by, result?}`; `timeout_ms` defaults to 10000 and values over 30000 count as 30000, however large (`effective_timeout_ms`) | `bad_request` (2); `not_found` (3); `not_supported` (2); `refused` (1); `client_unavailable` (4); `timeout` (4) | rex-api/client.perform.txt |
 | `client.reply` | WS | `{call_id, result? \| error?: {code, message}}` -> `{}` | `bad_request` (2) both or neither; `not_found` (3) unknown call | rex-api/client.reply.txt |
 | `client.keymap`, `client.action` O, `client.key` O, `client.set_script` | WS | as Rex | `not_supported` (2) until open question 6 is decided | rex-api/client.keymap.txt, rex-api/client.action.txt, rex-api/client.key.txt, rex-api/client.set_script.txt |
 
