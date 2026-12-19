@@ -650,9 +650,11 @@ async fn api_block_program_resume(
     let Some(records) = st.pty.program_resume_records(&bid) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "code": "not_found", "error": format!("block target \"{id}\" not found") })));
     };
+    let rex_records: Vec<serde_json::Value> =
+        records.iter().rev().map(|r| r.to_rex_json()).collect();
     (StatusCode::OK, Json(json!({
         "ok": true,
         "block_id": bid,
-        "records": records,
+        "records": rex_records,
     })))
 }

@@ -353,6 +353,41 @@ pub async fn stream_events(client: &KoreClient) -> Result<()> {
     }
 }
 
+/// Result of waiting for a terminal block child to exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitResult {
+    /// Normalized CLI exit code (`0..=255`, or `1` when signal-terminated / unknown).
+    pub exit_code: i32,
+    /// Raw status reported by shim/daemon (`-WTERMSIG` on signal death, `-1` if unknown).
+    pub raw_code: Option<i32>,
+}
+
+impl WaitResult {
+    pub fn from_raw(raw_code: Option<i32>) -> Self {
+        Self {
+            exit_code: crate::exit::normalize_child_exit_code(raw_code),
+            raw_code,
+        }
+    }
+
+    /// Exit code reported in `--json` (`-1` when ended by a signal or unknown, matching Rex).
+    pub fn json_exit_code(&self) -> i32 {
+        match self.raw_code {
+            Some(c) if c >= 0 => self.exit_code,
+            _ => -1,
+        }
+    }
+
+    /// Human-readable error text for non-zero / signal exit.
+    pub fn error_message(&self) -> String {
+        match self.raw_code {
+            Some(c) if c < -1 => format!("terminated by signal {}", -c),
+            Some(-1) | None => "exit status unavailable".into(),
+            _ => format!("exit status {}", self.exit_code),
+        }
+    }
+}
+
 /// Wait until `target` block exits via WS v2 `TERM_EVENT child_exited` (with 1s REST poll fallback).
 /// When `stream_output` is true (`kore run --wait`), streams live terminal output to stdout.
 pub async fn wait_block(
@@ -361,7 +396,7 @@ pub async fn wait_block(
     node_ip: Option<&str>,
     timeout: Option<Duration>,
     stream_output: bool,
-) -> Result<i32> {
+) -> Result<WaitResult> {
     // Resolve target through the daemon's authoritative `resolve_block_id_checked`
     // (handles labels, ID suffixes, ambiguity -> exit 3, and missing -> exit 3).
     crate::exit::validate_target(target)?;
@@ -387,7 +422,7 @@ pub async fn wait_block(
                 }
             }
         }
-        return Ok(crate::exit::normalize_child_exit_code(code));
+        return Ok(WaitResult::from_raw(code));
     }
 
     let eff_node = client.effective_node(node_ip).unwrap_or("");
@@ -456,7 +491,7 @@ pub async fn wait_block(
                             .into());
                         }
                         PollBlockState::Exited(raw_code) => {
-                            let code = crate::exit::normalize_child_exit_code(raw_code);
+                            let res = WaitResult::from_raw(raw_code);
                             if stream_output && !saw_output {
                                 if let Ok(cap) = client.capture(&canonical_id, node_ip, 500, false, false).await {
                                     let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
@@ -469,7 +504,7 @@ pub async fn wait_block(
                                     }
                                 }
                             }
-                            return Ok(code);
+                            return Ok(res);
                         }
                     }
                 }
@@ -488,7 +523,7 @@ pub async fn wait_block(
                                             let kind = v["type"].as_str().or_else(|| v["event"].as_str()).unwrap_or("");
                                             if kind == "child_exited" || kind == "exited" {
                                                 let raw_code = v["exit_code"].as_i64().map(|c| c as i32);
-                                                return Ok(crate::exit::normalize_child_exit_code(raw_code));
+                                                return Ok(WaitResult::from_raw(raw_code));
                                             }
                                         }
                                     }

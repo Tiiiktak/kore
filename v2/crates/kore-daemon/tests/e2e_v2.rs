@@ -1082,28 +1082,31 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
+    // Rex GET /program-resume returns records newest-first and omits `trusted` when false.
+    assert_eq!(resume_records[0]["id"], "agent-1");
     let forged = resume_records
         .iter()
         .find(|r| r["id"] == "forged")
         .expect("forged OSC 7577 record should be tracked as untrusted");
-    assert_eq!(forged["trusted"], false);
+    assert!(forged.get("trusted").is_none());
     assert_eq!(forged["untrusted_reason"], "invalid_mac");
     let sh_rec = resume_records
         .iter()
         .find(|r| r["id"] == "sh-cmd")
         .expect("non-allowlisted command should be recorded as untrusted");
-    assert_eq!(sh_rec["trusted"], false);
-    assert_eq!(sh_rec["untrusted_reason"], "no_rule");
-    let trusted = resume_records
+    assert!(sh_rec.get("trusted").is_none());
+    assert_eq!(sh_rec["untrusted_reason"], "missing_pid");
+    assert_eq!(sh_rec["program"], "sh");
+    // Signed allowlisted command emitted without mandatory `pid=` MUST be rejected as missing_pid.
+    let no_pid_rec = resume_records
         .iter()
         .find(|r| r["id"] == "agent-1")
-        .expect("signed allowlisted OSC 7577 record should be stored");
-    assert_eq!(trusted["trusted"], true);
-    assert_eq!(trusted["chosen"], true);
-    assert_eq!(trusted["rule"], "claude");
-    assert_eq!(trusted["app"], "claude");
+        .expect("signed OSC 7577 record without pid= should still be recorded");
+    assert!(no_pid_rec.get("trusted").is_none());
+    assert_eq!(no_pid_rec["untrusted_reason"], "missing_pid");
+    assert_eq!(no_pid_rec["program"], "claude");
     assert_eq!(
-        trusted["command"],
+        no_pid_rec["command"],
         json!(["claude", "--resume", "11111111-2222-3333-4444-555555555555"])
     );
 
@@ -1123,7 +1126,11 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
     std::fs::create_dir_all(&tmp_root).unwrap();
     let mut guard = common::TestRuntimeGuard::new(tmp_root.clone());
     let rdir = tmp_root.join("run");
-    // Create a fake executable named `claude` to test real wake execution under the `claude` rule.
+    // Create a fake `claude` script (`#!/usr/bin/env python3`) so `/proc/<pid>/cmdline`
+    // is `["python3", "<tmp>/bin/claude", ...]`, matching the `claude` trust rule's
+    // real-cmdline verification. When invoked with `--resume`, it records its args to
+    // `marker_file`; otherwise it prints `CLAUDE_READY:<pid>|<token>:END` and reads
+    // commands/OSC sequences from stdin (or sleeps until stdin closes).
     let fake_bin = tmp_root.join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
     let marker_file = tmp_root.join("wake_marker.txt");
@@ -1131,14 +1138,14 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
     std::fs::write(
         &claude_script,
         format!(
-            "#!/bin/sh\necho \"RESUMED_ARGS:$*\" > \"{}\"\nsleep 5\n",
-            marker_file.display()
+            "#!/usr/bin/env python3\nimport os, sys, time\nif '--resume' in sys.argv:\n    open({:?}, 'w').write('RESUMED_ARGS:' + ' '.join(sys.argv[1:]) + '\\n')\n    time.sleep(5)\n    sys.exit(0)\nprint(f'PCHK:{{os.getpid()}}|{{os.environ.get(\"OSC7577_TOKEN\", \"\")}}|{{os.environ.get(\"KORE_TOKEN\", \"NONE\")}}|{{os.environ.get(\"KORE_RELAY_TOKEN\", \"NONE\")}}:END', flush=True)\nfor line in sys.stdin:\n    line = line.strip()\n    if line == 'EXIT':\n        sys.exit(0)\n    if line.startswith('OSC:'):\n        sys.stdout.write('\\x1b]7577;' + line[4:] + '\\x1b\\\\')\n        sys.stdout.flush()\n",
+            marker_file.to_string_lossy().to_string()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&claude_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Boot first PtyManager, spawn a block, verify daemon secret env vars are stripped.
+    // 1. Boot first PtyManager, spawn fake `claude` directly inside the block.
     let mgr1 = kore_pty::PtyManager::boot("restart-host".into(), rdir.clone())
         .await
         .unwrap();
@@ -1146,22 +1153,20 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
         .create_block(kore_pty::CreateBlockOpts {
             name: Some("kore-persist".into()),
             cwd: Some(tmp_root.to_string_lossy().to_string()),
-            command: Some(vec!["/bin/sh".into()]),
+            command: Some(vec![
+                claude_script.to_string_lossy().to_string(),
+                "--model".into(),
+                "opus".into(),
+            ]),
             ..Default::default()
         })
         .await
         .unwrap();
     let block_id = blk.id.clone();
 
-    // Read OSC7577_TOKEN and verify KORE_TOKEN / KORE_RELAY_TOKEN are absent.
-    mgr1.write_input(
-        &block_id,
-        bytes::Bytes::from_static(
-            b"printf '%s:%s|%s|%s:END\\n' PCHK \"$OSC7577_TOKEN\" \"${KORE_TOKEN:-NONE}\" \"${KORE_RELAY_TOKEN:-NONE}\"\r",
-        ),
-    )
-    .unwrap();
+    // Read child PID + OSC7577_TOKEN and verify KORE_TOKEN / KORE_RELAY_TOKEN are absent.
     let mut tok = String::new();
+    let mut claude_pid: u32 = 0;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let cap = mgr1.capture(&block_id, 40, false, false).unwrap_or_default();
@@ -1169,10 +1174,11 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
             if let Some(e) = cap[s..].find(":END") {
                 let inner = &cap[s + 5..s + e];
                 let parts: Vec<&str> = inner.split('|').collect();
-                if parts.len() == 3 && parts[0].len() == 32 {
-                    assert_eq!(parts[1], "NONE", "KORE_TOKEN must not leak to PTY child");
-                    assert_eq!(parts[2], "NONE", "KORE_RELAY_TOKEN must not leak to PTY child");
-                    tok = parts[0].to_string();
+                if parts.len() == 4 && parts[1].len() == 32 {
+                    claude_pid = parts[0].parse::<u32>().unwrap_or(0);
+                    assert_eq!(parts[2], "NONE", "KORE_TOKEN must not leak to PTY child");
+                    assert_eq!(parts[3], "NONE", "KORE_RELAY_TOKEN must not leak to PTY child");
+                    tok = parts[1].to_string();
                     break;
                 }
             }
@@ -1180,8 +1186,9 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     assert_eq!(tok.len(), 32, "expected 32-char OSC7577_TOKEN");
+    assert!(claude_pid > 0, "expected live claude child PID");
 
-    // Emit first signed record before restart
+    // Emit first signed record with mandatory pid= before restart
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1194,11 +1201,14 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
         ])
         .unwrap(),
     );
-    let prefix1 = format!("id=r1:app=claude:time={now_ts}:cmd={cmd1_b64}:cwd={}", tmp_root.display());
+    let prefix1 = format!(
+        "id=r1:app=claude:time={now_ts}:pid={claude_pid}:cmd={cmd1_b64}:cwd={}",
+        tmp_root.display()
+    );
     let mac1 = kore_pty::osc7577::hmac_sha256_hex(tok.as_bytes(), prefix1.as_bytes());
     mgr1.write_input(
         &block_id,
-        bytes::Bytes::from(format!("printf '\\033]7577;{prefix1}:mac={mac1}\\033\\\\'\r")),
+        bytes::Bytes::from(format!("OSC:{prefix1}:mac={mac1}\n")),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1229,7 +1239,7 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
         "r1 must survive daemon restart: {recs_after:?}"
     );
 
-    // Emit a second signed record with the original child's OSC7577_TOKEN — must STILL be trusted!
+    // Emit a second signed record with mandatory pid= and original OSC7577_TOKEN — must STILL be trusted!
     let now_ts2 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1242,11 +1252,14 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
         ])
         .unwrap(),
     );
-    let prefix2 = format!("id=r2:app=claude:time={now_ts2}:cmd={cmd2_b64}:cwd={}", tmp_root.display());
+    let prefix2 = format!(
+        "id=r2:app=claude:time={now_ts2}:pid={claude_pid}:cmd={cmd2_b64}:cwd={}",
+        tmp_root.display()
+    );
     let mac2 = kore_pty::osc7577::hmac_sha256_hex(tok.as_bytes(), prefix2.as_bytes());
     mgr2.write_input(
         &block_id,
-        bytes::Bytes::from(format!("printf '\\033]7577;{prefix2}:mac={mac2}\\033\\\\'\r")),
+        bytes::Bytes::from(format!("OSC:{prefix2}:mac={mac2}\n")),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1262,8 +1275,8 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
     }
     assert!(saw_r2, "r2 emitted after daemon restart must be trusted and chosen");
 
-    // Exit the shell so the block becomes Exited, then wake_block and verify it runs r2!
-    mgr2.write_input(&block_id, bytes::Bytes::from_static(b"exit 0\r")).unwrap();
+    // Exit the fake claude process so the block becomes Exited, then wake_block and verify it runs r2!
+    mgr2.write_input(&block_id, bytes::Bytes::from_static(b"EXIT\n")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if mgr2.get_block(&block_id).map(|b| b.status) == Some(kore_proto::model::BlockStatus::Exited) {
@@ -1284,8 +1297,8 @@ async fn e2e_osc7577_persists_across_restart_and_wakes_and_strips_daemon_secrets
     assert!(marker_file.exists(), "wake_block must execute chosen trusted resume command");
     let marker = std::fs::read_to_string(&marker_file).unwrap();
     assert!(
-        marker.contains("RESUMED_ARGS:--resume sess-after-restart"),
-        "expected r2 resume args, got {marker:?}"
+        marker.contains("RESUMED_ARGS:--resume sess-after-restart --model opus"),
+        "expected r2 rebuilt resume args (carrying --model opus from real launch cmdline), got {marker:?}"
     );
     let _ = mgr2.kill_block(&block_id);
 }

@@ -23,6 +23,7 @@ enum DecscusrScan {
     Esc,
     CsiParam,
     CsiSpace,
+    CsiBang,
     Osc,
     OscEsc,
 }
@@ -87,6 +88,19 @@ impl DecscusrTracker {
                         self.has_digit = true;
                     } else if b == b' ' {
                         self.state = DecscusrScan::CsiSpace;
+                    } else if b == b'!' && !self.has_digit {
+                        self.state = DecscusrScan::CsiBang;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    } else {
+                        self.state = DecscusrScan::Ground;
+                    }
+                }
+                DecscusrScan::CsiBang => {
+                    if b == b'p' {
+                        // DECSTR (Soft Terminal Reset) clears explicit DECSCUSR back to user default.
+                        self.explicit = false;
+                        self.state = DecscusrScan::Ground;
                     } else if b == 0x1b {
                         self.state = DecscusrScan::Esc;
                     } else {
@@ -1157,6 +1171,12 @@ mod tests {
         // RIS resets back to 0
         engine.feed(b"\x1bc");
         assert_eq!(engine.cursor().style, 0);
+
+        // DECSTR (CSI ! p soft reset) also resets back to 0
+        engine.feed(b"\x1b[4 q");
+        assert_eq!(engine.cursor().style, 4);
+        engine.feed(b"\x1b[!p");
+        assert_eq!(engine.cursor().style, 0, "DECSTR must reset cursor style back to 0");
 
         // Restoring a snapshot with style=0 must keep style=0
         let snap = engine.viewport_snapshot(1, false);

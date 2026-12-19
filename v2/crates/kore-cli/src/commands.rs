@@ -211,7 +211,7 @@ pub async fn cmd_run(
     ephemeral: bool,
     command: Vec<String>,
     json_out: bool,
-) -> Result<i32> {
+) -> Result<ws::WaitResult> {
     let env_map = parse_env_pairs(env)?;
     let auto_gc = wait && !keep;
     let effective_ephemeral = if auto_gc { true } else { ephemeral };
@@ -243,7 +243,7 @@ pub async fn cmd_run(
         } else {
             println!("{target}");
         }
-        return Ok(0);
+        return Ok(ws::WaitResult::from_raw(Some(0)));
     }
 
     if json_out {
@@ -262,7 +262,7 @@ pub async fn cmd_run(
     if auto_gc {
         let _ = client.kill_block_opts(&target, node, true).await;
     }
-    let code = wait_res?;
+    let outcome = wait_res?;
     if json_out {
         println!(
             "{}",
@@ -270,12 +270,12 @@ pub async fn cmd_run(
                 "event": "exited",
                 "ok": true,
                 "name": target,
-                "exit_code": code,
+                "exit_code": outcome.json_exit_code(),
                 "removed": auto_gc,
             }))?
         );
     }
-    Ok(code)
+    Ok(outcome)
 }
 
 pub async fn cmd_send(

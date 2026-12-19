@@ -72,12 +72,14 @@ pub fn validate_target(target: &str) -> anyhow::Result<()> {
 
 /// Normalize a child process exit code for pass-through (`run --wait` / `wait`).
 ///
-/// - Known exit code: mapped modulo 256 into `0..=255`.
-/// - Unknown exit code (`None`, e.g. signal-terminated without code): returns `1`.
+/// - Non-negative exit code: mapped modulo 256 into `0..=255`.
+/// - Negative (signal-terminated `-WTERMSIG` or lost status `-1`) or `None`:
+///   returns `1`, matching Rex (`exit_code: -1`, `wait` returns `1` when exit
+///   status cannot be determined).
 pub fn normalize_child_exit_code(code: Option<i32>) -> i32 {
     match code {
-        Some(c) => c.rem_euclid(256),
-        None => EXIT_RUNTIME,
+        Some(c) if c >= 0 => c.rem_euclid(256),
+        _ => EXIT_RUNTIME,
     }
 }
 
@@ -239,7 +241,10 @@ pub fn classify_error(err: &anyhow::Error) -> i32 {
             }
             return classify_http_status(he.status);
         }
-        if cause.downcast_ref::<reqwest::Error>().is_some() {
+        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+            if re.is_builder() {
+                return EXIT_RUNTIME;
+            }
             return EXIT_UNREACHABLE;
         }
         if let Some(ioe) = cause.downcast_ref::<std::io::Error>() {
@@ -330,7 +335,9 @@ mod tests {
         assert_eq!(normalize_child_exit_code(Some(42)), 42);
         assert_eq!(normalize_child_exit_code(Some(256)), 0);
         assert_eq!(normalize_child_exit_code(Some(258)), 2);
-        assert_eq!(normalize_child_exit_code(Some(-1)), 255);
+        assert_eq!(normalize_child_exit_code(Some(-1)), 1);
+        assert_eq!(normalize_child_exit_code(Some(-9)), 1);
+        assert_eq!(normalize_child_exit_code(Some(-15)), 1);
         assert_eq!(normalize_child_exit_code(None), 1);
     }
 

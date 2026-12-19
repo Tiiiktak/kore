@@ -143,7 +143,12 @@ impl HostsConfig {
 }
 
 /// Default private per-user runtime directory:
-/// `$KORE_RUNTIME_DIR` -> `$XDG_RUNTIME_DIR/kore` -> `$HOME/.local/state/kore` -> `/tmp/kore-v2-<euid>`.
+/// `$KORE_RUNTIME_DIR` -> `$XDG_RUNTIME_DIR/kore` -> `/tmp/kore-v2-<euid>`.
+///
+/// Never defaults to `$HOME` when `XDG_RUNTIME_DIR` is unset, because `$HOME`
+/// may reside on a shared network mount (NFS/GPFS) where Unix sockets, flocks,
+/// and hot SQLite/checkpoint writes collide across hosts. `ensure_private_dir`
+/// enforces strict `lstat` ownership + `0700` + non-symlink checks on `/tmp/kore-v2-<euid>`.
 pub fn default_runtime_dir() -> PathBuf {
     if let Ok(rdir) = std::env::var("KORE_RUNTIME_DIR") {
         let trimmed = rdir.trim();
@@ -155,15 +160,6 @@ pub fn default_runtime_dir() -> PathBuf {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed).join("kore");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            let h = PathBuf::from(trimmed);
-            if h.is_dir() {
-                return h.join(".local").join("state").join("kore");
-            }
         }
     }
     #[cfg(unix)]
@@ -188,12 +184,6 @@ pub fn candidate_uds_paths() -> Vec<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.trim().is_empty() {
             out.push(PathBuf::from(xdg.trim()).join("kore").join("daemon.sock"));
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            out.push(PathBuf::from(trimmed).join(".local/state/kore/daemon.sock"));
         }
     }
     #[cfg(unix)]
@@ -265,19 +255,28 @@ fn verify_std_unix_peer_uid(stream: &std::os::unix::net::UnixStream, expected_ui
     }
 }
 
-/// Normalize a `-S` / `KORE_SERVER` raw server selector: a bare `host:port`
-/// without a scheme is always treated as an address (`http://host:port`), matching Rex.
-fn normalize_server_selector(raw: &str) -> String {
+/// Normalize a `-S` / `KORE_SERVER` raw server selector when it is a server
+/// address: a scheme (`http://`, `https://`, `unix://`), an absolute socket
+/// path (`/path/to/daemon.sock`), or a bare `host:port` (matching Rex: "a value
+/// with a port is always an address"). Returns `None` for bare labels that did
+/// not match any `hosts.json` alias.
+fn normalize_server_address(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.contains("://") {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
-    if let Some((_, port_part)) = trimmed.rsplit_once(':') {
-        if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
-            return format!("http://{trimmed}");
+    if trimmed.starts_with('/') {
+        return Some(format!("unix://{trimmed}"));
+    }
+    if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
+        if !host_part.is_empty()
+            && !port_part.is_empty()
+            && port_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("http://{trimmed}"));
         }
     }
-    trimmed.to_string()
+    None
 }
 
 fn non_empty(s: Option<&str>) -> Option<String> {
@@ -285,13 +284,13 @@ fn non_empty(s: Option<&str>) -> Option<String> {
 }
 
 /// Resolve server URL, auth token, and optional `node_ip` following precedence:
-/// `-S <alias|url>` -> `KORE_SERVER` env -> local UDS -> `hosts.json` default -> `http://127.0.0.1:8198`.
+/// `-S <alias|address>` -> `KORE_SERVER` env -> local UDS -> `hosts.json` default -> local default fallback.
 pub fn resolve_target(
     explicit_server: Option<&str>,
     explicit_token: Option<&str>,
     explicit_node: Option<&str>,
     cfg: &HostsConfig,
-) -> ResolvedTarget {
+) -> Result<ResolvedTarget> {
     let env_server = std::env::var("KORE_SERVER").ok();
     let local_uds = if non_empty(explicit_server).is_none() && non_empty(env_server.as_deref()).is_none() {
         discover_local_uds()
@@ -315,7 +314,7 @@ pub fn resolve_target_with(
     explicit_node: Option<&str>,
     local_uds: Option<&Path>,
     cfg: &HostsConfig,
-) -> ResolvedTarget {
+) -> Result<ResolvedTarget> {
     let tok_override = non_empty(explicit_token);
     let node_override = non_empty(explicit_node);
 
@@ -329,51 +328,63 @@ pub fn resolve_target_with(
 
     if let Some(raw) = non_empty(explicit_server) {
         if let Some(entry) = cfg.find(&raw) {
-            return resolve_entry(entry, format!("alias:{}", entry.alias), true);
+            return Ok(resolve_entry(entry, format!("alias:{}", entry.alias), true));
         }
-        return ResolvedTarget {
-            server: normalize_server_selector(&raw),
+        let Some(addr) = normalize_server_address(&raw) else {
+            return Err(crate::exit::CliExitError::runtime(format!(
+                "no host has that label: {raw:?}"
+            ))
+            .into());
+        };
+        return Ok(ResolvedTarget {
+            server: addr,
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "flag:-S".into(),
             explicit_server: true,
-        };
+        });
     }
 
     if let Some(raw) = non_empty(env_server) {
         if let Some(entry) = cfg.find(&raw) {
-            return resolve_entry(entry, format!("env:alias:{}", entry.alias), false);
+            return Ok(resolve_entry(entry, format!("env:alias:{}", entry.alias), false));
         }
-        return ResolvedTarget {
-            server: normalize_server_selector(&raw),
+        let Some(addr) = normalize_server_address(&raw) else {
+            return Err(crate::exit::CliExitError::runtime(format!(
+                "no host has that label: {raw:?}"
+            ))
+            .into());
+        };
+        return Ok(ResolvedTarget {
+            server: addr,
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "env:KORE_SERVER".into(),
             explicit_server: false,
-        };
+        });
     }
 
     if let Some(sock) = local_uds {
-        return ResolvedTarget {
+        return Ok(ResolvedTarget {
             server: format!("unix://{}", sock.display()),
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
             source: "uds:auto".into(),
             explicit_server: false,
-        };
+        });
     }
 
     if let Some(entry) = cfg.default_host() {
-        return resolve_entry(entry, format!("default:{}", entry.alias), false);
+        return Ok(resolve_entry(entry, format!("default:{}", entry.alias), false));
     }
 
-    ResolvedTarget {
+    Ok(ResolvedTarget {
         server: DEFAULT_FALLBACK_SERVER.into(),
         token: tok_override.unwrap_or_default(),
         node_ip: node_override,
         source: "fallback".into(),
         explicit_server: false,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -446,39 +457,45 @@ mod tests {
         .unwrap();
 
         // 1. Explicit alias resolves url + token + node_ip
-        let r = resolve_target_with(Some("prod"), None, None, None, None, &cfg);
+        let r = resolve_target_with(Some("prod"), None, None, None, None, &cfg).unwrap();
         assert_eq!(r.server, "http://10.1.2.3:8198");
         assert_eq!(r.token, "secret-prod");
         assert_eq!(r.node_ip.as_deref(), Some("10.1.2.3"));
 
         // 2. Explicit token & node override alias defaults
-        let r2 = resolve_target_with(Some("prod"), None, Some("override-tok"), Some("10.9.9.9"), None, &cfg);
+        let r2 = resolve_target_with(Some("prod"), None, Some("override-tok"), Some("10.9.9.9"), None, &cfg).unwrap();
         assert_eq!(r2.token, "override-tok");
         assert_eq!(r2.node_ip.as_deref(), Some("10.9.9.9"));
 
         // 3. KORE_SERVER beats UDS and hosts.json default
         let uds = PathBuf::from("/tmp/kore-v2-live/daemon.sock");
-        let r3 = resolve_target_with(None, Some("http://127.0.0.1:9000"), None, None, Some(&uds), &cfg);
+        let r3 = resolve_target_with(None, Some("http://127.0.0.1:9000"), None, None, Some(&uds), &cfg).unwrap();
         assert_eq!(r3.server, "http://127.0.0.1:9000");
 
         // 4. Local UDS beats hosts.json default
-        let r4 = resolve_target_with(None, None, None, None, Some(&uds), &cfg);
+        let r4 = resolve_target_with(None, None, None, None, Some(&uds), &cfg).unwrap();
         assert_eq!(r4.server, "unix:///tmp/kore-v2-live/daemon.sock");
         assert_eq!(r4.source, "uds:auto");
 
         // 5. Default host beats fallback
-        let r5 = resolve_target_with(None, None, None, None, None, &cfg);
+        let r5 = resolve_target_with(None, None, None, None, None, &cfg).unwrap();
         assert_eq!(r5.server, "http://10.1.2.3:8198");
         assert_eq!(r5.source, "default:prod");
 
-        // 6. Empty config + no UDS falls back to 127.0.0.1:8198
+        // 6. Empty config + no UDS falls back to local default
         let empty = HostsConfig::default();
-        let r6 = resolve_target_with(None, None, None, None, None, &empty);
+        let r6 = resolve_target_with(None, None, None, None, None, &empty).unwrap();
         assert_eq!(r6.server, DEFAULT_FALLBACK_SERVER);
         assert_eq!(r6.source, "fallback");
 
         // 7. Bare host:port is always treated as an address (matching Rex -S)
-        let r7 = resolve_target_with(Some("127.0.0.1:8298"), None, None, None, None, &empty);
+        let r7 = resolve_target_with(Some("127.0.0.1:8298"), None, None, None, None, &empty).unwrap();
         assert_eq!(r7.server, "http://127.0.0.1:8298");
+
+        // 8. Unknown bare label fails locally with exit 1 (NOT unreachable exit 4)
+        let err = resolve_target_with(Some("nosuchhostlabel"), None, None, None, None, &empty)
+            .unwrap_err();
+        assert_eq!(crate::exit::classify_error(&err), crate::exit::EXIT_RUNTIME);
+        assert!(err.to_string().contains("no host has that label"));
     }
 }

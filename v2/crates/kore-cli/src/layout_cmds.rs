@@ -34,6 +34,9 @@ pub struct SplitArgs {
     /// Target cluster node IP when spawning a new block
     #[arg(long)]
     pub node: Option<String>,
+    /// Output JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
