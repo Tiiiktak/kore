@@ -1,22 +1,30 @@
-#if os(macOS)
+#if DEBUG && os(macOS)
 import AppKit
 import Carbon
 import KoreProtocol
 
-/// Keyboard drill for the running app (inert unless the flag is set): launch with
-/// `-KoreInputSelfTest YES`. Once the selected pane's input view has focus
-/// it types through the real event path (`NSWindow.sendEvent`, `keyDown`,
-/// `interpretKeyEvents`), then drives an input-method composition on the
-/// live `NSTextInputClient` so the preedit overlay can be seen and
-/// screenshotted, and logs each step with a `[kore-input]` prefix.
+/// Keyboard drill for Debug builds only: launch with the argument
+/// `-KoreInputSelfTest YES` (read from the command line, never from
+/// UserDefaults, so `defaults write` cannot arm it). Once connected it
+/// splits the selected pane, so it types only into a block it created
+/// itself, and refuses to run if focus is anywhere else. It types through
+/// the real event path (`NSWindow.sendEvent`, `keyDown`,
+/// `interpretKeyEvents`), drives an input-method composition on the live
+/// `NSTextInputClient` so the preedit overlay can be screenshotted, logs
+/// each step with a `[kore-input]` prefix, and closes its block.
 ///
 /// Real input methods need a person at the keyboard; this covers the
 /// view's side of the protocol end to end.
 @MainActor
 enum KoreInputSelfTest {
-    static func runIfRequested() {
-        guard UserDefaults.standard.bool(forKey: "KoreInputSelfTest") else { return }
-        Task { await run() }
+    static func isRequested(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        guard let index = arguments.firstIndex(of: "-KoreInputSelfTest"), index + 1 < arguments.count else { return false }
+        return ["yes", "1", "true"].contains(arguments[index + 1].lowercased())
+    }
+
+    static func runIfRequested(model: WorkspaceModel) {
+        guard isRequested() else { return }
+        Task { await run(model: model) }
     }
 
     private static func log(_ message: String) {
@@ -27,18 +35,26 @@ enum KoreInputSelfTest {
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
-    private static func focusedInputView() -> TerminalInputNSView? {
+    /// The focused terminal input view, only if it types into `blockID`.
+    private static func focusedInputView(blockID: String) -> TerminalInputNSView? {
         for window in NSApp.windows {
-            if let view = window.firstResponder as? TerminalInputNSView, view.isActive, view.keyboard?.cursorCell() != nil {
+            if let view = window.firstResponder as? TerminalInputNSView, view.isActive, view.blockID == blockID,
+               view.keyboard?.cursorCell() != nil {
                 return view
             }
         }
         return nil
     }
 
+    /// The block every key must go to; set once the self-test made it.
+    private static var target: String?
+
     private static func send(_ view: TerminalInputNSView, keyCode: UInt16, characters: String,
                              ignoring: String? = nil, flags: NSEvent.ModifierFlags = []) {
-        guard let window = view.window else { return }
+        guard let window = view.window, let target, view.blockID == target, window.firstResponder === view else {
+            log("FAIL refusing to type: focus left the self-test block")
+            return
+        }
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
                                                timestamp: ProcessInfo.processInfo.systemUptime,
@@ -78,14 +94,22 @@ enum KoreInputSelfTest {
         return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String
     }
 
-    private static func run() async {
+    private static func run(model: WorkspaceModel) async {
+        // Wait for the workspace, then make a block of our own to type into.
+        for _ in 0..<300 where !(model.connected && model.selectedBlock != nil && !model.busy) { await pause(0.1) }
+        guard model.connected, let original = model.selectedBlock else { log("FAIL not connected"); return }
+        await model.split(block: original, direction: "right")
+        guard let created = model.selectedBlock, created != original else { log("FAIL could not create a block"); return }
+        log("created \(created) to type into")
+        defer { Task { @MainActor in await model.closeBlock(created); log("closed \(created)") } }
         var view: TerminalInputNSView?
         for _ in 0..<200 {
-            view = focusedInputView()
+            view = focusedInputView(blockID: created)
             if view != nil { break }
             await pause(0.1)
         }
-        guard let view else { log("FAIL no focused terminal input view"); return }
+        guard let view else { log("FAIL refusing to type: focus is not on the block the self-test created"); return }
+        target = created
         // The input method context follows the active app's key window.
         NSApp.activate()
         view.window?.makeKeyAndOrderFront(nil)
