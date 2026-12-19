@@ -4779,6 +4779,80 @@ impl ReplacingRead {
     }
 }
 
+/// Rex 1.0.1's default server limits (rex-probe: `rex server --help` and
+/// the 65th create of each kind). Each is configurable; 0 means no limit.
+/// Exceeding one fails with `conflict` (409), and the CLI exits 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerLimits {
+    /// Sessions on this daemon.
+    pub max_sessions: u32,
+    /// Windows in one session.
+    pub max_windows: u32,
+    /// Blocks placed in one window, tiled and floating.
+    pub max_panes: u32,
+    /// Blocks in this daemon's store and its undo holds, across all
+    /// sessions, wherever they run.
+    pub max_blocks: u32,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self { max_sessions: 64, max_windows: 64, max_panes: 64, max_blocks: 1024 }
+    }
+}
+
+impl ServerLimits {
+    fn over(max: u32, after: usize) -> bool {
+        max != 0 && after > max as usize
+    }
+
+    /// Before `session.create`, with the daemon's session count.
+    pub fn check_sessions(&self, sessions: usize) -> Result<(), RpcError> {
+        if Self::over(self.max_sessions, sessions + 1) {
+            let m = self.max_sessions;
+            return Err(RpcError::new(ErrorCode::Conflict, format!("server already has its maximum of {m} sessions; destroy one before creating another")));
+        }
+        Ok(())
+    }
+
+    /// Before a call creates `adding` windows in a session holding `windows`.
+    pub fn check_windows(&self, windows: usize, adding: usize) -> Result<(), RpcError> {
+        if adding > 0 && Self::over(self.max_windows, windows + adding) {
+            let m = self.max_windows;
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("limit reached: the session already has its maximum of {m} windows; close one before opening another"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Before a call places `adding` blocks in `window`, which holds `panes`.
+    pub fn check_panes(&self, window: &WindowId, panes: usize, adding: usize) -> Result<(), RpcError> {
+        let after = panes + adding;
+        if adding > 0 && Self::over(self.max_panes, after) {
+            let m = self.max_panes;
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("limit reached: window {window} would have {after} panes, more than its maximum of {m}; close a pane or use another window"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Before a call creates `adding` blocks on a daemon holding `blocks`.
+    pub fn check_blocks(&self, blocks: usize, adding: usize) -> Result<(), RpcError> {
+        if adding > 0 && Self::over(self.max_blocks, blocks + adding) {
+            let m = self.max_blocks;
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("limit reached: the server already has its maximum of {m} blocks; close one before creating another"),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// WebSocket close codes the control protocol uses.
 pub mod close_code {
     /// `event backlog exceeded`, `hello` timeout, or no common API revision.
@@ -7008,6 +7082,35 @@ mod tests {
         assert_eq!(resolve_block_host("10.0.0.9:8198", &nodes).unwrap_err().code, ErrorCode::HostUnreachable);
         assert_eq!(resolve_block_host("", &nodes).unwrap_err().code, ErrorCode::NotFound, "an empty node_id never matches");
         assert_eq!(resolve_block_host("nowhere", &nodes).unwrap_err().code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn limits_are_rex_measured_defaults_and_fail_with_conflict() {
+        // rex-probe: 64 windows, 64 panes, 64 sessions, 1024 blocks; the
+        // 65th fails with 409 conflict, and the CLI exits 1.
+        let l = ServerLimits::default();
+        assert_eq!((l.max_sessions, l.max_windows, l.max_panes, l.max_blocks), (64, 64, 64, 1024));
+        assert!(l.check_sessions(63).is_ok());
+        let e = l.check_sessions(64).unwrap_err();
+        assert_eq!((e.code, e.code.http_status(), e.code.cli_exit_code()), (ErrorCode::Conflict, 409, 1));
+        assert_eq!(e.message, "server already has its maximum of 64 sessions; destroy one before creating another");
+        assert!(l.check_windows(63, 1).is_ok() && l.check_windows(64, 0).is_ok());
+        assert!(l.check_windows(63, 2).unwrap_err().message.contains("maximum of 64 windows"));
+        let w = WindowId::new("window:01a20000-0000-7000-8000-000000000003");
+        assert!(l.check_panes(&w, 64, 0).is_ok());
+        assert_eq!(
+            l.check_panes(&w, 64, 1).unwrap_err().message,
+            "limit reached: window window:01a20000-0000-7000-8000-000000000003 would have 65 panes, more than its maximum of 64; close a pane or use another window"
+        );
+        let three = ServerLimits { max_blocks: 3, ..l };
+        assert!(three.check_blocks(2, 1).is_ok());
+        assert_eq!(
+            three.check_blocks(3, 1).unwrap_err().message,
+            "limit reached: the server already has its maximum of 3 blocks; close one before creating another"
+        );
+        let unlimited = ServerLimits { max_sessions: 0, max_windows: 0, max_panes: 0, max_blocks: 0 };
+        assert!(unlimited.check_sessions(10_000).is_ok() && unlimited.check_blocks(10_000, 5).is_ok());
+        assert!(unlimited.check_panes(&w, 10_000, 1).is_ok() && unlimited.check_windows(10_000, 1).is_ok());
     }
 
     #[test]
