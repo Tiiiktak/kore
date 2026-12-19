@@ -97,12 +97,14 @@ pub(crate) fn spawn_broadcast_pusher(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_attach_payload(
     st: &DaemonState,
     id: Option<&str>,
     block_id: &str,
     sub_id: u16,
     want_scrollback: bool,
+    force_overflow_gap: bool,
     attach: &kore_pty::BlockAttach,
     outbox: &PriorityOutbox,
 ) -> u64 {
@@ -136,11 +138,16 @@ pub(crate) fn emit_attach_payload(
         return seq;
     }
     if let Some(ref vp) = attach.viewport {
-        if attach.had_gap {
+        if force_overflow_gap || attach.had_gap {
+            let reason = if force_overflow_gap {
+                "outbox_overflow"
+            } else {
+                "since_seq_unavailable"
+            };
             let ev = serde_json::to_vec(&json!({
                 "type": "seq_gap",
                 "seq": vp.seq,
-                "reason": "since_seq_unavailable",
+                "reason": reason,
             }))
             .unwrap_or_default();
             batch.push(WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, vp.seq, &ev)));
@@ -185,15 +192,21 @@ pub(crate) fn spawn_local_pump(
 ) -> JoinHandle<()> {
     let pty = Arc::clone(&st.pty);
     tokio::spawn(async move {
+        // Track the watermark of the most recent snapshot/attach so queued
+        // broadcast `Data`/`Metadata` frames with `seq <= resync_floor_seq`
+        // are skipped after an overflow or Lagged resync (zero dup TERM_DATA).
+        let mut resync_floor_seq = last_sent_seq.load(Ordering::Relaxed);
         loop {
+            let is_paused = paused.load(Ordering::Relaxed);
             tokio::select! {
-                needs_resync = outbox.wait_resync(sub_id) => {
+                needs_resync = outbox.wait_resync(sub_id), if !is_paused => {
                     if !needs_resync {
                         break;
                     }
                     if !paused.load(Ordering::Relaxed) {
                         if let Ok(att) = pty.attach(&block_id, 0) {
                             if let Some(vp) = att.viewport {
+                                resync_floor_seq = vp.seq;
                                 last_sent_seq.store(vp.seq, Ordering::Relaxed);
                                 let mut frames = Vec::with_capacity(2);
                                 let ev = serde_json::to_vec(&json!({
@@ -225,18 +238,17 @@ pub(crate) fn spawn_local_pump(
                 }
                 msg = rx.recv() => match msg {
                     Ok(BlockEvent::Data { seq, bytes }) => {
-                        if paused.load(Ordering::Relaxed) {
+                        if paused.load(Ordering::Relaxed) || seq <= resync_floor_seq {
                             continue;
                         }
-                        last_sent_seq.store(seq, Ordering::Relaxed);
-                        if !outbox.send_binary_sub(sub_id, pack_frame(FTYPE_TERM_DATA, sub_id, seq, &bytes))
-                            && outbox.is_closed()
-                        {
+                        if outbox.send_binary_sub(sub_id, pack_frame(FTYPE_TERM_DATA, sub_id, seq, &bytes)) {
+                            last_sent_seq.store(seq, Ordering::Relaxed);
+                        } else if outbox.is_closed() {
                             break;
                         }
                     }
                     Ok(BlockEvent::Metadata { seq, mut event }) => {
-                        if paused.load(Ordering::Relaxed) {
+                        if paused.load(Ordering::Relaxed) || (seq > 0 && seq <= resync_floor_seq) {
                             continue;
                         }
                         let at = match &mut event {
@@ -300,6 +312,7 @@ pub(crate) fn spawn_local_pump(
                         if !paused.load(Ordering::Relaxed) {
                             if let Ok(att) = pty.attach(&block_id, 0) {
                                 if let Some(vp) = att.viewport {
+                                    resync_floor_seq = vp.seq;
                                     last_sent_seq.store(vp.seq, Ordering::Relaxed);
                                     let mut frames = Vec::with_capacity(2);
                                     let ev = serde_json::to_vec(

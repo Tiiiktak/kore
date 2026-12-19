@@ -852,7 +852,7 @@ impl SessionCtx {
             self.outbox.set_focused_sub(sub_id);
         }
 
-        let init_seq = emit_attach_payload(&self.st, Some(&id), &block_id, sub_id, want_sb, &attach, &self.outbox);
+        let init_seq = emit_attach_payload(&self.st, Some(&id), &block_id, sub_id, want_sb, false, &attach, &self.outbox);
 
         let paused = Arc::new(AtomicBool::new(false));
         let last_sent_seq = Arc::new(AtomicU64::new(init_seq));
@@ -876,9 +876,16 @@ impl SessionCtx {
             SubBackend::Local { block_id, paused, last_sent_seq, task } => {
                 task.abort();
                 paused.store(false, Ordering::Relaxed);
-                let eff_since = if explicit_since > 0 { explicit_since } else { last_sent_seq.load(Ordering::Relaxed) };
+                let overflowed = self.outbox.needs_resync(sub_id);
+                let eff_since = if overflowed {
+                    0
+                } else if explicit_since > 0 {
+                    explicit_since
+                } else {
+                    last_sent_seq.load(Ordering::Relaxed)
+                };
                 let Ok(att) = self.st.pty.attach(block_id, eff_since) else { return };
-                let new_seq = emit_attach_payload(&self.st, None, block_id, sub_id, false, &att, &self.outbox);
+                let new_seq = emit_attach_payload(&self.st, None, block_id, sub_id, false, overflowed, &att, &self.outbox);
                 last_sent_seq.store(new_seq, Ordering::Relaxed);
                 *task = spawn_local_pump(
                     &self.st, id.to_string(), sub_id, block_id.clone(), att.rx,
