@@ -1,3 +1,4 @@
+import Metal
 import SwiftUI
 import KoreProtocol
 
@@ -8,7 +9,7 @@ import KoreProtocol
 /// needs to send a resize to the PTY. It runs asynchronously on the main
 /// queue (see `KoreTerminalMTKView.onLayoutChange`), so it may set `@State`
 /// even though `apply(to:)` runs inside `updateNSView`/`updateUIView`.
-struct KoreMetalTerminalView {
+struct KoreMetalTerminalView: View {
     var grid: KoreTerminalGrid
     var selection: KoreGridSelection? = nil
     var isFocused: Bool = true
@@ -16,6 +17,20 @@ struct KoreMetalTerminalView {
     var fontSize: CGFloat = 13
     var theme: KoreRenderTheme = .standard
     var onLayoutChange: ((KoreTerminalLayout) -> Void)? = nil
+
+    /// Checked once: whether this device has a Metal GPU at all.
+    private static let metalAvailable = MTLCreateSystemDefaultDevice() != nil
+
+    var body: some View {
+        // The fallback is a SwiftUI branch, not a hosting view returned from
+        // the representable, so nothing has to keep a hosting controller
+        // alive.
+        if Self.metalAvailable {
+            KoreMetalTerminalRepresentable(configuration: self)
+        } else {
+            MetalUnavailableView()
+        }
+    }
 
     fileprivate func makeTerminalView() -> KoreTerminalMTKView? {
         let view = KoreTerminalMTKView(fontName: fontName, fontSize: fontSize)
@@ -25,35 +40,44 @@ struct KoreMetalTerminalView {
 
     fileprivate func apply(to view: KoreTerminalMTKView) {
         view.onLayoutChange = onLayoutChange
-        view.fontName = fontName
-        view.fontSize = fontSize
+        // One atlas rebuild when name and size change together.
+        view.setFont(name: fontName, size: fontSize)
         if view.theme != theme { view.theme = theme }
         view.isTerminalFocused = isFocused
         view.selection = selection
-        if view.grid != grid { view.grid = grid }
+        // Tracked grids compare (sourceID, generation) in O(1) instead of
+        // every cell; untracked grids still compare contents.
+        if let current = view.grid, current.isSameSnapshot(as: grid) { return }
+        view.grid = grid
     }
 }
 
+private struct KoreMetalTerminalRepresentable {
+    var configuration: KoreMetalTerminalView
+}
+
 #if os(macOS)
-extension KoreMetalTerminalView: NSViewRepresentable {
+extension KoreMetalTerminalRepresentable: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
-        makeTerminalView() ?? NSHostingView(rootView: MetalUnavailableView())
+        // Only reached with a Metal device; if the renderer still cannot
+        // start (shader or queue failure), show an empty view.
+        configuration.makeTerminalView() ?? NSView()
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let view = nsView as? KoreTerminalMTKView else { return }
-        apply(to: view)
+        configuration.apply(to: view)
     }
 }
 #else
-extension KoreMetalTerminalView: UIViewRepresentable {
+extension KoreMetalTerminalRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
-        makeTerminalView() ?? UIHostingController(rootView: MetalUnavailableView()).view
+        configuration.makeTerminalView() ?? UIView()
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         guard let view = uiView as? KoreTerminalMTKView else { return }
-        apply(to: view)
+        configuration.apply(to: view)
     }
 }
 #endif
