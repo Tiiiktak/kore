@@ -207,13 +207,20 @@ struct PaneView: View {
                 if let pane = model.terminalPanes[id] {
                     TerminalMetadataBar(pane: pane)
                 }
-                TerminalViewportView(
-                    pane: model.terminalPane(for: id),
-                    isActive: model.selectedBlock == id,
-                    onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
-                    onResize: { cols, rows in model.reportTerminalSize(blockID: id, cols: cols, rows: rows) },
-                    onLoadScrollback: { model.loadScrollback(blockID: id) }
-                )
+                Group {
+                    if TerminalStreamModel.usesEngine {
+                        TerminalMetalPaneView(id: id)
+                    } else {
+                        // No libghostty-vt slice (x86_64 iOS simulator).
+                        TerminalViewportView(
+                            pane: model.terminalPane(for: id),
+                            isActive: model.selectedBlock == id,
+                            onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
+                            onResize: { cols, rows in model.reportTerminalSize(blockID: id, cols: cols, rows: rows) },
+                            onLoadScrollback: { model.loadScrollback(blockID: id) }
+                        )
+                    }
+                }
                 .frame(minHeight: 160)
                 HStack(spacing: 8) {
                     ForEach(quickKeys, id: \.self) { key in

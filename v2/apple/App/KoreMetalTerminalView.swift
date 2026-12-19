@@ -18,6 +18,9 @@ struct KoreMetalTerminalView: View {
     var theme: KoreRenderTheme = .standard
     var onLayoutChange: ((KoreTerminalLayout) -> Void)? = nil
 
+    /// Padding between the view edge and the grid, in points.
+    static let contentInset: CGFloat = 4
+
     /// Checked once: whether this device has a Metal GPU at all.
     private static let metalAvailable = MTLCreateSystemDefaultDevice() != nil
 
@@ -40,6 +43,7 @@ struct KoreMetalTerminalView: View {
 
     fileprivate func apply(to view: KoreTerminalMTKView) {
         view.onLayoutChange = onLayoutChange
+        view.contentInset = Self.contentInset
         // One atlas rebuild when name and size change together.
         view.setFont(name: fontName, size: fontSize)
         if view.theme != theme { view.theme = theme }

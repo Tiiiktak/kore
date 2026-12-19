@@ -46,7 +46,7 @@ struct TerminalViewportView: View {
             }
         }
         .background(Color(red: 0.04, green: 0.045, blue: 0.055))
-        .overlay(alignment: .topTrailing) { statusBadge }
+        .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
         .overlay(alignment: .topLeading) {
             TerminalInputBridge(
                 isActive: isActive,
@@ -66,7 +66,26 @@ struct TerminalViewportView: View {
         }
     }
 
-    private var statusBadge: some View {
+    private func reportSize(_ size: CGSize) {
+        let metrics = TerminalGridMetrics.standard
+        let cols = max(20, min(500, Int((size.width - 16) / metrics.cellWidth)))
+        let rows = max(5, min(200, Int((size.height - 16) / metrics.lineHeight)))
+        onResize(cols, rows)
+    }
+
+    private static func combinedText(pane: KoreTerminalPaneState) -> String {
+        let history = pane.scrollback.orderedLines.joined(separator: "\n")
+        if history.isEmpty { return pane.viewport.ansi }
+        if pane.viewport.ansi.isEmpty { return history }
+        return history + "\n" + pane.viewport.ansi
+    }
+}
+
+/// Connection dot and pending-input count shown in a pane's corner.
+struct TerminalStatusBadge: View {
+    let pane: KoreTerminalPaneState?
+
+    var body: some View {
         HStack(spacing: 6) {
             if let pane, !pane.input.pending.isEmpty {
                 Label("\(pane.input.pending.count)", systemImage: "arrow.triangle.2.circlepath")
@@ -83,19 +102,39 @@ struct TerminalViewportView: View {
         .padding(8)
         .allowsHitTesting(false)
     }
+}
 
-    private func reportSize(_ size: CGSize) {
-        let metrics = TerminalGridMetrics.standard
-        let cols = max(20, min(500, Int((size.width - 16) / metrics.cellWidth)))
-        let rows = max(5, min(200, Int((size.height - 16) / metrics.lineHeight)))
-        onResize(cols, rows)
-    }
+/// Pointer handling for panes drawn by the Metal renderer: the input view
+/// covers the pane and turns clicks, drags and scrolling into cell
+/// coordinates. The ANSI fallback passes nil and keeps a hidden 1x1 input
+/// view that only takes keyboard input.
+struct TerminalPointerConfig {
+    /// Cell size in points.
+    var cellSize: CGSize
+    /// Distance from the view's top-left corner to cell (0, 0), in points.
+    var contentInset: CGFloat
+    var onActivate: () -> Void
+    /// Positive values scroll toward older output.
+    var onScroll: (Int) -> Void
+    var onSelectionBegin: (KoreGridPoint, _ rectangular: Bool) -> Void
+    var onSelectionExtend: (KoreGridPoint) -> Void
+    var onSelectionClear: () -> Void
+    var selectedText: () -> String?
 
-    private static func combinedText(pane: KoreTerminalPaneState) -> String {
-        let history = pane.scrollback.orderedLines.joined(separator: "\n")
-        if history.isEmpty { return pane.viewport.ansi }
-        if pane.viewport.ansi.isEmpty { return history }
-        return history + "\n" + pane.viewport.ansi
+    /// Metrics of the ANSI fallback renderer (`TerminalGridMetrics`), with
+    /// no pointer actions.
+    static let legacy = TerminalPointerConfig(
+        cellSize: CGSize(width: TerminalGridMetrics.standard.cellWidth, height: TerminalGridMetrics.standard.lineHeight),
+        contentInset: 0, onActivate: {}, onScroll: { _ in }, onSelectionBegin: { _, _ in },
+        onSelectionExtend: { _ in }, onSelectionClear: {}, selectedText: { nil }
+    )
+
+    /// The cell under `point`, a top-left-origin location in the view.
+    /// Rows and columns may be negative or past the grid; callers clamp.
+    func cell(at point: CGPoint) -> KoreGridPoint {
+        guard cellSize.width > 0, cellSize.height > 0 else { return KoreGridPoint(row: 0, col: 0) }
+        return KoreGridPoint(row: Int(((point.y - contentInset) / cellSize.height).rounded(.down)),
+                             col: Int(((point.x - contentInset) / cellSize.width).rounded(.down)))
     }
 }
 
@@ -157,19 +196,22 @@ private struct TerminalANSIView: View {
 #if os(macOS)
 import AppKit
 
-private struct TerminalInputBridge: NSViewRepresentable {
+struct TerminalInputBridge: NSViewRepresentable {
     let isActive: Bool
     let modeBits: UInt32
     let onInput: (Data) -> Void
+    var pointer: TerminalPointerConfig? = nil
 
     func makeNSView(context: Context) -> TerminalInputNSView {
         let view = TerminalInputNSView()
         view.onInput = onInput
+        view.pointer = pointer
         return view
     }
 
     func updateNSView(_ nsView: TerminalInputNSView, context: Context) {
         nsView.onInput = onInput
+        nsView.pointer = pointer
         nsView.isActive = isActive
         nsView.modeBits = modeBits
         DispatchQueue.main.async {
@@ -181,10 +223,15 @@ private struct TerminalInputBridge: NSViewRepresentable {
 
 final class TerminalInputNSView: NSView {
     var onInput: ((Data) -> Void)?
-    var isActive = false { didSet { updateTrackingAreas() } }
+    var pointer: TerminalPointerConfig?
+    var isActive = false { didSet { if isActive != oldValue { updateTrackingAreas() } } }
     var modeBits: UInt32 = 0
     private var trackingArea: NSTrackingArea?
     private var mouseDownButton: Int?
+    /// Whether the current left-button drag selects text (rather than being
+    /// reported to the program).
+    private var isSelecting = false
+    private var scrollRemainder: CGFloat = 0
 
     private var applicationCursorKeys: Bool {
         (modeBits & KoreTerminalMode.appCursorKeys) != 0
@@ -218,13 +265,33 @@ final class TerminalInputNSView: NSView {
         trackingArea = area
     }
 
+    /// Shift bypasses mouse reporting so text can still be selected.
+    private func reportsMouse(_ event: NSEvent) -> Bool {
+        isActive && mouseReporting && !event.modifierFlags.contains(.shift)
+    }
+
     override func mouseDown(with event: NSEvent) {
-        if isActive { window?.makeFirstResponder(self) }
-        sendMouse(event, button: 0, pressed: true)
+        if let pointer {
+            pointer.onActivate()
+            window?.makeFirstResponder(self)
+        } else if isActive {
+            window?.makeFirstResponder(self)
+        }
+        isSelecting = false
+        if reportsMouse(event) {
+            sendMouse(event, button: 0, pressed: true)
+        } else if let pointer {
+            isSelecting = true
+            pointer.onSelectionBegin(pointer.cell(at: topLeftPoint(event)), event.modifierFlags.contains(.option))
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        sendMouse(event, button: mouseDownButton ?? 0, pressed: false)
+        if isSelecting {
+            isSelecting = false
+        } else {
+            sendMouse(event, button: mouseDownButton ?? 0, pressed: false)
+        }
         mouseDownButton = nil
     }
 
@@ -245,7 +312,20 @@ final class TerminalInputNSView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard isActive, mouseReporting else { super.scrollWheel(with: event); return }
+        guard isActive, mouseReporting else {
+            guard let pointer else { super.scrollWheel(with: event); return }
+            // Trackpads report points, wheels report lines.
+            let lines = event.hasPreciseScrollingDeltas
+                ? event.scrollingDeltaY / max(1, pointer.cellSize.height)
+                : event.scrollingDeltaY * 3
+            scrollRemainder += lines
+            let whole = Int(scrollRemainder.rounded(.towardZero))
+            if whole != 0 {
+                scrollRemainder -= CGFloat(whole)
+                pointer.onScroll(whole)
+            }
+            return
+        }
         guard event.scrollingDeltaY != 0 else { return }
         let point = cellPoint(for: event)
         let button = event.scrollingDeltaY > 0 ? 64 : 65
@@ -258,6 +338,10 @@ final class TerminalInputNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isSelecting, let pointer {
+            pointer.onSelectionExtend(pointer.cell(at: topLeftPoint(event)))
+            return
+        }
         guard isActive, mouseReporting else { super.mouseDragged(with: event); return }
         sendMouse(button: (mouseDownButton ?? 0) + 32, point: cellPoint(for: event), pressed: true, flags: event.modifierFlags)
     }
@@ -280,11 +364,16 @@ final class TerminalInputNSView: NSView {
         ))
     }
 
-    private func cellPoint(for event: NSEvent) -> (x: Int, y: Int) {
+    private func topLeftPoint(_ event: NSEvent) -> CGPoint {
         let location = convert(event.locationInWindow, from: nil)
-        let x = max(1, Int(location.x / 8) + 1)
-        let y = max(1, Int((bounds.height - location.y) / 14) + 1)
-        return (x, y)
+        return CGPoint(x: location.x, y: isFlipped ? location.y : bounds.height - location.y)
+    }
+
+    /// 1-based cell for mouse reports.
+    private func cellPoint(for event: NSEvent) -> (x: Int, y: Int) {
+        let config = pointer ?? TerminalPointerConfig.legacy
+        let cell = config.cell(at: topLeftPoint(event))
+        return (max(1, cell.col + 1), max(1, cell.row + 1))
     }
 
     private static func mouseModifiers(for flags: NSEvent.ModifierFlags) -> Int {
@@ -297,6 +386,8 @@ final class TerminalInputNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard isActive else { super.keyDown(with: event); return }
+        // Command shortcuts belong to the menus (copy, paste, ...), not the PTY.
+        if event.modifierFlags.contains(.command) { super.keyDown(with: event); return }
         if let key = Self.specialKey(for: event.keyCode) {
             onInput?(KoreTerminalInput.key(
                 key,
@@ -339,12 +430,17 @@ final class TerminalInputNSView: NSView {
     override func doCommand(by selector: Selector) {}
     override func performKeyEquivalent(with event: NSEvent) -> Bool { false }
 
-    func paste(_ sender: Any?) {
+    @objc func paste(_ sender: Any?) {
         guard isActive, let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
         onInput?(KoreTerminalInput.paste(text, bracketed: bracketedPaste))
     }
 
-    func copy(_ sender: Any?) {}
+    @objc func copy(_ sender: Any?) {
+        guard let text = pointer?.selectedText(), !text.isEmpty else { NSSound.beep(); return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
     func cut(_ sender: Any?) {}
     override func selectAll(_ sender: Any?) {}
 
@@ -380,20 +476,23 @@ final class TerminalInputNSView: NSView {
 #else
 import UIKit
 
-private struct TerminalInputBridge: UIViewRepresentable {
+struct TerminalInputBridge: UIViewRepresentable {
     let isActive: Bool
     let modeBits: UInt32
     let onInput: (Data) -> Void
+    var pointer: TerminalPointerConfig? = nil
 
     func makeUIView(context: Context) -> TerminalInputUIView {
         let view = TerminalInputUIView()
         view.onInput = onInput
+        view.pointer = pointer
         view.backgroundColor = .clear
         return view
     }
 
     func updateUIView(_ uiView: TerminalInputUIView, context: Context) {
         uiView.onInput = onInput
+        uiView.pointer = pointer
         uiView.isActive = isActive
         uiView.modeBits = modeBits
         if isActive {
@@ -408,8 +507,87 @@ final class TerminalInputUIView: UIView, UIKeyInput {
     var onInput: ((Data) -> Void)?
     var isActive = false
     var modeBits: UInt32 = 0
+    /// Setting a config installs the touch gestures (tap to focus, pan to
+    /// scroll, long-press drag to select, edit menu to copy).
+    var pointer: TerminalPointerConfig? {
+        didSet { if pointer != nil, editMenu == nil { installGestures() } }
+    }
+    private var editMenu: UIEditMenuInteraction?
+    private var scrollRemainder: CGFloat = 0
+    private var lastPanY: CGFloat = 0
     override var canBecomeFirstResponder: Bool { true }
     var hasText: Bool { false }
+
+    private func installGestures() {
+        let menu = UIEditMenuInteraction(delegate: nil)
+        addInteraction(menu)
+        editMenu = menu
+        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        addGestureRecognizer(pan)
+        let press = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        press.minimumPressDuration = 0.35
+        addGestureRecognizer(press)
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        pointer?.onActivate()
+        pointer?.onSelectionClear()
+        becomeFirstResponder()
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        guard let pointer else { return }
+        let y = gesture.translation(in: self).y
+        switch gesture.state {
+        case .began:
+            lastPanY = y
+            scrollRemainder = 0
+        case .changed:
+            // Dragging down reveals older output.
+            scrollRemainder += (y - lastPanY) / max(1, pointer.cellSize.height)
+            lastPanY = y
+            let whole = Int(scrollRemainder.rounded(.towardZero))
+            if whole != 0 {
+                scrollRemainder -= CGFloat(whole)
+                pointer.onScroll(whole)
+            }
+        default:
+            break
+        }
+    }
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard let pointer else { return }
+        let location = gesture.location(in: self)
+        let cell = pointer.cell(at: location)
+        switch gesture.state {
+        case .began:
+            pointer.onActivate()
+            becomeFirstResponder()
+            pointer.onSelectionBegin(cell, false)
+            pointer.onSelectionExtend(cell)
+        case .changed:
+            pointer.onSelectionExtend(cell)
+        case .ended:
+            pointer.onSelectionExtend(cell)
+            editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
+        default:
+            break
+        }
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(copy(_:)) { return pointer?.selectedText()?.isEmpty == false }
+        if action == #selector(paste(_:)) { return isActive && UIPasteboard.general.hasStrings }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        guard let text = pointer?.selectedText(), !text.isEmpty else { return }
+        UIPasteboard.general.string = text
+    }
 
     private static let controlKeyCommands: [UIKeyCommand] = [
         UIKeyCommand(title: "取消", image: nil, action: #selector(escapeKey), input: "\u{1B}", modifierFlags: [], propertyList: nil, alternates: [], discoverabilityTitle: nil),
