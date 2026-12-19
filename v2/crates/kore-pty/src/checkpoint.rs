@@ -16,8 +16,8 @@ use crate::ring::ByteRing;
 use crate::shim::probe_shim_meta;
 use crate::store::StoredBlockMeta;
 use crate::types::{
-    apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, ManagedBlock, ShimCmd,
-    DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES,
+    apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, ManagedBlock, ShimCtrl,
+    ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, SHIM_INPUT_QUEUE_CAP,
 };
 
 impl PtyManager {
@@ -89,7 +89,8 @@ impl PtyManager {
                             updated_at: now,
                         };
                         let (tx, _) = broadcast::channel(256);
-                        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
+                        let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
+                        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
                         let blk = ManagedBlock {
                             info,
                             command: if meta.command.is_empty() {
@@ -101,7 +102,8 @@ impl PtyManager {
                             vt,
                             ring,
                             tx,
-                            cmd_tx: Some(cmd_tx),
+                            input_tx: Some(input_tx),
+                            ctrl_tx: Some(ctrl_tx),
                             lease: None,
                             fg_pgid: bin.fg_pgid,
                             shim_mode_bits: bin.mode_bits,
@@ -113,7 +115,7 @@ impl PtyManager {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(meta.id.clone(), blk);
-                        self.spawn_shim_pump(meta.id.clone(), sp, since_seq, cmd_rx);
+                        self.spawn_shim_pump(meta.id.clone(), sp, since_seq, input_rx, ctrl_rx);
                         info!(block_id = %meta.id, pid = bin.child_pid, "re-attached live immortal shim");
                     }
                     Ok((bin, _)) if !bin.child_alive => {
@@ -186,7 +188,8 @@ impl PtyManager {
                 vt,
                 ring,
                 tx,
-                cmd_tx: None,
+                input_tx: None,
+                ctrl_tx: None,
                 lease: None,
                 fg_pgid: 0,
                 shim_mode_bits: 0,
@@ -365,7 +368,8 @@ mod tests {
             vt,
             ring: ByteRing::new(DEFAULT_RING_BYTES),
             tx,
-            cmd_tx: None,
+            input_tx: None,
+            ctrl_tx: None,
             lease: None,
             fg_pgid: 0,
             shim_mode_bits: 0,
