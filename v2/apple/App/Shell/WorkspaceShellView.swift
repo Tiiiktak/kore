@@ -99,14 +99,11 @@ struct WorkspaceShellView: View {
                     Button("New Session") { Task { await model.createBlock() } }.koreGlassButton(prominent: true)
                 }
             }
-        } else if let zoomed = model.effectiveZoomedBlock, model.block(zoomed)?.sessionID == model.selectedSession {
-            PaneCardView(id: zoomed)
-        } else if let root = model.effectiveLayoutTree?.root, let selected = model.selectedBlock,
-                  SplitTree.leaves(root).contains(selected) {
-            // v2.0 has one layout tree per host holding blocks from many
-            // sessions; it is drawn whole, as one window.
-            SplitLayoutView(node: root)
+        } else if let window = model.objectModel?.view.windows.first,
+                  let selected = model.selectedBlock, window.layers.contains(where: { $0.layout?.contains(selected) == true }) {
+            WindowLayoutView(window: window)
         } else if let first = model.sessionBlocks.first {
+            // A detached block (not in the layout tree) is shown on its own.
             PaneCardView(id: model.selectedBlock ?? first.id)
         }
     }

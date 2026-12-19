@@ -82,6 +82,22 @@ final class WorkspaceModel: ObservableObject {
         terminalLayoutTree ?? tree
     }
 
+    /// Today's v2.0 data as a v2.1 session view: the host's one layout
+    /// tree is one window with one tiled layer; blocks the tree doesn't
+    /// place are detached. Views draw through this until the v2.1 daemon
+    /// sends `session.view` itself.
+    var objectModel: KoreAdaptedObjectModel? {
+        guard let host else { return nil }
+        var adapted = KoreObjectModelAdapter.adapt(blocks: blocks, tree: effectiveLayoutTree, host: host)
+        // A zoom from the REST reply or the stream may be newer than the tree.
+        if let zoomed = effectiveZoomedBlock, !adapted.view.windows.isEmpty,
+           adapted.view.windows[0].layers.contains(where: { $0.layout?.contains(zoomed) == true }) {
+            adapted.view.windows[0].tiledZoomedBlockID = zoomed
+            adapted.view.windows[0].zoomedBlockID = zoomed
+        }
+        return adapted
+    }
+
     var effectiveZoomedBlock: String? {
         terminalLayoutTree?.zoomedBlock ?? serverZoomedBlock ?? tree?.zoomedBlock
     }

@@ -4,128 +4,114 @@ import SwiftUI
 import KoreDesign
 import KoreProtocol
 
-/// Draws a session's split tree as pane cards separated by gutters, with
-/// a draggable divider in each gutter. Every visible pane streams live;
+/// Draws one window of the v2.1 object model: the tiled layer's panes as
+/// cards separated by gutters, floating layers back to front over it, a
+/// zoomed pane over the whole window, and a draggable divider on each
+/// split. Geometry comes from `KoreWindowLayout`, which follows Rex's
+/// drawing rules for `session.view`. Every visible pane streams live;
 /// focus only moves the keyboard and the border.
-struct SplitLayoutView: View {
+struct WindowLayoutView: View {
     @EnvironmentObject private var model: WorkspaceModel
     @Environment(\.korePaneDensity) private var density
-    let node: KoreLayoutNode
-
-    var body: some View {
-        if let pruned = SplitTree.prune(node, keeping: { model.block($0) != nil }) {
-            SplitNodeView(node: pruned, gutter: ShellMetrics.gutter(density))
-        }
-    }
-}
-
-private struct SplitNodeView: View {
-    let node: KoreLayoutNode
-    let gutter: CGFloat
-
-    var body: some View {
-        switch node {
-        case .leaf(let id):
-            PaneCardView(id: id)
-        case let .split(id, direction, ratio, a, b):
-            SplitPairView(splitID: id, axis: SplitTree.axis(direction), ratio: ratio, gutter: gutter,
-                          first: SplitNodeView(node: a, gutter: gutter),
-                          second: SplitNodeView(node: b, gutter: gutter))
-        case .unknown(let type, _):
-            ContentUnavailableView("Unknown Layout", systemImage: "questionmark.square", description: Text(type))
-        }
-    }
-}
-
-private struct SplitPairView<First: View, Second: View>: View {
-    @EnvironmentObject private var model: WorkspaceModel
-    let splitID: String
-    let axis: Axis
-    let ratio: Double
-    let gutter: CGFloat
-    let first: First
-    let second: Second
-    /// The ratio while a drag is in flight; the server's value otherwise.
-    @State private var dragRatio: Double?
+    @Environment(\.displayScale) private var displayScale
+    let window: KoreWindowView
+    /// A divider being dragged: its split and the ratio shown meanwhile.
+    @State private var drag: (splitID: String, ratio: Double)?
 
     var body: some View {
         GeometryReader { geometry in
-            let total = axis == .horizontal ? geometry.size.width : geometry.size.height
-            let usable = max(0, total - gutter)
-            let shown = SplitTree.clamp(dragRatio ?? ratio)
-            let firstLength = (usable * shown).rounded()
-            let layout = axis == .horizontal ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-            layout {
-                first.frame(width: axis == .horizontal ? firstLength : nil,
-                            height: axis == .vertical ? firstLength : nil)
-                SplitDivider(axis: axis, thickness: gutter)
-                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(splitID))
-                        .onChanged { value in
-                            let position = axis == .horizontal ? value.location.x : value.location.y
-                            dragRatio = SplitTree.clamp(Double((position - gutter / 2) / max(1, usable)))
-                        }
-                        .onEnded { _ in
-                            guard let final = dragRatio else { return }
-                            Task {
-                                await model.resizeSplit(id: splitID, ratio: final)
-                                dragRatio = nil
+            let gutter = ShellMetrics.gutter(density)
+            // Lay out on a canvas one gutter larger, then inset every card
+            // by half a gutter: outer edges stay flush with the content
+            // area and neighbours get a full gutter between them.
+            let canvas = CGSize(width: geometry.size.width + gutter, height: geometry.size.height + gutter)
+            let shown = drag.map { WindowRatio.apply($0.ratio, toSplit: $0.splitID, in: window) } ?? window
+            let layout = KoreWindowLayout(window: shown, size: canvas, dividerThickness: gutter + 4, scale: displayScale)
+            ZStack(alignment: .topLeading) {
+                ForEach(layout.blocks, id: \.blockID) { item in
+                    let frame = item.frame.insetBy(dx: gutter / 2, dy: gutter / 2)
+                    PaneCardView(id: item.blockID)
+                        .frame(width: max(0, frame.width), height: max(0, frame.height))
+                        .shadow(color: item.layerKind == .floating ? .black.opacity(0.18) : .clear, radius: 14, y: 4)
+                        .position(x: frame.midX - gutter / 2, y: frame.midY - gutter / 2)
+                        .zIndex(Double(item.layerIndex) + (item.isZoomed ? 1000 : 0))
+                }
+                ForEach(layout.dividers, id: \.splitID) { divider in
+                    let frame = divider.frame.offsetBy(dx: -gutter / 2, dy: -gutter / 2)
+                    SplitDivider(direction: divider.direction)
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                        .zIndex(Double(divider.layerIndex) + 0.5)
+                        .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("window"))
+                            .onChanged { value in
+                                let point = CGPoint(x: value.location.x + gutter / 2, y: value.location.y + gutter / 2)
+                                drag = (divider.splitID, divider.ratio(at: point))
                             }
-                        })
-                    .onTapGesture(count: 2) { Task { await model.resizeSplit(id: splitID, ratio: 0.5) } }
-                second
+                            .onEnded { _ in
+                                guard let final = drag, final.splitID == divider.splitID else { return }
+                                Task {
+                                    await model.resizeSplit(id: final.splitID, ratio: final.ratio)
+                                    drag = nil
+                                }
+                            })
+                        .onTapGesture(count: 2) { Task { await model.resizeSplit(id: divider.splitID, ratio: 0.5) } }
+                }
             }
-            .coordinateSpace(name: splitID)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .coordinateSpace(name: "window")
         }
     }
 }
 
-/// A gutter that shows the resize cursor and can be dragged.
+/// A divider's hit band, with the resize cursor.
 private struct SplitDivider: View {
-    let axis: Axis
-    let thickness: CGFloat
+    let direction: KoreSplitDirection
     @State private var hovering = false
 
     var body: some View {
         Rectangle()
             .fill(Color.clear)
-            .frame(width: axis == .horizontal ? thickness : nil, height: axis == .vertical ? thickness : nil)
             .contentShape(Rectangle())
             .onHover { inside in
                 guard inside != hovering else { return }
                 hovering = inside
-                if inside { (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() }
+                if inside { (direction == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() }
             }
             .accessibilityElement()
             .accessibilityLabel(Text("Split Divider"))
+            .accessibilityAddTraits(.allowsDirectInteraction)
+    }
+}
+
+/// Shows a split at another ratio while its divider is dragged: the
+/// split's subtree gets fresh rects, as the server will compute them.
+enum WindowRatio {
+    static func apply(_ ratio: Double, toSplit splitID: String, in window: KoreWindowView) -> KoreWindowView {
+        var window = window
+        for index in window.layers.indices {
+            if let layout = window.layers[index].layout {
+                window.layers[index].layout = apply(ratio, toSplit: splitID, in: layout, rect: layout.rect)
+            }
+        }
+        return window
+    }
+
+    private static func apply(_ ratio: Double, toSplit splitID: String, in node: KoreViewLayoutNode,
+                              rect: KoreRect, found: Bool = false) -> KoreViewLayoutNode {
+        var node = node
+        node.rect = rect
+        guard var split = node.split else { return node }
+        if split.splitID == splitID { split.ratio = ratio }
+        let (before, after) = rect.split(split.direction, ratio: split.ratio)
+        split.before = apply(ratio, toSplit: splitID, in: split.before, rect: before)
+        split.after = apply(ratio, toSplit: splitID, in: split.after, rect: after)
+        node.split = split
+        return node
     }
 }
 
 /// Pure helpers over the v2.0 split tree.
 enum SplitTree {
-    /// v2.0 split directions: "row" lays children side by side, "col"
-    /// stacks them.
-    static func axis(_ direction: String) -> Axis { direction == "col" ? .vertical : .horizontal }
-
-    /// The daemon clamps ratios to [0.05, 0.95]; the view does the same.
-    static func clamp(_ ratio: Double) -> Double { min(max(ratio, 0.05), 0.95) }
-
-    /// Drops leaves that fail `keep`, collapsing splits left with one child.
-    static func prune(_ node: KoreLayoutNode, keeping keep: (String) -> Bool) -> KoreLayoutNode? {
-        switch node {
-        case .leaf(let id):
-            return keep(id) ? node : nil
-        case let .split(id, direction, ratio, a, b):
-            switch (prune(a, keeping: keep), prune(b, keeping: keep)) {
-            case let (pa?, pb?): return .split(id: id, direction: direction, ratio: ratio, a: pa, b: pb)
-            case let (pa?, nil): return pa
-            case let (nil, pb?): return pb
-            case (nil, nil): return nil
-            }
-        case .unknown:
-            return node
-        }
-    }
-
     /// Leaves in layout order (left to right, top to bottom).
     static func leaves(_ node: KoreLayoutNode) -> [String] {
         switch node {
