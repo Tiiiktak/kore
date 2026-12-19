@@ -44,10 +44,18 @@ public enum KoreHardwareKeyRouting {
         }
         if modifiers.contains(.control) || alt {
             // The encoder works from the physical key and the unmodified
-            // character; Option-as-Alt must not see the composed one.
-            let base = alt ? printable(charactersIgnoringModifiers) : text
+            // character; Option-as-Alt must not see the composed one. UIKit's
+            // charactersIgnoringModifiers ignores Shift too, so Shift is not
+            // consumed, and a letter is uppercased here: Option-Shift-A is
+            // ESC A. (A shifted digit or symbol cannot be derived without the
+            // layout, so Option-Shift-1 sends ESC 1.)
+            var base = alt ? printable(charactersIgnoringModifiers) : text
+            if alt, modifiers.contains(.shift), base.unicodeScalars.count == 1,
+               base.unicodeScalars.first?.properties.isLowercase == true {
+                base = base.uppercased()
+            }
             return .encode(KoreKeyEvent(action: action, key: key, modifiers: mods,
-                                        consumedModifiers: mods.intersection(.shift), text: base,
+                                        consumedModifiers: alt ? [] : mods.intersection(.shift), text: base,
                                         unshiftedCodepoint: unshifted))
         }
         // Plain typing: an input method or a dead key (no characters yet)

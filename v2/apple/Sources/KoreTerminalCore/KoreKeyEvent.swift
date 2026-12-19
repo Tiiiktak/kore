@@ -73,13 +73,21 @@ public enum KoreOptionAsAlt: String, CaseIterable, Sendable {
     }
 
     /// The stored setting resolved for the current keyboard layout on
-    /// macOS. iOS reports no layout, so `automatic` composes there.
+    /// macOS. iOS reports no layout, so `automatic` composes there, and
+    /// UIKit does not say which Option key is held, so `left` and `right`
+    /// mean either Option key (`forSidelessModifiers`).
     public static func effective(_ defaults: UserDefaults = .standard) -> KoreOptionAsAlt {
         #if os(macOS)
         return current(defaults).resolved(keyboardLayoutID: KoreMacKeyInput.currentKeyboardLayoutID())
         #else
-        return current(defaults).resolved(keyboardLayoutID: nil)
+        return current(defaults).resolved(keyboardLayoutID: nil).forSidelessModifiers
         #endif
+    }
+
+    /// For platforms that report no modifier side: `left` and `right`
+    /// become `both`, since the encoder could never see a right Option.
+    public var forSidelessModifiers: KoreOptionAsAlt {
+        self == .left || self == .right ? .both : self
     }
 
     /// Whether Option, as held in `modifiers`, acts as Alt. `automatic`
