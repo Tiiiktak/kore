@@ -15,11 +15,15 @@ import KoreProtocol
 ///
 /// Every mutation only marks the state changed. `publish()` builds the grid,
 /// at most once per call, and is meant to run once per display frame.
-/// Published grids follow the `KoreTerminalGrid.dirtyRows` contract: each
-/// one has `generation` one above the previous, and `dirtyRows` is exactly
-/// the set of rows whose cells differ from the previous published grid (or
-/// `nil` when the size or default colours changed). A grid equal to the
-/// previous one is not published.
+/// Published grids follow the `KoreTerminalGrid.dirtyRows` contract. Every
+/// grid carries the pane's non-zero `sourceID` and a non-zero `generation`
+/// one above the previous published grid's, so no `(sourceID, generation)`
+/// pair repeats. `dirtyRows` is exactly the set of rows whose cells differ
+/// from the previous published grid, or `nil` when the size or default
+/// colours changed or the source changed. `resetForGap()` takes a new
+/// `sourceID`, so a renderer rebuilds everything instead of trusting rows
+/// from the discarded screen. A grid equal to the previous one from the same
+/// source is not published.
 ///
 /// Scrollback: the pane can be scrolled into a document made of the
 /// daemon's paged history (`updateServerHistory(_:)`, the lines the engine
@@ -30,6 +34,9 @@ import KoreProtocol
 /// Not thread-safe. Confine it to one thread, like the engine.
 public final class KoreTerminalPaneRenderState {
     public let engine: KoreVTEngine
+    /// Stream identity stamped on published grids. Fixed for the pane's
+    /// life except that `resetForGap()` replaces it.
+    public private(set) var sourceID = KoreTerminalGrid.makeSourceID()
     /// The most recently published grid.
     public private(set) var grid: KoreTerminalGrid?
     public private(set) var isAwaitingSnapshot = true
@@ -49,6 +56,7 @@ public final class KoreTerminalPaneRenderState {
     private var serverCells: [Int: [KoreCell]] = [:]
     private var lineParser: KoreVTEngine?
     private var lastHistoryCount = 0
+    private var lastGeneration: UInt64 = 0
     private var publishedTop = 0
     private var publishedWasScrolled = false
     private var selectionAnchor: KoreGridPoint?
@@ -94,6 +102,7 @@ public final class KoreTerminalPaneRenderState {
     /// dropped until the next `apply(_:)`.
     public func resetForGap() {
         engine.reset()
+        sourceID = KoreTerminalGrid.makeSourceID()
         isAwaitingSnapshot = true
         scrollOffset = 0
         clearSelection()
@@ -177,13 +186,15 @@ public final class KoreTerminalPaneRenderState {
         let scrolled = scrollOffset > 0
 
         var next = scrolled ? compose(screen: screen, top: top, history: history) : screen
+        next.sourceID = sourceID
         next.generation = 0
         next.dirtyRows = nil
         let previouslyScrolled = publishedWasScrolled
         publishedTop = top
         publishedWasScrolled = scrolled
 
-        if var previous = grid {
+        let previous = grid.flatMap { $0.sourceID == sourceID ? $0 : nil }
+        if var previous {
             previous.generation = 0
             previous.dirtyRows = nil
             if previous == next { return nil }
@@ -192,9 +203,10 @@ public final class KoreTerminalPaneRenderState {
         // previous capture, which was the previous published grid unless
         // that grid was composed from scrollback.
         let candidates = scrolled || previouslyScrolled ? nil : engineDirty
-        next.dirtyRows = Self.changedRows(from: grid, to: next, candidates: candidates)
-        let generation = (grid?.generation ?? 0) &+ 1
-        next.generation = generation == 0 ? 1 : generation
+        next.dirtyRows = Self.changedRows(from: previous, to: next, candidates: candidates)
+        lastGeneration &+= 1
+        if lastGeneration == 0 { lastGeneration = 1 }
+        next.generation = lastGeneration
         grid = next
         return next
     }

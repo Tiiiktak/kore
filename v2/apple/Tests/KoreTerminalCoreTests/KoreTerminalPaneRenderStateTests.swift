@@ -40,8 +40,14 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
         let previous = state.grid
         guard let grid = state.publish() else { return nil }
         XCTAssertEqual(grid.generation, (previous?.generation ?? 0) + 1, "generation", file: file, line: line)
+        XCTAssertNotEqual(grid.sourceID, 0, file: file, line: line)
+        XCTAssertEqual(grid.sourceID, state.sourceID, file: file, line: line)
+        XCTAssertTrue(grid.isTracked, file: file, line: line)
         XCTAssertEqual(state.grid, grid, file: file, line: line)
-        if let previous, previous.cols == grid.cols, previous.rows == grid.rows {
+        if let previous, previous.sourceID == grid.sourceID {
+            XCTAssertTrue(grid.directlyFollows(previous), file: file, line: line)
+        }
+        if let previous, previous.sourceID == grid.sourceID, previous.cols == grid.cols, previous.rows == grid.rows {
             XCTAssertEqual(grid.dirtyRows, KoreGridDiff.changedRows(from: previous, to: grid),
                            "dirtyRows must equal a full row diff", file: file, line: line)
         } else {
@@ -144,6 +150,41 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
             if generator.next() % 7 == 0 { state.scroll(by: Int(generator.next() % 5) - 2) }
             publishChecked(state)
         }
+    }
+
+    func testSourceIDIsFixedUntilAGap() throws {
+        let state = KoreTerminalPaneRenderState()
+        let source = state.sourceID
+        XCTAssertNotEqual(source, 0)
+        XCTAssertNotEqual(KoreTerminalPaneRenderState().sourceID, source, "each pane has its own source")
+        state.apply(try snapshot(["viewport_ansi": "a"]))
+        let first = try XCTUnwrap(publishChecked(state))
+        state.feed(Data("b".utf8))
+        state.resize(cols: 30, rows: 5)
+        let second = try XCTUnwrap(publishChecked(state))
+        state.apply(try snapshot(["viewport_ansi": "re-seeded", "seq": 50]))
+        let third = try XCTUnwrap(publishChecked(state))
+        XCTAssertEqual([first.sourceID, second.sourceID, third.sourceID], [source, source, source],
+                       "snapshots and resizes keep the source")
+
+        state.resetForGap()
+        XCTAssertNotEqual(state.sourceID, source)
+        let afterGap = try XCTUnwrap(publishChecked(state))
+        XCTAssertEqual(afterGap.sourceID, state.sourceID)
+        XCTAssertEqual(afterGap.generation, third.generation + 1, "generations keep increasing across sources")
+        XCTAssertNil(afterGap.dirtyRows, "nothing is relative to the discarded screen")
+        XCTAssertFalse(afterGap.directlyFollows(third))
+    }
+
+    func testGapPublishesEvenWhenTheScreenLooksTheSame() throws {
+        let state = KoreTerminalPaneRenderState()
+        state.apply(try snapshot())
+        let blank = try XCTUnwrap(publishChecked(state))
+        state.resetForGap()
+        let reset = try XCTUnwrap(state.publish(), "a new source is always published")
+        XCTAssertEqual(reset.cells, blank.cells)
+        XCTAssertNotEqual(reset.sourceID, blank.sourceID)
+        XCTAssertFalse(reset.isSameSnapshot(as: blank))
     }
 
     func testGapResetsAndWaitsForTheNextSnapshot() throws {
@@ -361,6 +402,19 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
         state.feed(Data("\(esc)[2;1Hy".utf8))
         renderer.update(grid: try XCTUnwrap(state.publish()))
         XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([0, 1]))
+
+        // After a gap the next grid has a new source, so the renderer does
+        // not take any row hint from it although the generation is
+        // consecutive: it compares every row against what it last drew.
+        let beforeGap = try XCTUnwrap(renderer.grid)
+        state.resetForGap()
+        state.apply(try snapshot(["viewport_ansi": "one\r\ntwo\r\nthree"]))
+        let reseeded = try XCTUnwrap(state.publish())
+        XCTAssertEqual(reseeded.generation, beforeGap.generation + 1)
+        XCTAssertFalse(reseeded.directlyFollows(beforeGap))
+        renderer.update(grid: reseeded)
+        XCTAssertEqual(renderer.lastRebuiltRows, KoreGridDiff.changedRows(from: beforeGap, to: reseeded))
+        XCTAssertEqual(renderer.lastRebuiltRows, IndexSet([0, 1, 3]))
         #else
         throw XCTSkip("Metal unavailable")
         #endif
