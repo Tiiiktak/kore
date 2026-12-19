@@ -32,10 +32,12 @@ public enum KoreMacKeyInput {
     public static func modifiers(_ flags: NSEvent.ModifierFlags) -> KoreKeyModifiers {
         var mods: KoreKeyModifiers = []
         let raw = flags.rawValue
-        func side(_ flag: NSEvent.ModifierFlags, _ mod: KoreKeyModifiers, left: UInt, right: UInt, _ rightMod: KoreKeyModifiers) {
+        // As Ghostty's ghosttyMods: the right-side bit follows the right
+        // device bit, also while the left key is held too.
+        func side(_ flag: NSEvent.ModifierFlags, _ mod: KoreKeyModifiers, left _: UInt, right: UInt, _ rightMod: KoreKeyModifiers) {
             guard flags.contains(flag) else { return }
             mods.insert(mod)
-            if raw & right != 0, raw & left == 0 { mods.insert(rightMod) }
+            if raw & right != 0 { mods.insert(rightMod) }
         }
         side(.shift, .shift, left: Device.leftShift, right: Device.rightShift, .rightShift)
         side(.control, .control, left: Device.leftControl, right: Device.rightControl, .rightControl)
@@ -90,9 +92,12 @@ public enum KoreMacKeyInput {
            let scalar = event.characters(byApplyingModifiers: [])?.unicodeScalars.first {
             unshifted = scalar.value
         }
+        // A release carries no text, as in Ghostty (keyUp sends none): the
+        // kitty encoder would otherwise report it as associated text.
+        let typed = resolvedAction == .release ? "" : (text ?? characters(translation))
         return KoreKeyEvent(action: resolvedAction, key: KorePhysicalKey(macKeyCode: event.keyCode) ?? .unidentified,
                             modifiers: modifiers(event.modifierFlags), consumedModifiers: consumed,
-                            text: text ?? characters(translation), unshiftedCodepoint: unshifted,
+                            text: typed, unshiftedCodepoint: unshifted,
                             composing: composing)
     }
 

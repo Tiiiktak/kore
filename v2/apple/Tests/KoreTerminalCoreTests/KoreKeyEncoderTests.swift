@@ -119,10 +119,13 @@ final class KoreKeyEncoderTests: XCTestCase {
         XCTAssertEqual(encode(.bracketLeft, "[", mods: .control), "\u{1B}")
         XCTAssertEqual(encode(.i, "i", mods: .control), "\u{09}")
         XCTAssertEqual(encode(.m, "m", mods: .control), "\u{0D}")
-        // The physical key decides when the layout types something else
-        // (Cyrillic), and when the platform gave no text.
+        // The physical key decides when the layout types a letter of
+        // another script (Cyrillic), and when the platform gave no text.
         XCTAssertEqual(encode(.i, "ш", mods: .control), "\u{09}")
         XCTAssertEqual(encode(.bracketLeft, "", mods: .control), "\u{1B}")
+        // German Ctrl+ü sits on the US [ key but is not Escape: the
+        // library's own CSI u form for ü stands.
+        XCTAssertEqual(encode(.bracketLeft, "ü", mods: .control), "\(esc)[252;5u")
         // Caps Lock: Ctrl+I is still TAB.
         XCTAssertEqual(encode(.i, "I", mods: [.control, .capsLock]), "\u{09}")
         // A layout whose [ sits on another key (German: Option-5).

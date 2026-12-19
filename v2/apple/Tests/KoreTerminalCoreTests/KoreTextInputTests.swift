@@ -327,6 +327,24 @@ final class KoreMacKeyInputTests: XCTestCase {
         XCTAssertEqual(KoreKeyEncoder().encode(composed), Data("å".utf8))
     }
 
+    func testReleasesCarryNoText() {
+        // Shift-a released under kitty 1|2|4: no associated text, as Ghostty.
+        let release = KoreMacKeyInput.keyEvent(event(.keyUp, keyCode: 0x00, characters: "A", ignoring: "a", flags: .shift))
+        XCTAssertEqual(release.text, "")
+        let encoder = KoreKeyEncoder(options: KoreKeyEncoderOptions(kittyFlags: [.disambiguate, .reportEvents, .reportAlternates]))
+        XCTAssertEqual(String(decoding: encoder.encode(release), as: UTF8.self), "\u{1B}[97;2:3u")
+        let press = KoreMacKeyInput.keyEvent(event(keyCode: 0x00, characters: "A", ignoring: "a", flags: .shift))
+        XCTAssertEqual(press.text, "A")
+    }
+
+    func testBothOptionKeysSetTheRightSideBit() {
+        // Left (0x20) and right (0x40) Option held together.
+        let both = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.option.rawValue | 0x20 | 0x40)
+        XCTAssertEqual(KoreMacKeyInput.modifiers(both), [.option, .rightOption])
+        let rightShift = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.shift.rawValue | 0x02 | 0x04)
+        XCTAssertEqual(KoreMacKeyInput.modifiers(rightShift), [.shift, .rightShift])
+    }
+
     func testModifierKeyPressAndRelease() {
         func flags(_ device: UInt, _ flag: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
             NSEvent.ModifierFlags(rawValue: flag.rawValue | device)
@@ -384,9 +402,23 @@ final class KoreHardwareKeyRoutingTests: XCTestCase {
         XCTAssertEqual(bytes(route(.c, "c", mods: .control, language: "ja-JP")), "\u{03}")
         XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option, optionAsAlt: .both),
                              KoreKeyEncoder(optionAsAlt: .both)), "\u{1B}a")
-        // The setting applies to both sides: iOS cannot tell them apart.
+        // The setting applies to both sides: iOS cannot tell them apart,
+        // so effective() turns left and right into both there.
         XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option, optionAsAlt: .left),
                              KoreKeyEncoder(optionAsAlt: .both)), "\u{1B}a")
+        XCTAssertEqual(KoreOptionAsAlt.right.forSidelessModifiers, .both)
+        XCTAssertEqual(KoreOptionAsAlt.left.forSidelessModifiers, .both)
+        XCTAssertEqual(KoreOptionAsAlt.none.forSidelessModifiers, KoreOptionAsAlt.none)
+        // With the raw .right the encoder never sees a right Option (no side
+        // bit on iOS), so it would compose: the reason for the mapping.
+        XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option, optionAsAlt: .right),
+                             KoreKeyEncoder(optionAsAlt: .right)), "a")
+        XCTAssertEqual(bytes(route(.a, "å", ignoring: "a", mods: .option, optionAsAlt: .right),
+                             KoreKeyEncoder(optionAsAlt: KoreOptionAsAlt.right.forSidelessModifiers)), "\u{1B}a")
+        // Option-Shift-A: Shift reaches the encoder (ESC A, not ESC a).
+        let optionShiftA = route(.a, "Å", ignoring: "a", mods: [.option, .shift], optionAsAlt: .both)
+        XCTAssertEqual(bytes(optionShiftA, KoreKeyEncoder(optionAsAlt: .both)), "\u{1B}A")
+        if case let .encode(event) = optionShiftA { XCTAssertEqual(event.consumedModifiers, []) }
     }
 
     func testPlainTypingIsEncodedUnlessAnInputMethodOrDeadKeyNeedsIt() {

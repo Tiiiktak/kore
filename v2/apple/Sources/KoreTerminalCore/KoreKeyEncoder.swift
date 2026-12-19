@@ -58,11 +58,21 @@ enum KoreLegacyControlKey {
         // Exactly Control, optionally with Option (the Alt prefix is
         // decided by the library); Shift or Command select CSI u.
         guard mods.contains(.control), mods.subtracting([.control, .option]).isEmpty else { return nil }
-        // Like the library's ctrlSeq: the single typed byte, else the
-        // key's own character (so Ctrl+ш on a Russian layout is Ctrl+I,
-        // as Ctrl+с is Ctrl+C).
+        // Like the library's ctrlSeq: the single typed ASCII byte, else the
+        // key's own character. The fallback to the key is kept for the
+        // letters only, so Ctrl+ш on a Russian layout is Ctrl+I as Ctrl+с
+        // is Ctrl+C; punctuation moves between layouts, so Ctrl+[ needs a
+        // typed "[" (or no text): Ctrl+ü on the German key where US has
+        // [ is not Escape.
         let typed = Array(key.text.utf8)
-        let character = typed.count == 1 ? Unicode.Scalar(typed[0]) : key.key.usCharacter
+        let character: Unicode.Scalar?
+        if typed.count == 1 {
+            character = Unicode.Scalar(typed[0])
+        } else if typed.isEmpty || key.key == .i || key.key == .m {
+            character = key.key.usCharacter
+        } else {
+            character = nil
+        }
         // Caps Lock types I and M; they are the same keys.
         switch character.map({ Character($0).lowercased() }) {
         case "[": return 0x1B
