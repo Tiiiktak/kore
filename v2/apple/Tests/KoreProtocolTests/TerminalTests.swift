@@ -210,4 +210,37 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(state.hasMore)
         XCTAssertNil(state.oldestLoadedLine)
     }
+
+    func testInFlightKeepsTheInputAndQueuesItForRetry() {
+        var state = KoreInputTrackingState()
+        state.queue(Data("a".utf8), bulk: false)
+        state.queue(Data("b".utf8), bulk: false)
+        let sent = state.takeSendable()
+        XCTAssertEqual(sent.map(\.clientSeq), [1, 2])
+        XCTAssertEqual(state.reject(1, error: "in_flight"), .retryLater)
+        XCTAssertEqual(state.pending.map(\.clientSeq), [1, 2], "an in_flight input is never dropped")
+        XCTAssertEqual(state.awaitingRetry, [1])
+        XCTAssertEqual(state.reject(1, error: "in_flight"), .retryLater)
+        XCTAssertEqual(state.awaitingRetry, [1], "listed once")
+        XCTAssertEqual(state.takeRetries().map(\.clientSeq), [1])
+        XCTAssertTrue(state.awaitingRetry.isEmpty)
+        XCTAssertEqual(state.acknowledge(1), .accepted(deduped: false))
+        XCTAssertEqual(state.reject(2, error: "block not found"), .rejected("block not found"))
+        XCTAssertTrue(state.pending.isEmpty, "other errors still drop the input")
+    }
+
+    func testAckClearsARetryAndDiscardClearsAll() {
+        var state = KoreInputTrackingState()
+        state.queue(Data("a".utf8), bulk: false)
+        _ = state.takeSendable()
+        _ = state.reject(1, error: "in_flight")
+        XCTAssertEqual(state.acknowledge(1), .accepted(deduped: false))
+        XCTAssertTrue(state.awaitingRetry.isEmpty)
+        state.queue(Data("b".utf8), bulk: false)
+        _ = state.takeSendable()
+        _ = state.reject(2, error: "in_flight")
+        state.discardPending()
+        XCTAssertTrue(state.awaitingRetry.isEmpty)
+        XCTAssertTrue(state.takeRetries().isEmpty)
+    }
 }

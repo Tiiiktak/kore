@@ -343,6 +343,35 @@ final class KoreInputFlowControllerTests: XCTestCase {
 
     // MARK: Reconnect and restart
 
+    func testInputFlowInFlightAnswerResendsTheSameSeqInsteadOfDropping() async {
+        let controller = await connectedPane()
+        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "a"))
+        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "b"))
+        await waitUntil("both sent") { sequenced(socket).count == 2 }
+        let first = sequenced(socket)[0].seq
+        // The daemon is still writing an earlier copy of `first`.
+        socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":\#(first),"ok":false,"deduped":false,"error":"in_flight"}"#))
+        await settle()
+        XCTAssertEqual(pendingSeqs(controller), [first, first + 1], "in_flight input stays pending")
+        XCTAssertNil(controller.panes["b1"]?.lastError, "in_flight is not shown as an error")
+        // The next ack triggers the resend at once.
+        ack(first + 1)
+        await waitUntil("resent") { sequenced(socket).filter { $0.seq == first }.count == 2 }
+        XCTAssertEqual(sequenced(socket).last?.seq, first)
+        XCTAssertEqual(sequenced(socket).last?.bytes, Data("a".utf8))
+        ack(first)
+        await waitUntil("acked") { pendingSeqs(controller).isEmpty }
+
+        // With no ack to trigger it, the timer resends.
+        XCTAssertTrue(controller.sendTextInput(blockID: "b1", "c"))
+        await waitUntil("c sent") { sequenced(socket).last?.bytes == Data("c".utf8) }
+        let third = sequenced(socket).last!.seq
+        let before = sequenced(socket).count
+        socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":\#(third),"ok":false,"error":"in_flight"}"#))
+        await waitUntil("timer resend", timeout: 5) { sequenced(socket).count == before + 1 }
+        XCTAssertEqual(sequenced(socket).last?.seq, third)
+    }
+
     func testInputFlowReconnectMidPasteReplaysInFlightChunksThenContinues() async {
         let controller = await connectedPane(bracketed: true)
         let text = multibyteText(bytes: 3 * 1024 * 1024)

@@ -230,6 +230,9 @@ public final class KoreTerminalStreamController: ObservableObject {
         resumeDeltaTasks.removeAll()
         reflowTasks.values.forEach { $0.cancel() }
         reflowTasks.removeAll()
+        inputRetryTasks.values.forEach { $0.cancel() }
+        inputRetryTasks.removeAll()
+        inputRetryAttempts.removeAll()
         hasBoundOnce = false
         state = .idle
     }
@@ -387,6 +390,48 @@ public final class KoreTerminalStreamController: ObservableObject {
 
     /// Sequenced input items sent and not yet acknowledged.
     public func inFlightInputCount(blockID: String) -> Int { panes[blockID]?.input.pending.count ?? 0 }
+
+    /// How long to wait before sending `in_flight` input again when no ack
+    /// arrives first; doubles per attempt up to `inputRetryMaxDelay`.
+    nonisolated static let inputRetryDelay: Duration = .milliseconds(100)
+    nonisolated static let inputRetryMaxDelay: Duration = .seconds(2)
+    private var inputRetryTasks: [String: Task<Void, Never>] = [:]
+    private var inputRetryAttempts: [String: Int] = [:]
+
+    /// The original of an `in_flight` input may be on a connection this
+    /// controller no longer sees (a half-open old socket), so its ack never
+    /// arrives here: retry on a timer as well as on the next ack.
+    private func scheduleInputRetry(_ id: String) {
+        guard inputRetryTasks[id] == nil else { return }
+        let attempt = inputRetryAttempts[id, default: 0]
+        inputRetryAttempts[id] = attempt + 1
+        let base = Self.inputRetryDelay * (1 << min(attempt, 5))
+        let delay = min(base, Self.inputRetryMaxDelay)
+        inputRetryTasks[id] = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.inputRetryTasks[id] = nil
+            guard var pane = self.panes[id] else { return }
+            let items = pane.input.takeRetries()
+            self.panes[id] = pane
+            self.resend(items, on: id)
+        }
+    }
+
+    private func resend(_ items: [KorePendingInput], on id: String) {
+        guard !items.isEmpty, isBound, subscribed.contains(id), let subID = panes[id]?.subID else {
+            // Not subscribed: the next subscribe replays everything pending.
+            return
+        }
+        if panes[id]?.input.awaitingRetry.isEmpty == true {
+            inputRetryAttempts[id] = nil
+        }
+        enqueue { socket in
+            for item in items {
+                try await socket.sendTerminalInput(subID: subID, clientSeq: item.clientSeq, bytes: item.bytes)
+            }
+        }
+    }
 
     /// Bytes of sequenced input sent and not yet acknowledged.
     public func inFlightInputBytes(blockID: String) -> Int { panes[blockID]?.input.inFlightBytes ?? 0 }
@@ -874,14 +919,22 @@ public final class KoreTerminalStreamController: ObservableObject {
             guard let id = object["id"] as? String, var pane = panes[id],
                   let seq = (object["client_seq"] as? NSNumber)?.uint64Value,
                   !ignoredInputAcks.contains(seq) else { return }
+            var retryNow: [KorePendingInput] = []
             if object["ok"] as? Bool ?? true {
                 _ = pane.input.acknowledge(seq)
+                // An ack frees a slot or ends an earlier write: send what
+                // was answered `in_flight` again (PROTOCOL_V2.md §2.1.1).
+                retryNow = pane.input.takeRetries()
             } else {
                 let message = object["error"] as? String ?? "input rejected"
-                _ = pane.input.reject(seq, error: message)
-                pane.lastError = message
+                if pane.input.reject(seq, error: message) == .retryLater {
+                    scheduleInputRetry(id)
+                } else {
+                    pane.lastError = message
+                }
             }
             panes[id] = pane
+            resend(retryNow, on: id)
             pumpInput(id)
         case "geom":
             guard let id = object["id"] as? String,
