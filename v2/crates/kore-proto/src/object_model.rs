@@ -664,7 +664,9 @@ pub struct BlockSpec {
 }
 
 /// A node `BlockSpec.host` can name: the home itself and every host-list
-/// peer whose `node_id` is known.
+/// peer, up or down. A peer's `node_id` is the one last learned from its
+/// link, which the daemon persists in the peer credential store keyed by
+/// host `id`; it is empty for a peer whose link never came up.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostCandidate {
     pub node_id: NodeId,
@@ -683,11 +685,14 @@ pub struct HostCandidate {
 /// label ignoring case, an exact endpoint, the v2.0 alias, `host_id`. A step
 /// that matches several nodes fails with `bad_request` (ambiguous; a
 /// `host_id` shared by an NFS cluster is the usual case), and no match
-/// fails with `not_found`.
+/// fails with `not_found`. A match on a peer whose `node_id` was never
+/// learned fails with `host_unreachable`: it names a real host that can't
+/// run anything yet. (A peer that is known but down resolves; the caller's
+/// reachability check then answers `host_unreachable`.)
 pub fn resolve_block_host(query: &str, nodes: &[HostCandidate]) -> Result<NodeId, RpcError> {
     type Step = fn(&HostCandidate, &str) -> bool;
     let steps: [(&str, Step); 5] = [
-        ("node_id", |n, q| n.node_id.0 == q),
+        ("node_id", |n, q| !n.node_id.is_empty() && n.node_id.0 == q),
         ("label", |n, q| n.label.as_deref().is_some_and(|l| l.to_lowercase() == q.to_lowercase())),
         ("endpoint", |n, q| n.endpoints.iter().any(|e| e == q)),
         ("v2.0 host name", |n, q| n.legacy_alias.as_deref() == Some(q)),
@@ -697,6 +702,9 @@ pub fn resolve_block_host(query: &str, nodes: &[HostCandidate]) -> Result<NodeId
         let found: Vec<&HostCandidate> = nodes.iter().filter(|n| matches(n, query)).collect();
         match found.as_slice() {
             [] => continue,
+            [one] if one.node_id.is_empty() => {
+                return Err(RpcError::new(ErrorCode::HostUnreachable, format!("host {query:?} has never connected")));
+            }
             [one] => return Ok(one.node_id.clone()),
             _ => return Err(RpcError::new(ErrorCode::BadRequest, format!("host {query:?} matches {} nodes by {what}", found.len()))),
         }
@@ -1180,6 +1188,14 @@ impl ObjectModelStore {
                     if w.focused_block_id.as_ref() == Some(t) && w.zoomed_block_id.as_ref() != Some(t) {
                         return Err(format!("{}: focus is on the tiled zoom {t}, so zoomed_block_id must equal it", w.window_id));
                     }
+                    // The tiled zoom "ends when focus moves to a different
+                    // block of the layout" (rex-api/session.zoom_block.txt):
+                    // focus is on it or in a floating layer.
+                    if let Some(f) = w.focused_block_id.as_ref().filter(|f| *f != t) {
+                        if w.layer_of(f).is_some_and(|l| l.kind == LayerKind::Tiled) {
+                            return Err(format!("{}: focus is on tiled block {f}, which ends the tiled zoom of {t}", w.window_id));
+                        }
+                    }
                 }
             }
             for id in &s.detached_block_ids {
@@ -1333,8 +1349,14 @@ impl ObjectModelStore {
                     .filter_map(|lid| w.layers.iter().find(|l| &l.layer_id == lid))
                     .find(|l| visible(l));
                 let layer = from_order.or_else(|| w.layers.iter().find(|l| visible(l)));
+                // Focus that returns to the tiled layer under a tiled zoom
+                // lands on the zoomed block, the one that layer shows.
+                let tiled_zoom = w.tiled_zoomed_block_id.clone();
                 w.focused_block_id = layer.and_then(|l| {
-                    l.last_focused_block_id.clone().or_else(|| l.block_ids().first().map(|b| (*b).clone()))
+                    tiled_zoom
+                        .filter(|_| l.kind == LayerKind::Tiled)
+                        .or_else(|| l.last_focused_block_id.clone())
+                        .or_else(|| l.block_ids().first().map(|b| (*b).clone()))
                 });
                 // zoomed_block_id is "the focused block, if it is zoomed":
                 // focus that returns to the tiled zoom makes it the zoom
@@ -2852,12 +2874,24 @@ pub struct FocusEntry {
 pub struct FocusHistory {
     entries: std::collections::VecDeque<FocusEntry>,
     next_seq: u64,
+    /// Where the latest `focus_history.reverse` landed, until the next
+    /// push. It isn't an entry yet, so successive reverses walk on.
+    landed: Option<FocusPlace>,
 }
 
 impl FocusHistory {
-    /// Records that the principal's call left focus at `place`. A repeat of
-    /// the newest entry adds nothing.
+    /// Records that the principal's call left focus at `place`. If a
+    /// reverse landed somewhere since the last push, that place is pushed
+    /// first, so after A, B, reverse (to A), C the next reverse goes back
+    /// to A, as alt-tab does. A repeat of the newest entry adds nothing.
     pub fn push(&mut self, place: FocusPlace) {
+        if let Some(landed) = self.landed.take() {
+            self.push_entry(landed);
+        }
+        self.push_entry(place);
+    }
+
+    fn push_entry(&mut self, place: FocusPlace) {
         if self.entries.back().is_some_and(|e| e.place == place) {
             return;
         }
@@ -2866,6 +2900,22 @@ impl FocusHistory {
         while self.entries.len() > FOCUS_HISTORY_MAX {
             self.entries.pop_front();
         }
+    }
+
+    /// Records where a `focus_history.reverse` moved focus, once the move
+    /// is applied. It pushes nothing ([`Self::push`] does, later).
+    pub fn reversed_to(&mut self, place: FocusPlace) {
+        self.landed = Some(place);
+    }
+
+    /// The principal's current place: where its latest reverse landed, or
+    /// else its newest entry. A reverse without `session_id` compares
+    /// against the focused block of the active window of this place's
+    /// session, since focus history spans sessions and "current focus"
+    /// otherwise has no single meaning; with `session_id`, against that
+    /// session's.
+    pub fn current_place(&self) -> Option<&FocusPlace> {
+        self.landed.as_ref().or_else(|| self.entries.back().map(|e| &e.place))
     }
 
     /// The step `focus_history.reverse` takes. Entries are tried newest
@@ -6895,6 +6945,69 @@ mod tests {
         }
         assert_eq!(h.entries.len(), FOCUS_HISTORY_MAX);
         assert_eq!(method("focus_history.reverse").unwrap().attach, Attach::IfGiven);
+    }
+
+    #[test]
+    fn focus_history_alt_tabs_after_a_reverse() {
+        // Round 3 finding 14: A, B, reverse (lands on A), then C. The next
+        // reverse goes to A, the place before C, not to B.
+        let place = |n: u128| FocusPlace { session_id: SessionId::from_uuid(1), window_id: WindowId::from_uuid(2), block_id: b(n) };
+        let locate = |id: &BlockId| Some(FocusPlace { session_id: SessionId::from_uuid(1), window_id: WindowId::from_uuid(2), block_id: id.clone() });
+        let req = FocusHistoryReverseRequest::default();
+        let mut h = FocusHistory::default();
+        h.push(place(1));
+        h.push(place(2));
+        let r = h.reverse(&req, Some(&b(2)), locate).unwrap();
+        assert_eq!(r.place.block_id, b(1));
+        h.reversed_to(r.place.clone());
+        assert_eq!(h.current_place(), Some(&place(1)), "the landed place is current");
+        // Two reverses in a row still toggle, since the landing isn't an entry.
+        let back = h.reverse(&req, Some(&b(1)), locate).unwrap();
+        assert_eq!(back.place.block_id, b(2));
+        h.reversed_to(back.place);
+        let again = h.reverse(&req, Some(&b(2)), locate).unwrap();
+        assert_eq!(again.place.block_id, b(1));
+        h.reversed_to(again.place);
+        h.push(place(3));
+        assert_eq!(h.current_place(), Some(&place(3)));
+        assert_eq!(h.reverse(&req, Some(&b(3)), locate).unwrap().place.block_id, b(1), "alt-tab goes back to where the reverse landed");
+    }
+
+    #[test]
+    fn a_tiled_zoom_ends_when_focus_moves_to_another_tiled_block() {
+        // Round 3 finding 15: the invariant now rejects it.
+        let mut store = sample_store();
+        let w = &mut store.sessions[0].windows[0];
+        let tiled = w.layers[0].block_ids().into_iter().cloned().collect::<Vec<_>>();
+        assert!(tiled.len() >= 2, "{tiled:?}");
+        w.tiled_zoomed_block_id = Some(tiled[1].clone());
+        w.focused_block_id = Some(tiled[0].clone());
+        w.zoomed_block_id = None;
+        let err = store.check_invariants().unwrap_err();
+        assert!(err.contains("ends the tiled zoom"), "{err}");
+        // Focus on the zoom itself is fine.
+        let w = &mut store.sessions[0].windows[0];
+        w.focused_block_id = Some(tiled[1].clone());
+        w.zoomed_block_id = Some(tiled[1].clone());
+        assert_eq!(store.check_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn a_down_peer_named_by_label_is_unreachable_not_missing() {
+        // Round 3 finding 12: every host-list peer is a candidate, with its
+        // persisted node_id. A known peer that is down resolves (the
+        // caller's reachability check answers host_unreachable); a peer
+        // that never connected fails host_unreachable here.
+        let home = HostCandidate { node_id: "n-home".into(), label: Some("hub".into()), ..Default::default() };
+        let gpu = HostCandidate { node_id: "n-gpu".into(), label: Some("gpu".into()), ..Default::default() };
+        let never = HostCandidate { node_id: NodeId::default(), label: Some("new".into()), endpoints: vec!["10.0.0.9:8198".into()], ..Default::default() };
+        let nodes = [home, gpu, never];
+        assert_eq!(resolve_block_host("GPU", &nodes).unwrap(), NodeId::from("n-gpu"));
+        let e = resolve_block_host("new", &nodes).unwrap_err();
+        assert_eq!((e.code, e.code.cli_exit_code()), (ErrorCode::HostUnreachable, 4));
+        assert_eq!(resolve_block_host("10.0.0.9:8198", &nodes).unwrap_err().code, ErrorCode::HostUnreachable);
+        assert_eq!(resolve_block_host("", &nodes).unwrap_err().code, ErrorCode::NotFound, "an empty node_id never matches");
+        assert_eq!(resolve_block_host("nowhere", &nodes).unwrap_err().code, ErrorCode::NotFound);
     }
 
     #[test]
