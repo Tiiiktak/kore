@@ -7,10 +7,11 @@ This document is the authoritative CLI parity specification for **Kore v2** (`ko
 - Rex Server Control API descriptions: `research/rex-api/*.txt` (`rex api describe` output)
 - Rex Agent Guide: `specs/rex-mac-src/rex-agent-guide.md`
 - Current Kore CLI implementation: `kore-cli-spec/v2/crates/kore-cli/src/{main.rs,commands.rs,layout_cmds.rs,net_cmds.rs,hosts.rs,exit.rs,skill.rs,hooks.rs,client.rs,ws.rs}`
+- Rex 1.0.1 probe: 86 commands (`a_commands.json`), 24 error and edge cases (`b_exit_codes.json`), raw event frames (`c_events.json`) and limit checks (`d_limits.json`), run on an isolated Rex 1.0.1 server (linux_amd64, API revision 31) with its own state directory and socket. The probe captured stdout, so stdout was presumably not a terminal (`do -e` printed one-line JSON, which Rex documents for redirected output).
 
 Where Rex `--help` and `rex-api` are silent on an implementation detail, this specification states **"unspecified in help"** and proposes the Rex-consistent behavior.
 
-Anything not derivable from these sources (JSON shapes, human output formats, most exit-code mappings) is marked **"(unverified: derive from live rex)"** or **"(unverified: derive from live rex --json output)"**. Treat those items as open until checked against a live `rex`. Facts marked "verified live" were checked against rex 1.0.1 using only `--help`, `help`, `version` and `api describe`.
+Facts taken from the probe are cited as **"(measured: rex 1.0.1 probe, `<file>:<entry>`)"**. In quoted probe output, IDs, PIDs, timestamps, paths and host names are replaced with placeholders (`<uuid>`, `<short-id>`, `<pid>`, `<state-dir>`, `<host>`). Anything neither documented nor measured is marked **"(unverified: derive from live rex)"** or **"(unverified: derive from live rex --json output)"**; treat those items as open. Facts marked "verified live" were checked against rex 1.0.1 using only `--help`, `help`, `version` and `api describe`.
 
 ---
 
@@ -22,15 +23,15 @@ Every Rex command inherits the following global options (verbatim from `research
 
 | Flag | Value Type | Default | Semantics |
 | --- | --- | --- | --- |
-| `-S, --server SERVER` | `string` | *(unset)* | Help text: "connect to SERVER, a host's label or a server address (a value with a port is always an address)". The agent guide adds: pass the host's **full** label (`dev` does not select `devbox`), place `-S` before the command, and Rex ignores `$REX_BLOCK` with `-S`. Accepted address schemes: (unverified: derive from live rex). |
+| `-S, --server SERVER` | `string` | *(unset)* | Help text: "connect to SERVER, a host's label or a server address (a value with a port is always an address)". The agent guide adds: pass the host's **full** label (`dev` does not select `devbox`), place `-S` before the command, and Rex ignores `$REX_BLOCK` with `-S`. `unix://PATH` is accepted (measured: rex 1.0.1 probe, `b_exit_codes.json:unreachable_ls`). Other address schemes: (unverified: derive from live rex). |
 | `-C, --client CLIENT` | `string` | *(unset)* | Help text: "act on client CLIENT, given as a label or ID". Client queries also accept an ID suffix (`target.resolve`). The agent guide places `-C CLIENT` before the command. |
 | `--autostart` | `bool` | `true` | "start a missing local server (default true)". |
-| `--timeout DURATION` | `duration` | `10s` | "limit each connection and nonstreaming request to DURATION". Per `rex_events.txt`, `rex_wait.txt` and `rex_hosts_check.txt` it does not limit event streaming; for `hosts check` it is each host's answer budget. |
+| `--timeout DURATION` | `duration` | `10s` | "limit each connection and nonstreaming request to DURATION". Per `rex_events.txt`, `rex_wait.txt` and `rex_hosts_check.txt` it does not limit event streaming; for `hosts check` it is each host's answer budget. It does not bound `wait`: `rex --timeout 1s wait BLOCK` ran for about 5 s until the block ended and exited `0` (measured: rex 1.0.1 probe, `b_exit_codes.json:timeout_global_1s_on_wait`). |
 | `--color WHEN` | `enum` (`auto`, `always`, `never`) | `auto` | "set color WHEN to auto, always, or never". How `auto` decides (TTY, `NO_COLOR`) is (unverified: derive from live rex). |
 | `-v, --verbose` | `count` (repeatable) | `0` | "increase diagnostic verbosity (repeatable)". Documented effects: `server run`/`server start` log at `debug` when `-v` is given without `--log-level`; `open -v` shows which app was used and why; `forward new` prints nothing while it works unless `-v` is given. |
 | `-h, --help` | `bool` | — | Help for the command (verified live: `rex help` exits `0`). |
 
-Rex has **no** `--version` flag and **no** global `--json`. Verified live against rex 1.0.1: `rex --version` fails with `Error: unknown flag: --version` and exits `2`. Version is the `rex version` subcommand; `--json` is defined per command.
+Rex has **no** `--version` flag and **no** global `--json`. Verified live against rex 1.0.1: `rex --version` fails with `Error: unknown flag: --version` and exits `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:flag_double_dash_version`). Version is the `rex version` subcommand; `--json` is defined per command.
 
 **Kore-only options** (**[Kore-only]**):
 
@@ -75,7 +76,7 @@ Kore status: kore-cli currently reads only `KORE_BLOCK`, `KORE_SERVER`, `KORE_RU
 | *(none)* | `KORE_RELAY_URL`, `KORE_RELAY_TOKEN`, `KORE_JOIN_URL` | Daemon env | **[Kore-only]** Relay and peer-federation join configuration for `kore daemon` (exists). |
 | *(none)* | `KORE_MOSH_BIN`, `KORE_MOSH_PORTS` | User / daemon env | **[Kore-only]** Proposal, not implemented: mosh binary path and UDP port range. |
 
-**Server resolution precedence.** Rex: `-S`, then `REX_SERVER`, then this machine's server (started if missing unless `--autostart=false`). The exact discovery order beyond that is (unverified: derive from live rex). Kore today (`hosts.rs::resolve_target`):
+**Server resolution precedence.** Rex: `-S`, then `REX_SERVER`, then this machine's server (started if missing unless `--autostart=false`). The exact discovery order beyond that is (unverified: derive from live rex). With `--autostart=false` and nothing listening at the address, Rex prints `Error: no Rex server is running at <path>, and autostart is disabled` to stderr and exits `4`, for `ls`, `whoami` and `whoami --json` alike, with nothing on stdout (measured: rex 1.0.1 probe, `b_exit_codes.json:unreachable_ls`, `unreachable_whoami`, `unreachable_whoami_json`). Kore today (`hosts.rs::resolve_target`):
 1. `-S, --server` as a `hosts.json` alias, else as a raw URL. Sets `explicit_server = true`, which drops inherited `KORE_BLOCK`.
 2. `KORE_SERVER`.
 3. The first connectable local UDS: `$KORE_RUNTIME_DIR/daemon.sock`, `$XDG_RUNTIME_DIR/kore/daemon.sock`, then fixed `/tmp/kore-v2-*` paths.
@@ -105,12 +106,18 @@ For any non-empty query string, the server evaluates four steps in strict order 
    - **Block-to-session exception:** When `kinds` includes `session` and does **not** include `block` (and in `scope.session`, i.e., `-s "$REX_BLOCK"`), a full `block:<uuid>` resolves to the session currently holding that open block, searching every session even if `context` names a different one. A closing block does not match; block labels and ID suffixes never resolve to sessions.
 2. **Label (case-insensitive):** Exact case-insensitive match against the resource's label.
 3. **One-based Window Position:** Only windows have positions. `1` is the first window in its session, in the order Rex.app shows them as tabs. When several sessions are searched, a position can match a window in each one. Because Step 2 runs first, a window labeled `2` wins over the second window.
-4. **ID Suffix:** "the end of an ID (4 to 32 hexadecimal digits)". Case handling of the suffix is (unverified: derive from live rex).
+4. **ID Suffix:** "the end of an ID (4 to 32 hexadecimal digits)". Case handling of the suffix is (unverified: derive from live rex). The short IDs that human tables print are the last 6 hex digits of the UUID (for example `4f2a9c`), so they are valid suffix queries (measured: rex 1.0.1 probe, `a_commands.json:ls_human`).
 
 #### Ambiguity and Not-Found Rules
 - A query that starts like a full ID (for example `block:`) is only tried as a full ID. It is `not_found` if the ID is malformed, if `kinds` lacks that kind, or if nothing has that ID.
-- If the winning step matches more than one resource, or matches resources of different kinds when `kinds` lists several, `target.resolve` returns `status: "ambiguous"` with `candidates`. Candidate fields per `target.resolve.txt`: `kind` and `label` (required), plus `block_id`, `client_id`, `ordinal`, `session_id`, `where`, `window_id`. Rex help for `wait`, `focus` and others says "If a target matches more than one resource, use a full ID." The CLI's stderr text and exit code for this case are (unverified: derive from live rex). See §1.5.
-- If no step matches, the result is `status: "not_found"`. `rex_wait.txt` documents exit `3` for a not-found target; `rex_forward_new.txt` documents `3` for "a session that does not exist". Other commands: presumed `3`, (unverified: derive from live rex).
+- If the winning step matches more than one resource, or matches resources of different kinds when `kinds` lists several, `target.resolve` returns `status: "ambiguous"` with `candidates`. Candidate fields per `target.resolve.txt`: `kind` and `label` (required), plus `block_id`, `client_id`, `ordinal`, `session_id`, `where`, `window_id`. Rex help for `wait`, `focus` and others says "If a target matches more than one resource, use a full ID." The CLI exits `3`, writes nothing to stdout, and lists the candidates on stderr, one per line as label and `…` plus the short ID (measured: rex 1.0.1 probe, `b_exit_codes.json:ambiguous_session_inspect`, `ambiguous_kill`, `ambiguous_wait`):
+  ```
+  Error: session target "dup-label" is ambiguous
+    dup-label  …<short-id>
+    dup-label  …<short-id>
+  ```
+  The noun names the kinds searched: `session target` for `kill` and `session inspect`, `block, window, or session target` for `wait`.
+- If no step matches, the result is `status: "not_found"`. The CLI exits `3` with nothing on stdout (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_wait`, `not_found_focus`, `not_found_kill`, `not_found_capture`, `not_found_block_inspect`, `not_found_session_inspect`). Stderr names the kinds searched, for example `Error: block or window target "x" not found: no block or window matched` (`wait`, `focus`), `Error: session target "x" not found` (`kill`, `session inspect`), `Error: block target "x" not found` (`capture`, `block inspect`). `rex_forward_new.txt` also documents `3` for "a session that does not exist".
 - If a scope (`-s` / `-w`) fails to resolve, every result gets that `not_found` or `ambiguous` status, and `reason` names the failed scope.
 - A query or scope that contains a control character, such as a newline, fails the API call with `bad_request`. The CLI exit code is (unverified: derive from live rex).
 - Without `scope.session`, windows and blocks are searched only in the caller's session (the session holding `context.block_id` if open, else `context.session_id`). This applies to full IDs too, so a block's full ID in another session is `not_found` for a window or block query.
@@ -138,31 +145,58 @@ For any non-empty query string, the server evaluates four steps in strict order 
 
 | Convention | Specification |
 | --- | --- |
-| `--json` (per command) | Only commands whose help lists `--json` accept it. Formatting differs by command. `api call` and `block call` help: two-space indentation on a terminal, one line when redirected. `rex version --json` (verified live): two-space indented even when piped. Do not assume one rule for every command; each command section states what its help says, and the rest is (unverified: derive from live rex --json output). |
-| `--json` (streaming) | `events --json`: each line holds the server's event JSON object, compacted onto one line, flushed after every event (`rex_events.txt`). `wait --json`: the payload that ended the wait as one line of JSON; a bad command line writes nothing to stdout (`rex_wait.txt`). |
-| `-q, --quiet` | Present on `ls`, `session ls`, `window ls`, `block ls`, `client ls`, `forward ls` and `api list`. Exact output per command is in its section. |
-| `--short` | `show short IDs (--short=false shows full IDs) (default true)` on `ls`, `session ls`, `window ls`, `block ls`, `client ls` and `forward ls` (not on `api list`). Short-ID length and whether `--json` always uses full IDs are (unverified: derive from live rex). |
-| Human tables | Column sets and empty-list output are (unverified: derive from live rex) unless a command's help lists columns (for example `hosts check` STATUS/DETAIL). |
-| `stderr` | Errors and `-v` diagnostics. Which warnings go to stderr is listed per command where help states it. |
+| `--json` (per command) | Only commands whose help lists `--json` accept it. Formatting differs by command. `api call` and `block call` help: two-space indentation on a terminal, one line when redirected. With stdout captured, every non-streaming `--json` output the probe ran was two-space indented: `version`, `server status`, `config check`, `hosts list`, `hosts check`, `terminfo status`, `skill status`, `actions`, `api list`, `api describe`, `ls`, `new`, `session ls/inspect/new`, `window new/ls/inspect`, `split`, `run`, `block ls/inspect`, `do`, `client ls/inspect`, `forward ls`, `whoami` (measured: rex 1.0.1 probe, `a_commands.json:*_json`). `do` without `--json` prints its result as one-line JSON; with `--json` it is indented (measured: rex 1.0.1 probe, `a_commands.json:do_eval_human`, `do_eval_json`). `--json` output uses full IDs. |
+| `--json` (streaming) | `events --json`: each line holds the server's event JSON object, compacted onto one line, flushed after every event (`rex_events.txt`). `wait --json`: the payload that ended the wait as one line of JSON, for example `{"exit_code":5,"error":"exit status 5"}` (measured: rex 1.0.1 probe, `a_commands.json:wait_json`); a bad command line writes nothing to stdout (`rex_wait.txt`). |
+| `-q, --quiet` | Present on `ls`, `session ls`, `window ls`, `block ls`, `client ls`, `forward ls` and `api list`. `ls -q` prints **full** IDs one per line even though `--short` defaults to `true` (measured: rex 1.0.1 probe, `a_commands.json:ls_quiet`). Other commands' `-q` output: (unverified: derive from live rex output). |
+| `--short` | `show short IDs (--short=false shows full IDs) (default true)` on `ls`, `session ls`, `window ls`, `block ls`, `client ls` and `forward ls` (not on `api list`). A short ID is the last 6 hex digits of the UUID, without the kind prefix (`4f2a9c`); `--short=false` prints `session:<uuid>`; `--json` always uses full IDs (measured: rex 1.0.1 probe, `a_commands.json:ls_human`, `ls_full_id`, `ls_json`). |
+| Human tables | Columns are separated by two or more spaces and aligned; the header row is upper case. An empty list prints the header row alone (`ls`, `client ls`, `forward ls`); `hosts list` and `hosts check` instead print `No hosts. Add one with: rex hosts add LABEL ENDPOINT` (measured: rex 1.0.1 probe, `a_commands.json:ls_empty_human`, `client_ls_human`, `forward_ls_human`, `hosts_list_human`). Per-command columns are in each section. |
+| Commands with no output | `session rename`, `window rename`, `window close`, `focus`, `zoom`, `zoom --off`, `swap`, `move`, `send`, `send-key`, `kill` and `session kill` print nothing to stdout or stderr on success and exit `0` (measured: rex 1.0.1 probe, `a_commands.json:*_human` entries of those names). |
+| `stderr` | Errors and `-v` diagnostics. Every error line starts with `Error: `. Command-line errors then print a blank line, `Usage:`, the usage line, and `Run "rex <cmd> --help" for more information.` Server API errors have the form `Error: stream response "control-<n>" failed: <message> (status=<http-status> code=<api-code>)` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_unknown_flag`, `bad_arg_swap_same`). Which warnings go to stderr is listed per command where help states it. |
 
 ---
 
 ### 1.5 Exit Code Table
 
-Rex help, the API docs and the agent guide have no general exit-code table. The rows below list **only** what ground truth states, with sources. Anything not listed is (unverified: derive from live rex).
+Rex help, the API docs and the agent guide have no general exit-code table. The table below combines what Rex documents with what the rex 1.0.1 probe measured. The rule it shows: errors the CLI detects while parsing its own command line exit `2`; a target that does not resolve (not found or ambiguous) and an unknown API method exit `3`; no reachable server exits `4`; every other server-side API error, including `bad_request` and `conflict`, exits `1`.
 
-| Exit Code | Documented conditions (source) |
-| --- | --- |
-| **`0`** | Success. `hosts check` "succeeds whatever it finds" (`rex_hosts_check.txt`). `server start` with a server already running "succeeds and leaves it as it is" (`rex_server_start.txt`). Moving a session to where it already is "does nothing and succeeds" (`rex_session_move.txt`). `rex help` and `rex help <unknown topic>` exit `0` (verified live). |
-| **`1`** | `config check`: "The exit status is 1 if the report includes an error." `config reload` and `keymap`: "The exit status is 1 if any problem is an error." `server stop --if-idle` when the server is in use. `wait`: a terminal closes before reporting a child exit, a block closes just as `wait` starts, or Rex cannot determine the child's exit status. |
-| **`2`** | A bad command line (`rex_run.txt`, `rex_split.txt`, `rex_wait.txt`). Verified live: an unknown flag (`rex --version`) exits `2`. With `run --wait` / `split --wait`, a bad command line stops Rex before it writes the creation result. With `wait --json`, it writes nothing to stdout. |
-| **`3`** | `wait`: a target that was already closed when `wait` started is "reported as not found, with status 3". `forward new`: a session that does not exist, or is destroyed while it runs. |
-| **`4`** | `server stop --if-idle` against a server too old to support it (`rex_server_stop.txt`). |
-| **child status** | `run --wait`, `split --wait`, and `wait` on a terminal block return the child's exit status, even when it matches one Rex uses for its own errors. `wait`: statuses above 255 are reduced modulo 256. |
+| Exit Code | Condition | Source |
+| --- | --- | --- |
+| **`0`** | Success. | |
+| | `rex help` and `rex help <unknown topic>` (prints the root help to stdout). | verified live; measured: rex 1.0.1 probe, `b_exit_codes.json:help_unknown` |
+| | `send-key G` (a single upper-case letter is accepted). | measured: rex 1.0.1 probe, `b_exit_codes.json:send_key_upper_G` |
+| | `rex --timeout 1s wait BLOCK` when the block ends after about 5 s: the global `--timeout` does not bound `wait`. | measured: rex 1.0.1 probe, `b_exit_codes.json:timeout_global_1s_on_wait` |
+| | `hosts check` "succeeds whatever it finds"; `server start` with a server already running; moving a session to where it already is. | `rex_hosts_check.txt`, `rex_server_start.txt`, `rex_session_move.txt` |
+| **`1`** | A server API error with HTTP 400 `bad_request`: `swap A A` (`block_id and other_block_id must differ`); `api call session.new_window` or `session.new_split` without `layout`. | measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_swap_same`; `d_limits.json:max_windows_per_session.api_error`, `max_panes_per_window.api_error` |
+| | A limit reached: HTTP 409 `conflict` from `new`, `window new`, `split` and `api call session.create` (see §1.6). | measured: rex 1.0.1 probe, `d_limits.json:*.first_failure` |
+| | `config check` with an error in the report; `config reload` and `keymap` with an error-level problem; `server stop --if-idle` while the server is in use; `wait` when a terminal closes before reporting a child exit, a block closes just as `wait` starts, or Rex cannot determine the child's status. | `rex_config_check.txt`, `rex_config_reload.txt`, `rex_keymap.txt`, `rex_server_stop.txt`, `rex_wait.txt` |
+| **`2`** | The CLI rejects its own command line, before or without contacting the server: unknown flag (`ls --no-such-flag`, root `--version`), unknown shorthand (`resize -s`), `capture --ansi`, `split --ratio 0` (`ratio must be between 1 and 99`), a 129-character `new` label (`label must be at most 128 characters`), an unknown key name for `send-key` (`invalid key "X": unknown key "X"`). Stderr carries the error, then the usage block. With `run --wait` / `split --wait` nothing is written to stdout; with `wait --json` nothing is written to stdout. | measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_unknown_flag`, `flag_double_dash_version`, `bad_arg_ratio_zero`, `bad_arg_label_too_long`, `bad_arg_send_key_unknown`; `a_commands.json:resize_human`, `capture_ansi`; `rex_run.txt`, `rex_split.txt`, `rex_wait.txt` |
+| **`3`** | Target not found: `wait`, `focus`, `kill`, `capture`, `block inspect`, `session inspect`. | measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_*` |
+| | Target ambiguous: `session inspect`, `kill`, `wait`. | measured: rex 1.0.1 probe, `b_exit_codes.json:ambiguous_*` |
+| | `api call` of an unknown method (HTTP 404 `method_not_found`: `netapi: no handler for method "does.not.exist"`). | measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_api_bad_method` |
+| | `wait` on a target already closed when it starts; `forward new` when its session does not exist or is destroyed while it runs. | `rex_wait.txt`, `rex_forward_new.txt` |
+| **`4`** | No Rex server at the address and `--autostart=false` (`ls`, `whoami`, `whoami --json`). | measured: rex 1.0.1 probe, `b_exit_codes.json:unreachable_*` |
+| | `server stop --if-idle` against a server too old to support it. | `rex_server_stop.txt` |
+| **`130`** | `events` (human or `--json`) stopped by an interrupt; stderr `Error: interrupted`. | measured: rex 1.0.1 probe, `a_commands.json:events_3s_human`, `events_3s_json` |
+| **child status** | `run --wait` returns the child's status (`exit 7` gives `7`, `exit 44` gives `44`) after writing the creation result to stdout, and prints `Error: exit status <n>` to stderr when it is not `0`. `wait` on a terminal block whose child exited `5` exits `5`, with `Error: exit status 5` on stderr. Rex documents the same for `split --wait`, even when the status matches one Rex uses for its own errors, and reduces `wait` statuses above 255 modulo 256 (the modulo rule was not measured). | measured: rex 1.0.1 probe, `a_commands.json:run_wait_exit7_json`, `run_wait_exit300_human`, `wait_json`; `rex_run.txt`, `rex_split.txt`, `rex_wait.txt` |
 
-**Not documented** (unverified: derive from live rex): the exit code for an ambiguous target; for server unreachable, connection refused, `--autostart=false` with no server, or authentication failure; for `--timeout` or `wait --for` expiry; for not-found on commands other than `wait` and `forward new`; and the mapping of API error codes (`bad_request`, `not_found`, `session_not_found`, `method_not_found`, `conflict`, `not_supported`, `too_large`, `timeout`, `client_unavailable`) to exit codes. Kore's current proposal (`exit.rs`) is `1` runtime, `2` usage, `3` not found, `4` unreachable/timeout/auth. It must be confirmed against live Rex before it is treated as parity.
+**`wait --for` expiry is not measured.** The probe's `wait --for 200ms` cases exited `3`, but their stderr is `Error: block or window target "block:<uuid>" not found`: the target block had already ended during the preceding `--timeout 1s` case, so they measured not-found, not expiry (`b_exit_codes.json:timeout_wait_for_200ms`, `timeout_wait_for_200ms_json`). The help example `rex wait --for 10m $B || echo timed out` shows only that expiry is non-zero; the exact code is (unverified: derive from live rex).
 
-**Kore status (`exit.rs::classify_error`):** HTTP 401/403/408/504, `reqwest` errors and refused/reset/timed-out I/O map to `4`; 404/410 map to `3`; 400/422 map to `2`; everything else maps to `1`. There is also a message-substring fallback ("unauthorized", "timed out", "connection refused" give `4`; "not found" gives `3`). Kore has no ambiguous-target handling, and Kore's `wait` does not reduce statuses modulo 256.
+**Still open** (unverified: derive from live rex): the codes for authentication failure (HTTP 401/403), connection refused or reset with autostart enabled, `--timeout` expiry of a non-streaming request, `wait --for` expiry, a query containing a control character, and the API codes the probe did not trigger (`not_found` and `session_not_found` returned by a method rather than by target resolution, `not_supported`, `too_large`, `timeout`, `client_unavailable`).
+
+**Kore status (`exit.rs::classify_error`):** HTTP 401/403/408/504, `reqwest` errors and refused/reset/timed-out I/O map to `4`; 404/410 map to `3`; 400/422 map to `2`; everything else maps to `1`. There is also a message-substring fallback ("unauthorized", "timed out", "connection refused" give `4`; "not found" gives `3`). Measured differences from Rex: Kore maps HTTP 400 to `2`, but Rex exits `1` for a server `bad_request` and reserves `2` for errors the CLI finds in its own command line; Kore has no ambiguous-target handling, where Rex exits `3`; Kore has no `130` for an interrupted `events` (Kore's `events` exits `0` on Ctrl+C). Kore matches Rex on HTTP 404 → `3` (Rex's `method_not_found`) and HTTP 409 → `1` (Rex's limit `conflict`). Kore's `wait` does not reduce statuses modulo 256.
+
+### 1.6 Server Limits
+
+The defaults come from `rex server run --help` (quoted in `d_limits.json:help_defaults`). The probe filled each limit on a fresh server and recorded the first refused request. Every refusal is HTTP 409 with code `conflict`, writes nothing to stdout, and exits `1` (measured: rex 1.0.1 probe, `d_limits.json`).
+
+| Limit | Server flag | Default | Measured | Refused request and stderr message |
+| --- | --- | --- | --- | --- |
+| Windows per session | `--max-windows N` | `64` | 65th creation attempt refused (`max_windows_per_session`) | `window new`: `limit reached: the session already has its maximum of 64 windows; close one before opening another (status=409 code=conflict)` |
+| Panes per window | `--max-panes N` | `64` | 65th pane refused (`max_panes_per_window`) | `split`: `limit reached: window window:<uuid> would have 65 panes, more than its maximum of 64; close a pane or use another window (status=409 code=conflict)` |
+| Sessions per server | `--max-sessions N` | `64` | 65th session refused (`max_sessions_per_server`) | `new` and `api call session.create`: `server already has its maximum of 64 sessions; destroy one before creating another (status=409 code=conflict)` |
+| Blocks per server, across all sessions | `--max-blocks N` | `1024` | Default not filled; the error shape was measured with `--max-blocks 3`, where the 4th block was refused (`max_blocks_error_shape_with_cap_3`) | `split`: `limit reached: the server already has its maximum of 3 blocks; close one before creating another (status=409 code=conflict)` |
+
+Each message follows the `Error: stream response "control-<n>" failed: ` prefix from §1.4. `0` disables a limit (help text). The session-limit message has no `limit reached:` prefix, unlike the other three. `new` also rejects a label over 128 characters on the client side with exit `2` (§1.5).
 
 ---
 
@@ -174,7 +208,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 
 ### Group A: Common Commands
 
-> **Exit-code evidence in this group.** Rex help documents only: `2` for a bad command line (`run`/`split` stop before writing the creation result), `3` when `forward new`'s session does not exist or is destroyed, and the `run --wait`/`split --wait` child-status passthrough. A read-only check (`rex --version`) confirms that an unknown flag exits `2`. Every other per-command code below is marked *(unverified: derive from live rex)*; the mapping of API error codes (`session_not_found`, `not_found`, `conflict`, `refused`, ...) and of connection failures to exit codes follows §1.5 and is not documented per command in Rex help.
+> **Exit-code evidence in this group.** Rex help documents `2` for a bad command line (`run`/`split` stop before writing the creation result), `3` when `forward new`'s session does not exist or is destroyed, and the `run --wait`/`split --wait` child-status passthrough. The rex 1.0.1 probe adds the general mapping in §1.5: CLI command-line errors `2`, unresolved or ambiguous targets `3`, no server `4`, other server API errors (`bad_request`, `conflict`) `1`. Per-command codes below cite the probe where it ran that command; elsewhere they apply the §1.5 mapping, and codes for API errors the probe did not trigger stay marked *(unverified: derive from live rex)*.
 
 #### A.1 `rex new`
 - **Usage:** `rex new [LABEL] [-- COMMAND...] [flags]`
@@ -190,8 +224,8 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:**
   - `LABEL` (optional): Session label (up to 128 chars; server picks one like `quiet-meadow` if omitted).
   - `-- COMMAND...` (optional): Program and args to run instead of user's shell.
-- **Stdin/Stdout/Stderr:** Stdin unused. Default stdout prints the created session's ID (help: "print the session's ID"; whether the ID is short or full is unverified: derive from live rex output). With `--json`, prints a JSON object. Errors to stderr.
-- **`--json` Output Schema:** `session_id` is verified (`rex-agent-guide.md` uses `rex new ... --json | jq -er '.session_id'`). The rest is assumed to be the `session.create` result (`research/rex-api/session.create.txt`) (unverified: derive from live rex --json output):
+- **Stdin/Stdout/Stderr:** Stdin unused. Default stdout prints the created session's **full** ID on one line, `session:<uuid>` (measured: rex 1.0.1 probe, `a_commands.json:new_human`). With `--json`, prints a JSON object. Errors to stderr.
+- **`--json` Output Schema:** The `session.create` result, passed through unchanged and two-space indented (measured: rex 1.0.1 probe, `a_commands.json:new_json`). `session_id` is a string; `initial_windows` is an array with one object per window holding `window_id` (string), `block_ids` (array of strings) and `revision` (integer):
   ```json
   {
     "session_id": "session:<uuid>",
@@ -204,11 +238,11 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     ]
   }
   ```
-- **Error Cases & Exit Codes:** Bad command line (unknown flag, bad value) → `2` (verified). Label over 128 chars (`bad_request`), session limit reached (`conflict`), server unreachable: exit codes unverified (derive from live rex); see §1.5.
+- **Error Cases & Exit Codes:** Bad command line (unknown flag, bad value) → `2` (verified). A label over 128 characters is rejected by the CLI before any request: `Error: label must be at most 128 characters` plus usage, exit `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_label_too_long`). Session limit reached → `1`, HTTP 409 `conflict` (measured: rex 1.0.1 probe, `d_limits.json:max_sessions_per_server`; see §1.6). No server with `--autostart=false` → `4` (§1.5).
 - **Rex API Method(s):** `session.create` (`research/rex-api/session.create.txt`) with `label`, `initial_windows: [{ window_label, layout: { block: { flavor: "com.superlogical.terminal.shell", options: {...} } } }]` and `idempotency_key`. The names of the terminal `options` keys (`cwd`, `command`, `keep_open`, `shell`, `interactive`, `env`) are not in `session.create.txt` (unverified: derive from `rex api describe block_creator.list` / live traffic).
 - **Kore Equivalent:** `kore new`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`commands.rs`: Creates a standalone **block** via `POST /api/v2/blocks` (not a session+window+terminal); uses `-d/--cwd`, `-n/--name`, `--node` (**[Kore-only]**), `--ephemeral` (**[Kore-only]**); accepts trailing `-- COMMAND...` (matches); lacks positional `[LABEL]`, `-c` short flag, `--keep-open`, `--shell`, `--interactive`, `--env`, `--window`; stdout prints one row `id  name  cwd` instead of the session ID; `--json` (global in Kore) pretty-prints the raw `POST /api/v2/blocks` response (code reads `entity_id`/`name`/`cwd` or `block.{id,name,cwd}`) instead of the `session.create` result.
+  - Current `main.rs`/`commands.rs`: Creates a standalone **block** via `POST /api/v2/blocks` (not a session+window+terminal); uses `-d/--cwd`, `-n/--name`, `--node` (**[Kore-only]**), `--ephemeral` (**[Kore-only]**); accepts trailing `-- COMMAND...` (matches); lacks positional `[LABEL]`, `-c` short flag, `--keep-open`, `--shell`, `--interactive`, `--env`, `--window`; stdout prints one row `id  name  cwd` instead of the full `session:<uuid>` line; `--json` (global in Kore) pretty-prints the raw `POST /api/v2/blocks` response (code reads `entity_id`/`name`/`cwd` or `block.{id,name,cwd}`) instead of the `session.create` result.
 
 ---
 
@@ -220,20 +254,25 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--short` (`bool`, default `true`): Show short IDs (`--short=false` shows full IDs).
   - `-h, --help`: Help for `ls`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Stdin unused. Default stdout prints a table of sessions in server order (`session.list` order). Column set and header text are not in help (unverified: derive from live rex output). With `-q`, prints one session ID per line (short unless `--short=false`). With `--json`, prints JSON.
-- **`--json` Output Schema:** Assumed to be the `session.list` result (`research/rex-api/session.list.txt`) (unverified: derive from live rex --json output):
+- **Stdin/Stdout/Stderr:** Stdin unused. Default stdout prints a table of sessions in server order (`session.list` order) with columns `LABEL` and `ID` (short ID); with no sessions it prints the header line `LABEL  ID` alone. `--short=false` puts full IDs in the `ID` column. With `-q`, prints one **full** session ID per line, even with the default `--short=true`. With `--json`, prints JSON (measured: rex 1.0.1 probe, `a_commands.json:ls_human`, `ls_empty_human`, `ls_full_id`, `ls_quiet`):
+  ```
+  LABEL  ID
+  alpha  <short-id>
+  beta   <short-id>
+  ```
+- **`--json` Output Schema:** The `session.list` result, passed through: `sessions` is an array of objects with `session_id` (string, full ID) and `label` (string); with no sessions it is `{"sessions": []}` (measured: rex 1.0.1 probe, `a_commands.json:ls_json`, `ls_empty_json`):
   ```json
   {
     "sessions": [
-      { "session_id": "session:<uuid>", "label": "work" }
+      { "session_id": "session:<uuid>", "label": "alpha" }
     ]
   }
   ```
-- **Error Cases & Exit Codes:** Invalid flags → `2` (verified); server unreachable → see §1.5 (unverified).
+- **Error Cases & Exit Codes:** Invalid flags → `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_unknown_flag`); no server with `--autostart=false` → `4` (measured: rex 1.0.1 probe, `b_exit_codes.json:unreachable_ls`).
 - **Rex API Method(s):** `session.list` (`research/rex-api/session.list.txt`).
 - **Kore Equivalent:** `kore ls` (alias `list`)
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`commands.rs`: Lists **blocks** (`GET /api/v2/blocks`), not sessions; table columns `ID NAME STATUS SIZE AGENT CWD`, and prints `(no terminal blocks)` to stdout when empty; lacks `-q/--quiet` and `--short`; has `--node` (**[Kore-only]**); alias `list` matches; JSON shape is `{ blocks: [...] }` instead of `{ sessions: [...] }`.
+  - Current `main.rs`/`commands.rs`: Lists **blocks** (`GET /api/v2/blocks`), not sessions; table columns `ID NAME STATUS SIZE AGENT CWD` (Rex: `LABEL ID`), and prints `(no terminal blocks)` to stdout when empty (Rex: the header line alone); lacks `-q/--quiet` and `--short`; has `--node` (**[Kore-only]**); alias `list` matches; JSON shape is `{ blocks: [...] }` instead of `{ sessions: [...] }`.
 
 ---
 
@@ -241,7 +280,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Usage:** `rex run [flags] -- COMMAND...`
 - **Flags:**
   - `--split DIRECTION` (`enum`: `right`, `left`, `above`, `below`; default: unset = create new window): Place new block in `DIRECTION` relative to anchor instead of opening a new window.
-  - `--ratio PCT` (`int`, default `50`): Give the new block `PCT` percent of the split. Accepted range and whether non-integers are rejected are not in help (unverified; `session.new_split` requires `0 < ratio < 1`, so `1..=99` is the derived range). Derived mapping to `session.new_split.ratio` (the `before` part's fraction): `PCT/100` for `left`/`above` (`side=before`), `(100-PCT)/100` for `right`/`below` (`side=after`).
+  - `--ratio PCT` (`int`, default `50`): Give the new block `PCT` percent of the split. The CLI accepts `1..=99`: `split --ratio 0` fails with `Error: ratio must be between 1 and 99` plus usage and exits `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_ratio_zero`; `run` shares the flag). Whether non-integers are rejected is unverified. Derived mapping to `session.new_split.ratio` (the `before` part's fraction): `PCT/100` for `left`/`above` (`side=before`), `(100-PCT)/100` for `right`/`below` (`side=after`).
   - `-b, --block BLOCK` (`string`, default: focused block): Use `BLOCK` as split anchor.
   - `-s, --session SESSION` (`string`, default: caller/default session): Use session `SESSION`.
   - `-w, --window WINDOW` (`string`, default: caller/active window): Use window `WINDOW`.
@@ -257,16 +296,16 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `run`.
 - **Positional Args:**
   - `-- COMMAND...` (required): Command and arguments to execute.
-- **Stdin/Stdout/Stderr:** Stdin unused. Writes the creation result to stdout; with `--wait` it writes it **before** waiting (a bad command line exits `2` before writing anything). The human (non-JSON) creation-result format is not in help (unverified: derive from live rex output). Help describes no PTY output streaming (current Kore streams it).
-- **`--json` Output Schema:** `block_ids` is verified (`rex-agent-guide.md` saves `.block_ids[0]` from `run --json --wait`). The rest is assumed to be the API result (unverified: derive from live rex --json output):
-  - Without `--split`: `session.new_window` result (`research/rex-api/session.new_window.txt`): `{ "window_id": "window:<uuid>", "block_ids": ["block:<uuid>"], "revision": 42 }`.
-  - With `--split`: `session.new_split` result (`research/rex-api/session.new_split.txt`): `{ "anchor_id": "block:<uuid>", "block_ids": ["block:<uuid>"], "split_ids": ["split:<uuid>"], "revision": 42 }`.
-  - Whether `--json --wait` writes anything after the child exits is unverified.
-- **Error Cases & Exit Codes:** Bad command line (missing `COMMAND`, invalid `--split` direction, bad flags) → `2`, before writing stdout (verified). With `--wait`, returns the terminal child's exit status even when it equals a code Rex uses for its own errors (verified); reduction modulo 256 and `1` for an indeterminate status are documented for `rex wait` and assumed here (unverified for `run`). Session/window/anchor not found, `conflict` (limits), unreachable: see §1.5 (unverified per command).
+- **Stdin/Stdout/Stderr:** Stdin unused. Writes the creation result to stdout; with `--wait` it writes it **before** waiting (a bad command line exits `2` before writing anything). The human creation result is the new block's **full** ID on one line, `block:<uuid>`, with or without `--wait` (measured: rex 1.0.1 probe, `a_commands.json:run_human`, `run_wait_human`). Help describes no PTY output streaming, and the probe saw none: the command's own output (`echo ...`) did not appear on stdout (current Kore streams it).
+- **`--json` Output Schema:** The API result, passed through (measured: rex 1.0.1 probe, `a_commands.json:run_json`, `run_wait_json`):
+  - Without `--split`: the `session.new_window` result: `window_id` (string), `block_ids` (array of strings), `revision` (integer), e.g. `{ "window_id": "window:<uuid>", "block_ids": ["block:<uuid>"], "revision": 19 }`.
+  - With `--split`: presumably the `session.new_split` result, as `rex split --json` prints it (§A.4); `run --split --json` was not probed.
+  - `--json --wait` writes the same creation object and nothing more to stdout after the child exits. A non-zero child status adds `Error: exit status <n>` on stderr (measured: rex 1.0.1 probe, `a_commands.json:run_wait_exit7_json`).
+- **Error Cases & Exit Codes:** Bad command line (missing `COMMAND`, invalid `--split` direction, bad flags) → `2`, before writing stdout (verified). With `--wait`, returns the terminal child's exit status: `exit 7` → `7`, `exit 44` → `44`, with `Error: exit status <n>` on stderr (measured: rex 1.0.1 probe, `a_commands.json:run_wait_exit7_json`, `run_wait_exit300_human`); help says this holds even when the status equals a code Rex uses for its own errors. Reduction modulo 256 and `1` for an indeterminate status are documented for `rex wait` and assumed here (unverified for `run`). Session/window/anchor not found → `3`; limits (`conflict`) → `1`; no server → `4` (§1.5, §1.6).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `session.new_window` (`session.new_window.txt`) or `session.new_split` (`session.new_split.txt`), plus event wait + `com.superlogical.terminal.process` (`com.superlogical.terminal.process.txt`) for `--wait`.
 - **Kore Equivalent:** `kore run`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`commands.rs`: Uses `-d/--cwd`, `-n/--name`, `--keep`, `--ephemeral`, `--node`, `-w/--wait`; lacks `--split`, `--ratio`, `-b/--block`, `-s/--session`, `-w/--window` (note `-w` is currently `--wait` in Kore, conflicting with Rex's `-w/--window`), the `-c` short for `--cwd` (Kore uses `-d`), `--keep-open`, `--shell`, `--interactive`, `--env`, `--label`, `--focus`. Creates a standalone block via `POST /api/v2/blocks`; without `--wait` prints the block name (or raw response with `--json`). With `--wait`, Kore streams terminal output (unless `--json`), auto-kills the block unless `--keep`, and prints `{ ok, name, exit_code, removed }` after waiting instead of printing the creation result beforehand and leaving block lifecycle to `--keep-open`. Child exit code passthrough exists.
+  - Current `main.rs`/`commands.rs`: Uses `-d/--cwd`, `-n/--name`, `--keep`, `--ephemeral`, `--node`, `-w/--wait`; lacks `--split`, `--ratio`, `-b/--block`, `-s/--session`, `-w/--window` (note `-w` is currently `--wait` in Kore, conflicting with Rex's `-w/--window`), the `-c` short for `--cwd` (Kore uses `-d`), `--keep-open`, `--shell`, `--interactive`, `--env`, `--label`, `--focus`. Creates a standalone block via `POST /api/v2/blocks`; without `--wait` prints the block name (Rex: the full `block:<uuid>`) or the raw response with `--json` (Rex: the `session.new_window` result). With `--wait`, Kore streams terminal output (unless `--json`; Rex prints none), auto-kills the block unless `--keep`, and prints `{ ok, name, exit_code, removed }` after waiting instead of printing the creation result beforehand and leaving block lifecycle to `--keep-open`. Child exit code passthrough exists; Kore does not print Rex's `Error: exit status <n>` stderr line.
 
 ---
 
@@ -277,20 +316,21 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - All other flags verbatim: `--ratio PCT` (default `50`), `-b, --block BLOCK`, `-s, --session SESSION`, `-w, --window WINDOW`, `-c, --cwd DIR`, `--keep-open`, `--shell SHELL`, `--interactive`, `--env NAME`, `--label TEXT`, `--focus` (default `true`), `--json`, `--wait`, `-h, --help`.
 - **Positional Args:** `[-- COMMAND...]` (optional; runs user's shell when omitted).
 - **Stdin/Stdout/Stderr:** Same as `rex run` (prints creation result first; with `--wait`, then waits for child exit).
-- **`--json` Output Schema:** Assumed to be the `session.new_split` result (`research/rex-api/session.new_split.txt`) (unverified: derive from live rex --json output):
+- **Human output:** the new block's full ID on one line, `block:<uuid>` (measured: rex 1.0.1 probe, `a_commands.json:split_human`).
+- **`--json` Output Schema:** The `session.new_split` result, passed through: `anchor_id` (string), `block_ids` (array of strings), `split_ids` (array of strings), `revision` (integer) (measured: rex 1.0.1 probe, `a_commands.json:split_json`):
   ```json
   {
     "anchor_id": "block:<uuid>",
     "block_ids": ["block:<uuid>"],
     "split_ids": ["split:<uuid>"],
-    "revision": 42
+    "revision": 8
   }
   ```
-- **Error Cases & Exit Codes:** Same as `rex run`. A session with no windows when no anchor is given makes `session.new_split` fail with `conflict`; its exit code is unverified (see §1.5).
+- **Error Cases & Exit Codes:** Same as `rex run`. `--ratio 0` → `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_ratio_zero`). A window already holding 64 panes, or a server at its block limit, refuses the split with HTTP 409 `conflict` and exit `1` (measured: rex 1.0.1 probe, `d_limits.json:max_panes_per_window`, `max_blocks_error_shape_with_cap_3`). A session with no windows when no anchor is given makes `session.new_split` fail with `conflict`, which by the same mapping exits `1` (not probed).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `session.new_split` (`session.new_split.txt`), plus event wait + `com.superlogical.terminal.process` for `--wait`.
 - **Kore Equivalent:** `kore split`
 - **Kore Status:** `exists-but-differs`
-  - Current `layout_cmds.rs`: Uses `--dir` (`right|down|left|up`, NOT `above|below`!), `--ratio` as float `(0.0, 1.0)` default `0.5` (Rex: integer percent, default `50`), `--target` (NOT `-b/--block`), `--new-block` (**[Kore-only]**), `-d/--cwd`, `-n/--name`, `--node`; lacks `--split`, `-b`, `-s`, `-w`, `-c`, `--keep-open`, `--shell`, `--interactive`, `--env`, `--label`, `--focus`, `--wait`, and trailing `-- COMMAND...`; calls `POST /api/v2/layout/split` and prints `split -> <id>` plus the layout tree instead of `session.new_split` JSON.
+  - Current `layout_cmds.rs`: Uses `--dir` (`right|down|left|up`, NOT `above|below`!), `--ratio` as float `(0.0, 1.0)` default `0.5` (Rex: integer percent, default `50`), `--target` (NOT `-b/--block`), `--new-block` (**[Kore-only]**), `-d/--cwd`, `-n/--name`, `--node`; lacks `--split`, `-b`, `-s`, `-w`, `-c`, `--keep-open`, `--shell`, `--interactive`, `--env`, `--label`, `--focus`, `--wait`, and trailing `-- COMMAND...`; calls `POST /api/v2/layout/split` and prints `split -> <id>` plus the layout tree instead of Rex's one-line `block:<uuid>` (human) or `session.new_split` JSON.
 
 ---
 
@@ -318,7 +358,11 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Stdin/Stdout/Stderr:** Stdin is read when `SCRIPT` is `-` or with `--args -` (whether both at once is rejected is unverified). For client actions with no result: prints nothing in text mode, or `null` with `--json` (`rex-agent-guide.md`); other results are printed as JSON. A client's refusal message (e.g. Remote Control off) is shown to the user; the stream (presumably stderr) is unverified.
 - **`--json` Output Schema:**
   - For client actions (verified, `rex-agent-guide.md`): "If an action has no result, Rex prints nothing, or `null` with `--json`. Other results are printed as JSON." The value is presumably `client.perform`'s `result` (`research/rex-api/client.perform.txt`: `{ performed_by, result }`).
-  - For server/block actions and Lua scripts: (unverified: derive from live rex --json output). Whether Rex prints `client.action`'s `result` alone or the full `{ result, client_actions, ordered_after }` reply (`research/rex-api/client.action.txt`), and how a script's return value is encoded, is not in ground truth. Help example: `rex do -e 'return rex.call("session.list")' --json`.
+  - For server/block actions and Lua scripts, Rex prints the result value alone, not the `{ result, client_actions, ordered_after }` reply of `client.action` (measured: rex 1.0.1 probe, `a_commands.json:do_block_action_human`, `do_eval_human`, `do_eval_json`):
+    - `rex do -b BLOCK com.superlogical.terminal.clear` prints `{}` (the block method's empty result) and exits `0`.
+    - `rex do -e 'return rex.call("session.list")'` prints the script's return value as one-line JSON, `{"sessions":[{"label":"...","session_id":"session:<uuid>"}, ...]}`. Object keys come out in alphabetical order, unlike the server's own `session.list` order (`session_id`, `label`).
+    - With `--json` the same value is two-space indented.
+    - A block action with a non-empty result, and a script returning a non-table value: (unverified: derive from live rex --json output).
 - **Error Cases & Exit Codes:** Bad command line → `2` (verified). Exit codes for invalid `--args` JSON, schema mismatch, unknown action (`not_found`), `refused`, `not_supported`, `client_unavailable`, Lua runtime errors, and a `--fail-fast` handler failure are not in help (unverified: derive from live rex); see §1.5. The `--origin` values Rex accepts are `key`, `palette`, `api`, `cli`; `client.action` rejects `script` with `bad_request`.
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `client.action` (`client.action.txt`), `client.perform` (`client.perform.txt`), `client.inspect` (`client.inspect.txt`), `client.keymap` (`client.keymap.txt`), `session.attach`/`session.attach_all` (for scripts with `rex.on`).
 - **Kore Equivalent:** `kore do`
@@ -335,9 +379,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `send`.
 - **Positional Args:**
   - `TEXT` (optional): Exact text to write; **no newline added**.
-- **Stdin/Stdout/Stderr:** If `TEXT` is omitted, reads raw bytes/UTF-8 from stdin and sends them. Stdout is empty on success.
+- **Stdin/Stdout/Stderr:** If `TEXT` is omitted, reads raw bytes/UTF-8 from stdin and sends them. Stdout and stderr are empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:send_human`). Sending to a `--keep-open` block whose command has exited also succeeds silently with exit `0` (measured: rex 1.0.1 probe, `a_commands.json:q13_send_to_kept_open_exited_block`).
 - **`--json` Output Schema:** None (`--json` not supported in Rex help).
-- **Error Cases & Exit Codes:** Invalid flags → `2` (verified). Target not found, target not a terminal (`conflict`), unreachable: see §1.5 (unverified per command).
+- **Error Cases & Exit Codes:** Invalid flags → `2` (verified). Target not found → `3`, no server → `4` (§1.5 mapping; not probed for `send`). Target not a terminal (`conflict`) → `1` by the §1.5 mapping (not probed).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `com.superlogical.terminal.write` (`com.superlogical.terminal.write.txt`, `args: { data }`) via `block.method` (`block.method.txt`). The exact method Rex calls is inferred (unverified).
 - **Kore Equivalent:** `kore send`
 - **Kore Status:** `exists-but-differs`
@@ -355,13 +399,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `send-key`.
 - **Positional Args:**
   - `KEY...` (required, ≥ 1): Rex key binding syntax (`ctrl+c`, `shift+left`, `enter`, `ctrl+[KeyQ]`, `[Slash]`). Modifiers joined with `+`; `client.key.txt` names `shift`, `ctrl`, `alt`, `super` (Command on a Mac). Whether `cmd` is accepted as an alias is unverified. Letter key names are case-insensitive (`G` types lowercase `g`; use `shift+g` for uppercase `G`, per `rex-agent-guide.md`). A bracketed name selects a physical key. Printable keys are interpreted with a US layout.
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout empty on success.
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:send_key_human`, `b_exit_codes.json:send_key_upper_G`).
 - **`--json` Output Schema:** None (`--json` not supported in Rex help).
-- **Error Cases & Exit Codes:** Missing `KEY` or invalid `--action` → `2` (bad command line, verified). Exit code for an unknown key name is unverified. Target not found, unreachable: see §1.5 (unverified per command).
+- **Error Cases & Exit Codes:** Missing `KEY` or invalid `--action` → `2` (bad command line, verified). An unknown key name is a command-line error: `Error: invalid key "NotARealKeyXYZ": unknown key "NotARealKeyXYZ"` plus usage, exit `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_send_key_unknown`). `G` is accepted with exit `0` (measured: rex 1.0.1 probe, `b_exit_codes.json:send_key_upper_G`; the probe did not capture which character it typed). Target not found → `3`, no server → `4` (§1.5 mapping).
 - **Rex API Method(s):** Inferred (unverified): `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `block.event` (`block.event.txt`) with `event: { type: "key", payload: {...} }`, which goes straight to the block and bypasses Lua key bindings. The key payload fields `key`, `mods`, `consumed_mods`, `text`, `unshifted_codepoint`, `composing`, `action` come from `client.key.txt`; that `block.event` key payloads use the same shape is assumed.
 - **Kore Equivalent:** `kore send-key`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`commands.rs`: Takes required positional `target` first (`kore send-key <target> <keys...>`); uses tmux-style key names (`C-c`, `BSpace`, `PgUp`, `M-x`) translated client-side to raw VT bytes instead of Rex's `+`-joined syntax (`ctrl+c`, `shift+g`, `[KeyQ]`) and structured `block.event` key events; lacks `-b`, `-s`, `-w`, `--action`; passes any single character through literally, so `G` types uppercase `G` (Rex: lowercase `g`); sends raw bytes via `POST /api/v2/blocks/input`, so there are no press/release events; accepts the global `--json` (Rex `send-key` has no `--json`).
+  - Current `main.rs`/`commands.rs`: Takes required positional `target` first (`kore send-key <target> <keys...>`); uses tmux-style key names (`C-c`, `BSpace`, `PgUp`, `M-x`) translated client-side to raw VT bytes instead of Rex's `+`-joined syntax (`ctrl+c`, `shift+g`, `[KeyQ]`) and structured `block.event` key events; lacks `-b`, `-s`, `-w`, `--action`; passes any single character through literally, so `G` types uppercase `G` (Rex: lowercase `g`); an unknown key name fails with `unknown key '<key>'`, which `exit.rs` classifies as `1` (Rex: `2`, measured); sends raw bytes via `POST /api/v2/blocks/input`, so there are no press/release events; accepts the global `--json` (Rex `send-key` has no `--json`).
 
 ---
 
@@ -377,8 +421,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `capture`.
 - **Positional Args:** None.
 - **Stdin/Stdout/Stderr:** Stdin unused. Prints the screen plus scrollback to stdout. A terminal keeps about 64 MiB of scrollback (~100,000 lines of plain text at 80 columns), dropping the oldest lines. Output **always ends with a newline**. Large output is read in pages: `com.superlogical.terminal.format` returns at most `max_bytes` (capped at 960 KiB) and an `id` for the rest, read with `blob_read` (derived from API docs).
+- **Measured output:** the default `text` format printed the prompt lines and command output as plain text, hard-wrapped at the terminal width (80 columns), ending with the current prompt line and a final newline (measured: rex 1.0.1 probe, `a_commands.json:capture_human`).
 - **`--json` Output Schema:** None (`--json` not supported in Rex help).
-- **Error Cases & Exit Codes:** Invalid `--format` → `2` (bad command line, verified, assuming the CLI validates the enum). Target not found, block not a terminal, unreachable: see §1.5 (unverified per command).
+- **Error Cases & Exit Codes:** Invalid `--format` → `2` (bad command line, verified, assuming the CLI validates the enum). `--ansi` is not a Rex flag: `Error: unknown flag: --ansi`, exit `2` (measured: rex 1.0.1 probe, `a_commands.json:capture_ansi`). Block not found → `3` with `Error: block target "<query>" not found` (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_capture`). Block not a terminal: (unverified: derive from live rex). No server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `com.superlogical.terminal.format` (`com.superlogical.terminal.format.txt`) with `max_bytes` pagination + `com.superlogical.terminal.blob_read` (`com.superlogical.terminal.blob_read.txt`) until `eof: true`.
 - **Kore Equivalent:** `kore capture`
 - **Kore Status:** `exists-but-differs`
@@ -390,13 +435,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Usage:** `rex kill SESSION... [flags]`
 - **Flags:** `-h, --help`.
 - **Positional Args:** `SESSION...` (required, ≥ 1): Session label, full ID, or ID suffix. **Atomic resolution:** resolves *every* session before destroying any, so one mistyped name changes nothing.
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: unverified (derive from live rex output).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr are empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:kill_human`, `session_kill_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `SESSION` → `2` (bad command line, verified). A session that is not found changes nothing (verified); its exit code, and the code for an ambiguous session, are unverified (see §1.5).
+- **Error Cases & Exit Codes:** Missing `SESSION` → `2` (bad command line, verified). A session that is not found changes nothing (verified) and exits `3` with `Error: session target "<query>" not found` (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_kill`). An ambiguous session exits `3` and lists the candidates (measured: rex 1.0.1 probe, `b_exit_codes.json:ambiguous_kill`; format in §1.3).
 - **Rex API Method(s):** Inferred: `target.resolve` (`target.resolve.txt`, `kinds: ["session"]`, one query per argument), then `session.destroy` (`session.destroy.txt`) for each resolved session. Whether Rex attaches first is unverified.
 - **Kore Equivalent:** `kore kill`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`commands.rs`: Kills a **single terminal block** (`kore kill <target>` via `POST /api/v2/blocks/kill`), NOT sessions; does not accept multiple `SESSION...` args or do atomic pre-resolution; has `--node` (**[Kore-only]**); prints `killed <target>` to stdout; accepts the global `--json`.
+  - Current `main.rs`/`commands.rs`: Kills a **single terminal block** (`kore kill <target>` via `POST /api/v2/blocks/kill`), NOT sessions; does not accept multiple `SESSION...` args or do atomic pre-resolution; has `--node` (**[Kore-only]**); prints `killed <target>` to stdout (Rex prints nothing); accepts the global `--json`.
 
 ---
 
@@ -526,13 +571,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--short` (`bool`, default `true`): Show short IDs (`--short=false` shows full IDs).
   - `-h, --help`: Help for `ls`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Help names the columns `STATE` (`active` while the carrying client is connected, `away` while it is disconnected but may return, `orphaned` once nothing carries it), `DIRECTION` (`client -> server` for `-L`, `server -> client` for `-R`), `LISTEN` and `CONNECT` (address and port, or a Unix socket path); a field the client did not report shows `-`. The full column set and order (an ID column is implied by `-q`; any connections or session column) are unverified (derive from live rex output). Rex warns about orphans because an orphaned forward listening on the server keeps its port or socket and ends every connection at once; the warning's stream is unverified (presumably stderr).
-- **`--json` Output Schema:** (unverified: derive from live rex --json output). Help does not give a shape. The per-forward data presumably comes from `com.superlogical.tunnel.info` (`research/rex-api/com.superlogical.tunnel.info.txt`, which has fields such as `flavor` (`dial`/`listen`), `address`, `target`, `client_address`, `client_target`, `requested_path`, `ssh_agent`, `connections`, `last_owner`); the wrapper key, ID field, and whether `state`/`direction` appear in JSON are not in ground truth.
+- **Stdin/Stdout/Stderr:** Help names the columns `STATE` (`active` while the carrying client is connected, `away` while it is disconnected but may return, `orphaned` once nothing carries it), `DIRECTION` (`client -> server` for `-L`, `server -> client` for `-R`), `LISTEN` and `CONNECT` (address and port, or a Unix socket path); a field the client did not report shows `-`. The full header, in order, is `STATE  ID  DIRECTION  CLIENT  LISTEN  CONNECT  CONNS`; with no forwards the header line is printed alone (measured: rex 1.0.1 probe, `a_commands.json:forward_ls_human`). Rex warns about orphans because an orphaned forward listening on the server keeps its port or socket and ends every connection at once; the warning's stream is unverified (presumably stderr).
+- **`--json` Output Schema:** The wrapper key is `forwards`, an array; with no forwards the output is `{"forwards": []}` (measured: rex 1.0.1 probe, `a_commands.json:forward_ls_json`). The per-forward object was not observed (unverified: derive from live rex --json output). The per-forward data presumably comes from `com.superlogical.tunnel.info` (`research/rex-api/com.superlogical.tunnel.info.txt`, which has fields such as `flavor` (`dial`/`listen`), `address`, `target`, `client_address`, `client_target`, `requested_path`, `ssh_agent`, `connections`, `last_owner`); the ID field and whether `state`/`direction` appear in JSON are not in ground truth.
 - **Error Cases & Exit Codes:** Invalid flags → `2` (verified). Session not found, unreachable: see §1.5 (unverified per command).
 - **Rex API Method(s):** Inferred (unverified): `session.list` (with `-A`), `target.resolve`, `session.list_blocks` (`session.list_blocks.txt`), `com.superlogical.tunnel.info` (`com.superlogical.tunnel.info.txt`), `client.list` (`client.list.txt`).
 - **Kore Equivalent:** `kore forward ls` (alias `list`)
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`net_cmds.rs`: Named `forward list` (no `ls` alias); bare `kore forward` also runs it; lists daemon-side `GET /api/v2/tunnels` (`{ tunnels: [...] }`) with columns `ID LISTEN TARGET ACTIVE TX/RX`, printing `(no active tunnels)` when empty; has `--node` (**[Kore-only]**); lacks `-s`, `-A/--all`, `-q/--quiet`, `--short`, `STATE`/`DIRECTION`, orphan warnings, and tunnel block backing.
+  - Current `main.rs`/`net_cmds.rs`: Named `forward list` (no `ls` alias); bare `kore forward` also runs it; lists daemon-side `GET /api/v2/tunnels` (`{ tunnels: [...] }`, Rex: `{ forwards: [...] }`) with columns `ID LISTEN TARGET ACTIVE TX/RX` (Rex: `STATE ID DIRECTION CLIENT LISTEN CONNECT CONNS`), printing `(no active tunnels)` when empty (Rex: the header line alone); has `--node` (**[Kore-only]**); lacks `-s`, `-A/--all`, `-q/--quiet`, `--short`, `STATE`/`DIRECTION`, orphan warnings, and tunnel block backing.
 
 ##### A.12.6 `rex forward close`
 - **Usage:** `rex forward close [FORWARD...] [flags]`
@@ -553,7 +598,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 
 ### Group B: Layout Commands
 
-> **Exit-code and output convention for Groups B and C.** Rex help for the commands in Groups B and C documents no exit codes of its own; §1.5 lists the only sourced codes (`3` appears in ground truth only for `forward new` and `wait`). So every mapping below (bad command line → `2`, missing target → `3`, API `bad_request` → `2`, `conflict` → `1`, ambiguous target, unreachable/timeout → `4`) is the §1.5 proposal, marked **(unverified: derive from live rex)**. The same applies to human (non-JSON) output layouts: Rex help names no columns, so any column list is a proposal.
+> **Exit-code and output convention for Groups B and C.** Rex help for the commands in Groups B and C documents no exit codes of its own. The codes below follow the measured §1.5 mapping: a bad command line, including CLI-side validation such as `--ratio` range, → `2`; a target that is not found or ambiguous → `3`; any server API error other than an unknown method, including `bad_request` and `conflict`, → `1`; no server → `4`. Entries cite the probe where it ran that command. Human layouts are measured where cited; Rex help names no columns, so any uncited column list is a proposal.
 
 #### B.1 `rex focus`
 - **Usage:** `rex focus TARGET|DIRECTION [flags]`
@@ -565,13 +610,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `TARGET|DIRECTION` (required):
   - Directions: `left`, `right`, `up`, `down` (spatial between blocks in active window); `next`, `prev` (layout order between blocks in active window).
   - Target: block or window ID, label, ID suffix, or positive integer (1-based window position). If a target matches both a block and a window, the help says to use a full ID; the resolver returns `ambiguous`.
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:focus_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing target → `2`; target not found → `3`; ambiguous target → exit code (unverified: derive from live rex); session has no windows (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing target → `2`; target not found → `3` with `Error: block or window target "<query>" not found: no block or window matched` (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_focus`); ambiguous target → `3` (measured for `wait`, `kill` and `session inspect`, which share the resolver; §1.3); session has no windows (`conflict`) → `1` (§1.5 mapping, not probed for `focus`); no server → `4` (§1.5). `--timeout` expiry: (unverified: derive from live rex).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`, `kinds: ["block", "window"]`; how `-w` narrows the kinds is unverified), `session.focus_direction` (`session.focus_direction.txt`), `session.focus_next_pane` (`session.focus_next_pane.txt`), `session.focus_previous_pane` (`session.focus_previous_pane.txt`), `session.focus_block` (`session.focus_block.txt`), `session.focus_window` (`session.focus_window.txt`).
 - **Kore Equivalent:** `kore focus`
 - **Kore Status:** `exists-but-differs`
-  - Current `layout_cmds.rs` (`FocusArgs { target: String }`): one required positional sent verbatim as `{"target": ...}` to `POST /api/v2/layout/focus`; the CLI does not interpret directions itself (the help text names `left|right|up|down|next|prev`). Lacks `-s`, `-w`, `--wrap`, and window targets (position/label/ID). Prints `focused <id>` and accepts the global `--json` (Rex `focus` has no `--json`).
+  - Current `layout_cmds.rs` (`FocusArgs { target: String }`): one required positional sent verbatim as `{"target": ...}` to `POST /api/v2/layout/focus`; the CLI does not interpret directions itself (the help text names `left|right|up|down|next|prev`). Lacks `-s`, `-w`, `--wrap`, and window targets (position/label/ID). Prints `focused <id>` (Rex prints nothing) and accepts the global `--json` (Rex `focus` has no `--json`).
 
 ---
 
@@ -585,13 +630,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--off` (`bool`, default `false`): Disable zoom (`zoom: false`).
   - `-h, --help`: Help for `zoom`.
 - **Positional Args:** `BLOCK` (optional; may be passed positionally or via `-b`). If omitted: `REX_BLOCK` when it names a live block, else the focused block in the default window. Without `--on`/`--off`, toggles zoom (`zoom` omitted from the `session.zoom_block` request).
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success for both `zoom BLOCK` and `zoom --off BLOCK`, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:zoom_human`, `zoom_off_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Unknown flag or extra positional → `2`. Both `--on` and `--off`, or both positional `BLOCK` and `-b`: exit code (unverified: derive from live rex; help does not say these conflict); block/window/session not found → `3`; session has no windows (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag or extra positional → `2`. Both `--on` and `--off`, or both positional `BLOCK` and `-b`: exit code (unverified: derive from live rex; help does not say these conflict); block/window/session not found → `3`; session has no windows (`conflict`) → `1` (§1.5 mapping, not probed for `zoom`); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `session.zoom_block` (`session.zoom_block.txt`).
 - **Kore Equivalent:** `kore zoom`
 - **Kore Status:** `exists-but-differs`
-  - Current `layout_cmds.rs` (`ZoomArgs { block: Option<String> }`): optional positional `BLOCK` (server defaults to the focused block); toggle-only. Lacks `-b`, `-s`, `-w`, `--on`, `--off`, and `KORE_BLOCK` defaulting. Prints `zoomed <id>` / `unzoomed`; calls `POST /api/v2/layout/zoom`.
+  - Current `layout_cmds.rs` (`ZoomArgs { block: Option<String> }`): optional positional `BLOCK` (server defaults to the focused block); toggle-only. Lacks `-b`, `-s`, `-w`, `--on`, `--off`, and `KORE_BLOCK` defaulting. Prints `zoomed <id>` / `unzoomed` (Rex prints nothing); calls `POST /api/v2/layout/zoom`.
 
 ---
 
@@ -607,13 +652,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - 3 args: `BLOCK DIRECTION ANCHOR`.
   - `DIRECTION` must be `right`, `left`, `above`, or `below` (mapped to `session.move_block` `direction: horizontal|vertical` + `side: before|after`). Both blocks must be visible and in the same session (may be in different windows).
   - If a block label is also a direction word, identify the block by its full ID or a hex ID suffix (help text).
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:move_human`, for `rex move BLOCK below ANCHOR`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Wrong arg count → `2`. Invalid `DIRECTION`, `--ratio` outside `1..=99` (help: "PCT must be between 1 and 99"), `BLOCK == ANCHOR` (API `bad_request`) → `2` (unverified mapping); block/anchor/session not found or not visible → `3`; window block limit exceeded (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Wrong arg count → `2`. `--ratio` outside `1..=99` (help: "PCT must be between 1 and 99") is a CLI-side check → `2`, as measured for `split --ratio 0` (`b_exit_codes.json:bad_arg_ratio_zero`). Invalid `DIRECTION`: presumably `2` (CLI-side), not probed. `BLOCK == ANCHOR` is an API `bad_request`, which exits `1` by the measured mapping (as `swap A A` does, `b_exit_codes.json:bad_arg_swap_same`); not probed for `move`. Block/anchor/session not found or not visible → `3`; window pane limit exceeded (`conflict`) → `1` (§1.5, §1.6); no server → `4`.
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `session.move_block` (`session.move_block.txt`).
 - **Kore Equivalent:** `kore move`
 - **Kore Status:** `exists-but-differs`
-  - Current `layout_cmds.rs` (`MoveArgs`): signature is `kore move <BLOCK> <TARGET> [--dir right|down|left|up]` with `--dir` defaulting to `right`. Direction is a flag using `up`/`down` instead of the positional `above`/`below`, and `BLOCK` is required. Lacks `--ratio`, `-s`, `-w`, and `KORE_BLOCK` defaulting. Prints the layout tree (or the response with global `--json`); calls `POST /api/v2/layout/move`.
+  - Current `layout_cmds.rs` (`MoveArgs`): signature is `kore move <BLOCK> <TARGET> [--dir right|down|left|up]` with `--dir` defaulting to `right`. Direction is a flag using `up`/`down` instead of the positional `above`/`below`, and `BLOCK` is required. Lacks `--ratio`, `-s`, `-w`, and `KORE_BLOCK` defaulting. Prints the layout tree (or the response with global `--json`; Rex prints nothing); calls `POST /api/v2/layout/move`.
 
 ---
 
@@ -624,13 +669,17 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-w, --window WINDOW` (`string`, default: caller/active window): Use window `WINDOW`.
   - `-h, --help`: Help for `swap`.
 - **Positional Args:** `BLOCK` (required), `OTHER` (required). Both resolved before changing layout; both must be visible and in the same session (may be in different windows). The surrounding layout is unchanged.
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:swap_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing args → `2`; `BLOCK == OTHER` (API `bad_request`) → `2` (unverified mapping); either block not found or detached → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing args → `2`. `BLOCK == OTHER` is not caught by the CLI; the server rejects it and Rex exits **`1`**, not `2` (measured: rex 1.0.1 probe, `b_exit_codes.json:bad_arg_swap_same`):
+  ```
+  Error: stream response "control-3" failed: input: validating: block_id and other_block_id must differ (status=400 code=bad_request)
+  ```
+  Either block not found or detached → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `session.swap_blocks` (`session.swap_blocks.txt`).
 - **Kore Equivalent:** `kore swap`
 - **Kore Status:** `exists-but-differs`
-  - Current `layout_cmds.rs` (`SwapArgs { block_a, block_b }`): two required positionals, matching Rex's arity. Lacks `-s` and `-w`; whether the daemon swaps across windows is not visible from the CLI source. Prints the layout tree (Rex output unverified); calls `POST /api/v2/layout/swap`.
+  - Current `layout_cmds.rs` (`SwapArgs { block_a, block_b }`): two required positionals, matching Rex's arity. Lacks `-s` and `-w`; whether the daemon swaps across windows is not visible from the CLI source. Prints the layout tree (Rex prints nothing); calls `POST /api/v2/layout/swap`. A server-side 400 for `swap A A` would exit `2` under `exit.rs` (Rex: `1`).
 
 ---
 
@@ -638,9 +687,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Usage:** `rex resize [BLOCK] [flags]`
 - **Flags:** `-h, --help` (currently **unimplemented stub** in Rex per `rex-agent-guide.md`: *"In this version, `rex resize` and `rex block new` aren't implemented. Use the API for these tasks."*).
 - **Positional Args:** `[BLOCK]` (optional).
-- **Stdin/Stdout/Stderr:** In Rex this version, the command is not implemented (agent guide). Its error text and exit code are (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** In Rex this version, the command is not implemented (agent guide). Its error text and exit code are (unverified: derive from live rex). The probe confirms the command takes no scope flags: `rex resize -s SESSION -w WINDOW` fails with `Error: unknown shorthand flag: 's' in -s` and usage `rex resize [BLOCK] [flags]`, exit `2`, before reaching the not-implemented path (measured: rex 1.0.1 probe, `a_commands.json:resize_human`).
 - **`--json` Output Schema:** None.
-- **Error Cases & Exit Codes:** Not implemented in Rex; exit code (unverified: derive from live rex). Note: `session.resize_pane` (`research/rex-api/session.resize_pane.txt`) exists on the server API and takes `{ session_id, direction: "horizontal"|"vertical", before_block_id, after_block_id, ratio }`.
+- **Error Cases & Exit Codes:** Unknown flag → `2` (measured, above). The not-implemented path: exit code (unverified: derive from live rex). Note: `session.resize_pane` (`research/rex-api/session.resize_pane.txt`) exists on the server API and takes `{ session_id, direction: "horizontal"|"vertical", before_block_id, after_block_id, ratio }`.
 - **Rex API Method(s):** Server API is `session.resize_pane` (`session.resize_pane.txt`).
 - **Kore Equivalent:** `kore resize`
 - **Kore Status:** `exists-but-differs` (Kore implements resize; Rex does not, so Kore is a superset)
@@ -675,9 +724,53 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output session information as JSON.
   - `-h, --help`: Help for `inspect`.
 - **Positional Args:** `SESSION` (optional; defaults to session containing `REX_BLOCK` → `REX_SESSION` → sole session).
-- **Stdin/Stdout/Stderr:** Help: "Show a session and the clients attached to it." Human layout (unverified: derive from live rex output).
-- **`--json` Output Schema:** Fields confirmed by `rex-agent-guide.md`: top-level `session_id`, `active_window_id`, and `windows`, where each window has `window_id` and `focused_block_id`. These match `session.view` (`research/rex-api/session.view.txt`), whose output also has `label`, `revision`, and per-window `label`, `layers`, `zoomed_block_id`, `tiled_zoomed_block_id`. How the attached clients are included (key name and shape, presumably from `session.list_clients`) is (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; session not found → `3`; ambiguous default session → exit code (unverified: derive from live rex); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** Help: "Show a session and the clients attached to it." Human layout: `key: value` lines, a `clients:` list with one indented line per client (principal display, age, full client ID), a blank line, then a window table with full IDs (measured: rex 1.0.1 probe, `a_commands.json:session_inspect_human`):
+  ```
+  session: session:<uuid>
+  label: alpha
+  active-window: window:<uuid>
+  windows: 1
+  clients:
+    uid 0 over unix  0s ago  client:<uuid>
+
+  WINDOW          LABEL            ACTIVE  FOCUSED BLOCK  BLOCKS
+  window:<uuid>   Window 89abcdef  true    block:<uuid>   1
+  ```
+- **`--json` Output Schema:** The `session.view` result plus a top-level `clients` array (measured: rex 1.0.1 probe, `a_commands.json:session_inspect_json`). Top level: `revision` (integer), `session_id`, `label`, `active_window_id` (strings), `windows` (array), `clients` (array). Each window: `window_id`, `label`, `focused_block_id` (strings), `layers` (array of `{ layer_id, kind: "tiled", bounds: [0,0,1,1], layout: { rect, block_id }, blocks: [{ block_id, label, creator_name, flavor, host_id }] }`); `zoomed_block_id` and `tiled_zoomed_block_id` were absent when nothing was zoomed. Each client: `client_id`, `principal { kind, transport, display, remote_addr, uid, gid, pid }`, `info { kind, platform, name, version }`, `connected_at` (RFC 3339 string), `connection_state`. Trimmed example:
+  ```json
+  {
+    "revision": 1,
+    "session_id": "session:<uuid>",
+    "label": "alpha",
+    "active_window_id": "window:<uuid>",
+    "windows": [
+      {
+        "window_id": "window:<uuid>",
+        "label": "Window 89abcdef",
+        "focused_block_id": "block:<uuid>",
+        "layers": [
+          {
+            "layer_id": "layer:<uuid>",
+            "kind": "tiled",
+            "bounds": [0, 0, 1, 1],
+            "layout": { "rect": [0, 0, 1, 1], "block_id": "block:<uuid>" },
+            "blocks": [{ "block_id": "block:<uuid>", "label": "shell", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell", "host_id": "<uuid>" }]
+          }
+        ]
+      }
+    ],
+    "clients": [
+      {
+        "client_id": "client:<uuid>",
+        "principal": { "kind": "peer", "transport": "unix", "display": "uid 0", "remote_addr": "@", "uid": 0, "gid": 0, "pid": 4242 },
+        "info": { "kind": "cli", "platform": "linux", "name": "rex", "version": "1.0.1" },
+        "connected_at": "<RFC 3339 time>",
+        "connection_state": "connected"
+      }
+    ]
+  }
+  ```
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; session not found → `3` with `Error: session target "<query>" not found` (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_session_inspect`); ambiguous session → `3` with the candidate list (measured: rex 1.0.1 probe, `b_exit_codes.json:ambiguous_session_inspect`); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.view` (`session.view.txt`), `session.list_clients` (`session.list_clients.txt`).
 - **Kore Equivalent:** `kore session inspect`
 - **Kore Status:** `missing`
@@ -689,9 +782,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - 1 arg: `LABEL` (targets default session: `REX_BLOCK` → `REX_SESSION` → sole session).
   - 2 args: `SESSION LABEL`.
   - Empty `LABEL` restores server's auto-generated label (`session.set_label.txt`).
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:session_rename_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `LABEL` or extra positional → `2`; label >128 chars or control chars (API `bad_request`) → `2` (unverified mapping); session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `LABEL` or extra positional → `2`. A label over 128 characters: `new` rejects it on the client side with `2` (measured, `b_exit_codes.json:bad_arg_label_too_long`); whether `session rename` checks on the client side (`2`) or leaves it to the API's `bad_request` (`1` by the §1.5 mapping) is (unverified: derive from live rex). Session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` (`session.attach.txt`), `session.set_label` (`session.set_label.txt`).
 - **Kore Equivalent:** `kore session rename`
 - **Kore Status:** `missing`
@@ -707,7 +800,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `SESSION` (optional; defaults to `REX_BLOCK` → `REX_SESSION` → sole session; resolved by label/ID, NOT position).
 - **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none). No-op move succeeds (`0`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Zero or more than one of `--before`/`--after`/`--index` (help: "Exactly one ... is required") → `2`; `N < 1` and moving before/after itself (API `bad_request`) → `2` (unverified mapping); either session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Zero or more than one of `--before`/`--after`/`--index` (help: "Exactly one ... is required") → `2`; `N < 1` and moving before/after itself: `2` if the CLI checks them, `1` if they reach the API as `bad_request` (§1.5); which applies is (unverified: derive from live rex). Either session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.list` (`session.list.txt`, to translate `--after`/`--index` to `before_session_id`), `session.attach_all` / `session.attach`, `session.move` (`session.move.txt`).
 - **Kore Equivalent:** `kore session move`
 - **Kore Status:** `missing`
@@ -741,17 +834,16 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `new`.
   - No `--label` flag: the window label is the positional `LABEL` (agent guide: "`window new NAME` names the tab").
 - **Positional Args:** `[LABEL]` (optional window label; the 128-character limit comes from `session.set_window_label` and is assumed to apply), `[-- COMMAND...]` (optional).
-- **Stdin/Stdout/Stderr:** Human output on success: (unverified: derive from live rex; help documents none).
-- **`--json` Output Schema:** The agent guide confirms `.window_id` and `.block_ids` (`.block_ids[0]` is the new terminal). These match the `session.new_window` result (`research/rex-api/session.new_window.txt`), which also has `revision`:
+- **Stdin/Stdout/Stderr:** Human output on success is the new window's **full** ID on one line, `window:<uuid>` (measured: rex 1.0.1 probe, `a_commands.json:window_new_human`).
+- **`--json` Output Schema:** The `session.new_window` result, passed through with `revision` (measured: rex 1.0.1 probe, `a_commands.json:window_new_json`). `window_id` (string), `block_ids` (array of strings; `.block_ids[0]` is the new terminal, as the agent guide says), `revision` (integer):
   ```json
   {
     "window_id": "window:<uuid>",
     "block_ids": ["block:<uuid>"],
-    "revision": 42
+    "revision": 3
   }
   ```
-  Whether the CLI passes `revision` through unchanged is (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Unknown flag → `2`; bad label (API `bad_request`) → `2` (unverified mapping); session not found → `3`; max-windows/max-blocks (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag → `2`; a bad label rejected by the API (`bad_request`) → `1` by the §1.5 mapping (not probed for `window new`); session not found → `3`; max-windows or max-blocks reached → HTTP 409 `conflict`, exit `1`, `Error: stream response "control-<n>" failed: limit reached: the session already has its maximum of 64 windows; close one before opening another (status=409 code=conflict)` (measured: rex 1.0.1 probe, `d_limits.json:max_windows_per_session`; §1.6); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `session.new_window` (`session.new_window.txt`).
 - **Kore Equivalent:** `kore window new`
 - **Kore Status:** `missing`
@@ -766,9 +858,16 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--short` (`bool`, default `true`): Show short IDs (`--short=false` shows full IDs).
   - `-h, --help`: Help for `ls`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Human table of windows in window order (`window move` help: "the same order shown by window ls"). Column set is (unverified: derive from live rex output). With `-q`, prints window IDs one per line.
-- **`--json` Output Schema:** (unverified: derive from live rex --json output). The per-window fields presumably come from `session.view` (`research/rex-api/session.view.txt`: `window_id`, `label`, `focused_block_id`, `zoomed_block_id`, `tiled_zoomed_block_id`, `layers`). The wrapper key, and any CLI-added fields such as `session_id`, position, or an active marker, are not documented.
-- **Error Cases & Exit Codes:** Unknown flag / any positional → `2`; `-s` together with `-A`: exit code (unverified: derive from live rex; help does not say they conflict); session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** Human table of windows in window order (`window move` help: "the same order shown by window ls"). Columns `#` (one-based position), `LABEL`, `ID` (short ID), `BLOCKS` (count), `ACTIVE` (`*` on the active window, blank otherwise) (measured: rex 1.0.1 probe, `a_commands.json:window_ls_human`):
+  ```
+  #  LABEL            ID          BLOCKS  ACTIVE
+  1  Window 89abcdef  <short-id>  1
+  2  win-two-renamed  <short-id>  1
+  3  win-three        <short-id>  1       *
+  ```
+  With `-q`, prints window IDs one per line (format not probed).
+- **`--json` Output Schema:** For one session, the whole `session.view` result, not a bare window list: `revision`, `session_id`, `label`, `active_window_id`, `windows` (same shape as `session inspect --json` in §C.1.3, without `clients`) (measured: rex 1.0.1 probe, `a_commands.json:window_ls_json`). The shape with `-A`: (unverified: derive from live rex --json output).
+- **Error Cases & Exit Codes:** Unknown flag / any positional → `2`; `-s` together with `-A`: exit code (unverified: derive from live rex; help does not say they conflict); session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (or `session.list` for `-A`), `session.view` (`session.view.txt`).
 - **Kore Equivalent:** `kore window ls` (alias `list`)
 - **Kore Status:** `missing`
@@ -780,9 +879,21 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output window information as JSON.
   - `-h, --help`: Help for `inspect`.
 - **Positional Args:** `WINDOW` (optional; defaults to window holding `REX_BLOCK` → active window of default session).
-- **Stdin/Stdout/Stderr:** Help: "Show the details of a window." Human layout (unverified: derive from live rex output).
-- **`--json` Output Schema:** (unverified: derive from live rex --json output). Presumably the `session.view` window object (`window_id`, `label`, `focused_block_id`, `zoomed_block_id`, `tiled_zoomed_block_id`, `layers`); any wrapper or extra fields are not documented.
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; window/session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** Help: "Show the details of a window." Human layout: `key: value` lines, a blank line, then a block table with full IDs (measured: rex 1.0.1 probe, `a_commands.json:window_inspect_human`):
+  ```
+  window: window:<uuid>
+  session: session:<uuid>
+  label: Window 89abcdef
+  active: false
+  focused-block: block:<uuid>
+  zoomed-block: -
+  blocks: 1
+
+  BLOCK         LABEL  FLAVOR                           FOCUSED
+  block:<uuid>  shell  com.superlogical.terminal.shell  true
+  ```
+- **`--json` Output Schema:** The `session.view` window object with `session_id` added at the top: `session_id`, `window_id`, `label`, `focused_block_id` (strings), `layers` (array, same shape as in §C.1.3). No wrapper key; `zoomed_block_id` and `tiled_zoomed_block_id` were absent when nothing was zoomed (measured: rex 1.0.1 probe, `a_commands.json:window_inspect_json`).
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; window/session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.view` (`session.view.txt`).
 - **Kore Equivalent:** `kore window inspect`
 - **Kore Status:** `missing`
@@ -796,7 +907,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `[WINDOW|next|prev]` (optional; defaults to window containing `REX_BLOCK` → active window in default session; `WINDOW` accepts ID, label, 1-based position, or ID suffix; `next`/`prev` move through window order).
 - **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; window/session not found → `3`; session has no windows (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; window/session not found → `3`; session has no windows (`conflict`) → `1` (§1.5 mapping); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach`, `session.focus_window` (`session.focus_window.txt`), `session.focus_next_window` (`session.focus_next_window.txt`), `session.focus_previous_window` (`session.focus_previous_window.txt`).
 - **Kore Equivalent:** `kore window focus`
 - **Kore Status:** `missing`
@@ -814,7 +925,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `WINDOW` (optional; defaults to window holding `REX_BLOCK` → active window of default session).
 - **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Without `--to`, zero or more than one of `--before`/`--after`/`--index` (help: "exactly one ... is required") → `2`. With `--to`, more than one placement flag, `--to` equal to the source session (API `bad_request`), or `--focus` without `--to`: exit code (unverified: derive from live rex; help does not document these as errors); source/dest session or window not found → `3`; dest max-windows or block still starting (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Without `--to`, zero or more than one of `--before`/`--after`/`--index` (help: "exactly one ... is required") → `2`. With `--to`, more than one placement flag, `--to` equal to the source session (API `bad_request`), or `--focus` without `--to`: exit code (unverified: derive from live rex; help does not document these as errors); source/dest session or window not found → `3`; dest max-windows or block still starting (`conflict`) → `1` (§1.5 mapping; the window limit is measured in §1.6); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.view` (to map `--after`/`--index` to `before_window_id`), `session.move_window` (`session.move_window.txt`) or `session.transfer_window` (`session.transfer_window.txt`).
 - **Kore Equivalent:** `kore window move`
 - **Kore Status:** `missing`
@@ -825,9 +936,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-s, --session SESSION` (`string`, default: caller/default session): Use session `SESSION`.
   - `-h, --help`: Help for `rename`.
 - **Positional Args:** 1 arg: `LABEL` (default window: window containing `REX_BLOCK`, else the active window in the default session); 2 args: `WINDOW LABEL`. Empty `LABEL` restores a default made from the window's ID, such as `Window 89abcdef` (`session.set_window_label.txt`).
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:window_rename_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `LABEL` or extra positional → `2`; label >128 chars or control chars (API `bad_request`) → `2` (unverified mapping); window/session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `LABEL` or extra positional → `2`; label >128 chars or control chars: `2` if the CLI checks it (as `new` does for length), `1` if the API returns `bad_request` (§1.5); which applies is (unverified: derive from live rex); window/session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `session.set_window_label` (`session.set_window_label.txt`).
 - **Kore Equivalent:** `kore window rename`
 - **Kore Status:** `missing`
@@ -838,9 +949,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-s, --session SESSION` (`string`, default: caller/default session): Use session `SESSION`.
   - `-h, --help`: Help for `close`.
 - **Positional Args:** `WINDOW...` (required, ≥ 1): Windows to close. Whether all are resolved before any closes (as `kill` documents) is (unverified: derive from live rex; `rex_window_close.txt` says only "Close windows").
-- **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
+- **Stdin/Stdout/Stderr:** Stdin unused. Stdout and stderr empty on success, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:window_close_human`).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `WINDOW` → `2`; any window/session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `WINDOW` → `2`; any window/session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `session.close_window` (`session.close_window.txt`).
 - **Kore Equivalent:** `kore window close`
 - **Kore Status:** `missing`
@@ -876,9 +987,24 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--short` (`bool`, default `true`): Show short IDs (`--short=false` shows full IDs).
   - `-h, --help`: Help for `ls`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Human table of blocks; column set (unverified: derive from live rex output). With `-q`, one block ID per line.
-- **`--json` Output Schema:** (unverified: derive from live rex --json output). The block objects presumably come from `session.list_blocks` (`research/rex-api/session.list_blocks.txt`), whose result is `{ "blocks": [...] }` with per-block `block_id`, `label`, `creator_name`, `flavor`, `host_id`, `placement` (`placed`/`detached`), `window_id` (left out when detached), and `owner` (left out when unowned). Whether the CLI emits that object unchanged, and how `-A` marks each block's session, are not documented.
-- **Error Cases & Exit Codes:** Unknown flag / any positional → `2`; `-A` together with `-s`/`-w`: exit code (unverified: derive from live rex; help does not say they conflict); session/window not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** Human table of blocks in `session.list_blocks` order (creation order, not grouped by window). Columns `WINDOW` (the window's one-based position), `ID` (short ID), `FLAVOR`, `LABEL`, `PLACEMENT`, `OWNER` (`-` when unowned) (measured: rex 1.0.1 probe, `a_commands.json:block_ls_human`):
+  ```
+  WINDOW  ID          FLAVOR                           LABEL  PLACEMENT  OWNER
+  1       <short-id>  com.superlogical.terminal.shell  shell  placed     -
+  2       <short-id>  com.superlogical.terminal.shell  shell  placed     -
+  1       <short-id>  com.superlogical.terminal.shell  shell  placed     -
+  ```
+  With `-q`, one block ID per line (format not probed).
+- **`--json` Output Schema:** The `session.list_blocks` result, passed through: `{ "blocks": [...] }`, each block with `block_id`, `label`, `creator_name`, `flavor`, `host_id`, `placement` (`placed`/`detached`), `window_id` (left out when detached), and `owner` (left out when unowned; absent in every probed block) (measured: rex 1.0.1 probe, `a_commands.json:block_ls_json`):
+  ```json
+  {
+    "blocks": [
+      { "block_id": "block:<uuid>", "label": "shell", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell", "host_id": "<uuid>", "placement": "placed", "window_id": "window:<uuid>" }
+    ]
+  }
+  ```
+  How `-A` marks each block's session: (unverified: derive from live rex --json output).
+- **Error Cases & Exit Codes:** Unknown flag / any positional → `2`; `-A` together with `-s`/`-w`: exit code (unverified: derive from live rex; help does not say they conflict); session/window not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (or `session.list` for `-A`), `session.list_blocks` (`session.list_blocks.txt`).
 - **Kore Equivalent:** `kore block ls` (alias `list`)
 - **Kore Status:** `missing` (current Kore lists blocks with top-level `kore ls [--node IP]`, alias `list`; that command has no `-s`, `-w`, `-A`, `-q`, or `--short`).
@@ -891,10 +1017,35 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output block information as JSON.
   - `-h, --help`: Help for `inspect`.
 - **Positional Args:** `BLOCK` (optional; defaults to `REX_BLOCK` if live, else focused block of default window).
-- **Stdin/Stdout/Stderr:** Help: "Show the details of a block, including the methods it has." Human layout (unverified: derive from live rex output).
-- **`--json` Output Schema:** The agent guide confirms `.block.window_id`, and `rex_block_call.txt` says `block inspect --json` shows the method schemas. Both fit the `session.describe_block` result (`research/rex-api/session.describe_block.txt`), which has top-level `block` and `api`:
+- **Stdin/Stdout/Stderr:** Help: "Show the details of a block, including the methods it has." Human layout (measured: rex 1.0.1 probe, `a_commands.json:block_inspect_human`): `key: value` lines (`block`, `session`, `label`, `creator`, `flavor`, `host`, `placement`, `owner` (`-` when unowned), `window`, `methods: <count>`, `events: <count>`), a blank line, a `METHOD  DESCRIPTION` table in which a method's client actions follow as indented `  action <name>  <title>` rows, a blank line, then an `EVENT` column listing event names. A terminal block showed 20 methods and 15 events:
+  ```
+  block: block:<uuid>
+  session: session:<uuid>
+  label: shell
+  creator: com.superlogical.terminal
+  flavor: com.superlogical.terminal.shell
+  host: <uuid>
+  placement: placed
+  owner: -
+  window: window:<uuid>
+  methods: 20
+  events: 15
+
+  METHOD                  DESCRIPTION
+  blob_read               Read a result that was too large for one reply or event, ...
+  clear                   Clear the screen and scrollback, ...
+    action clear          Clear Terminal
+  ...
+
+  EVENT
+  bell
+  child_exited
+  ...
+  ```
+- **`--json` Output Schema:** The `session.describe_block` result with `session_id` added at the top: `session_id` (string), `block` (object), `api` (object with `methods` and `events`, each keyed by short name) (measured: rex 1.0.1 probe, `a_commands.json:block_inspect_json`). Each `api.methods` entry has `description`, `input_schema`, `output_schema`, and `actions` when the method backs client actions (for `clear`: `[{ name, title, description, category, keywords }]`). Each `api.events` entry is a JSON Schema for the event payload (`type`, `description`, `properties`, `required`, `additionalProperties`). The 20 terminal methods are `blob_read`, `clear`, `clipboard_read`, `download_begin`, `format`, `input_mode`, `list_dir`, `modes`, `ports`, `process`, `program_resume_records`, `program_status`, `pwd`, `reset`, `resize`, `set_theme`, `size`, `title`, `upload_begin`, `write`; the 15 events are `bell`, `child_exited`, `clipboard_written`, `desktop_notification`, `ports_changed`, `process_changed`, `program_resume_changed`, `program_status_changed`, `program_status_removed`, `progress_report`, `pwd_changed`, `selection_copied`, `size_changed`, `title_changed`, `url_clicked`. A `--keep-open` block whose command has exited reports the same shape and `placement: "placed"` (measured: rex 1.0.1 probe, `a_commands.json:q13_block_inspect_kept_open`).
   ```json
   {
+    "session_id": "session:<uuid>",
     "block": {
       "block_id": "block:<uuid>",
       "label": "shell",
@@ -907,12 +1058,11 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     },
     "api": {
       "methods": { "<name>": { "description": "...", "input_schema": {}, "output_schema": {}, "actions": [] } },
-      "events": { "<name>": {} }
+      "events": { "<name>": { "type": "object", "description": "...", "properties": {}, "additionalProperties": false } }
     }
   }
   ```
-  The inner field lists of `api.methods` and `api.events` follow `session.describe_block.txt`; whether the CLI passes the result through unchanged is (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; block/window/session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; block/window/session not found → `3` with `Error: block target "<query>" not found` (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_block_inspect`); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.describe_block` (`session.describe_block.txt`).
 - **Kore Equivalent:** `kore block inspect`
 - **Kore Status:** `missing`
@@ -926,7 +1076,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `BLOCK` (optional; defaults to `REX_BLOCK` when available, else the current block in the default window; resolved by ID, label, or ID suffix).
 - **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; block/window/session not found → `3`; detached block (`session.focus_block` returns `not_found`) → `3` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; block/window/session not found → `3`; detached block (`session.focus_block` returns `not_found`) → presumably `3` (a method-level `not_found` was not probed; §1.5); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `session.focus_block` (`session.focus_block.txt`).
 - **Kore Equivalent:** `kore block focus`
 - **Kore Status:** `missing`
@@ -956,7 +1106,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     ]
   }
   ```
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; no server → `4` (§1.5).
 - **Rex API Method(s):** `block_creator.list` (`block_creator.list.txt`).
 - **Kore Equivalent:** `kore block types`
 - **Kore Status:** `missing`
@@ -1003,7 +1153,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `BLOCK` (required), `[DATA_REF]` (optional, e.g. `terminal`).
 - **Stdin/Stdout/Stderr:** Unspecified in help (the help text is only "Stream block data"). Proposal, (unverified: derive from live rex): obtain a ticket with `data.connect` (`research/rex-api/data.connect.txt`), open the WebSocket `/api/data`, and relay the stream bytes to stdout.
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `BLOCK` or extra positional → `2`; block not found → `3`. Block with no data (`data.connect` `not_found`) and malformed `DATA_REF` (`bad_request`): exit codes (unverified: derive from live rex); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `BLOCK` or extra positional → `2`; block not found → `3`. Block with no data (`data.connect` `not_found`) and malformed `DATA_REF` (`bad_request`): exit codes (unverified: derive from live rex); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `data.connect` (`data.connect.txt`) + WebSocket `/api/data`.
 - **Kore Equivalent:** `kore block stream`
 - **Kore Status:** `missing`
@@ -1020,7 +1170,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `ARGS` (optional): JSON object inline, `@path` from file, or `-` from stdin. When omitted, the request sends no arguments (help wording; whether that is an absent field or `{}` on the wire is unverified).
 - **Stdin/Stdout/Stderr:** Reads stdin if `ARGS` is `-`. Always outputs JSON result to stdout: **2-space indented when stdout is a TTY, compact single-line when redirected**.
 - **`--json` Output Schema:** There is no `--json` flag; the output is always JSON, matching the invoked block method's `output_schema` (`research/rex-api/block.method.txt` and `com.superlogical.terminal.*.txt`, `com.superlogical.tunnel.info.txt`).
-- **Error Cases & Exit Codes:** Missing `METHOD` or extra positional → `2`; block not found → `3`. Non-object/invalid JSON `ARGS` and a missing required field (`bad_request`) → `2`, and `method_not_found` → `3` (unverified mappings); creator mismatch (`conflict`) → `1` (unverified mapping); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `METHOD` or extra positional → `2`; block not found → `3`. Invalid JSON `ARGS` that the CLI rejects before sending → presumably `2` (not probed); a missing required field (`bad_request` from the server) → `1`, and `method_not_found` → `3` (§1.5 mapping, measured for `api call`); creator mismatch (`conflict`) → `1` (§1.5 mapping); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `block.method` (`block.method.txt`).
 - **Kore Equivalent:** `kore block call`
 - **Kore Status:** `missing`
@@ -1034,7 +1184,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** 1 arg: `LABEL` (default block: `REX_BLOCK` if live, else focused block of default window); 2 args: `BLOCK LABEL`. Empty `LABEL` restores a default made from the block's ID, such as `Block 89abcdef` (`session.set_block_label.txt`).
 - **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `LABEL` or extra positional → `2`; label >128 chars or control chars (API `bad_request`) → `2` (unverified mapping); block/window/session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `LABEL` or extra positional → `2`; label >128 chars or control chars: `2` if the CLI checks it (as `new` does for length), `1` if the API returns `bad_request` (§1.5); which applies is (unverified: derive from live rex); block/window/session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `session.set_block_label` (`session.set_block_label.txt`).
 - **Kore Equivalent:** `kore block rename`
 - **Kore Status:** `missing`
@@ -1048,7 +1198,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** `BLOCK...` (required, ≥ 1): Blocks to close. Whether all are resolved before any closes is (unverified: derive from live rex; `rex_block_close.txt` says only "Close blocks").
 - **Stdin/Stdout/Stderr:** Stdin unused. Stdout on success: (unverified: derive from live rex; help documents none).
 - **`--json` Output Schema:** None (`--json` not supported).
-- **Error Cases & Exit Codes:** Missing `BLOCK` → `2`; any block/window/session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Missing `BLOCK` → `2`; any block/window/session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve`, `session.attach`, `block.close` (`block.close.txt`).
 - **Kore Equivalent:** `kore block close`
 - **Kore Status:** `missing` (current Kore closes one block via top-level `kore kill <TARGET> [--node IP]`; Rex `kill` ends sessions, not blocks).
@@ -1072,8 +1222,8 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--short` (`bool`, default `true`): Show short IDs (`--short=false` shows full IDs).
   - `-h, --help`: Help for `ls`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Human table of connected clients; hides command line clients unless `--all`. Column set (unverified: derive from live rex output).
-- **`--json` Output Schema:** Help: "With --json, the output is the server's full reply", so it is the `client.list` result (`research/rex-api/client.list.txt`). `connection_lost_at` is set only while `connection_state` is `lost`; `principal` also has `login_name`, `node`, `path`, `remote_addr`, `sid`, `tags`, `user_id` when known:
+- **Stdin/Stdout/Stderr:** Human table of connected clients; hides command line clients unless `--all`. Header `LABEL  CLIENT  KIND  PRINCIPAL  AGE  ID`; with only CLI clients connected, the header line is printed alone (measured: rex 1.0.1 probe, `a_commands.json:client_ls_human`). Row format with an app client: (unverified: derive from live rex output).
+- **`--json` Output Schema:** Help: "With --json, the output is the server's full reply", so it is the `client.list` result (`research/rex-api/client.list.txt`). The probe confirms it includes CLI clients that the human table hides, each with `client_id`, `info { kind: "cli", platform, name: "rex", version }`, `principal { kind, transport, display, remote_addr, uid, gid, pid }`, `connected_at`, `connection_state`; `session_ids` was absent for clients attached to no session (measured: rex 1.0.1 probe, `a_commands.json:client_ls_json`). `connection_lost_at` is set only while `connection_state` is `lost`; `principal` also has `login_name`, `node`, `path`, `sid`, `tags`, `user_id` when known. Reference shape from the API doc:
   ```json
   {
     "clients": [
@@ -1089,7 +1239,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     ]
   }
   ```
-- **Error Cases & Exit Codes:** Unknown flag / any positional → `2`; `-s` session not found → `3`; unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag / any positional → `2`; `-s` session not found → `3`; no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (if `-s`), `client.list` (`client.list.txt`).
 - **Kore Equivalent:** `kore client ls` (alias `list`)
 - **Kore Status:** `missing`
@@ -1100,8 +1250,20 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output the client and its actions as JSON.
   - `-h, --help`: Help for `inspect`.
 - **Positional Args:** `CLIENT` (optional; falls back to `-C` / `REX_CLIENT` → sole connected `app` client).
-- **Stdin/Stdout/Stderr:** Help: "Show one client and the actions it offers." Human layout (unverified: derive from live rex output).
-- **`--json` Output Schema:** Presumably the `client.inspect` result (`research/rex-api/client.inspect.txt`); pass-through is (unverified: derive from live rex --json output). Each action also has `source` (`file:line`, left out for client-declared actions); `kind` is `client`, `lua`, or `block`:
+- **Stdin/Stdout/Stderr:** Help: "Show one client and the actions it offers." Human layout for a CLI client: aligned `key:` / value lines (measured: rex 1.0.1 probe, `a_commands.json:client_inspect_human`):
+  ```
+  label:      -
+  client:     rex 1.0.1
+  kind:       cli
+  platform:   linux
+  principal:  uid 0 over unix
+  connected:  6s ago
+  state:      connected
+  sessions:   -
+  id:         client:<uuid>
+  ```
+  How an app client's actions are listed: (unverified: derive from live rex output).
+- **`--json` Output Schema:** The `client.inspect` result. For a CLI client that offers no actions it is `{ "client": { client_id, info, principal, connected_at, connection_state } }` with **no** `actions` key (measured: rex 1.0.1 probe, `a_commands.json:client_inspect_json`). For a client with actions the API doc gives the shape below; each action also has `source` (`file:line`, left out for client-declared actions); `kind` is `client`, `lua`, or `block`:
   ```json
   {
     "client": { /* client object as in client.list */ },
@@ -1110,7 +1272,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     ]
   }
   ```
-- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; client not found → `3`; several app clients and no `-C`/`CLIENT` (`target.resolve` returns `ambiguous`) → exit code (unverified: derive from live rex); unreachable/timeout → `4` (unverified: derive from live rex).
+- **Error Cases & Exit Codes:** Unknown flag / extra positional → `2`; client not found → `3`; several app clients and no `-C`/`CLIENT` (`target.resolve` returns `ambiguous`) → presumably `3`, as for ambiguous session and block targets (§1.3; not probed for clients); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`, `kinds: ["client"]`), `client.inspect` (`client.inspect.txt`).
 - **Kore Equivalent:** `kore client inspect`
 - **Kore Status:** `missing`
@@ -1119,7 +1281,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 
 ### Group D: Automation (`events`, `wait`, `api`, `actions`)
 
-> **Exit-code provenance for Groups D and E.** Rex help states only these codes for this group: `wait` (child status, `1` for a terminal that closes without a child exit or whose status is unknown, `3` for a target already closed), `server stop` (`1` when `--if-idle` is refused, `4` when the server is too old for `--if-idle`), `config check` / `config reload` / `keymap` (`1` when a diagnostic is an error), and `hosts check` (always succeeds). An unknown flag exits `2` (observed with `rex --version`). Every other code below (`4` for unreachable/timeout/403, `3` for not-found outside `wait`, `1` for API `conflict`/`not_supported`, `2` for API `bad_request`) is a proposal: (unverified: derive from live rex exit codes).
+> **Exit-code provenance for Groups D and E.** Rex help states only these codes for this group: `wait` (child status, `1` for a terminal that closes without a child exit or whose status is unknown, `3` for a target already closed), `server stop` (`1` when `--if-idle` is refused, `4` when the server is too old for `--if-idle`), `config check` / `config reload` / `keymap` (`1` when a diagnostic is an error), and `hosts check` (always succeeds). The rex 1.0.1 probe measured the general mapping in §1.5: an unknown flag → `2`; not-found and ambiguous targets → `3`; `api call` of an unknown method (`method_not_found`) → `3`; other API errors (`bad_request`, `conflict`) → `1`; no server → `4`; an interrupted `events` → `130`. Codes for HTTP 401/403, `--timeout` expiry, and the API codes the probe did not trigger (`not_supported`, `too_large`, `timeout`, `client_unavailable`) remain (unverified: derive from live rex exit codes).
 
 #### D.1 `rex events`
 - **Usage:** `rex events [flags]`
@@ -1129,13 +1291,43 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output events as compact newline-delimited JSON (NDJSON).
   - `-h, --help`: Help for `events`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Streams until interrupted or the server disconnects. Default format is one human-readable line per event (exact line format: unverified, derive from live rex output). Flushes stdout after every event. `--timeout` limits connecting and starting event delivery, NOT streaming duration.
-- **`--json` Output Schema:** Each line is the same event JSON object the server sends, compacted onto one line. The `type` field is confirmed by the help example `jq -c 'select(.type == "session_created")'`; events carry `seq` (`session.attach_all.txt`). Other envelope fields: (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Combining `-s` and `--all`: unspecified in help (unverified). `-s` session not found → `3` (proposed); exit status on server disconnect or interrupt: (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** Streams until interrupted or the server disconnects. Flushes stdout after every event. `--timeout` limits connecting and starting event delivery, NOT streaming duration. The default human format is one line per event: local time `HH:MM:SS`, the event name padded to a column (for a session event, the inner name such as `block_created`, not `session_event`), the subject as `…<short-id>` (block, window or session), then details as `key value` pairs with IDs shortened (measured: rex 1.0.1 probe, `a_commands.json:events_3s_human`):
+  ```
+  12:00:00  client_connected              …<short-id>   uid 0 client …<short-id>
+  12:00:00  block_created                 …<short-id>   session …<short-id>
+  12:00:00  block_owner_changed           …<short-id>   owner …<short-id> previous none reason create
+  12:00:00  window_created                …<short-id>   label ev-temp session …<short-id>
+  12:00:00  active_window_changed         …<short-id>   window …<short-id>
+  12:00:00  session_view_changed          …<short-id>   revision 37
+  12:00:00  client_disconnected           …<short-id>   uid 0 client …<short-id>
+  ```
+- **`--json` Output Schema:** Each line is the same event JSON object the server sends, compacted onto one line, with two fields: `type` (string) and `payload` (object) (measured: rex 1.0.1 probe, `a_commands.json:events_3s_json`; `c_events.json:samples_by_type`). **No `seq` field** appeared in any of the 538 captured frames or in the `events --json` output, although `session.attach_all.txt` mentions `seq`. Server-level events are top-level types (`session_created`, `session_destroyed`, `client_joined`, `client_left`), so the help example `jq -c 'select(.type == "session_created")'` works. Events inside a session are wrapped once: `{"type":"session_event","payload":{"session_id":"session:<uuid>","event":{"type":"<name>","payload":{...}}}}`. Block events are wrapped twice, with `event.type == "block_event"` and `event.payload = { block_id, creator_name, name, payload }`. Measured payloads (`c_events.json`):
+
+  | Event (`type` or `event.type`) | Payload fields |
+  | --- | --- |
+  | `client_joined` | `client { client_id, principal, connected_at, connection_state }` |
+  | `client_left` | `client_id` |
+  | `session_created` | `session { session_id, label }` |
+  | `session_destroyed` | `session_id` |
+  | `session_event` / `client_connected` | `client_id`, `principal`, `connected_at` |
+  | `session_event` / `client_disconnected` | `client_id`, `principal` |
+  | `session_event` / `session_label_changed` | `label` |
+  | `session_event` / `session_view_changed` | `revision` (integer) |
+  | `session_event` / `window_created` | `window_id`, `label` |
+  | `session_event` / `window_label_changed` | `window_id`, `label` |
+  | `session_event` / `window_closed` | `window_id` |
+  | `session_event` / `active_window_changed` | `window_id` |
+  | `session_event` / `block_created` | `block_id` |
+  | `session_event` / `block_closed` | `block_id` |
+  | `session_event` / `block_owner_changed` | `block_id`, `reason` (`create`, `disconnect`), `owner` (new owner client ID, left out when none), `previous` (left out when none) |
+  | `session_event` / `block_event` | `block_id`, `creator_name`, `name`, `payload` (below) |
+
+  Measured `block_event` names and inner payloads for `com.superlogical.terminal` (`c_events.json:block_event_samples`): `process_changed` `{ generation, foreground { pid, user_id, user, name, path, invoked_path, argv0, cwd } }`; `title_changed` `{ title, owner { pid, name } }`; `bell` `{}`; `progress_report` `{ state: "set", progress: 55 }`; `program_status_changed` `{ id, record { id, state, progress, app, effective_app, title, updated_at, owner }, reason: "report" }`; `program_status_removed` `{ ids: [..], reason: "prompt" }`; `pwd_changed` `{ pwd: "file://<host>/tmp", owner }`; `child_exited` `{ exit_code }`. Which scope (`-s`, default, `--all`) the probe used for `c_events.json` is not recorded; `--all` is the documented way to receive `block_event` and client events.
+- **Error Cases & Exit Codes:** Combining `-s` and `--all`: unspecified in help (unverified). `-s` session not found → `3` (§1.5 mapping). An interrupt ends the stream with `Error: interrupted` on stderr and exit **`130`**, in both human and `--json` mode (measured: rex 1.0.1 probe, `a_commands.json:events_3s_human`, `events_3s_json`). Exit status on server disconnect: (unverified: derive from live rex).
 - **Rex API Method(s):** `target.resolve` (if `-s`), `session.attach` (`session.attach.txt`, when `-s`) or `session.attach_all` (`session.attach_all.txt`, `event_scope: "session"` or `"all"`).
 - **Kore Equivalent:** `kore events`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`ws.rs` (`stream_events`): `Command::Events` takes no flags of its own (no `-s/--session`, no `--all`); the global Kore `--json` is accepted but ignored. Always prints raw WS `{"t":"events_sub"}` text frames and `TermEvent` binary payloads, one per line (no human-readable default format); does not use Rex event scopes or event names. Exits `0` on Ctrl+C or socket close.
+  - Current `main.rs`/`ws.rs` (`stream_events`): `Command::Events` takes no flags of its own (no `-s/--session`, no `--all`); the global Kore `--json` is accepted but ignored. Always prints raw WS `{"t":"events_sub"}` text frames and `TermEvent` binary payloads, one per line (no human-readable default format); does not use Rex event scopes, event names, or the `{ type, payload }` / `session_event` envelope. Exits `0` on Ctrl+C (Rex: `130` with `Error: interrupted`) or socket close.
 
 ---
 
@@ -1151,13 +1343,13 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Behavior:**
   - For a **terminal block**: waits for child process exit (works even with `--keep-open`) and returns `exit_code % 256` (even if `1`/`2`/`3`/`4`). If terminal closes before reporting child exit, or closes just as `wait` starts, or exit code is unknown (`-1`/missing), returns **`1`**.
   - For any other block, a window, or a session: succeeds (`0`) when that resource closes/is destroyed.
-- **Stdin/Stdout/Stderr:** Stdin unused. Default stdout empty; `--json` prints one single-line JSON payload of the terminating event (writes **nothing** to stdout on exit `2` bad CLI).
-- **`--json` Output Schema:** One line of JSON holding "the payload that ended the wait" (`rex_wait.txt`). Field names: (unverified: derive from live rex --json output). Do not assume `exit_code`/`error` (those are `com.superlogical.terminal.process` result fields, not a documented `wait` payload).
-- **Error Cases & Exit Codes (from `rex_wait.txt` unless marked):** Bad command line (missing `TARGET`, invalid `--for`) → `2`, nothing written to stdout; target already closed when `wait` starts → `3` ("reported as not found"); terminal closed before reporting a child exit, block closing just as `wait` starts, or undeterminable child status → `1`; terminal child exited → `status % 256` even when it collides with `1`–`4`; non-terminal block/window/session closes → `0`. Ambiguous target: help says only "use a full ID" (exit code unverified). `--for` expiry exits non-zero (the help example `rex wait --for 10m $B || echo timed out`); the exact code and the code on server disconnect: (unverified: derive from live rex).
+- **Stdin/Stdout/Stderr:** Stdin unused. Default stdout empty: a wait on a terminal block whose child exited `0` printed nothing and exited `0` (measured: rex 1.0.1 probe, `a_commands.json:wait_human`). `--json` prints one single-line JSON payload of the terminating event (writes **nothing** to stdout on exit `2` bad CLI). A non-zero child status also prints `Error: exit status <n>` to stderr.
+- **`--json` Output Schema:** One compact line holding "the payload that ended the wait" (`rex_wait.txt`). For a terminal block whose child exited `5`, it was `{"exit_code":5,"error":"exit status 5"}`, with exit `5` (measured: rex 1.0.1 probe, `a_commands.json:wait_json`): `exit_code` (integer) and `error` (string). The payload for a child that exits `0`, and for a window, session or non-terminal block: (unverified: derive from live rex --json output).
+- **Error Cases & Exit Codes (from `rex_wait.txt` unless marked):** Bad command line (missing `TARGET`, invalid `--for`) → `2`, nothing written to stdout; target already closed when `wait` starts → `3` ("reported as not found"; the probe saw `Error: block or window target "block:<uuid>" not found`, `b_exit_codes.json:timeout_wait_for_200ms`); terminal closed before reporting a child exit, block closing just as `wait` starts, or undeterminable child status → `1`; terminal child exited → `status % 256` even when it collides with `1`–`4` (measured for status `5`, `a_commands.json:wait_json`); non-terminal block/window/session closes → `0`. Target not found → `3` (measured: rex 1.0.1 probe, `b_exit_codes.json:not_found_wait`). Ambiguous target → `3` with the candidate list on stderr (measured: rex 1.0.1 probe, `b_exit_codes.json:ambiguous_wait`). The global `--timeout` does not bound the wait: `--timeout 1s` waited about 5 s and exited `0` (measured: rex 1.0.1 probe, `b_exit_codes.json:timeout_global_1s_on_wait`). `--for` expiry exits non-zero (the help example `rex wait --for 10m $B || echo timed out`); the probe's `--for 200ms` cases hit an already-closed target and measured not-found (`3`), not expiry (§1.5). The exact expiry code and the code on server disconnect: (unverified: derive from live rex).
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` / `session.attach_all`, `session.describe_block` (`session.describe_block.txt`), `com.superlogical.terminal.process` (`com.superlogical.terminal.process.txt`).
 - **Kore Equivalent:** `kore wait`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`ws.rs` (`wait_block`, `poll_block_exit`): Only waits for a terminal block (not windows or sessions); matches TARGET only by exact block `id` or `name` (no suffix/position/label resolution); uses `--timeout <secs>` (integer seconds, a per-command flag that collides with Rex's global `--timeout DURATION`) instead of `--for DURATION`; lacks `-s`, `-w`; ignores the global Kore `--json` (prints nothing); returns `0` when the block is absent at start or disappears during polling (Rex: `3` / `1`); a missing `exit_code` defaults to `0` (Rex: `1`); no `% 256` reduction; Ctrl+C and timeout return errors classified by `exit.rs` (timeout → `4` via "timed out"). Has **[Kore-only]** `--node`.
+  - Current `main.rs`/`ws.rs` (`wait_block`, `poll_block_exit`): Only waits for a terminal block (not windows or sessions); matches TARGET only by exact block `id` or `name` (no suffix/position/label resolution); uses `--timeout <secs>` (integer seconds, a per-command flag that collides with Rex's global `--timeout DURATION`) instead of `--for DURATION`; lacks `-s`, `-w`; ignores the global Kore `--json` (prints nothing; Rex prints `{"exit_code":N,"error":"exit status N"}`); returns `0` when the block is absent at start or disappears during polling (Rex: `3` / `1`; Rex's `3` for a missing target is measured); a missing `exit_code` defaults to `0` (Rex: `1`); no `% 256` reduction; Ctrl+C returns `interrupted while waiting for '<target>'`, classified `1`; timeout returns an error classified `4` via "timed out" (Rex's `--for` expiry code is unverified). Has **[Kore-only]** `--node`.
 
 ---
 
@@ -1178,7 +1370,12 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `ARGS` (optional): JSON object inline, `@path` from file, or `-` from stdin. Omitted sends no args.
 - **Stdin/Stdout/Stderr:** Reads stdin when `ARGS` is `-`. Always prints JSON result to stdout: **2-space indented when stdout is a TTY, compact single-line when redirected**.
 - **`--json` Output Schema:** `api call` has no `--json` flag; its output is always the method result JSON, matching the called method's `Output schema` in `research/rex-api/<METHOD>.txt`.
-- **Error Cases & Exit Codes:** Missing `METHOD` or a bad command line → `2`. All other mappings are proposals (unverified: derive from live rex): non-object/invalid `ARGS` or `session_id` mismatch with `-s` → `2`; `method_not_found` / `not_found` / `session_not_found` → `3`; `conflict` / `not_supported` / `too_large` / `client_unavailable` → `1`; unreachable / timeout / HTTP 403 → `4`.
+- **Error Cases & Exit Codes:** Missing `METHOD` or a bad command line → `2`. Measured (rex 1.0.1 probe):
+  - Unknown method → `3`: `Error: stream response "control-1" failed: netapi: no handler for method "does.not.exist" (status=404 code=method_not_found)` (`b_exit_codes.json:bad_arg_api_bad_method`).
+  - Server-side input validation (`bad_request`, HTTP 400) → `1`, e.g. `session.new_window` without `layout`: `input: validating: layout is required (status=400 code=bad_request)`; `session.new_split` without `layout`: `validating input: validating root: required: missing properties: ["layout"] (status=400 code=bad_request)` (`d_limits.json:max_windows_per_session.api_error`, `max_panes_per_window.api_error`).
+  - `conflict` (HTTP 409) → `1`: `session.create` past the session limit (`d_limits.json:max_sessions_per_server.api_error`).
+  - No server → `4` (§1.5).
+  Still proposals (unverified: derive from live rex): invalid JSON `ARGS` or a `session_id` mismatch with `-s` (CLI-side `2` or server-side `1`); method-level `not_found` / `session_not_found`; `not_supported` / `too_large` / `client_unavailable`; HTTP 403.
 - **Rex API Method(s):** `target.resolve` (if `-s`), `session.attach` (if `-s` or `ARGS.session_id`), and arbitrary `<METHOD>` (`research/rex-api/*.txt`).
 - **Kore Equivalent:** `kore api call`
 - **Kore Status:** `missing` (current Kore `kore api <HTTP_METHOD> <PATH>` is a raw REST client, not Rex control RPC `api call`).
@@ -1190,9 +1387,12 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output the complete `help.all` JSON document returned by the server.
   - `-h, --help`: Help for `list`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Default prints two separate tables: regular API methods, then block creator methods. With `-q`, method names one per line. With `--json`, full `help.all` JSON.
-- **`--json` Output Schema:** The complete `help.all` document (`research/rex-api/help.all.txt`): top-level `methods` (each method with its arguments, result, examples, notes) and `block_types` (each creator whose blocks provide methods, with its flavors and methods). Per-entry field names: (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Invalid flags → `2`; unreachable/timeout → `4` (proposed).
+- **Stdin/Stdout/Stderr:** Default prints two separate tables: a `METHOD  DESCRIPTION` table of the server methods (82 in rex 1.0.1), then a blank line, the line `Block methods:`, and a `CREATOR  METHOD  DESCRIPTION` table (measured: rex 1.0.1 probe, `a_commands.json:api_list_human`). With `-q`, method names one per line. With `--json`, full `help.all` JSON.
+- **`--json` Output Schema:** The complete `help.all` document (measured: rex 1.0.1 probe, `a_commands.json:api_list_json`), with three top-level keys:
+  - `http`: `{ help_path: "/api/help", control_path: "/api/control", data_path: "/api/data", llms_txt_path: "/llms.txt", llms_html_path: "/llms.html" }`.
+  - `methods`: array of `{ name, description, invoke: { method }, input_schema, output_schema, request_example, response_example, validation_notes }`; the examples are JSON text in strings, `validation_notes` is an array of strings. 82 entries in rex 1.0.1.
+  - `block_types`: array of `{ creator, flavors, methods }`, where each method is `{ name, description, invoke, args_schema, output_schema, validation_notes }`. Rex 1.0.1 lists four creators: `com.superlogical.fs`, `com.superlogical.onboarding`, `com.superlogical.terminal`, `com.superlogical.tunnel`.
+- **Error Cases & Exit Codes:** Invalid flags → `2`; no server → `4` (§1.5).
 - **Rex API Method(s):** `help.all` (`help.all.txt`).
 - **Kore Equivalent:** `kore api list` (alias `ls`)
 - **Kore Status:** `missing`
@@ -1204,8 +1404,8 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `describe`.
 - **Positional Args:** `METHOD` (required): Server API method or block creator method name.
 - **Stdin/Stdout/Stderr:** Default prints description, input/output schemas, request/response examples, and validation notes (the exact format of `research/rex-api/*.txt`). With `--json`, prints that method's JSON object from `help.all`.
-- **`--json` Output Schema:** The method's entry from the server's `help.all` document. The text format shows `Method:`, optional `Local: true`, `Input schema:`, `Output schema:`, `Request example:`, `Response example:`, `Validation notes:` (see any `research/rex-api/*.txt`), but the JSON key names are (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Missing `METHOD` → `2`; unknown `METHOD` → `3` (proposed); unreachable/timeout → `4` (proposed).
+- **`--json` Output Schema:** The method's entry from the server's `help.all` document, unwrapped: `name`, `description`, `invoke { method }`, `input_schema`, `output_schema`, `request_example` (string), `response_example` (string), `validation_notes` (array of strings) (measured: rex 1.0.1 probe, `a_commands.json:api_describe_session_view_json`). The text format starts with the description, a blank line, then `Method: <name>`, `Input schema:`, `Output schema:`, and the examples and notes (measured: `a_commands.json:api_describe_session_view`; the same format as `research/rex-api/*.txt`). The JSON key for the text format's optional `Local: true`: (unverified: derive from live rex --json output).
+- **Error Cases & Exit Codes:** Missing `METHOD` → `2`; unknown `METHOD` → presumably `3`, as `api call` of an unknown method is (§1.5; not probed for `describe`); no server → `4` (§1.5).
 - **Rex API Method(s):** `help.all` (`help.all.txt`).
 - **Kore Equivalent:** `kore api describe`
 - **Kore Status:** `missing`
@@ -1220,8 +1420,9 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Positional Args:** None.
 - **Behavior:** With `-C` or `REX_CLIENT`, lists the actions that client offers, as it most recently reported them to the server. Otherwise lists the actions the server offers: those `init.lua` defines with `rex.action`, followed by those of every block type. Human table includes an `ARGS` column where optional argument names end with `?`. Per the agent guide, `rex -C CLIENT actions --json` describes each action's arguments in `.args` as JSON Schema.
 - **Stdin/Stdout/Stderr:** Table or JSON to stdout.
-- **`--json` Output Schema:** Each action object follows the action schema shared by `client.inspect.txt` and `client.keymap.txt` (`name`, `kind` = `client | lua | block`, `title?`, `category?`, `description?`, `keywords?`, `repeats?`, `source?`, `args?` JSON Schema). The top-level wrapper (bare array vs `{ "actions": [...] }`): (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Invalid flags → `2`; `-C` client not found → `3` (proposed); unreachable/timeout → `4` (proposed).
+- **Measured server listing:** With no `-C` and an `init.lua` that defines no actions, `rex actions` listed 25 block actions, sorted by name, from `com.superlogical.fs.download_begin` to `com.superlogical.tunnel.info`. The human table has columns `NAME`, `TITLE` (blank for methods without a client action title; `Clear Terminal`, `Reset Terminal`) and `ARGS` (argument names, `?` for optional, or `object` when the method takes a free-form object) (measured: rex 1.0.1 probe, `a_commands.json:actions_human`).
+- **`--json` Output Schema:** The wrapper is an object, `{ "actions": [...] }` (measured: rex 1.0.1 probe, `a_commands.json:actions_json`). Each action object follows the action schema shared by `client.inspect.txt` and `client.keymap.txt` (`name`, `kind` = `client | lua | block`, `title?`, `category?`, `description?`, `keywords?`, `repeats?`, `source?`, `args?` JSON Schema). The probed block actions carried `name`, `kind: "block"`, `description`, `args`, and, where set, `title`, `category`, `keywords`.
+- **Error Cases & Exit Codes:** Invalid flags → `2`; `-C` client not found → `3` (§1.5 mapping); no server → `4` (§1.5).
 - **Rex API Method(s):** `target.resolve` + `client.inspect` (`client.inspect.txt`, `.actions`) when `-C`/`REX_CLIENT` is set. For server actions the method is (unverified); `client.keymap` with non-empty `actions` lists "the configuration file's actions ... then each creator's methods and block actions", which matches the help.
 - **Kore Equivalent:** `kore actions`
 - **Kore Status:** `missing`
@@ -1301,8 +1502,41 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `--json` (`bool`, default `false`): Output server information as JSON.
   - `-h, --help`: Help for `status`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Human summary of the server's status (exact fields and layout: unverified, derive from live rex output; `rex server tailscale on --help` says the Tailscale sign-in URL appears in `rex server status`); with `--json`, "server information as JSON".
-- **`--json` Output Schema:** Presumably the `server.status` result (`research/rex-api/server.status.txt`), shown below; that the CLI emits it unwrapped is (unverified: derive from live rex --json output). Enums from the API doc: `tailscale.state` = `disabled | starting | needs_login | needs_machine_approval | running`; `tailscale.https.state` = `pending | available`; `pairing.state` = `off | starting | on`. `pairing` appears only for callers on the local socket/pipe; `api_revision`, `api_min_revision`, `host_id`, `listeners`, `tailscale`, `pairing` are optional.
+- **Stdin/Stdout/Stderr:** Human summary of the server's status as `key: value` lines (measured: rex 1.0.1 probe, `a_commands.json:server_status_human`); `rex server tailscale on --help` says the Tailscale sign-in URL also appears here:
+  ```
+  you: uid 0 over unix
+  endpoint: unix://<state-dir>/server.sock
+  listener: unix://<state-dir>/server.sock (unix, peer_credentials, primary)
+  pid: <pid>
+  instance: <uuid>
+  host: <uuid>
+  started: <RFC 3339 UTC time, seconds>
+  version: 1.0.1
+  api: revision 31 (supports 0 to 31)
+  exit-empty: false
+  sessions: 0
+  tailscale: disabled
+  ```
+  With `--json`, "server information as JSON".
+- **`--json` Output Schema:** **Not** the bare `server.status` result. The CLI adds `endpoint` (the address it connected to), `rex_version`, `log_path` (empty string for a foreground server) and `you` (the caller's principal), and the probe's output had no `config` and no `api_min_revision` (measured: rex 1.0.1 probe, `a_commands.json:server_status_json`). Measured top-level keys, in order: `endpoint`, `pid`, `instance_id`, `host_id`, `started_at`, `rex_version`, `api_revision`, `exit_empty`, `session_count`, `log_path`, `tailscale { state, allow_tailnet_members }`, `listeners [{ endpoint, addresses, transport, admission, primary }]`, `you { kind, transport, display, remote_addr, uid, gid, pid }`. Trimmed example:
+  ```json
+  {
+    "endpoint": "unix://<state-dir>/server.sock",
+    "pid": 4242,
+    "instance_id": "<uuid>",
+    "host_id": "<uuid>",
+    "started_at": "<RFC 3339 time>",
+    "rex_version": "1.0.1",
+    "api_revision": 31,
+    "exit_empty": false,
+    "session_count": 0,
+    "log_path": "",
+    "tailscale": { "state": "disabled", "allow_tailnet_members": false },
+    "listeners": [{ "endpoint": "unix://<state-dir>/server.sock", "addresses": ["<state-dir>/server.sock"], "transport": "unix", "admission": "peer_credentials", "primary": true }],
+    "you": { "kind": "peer", "transport": "unix", "display": "uid 0", "remote_addr": "@", "uid": 0, "gid": 0, "pid": 4243 }
+  }
+  ```
+  Whether `config` and `pairing` appear when the server has them: (unverified: derive from live rex --json output). The `server.status` API reference follows. Enums from the API doc: `tailscale.state` = `disabled | starting | needs_login | needs_machine_approval | running`; `tailscale.https.state` = `pending | available`; `pairing.state` = `off | starting | on`. `pairing` appears only for callers on the local socket/pipe; `api_revision`, `api_min_revision`, `host_id`, `listeners`, `tailscale`, `pairing` are optional.
   ```json
   {
     "pid": 1234,
@@ -1486,7 +1720,27 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `check`.
 - **Positional Args:** `PATH` (optional; defaults to `REX_CONFIG` / `$XDG_CONFIG_HOME/rex/init.lua`).
 - **Behavior:** Evaluates `init.lua` locally inside the CLI binary (no server connection required). Reports file path/existence, binding/unbinding counts, modes, actions, effective settings + sources, Program Resume trust rules, and diagnostics.
-- **`--json` Output Schema:** No API method backs this command, so the shape cannot be derived from ground truth: (unverified: derive from live rex --json output). Diagnostics presumably reuse the `{ severity, message, source?, action?, key?, mode? }` object shared by `server.config_reload` and `client.keymap`.
+- **Human output:** `key: value` lines `path`, `exists` (`yes`/`no`), `bindings`, `removals`, `modes`, `actions`, `settings` (counts), then `resume rules: <n>` followed by one indented block per rule: `<name> (built in)`, then `command: ...`, and where present `except: ...`, `flags: <n> kept, <n> dropped`, `env: keeps <VAR>`. Rex 1.0.1 ships 8 built-in resume rules: `claude`, `codex`, `copilot`, `crush`, `gemini`, `opencode`, `pi`, `vibe` (measured: rex 1.0.1 probe, `a_commands.json:config_check_human`):
+  ```
+  path: <config-dir>/init.lua
+  exists: yes
+  bindings: 0
+  removals: 0
+  modes: 0
+  actions: 0
+  settings: 0
+  resume rules: 8
+    claude (built in)
+      command: claude --resume <uuid>
+      except: mcp, ultrareview, attach, agents
+      flags: 44 kept, 12 dropped
+      env: keeps CLAUDE_CONFIG_DIR
+    codex (built in)
+      command: codex resume <uuid>
+      env: keeps CODEX_HOME
+    ...
+  ```
+- **`--json` Output Schema:** No API method backs this command; the measured top-level keys are `path` (string), `exists` (bool), `bindings`, `removals`, `modes` (integers), `actions`, `settings`, `removed_settings` (arrays), `settings_incomplete` (bool), `resume_rules` (array), `resume_rules_omitted` (array), `diagnostics` (array) (measured: rex 1.0.1 probe, `a_commands.json:config_check_json`). Each resume rule is `{ name, built_in, source: "default", rule: { command, env?, except?, flags? }, kept_env? }`; `rule.command` mixes strings and placeholder objects, e.g. `["codex", "resume", {"match": "uuid"}]`, and `rule.env` maps a variable to `"keep"`. The shape of a non-empty `diagnostics` entry was not observed; it presumably reuses the `{ severity, message, source?, action?, key?, mode? }` object shared by `server.config_reload` and `client.keymap`.
 - **Error Cases & Exit Codes:** Unknown flag → `2`; **exit `1` if the report includes an error** (explicit in `rex_config_check.txt`), else `0`. The help notes it cannot detect client-dependent mistakes (unknown actions, unbinding nothing); `rex keymap` reports those.
 - **Rex API Method(s):** None (local Lua evaluation).
 - **Kore Equivalent:** `kore config check`
@@ -1508,7 +1762,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     ]
   }
   ```
-- **Error Cases & Exit Codes:** Unknown flag → `2`; **exit `1` if any problem is an error** (explicit in `rex_config_reload.txt`); remote caller refused (HTTP 403) / unreachable / timeout → `4` (proposed, unverified).
+- **Error Cases & Exit Codes:** Unknown flag → `2`; **exit `1` if any problem is an error** (explicit in `rex_config_reload.txt`); no server → `4` (§1.5); remote caller refused (HTTP 403) and `--timeout` expiry: (unverified: derive from live rex).
 - **Rex API Method(s):** `server.config_reload` (`server.config_reload.txt`).
 - **Kore Equivalent:** `kore config reload`
 - **Kore Status:** `missing`
@@ -1534,7 +1788,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
     "config": { "path": "...", "exists": true, "generation": 1, "instance_id": "<uuid>", "hash": "<sha256>" }
   }
   ```
-- **Error Cases & Exit Codes:** **exit `1` if any problem is an error** (explicit in `rex_keymap.txt`); unknown flag → `2`; invalid `--request` JSON or API `bad_request` → `2` (proposed); unreachable/timeout → `4` (proposed).
+- **Error Cases & Exit Codes:** **exit `1` if any problem is an error** (explicit in `rex_keymap.txt`); unknown flag → `2`; invalid `--request` JSON caught by the CLI → presumably `2`; an API `bad_request` → `1` (§1.5 mapping); no server → `4` (§1.5).
 - **Note:** `actions`, `modes` are optional in the `client.keymap` output schema; `bindings`, `diagnostics`, `config` are required.
 - **Rex API Method(s):** `client.keymap` (`client.keymap.txt`).
 - **Kore Equivalent:** `kore keymap`
@@ -1580,8 +1834,16 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Usage:** `rex hosts list [flags]`
 - **Flags:** `--json` (`bool`, default `false`), `-h, --help`.
 - **Positional Args:** None.
-- **Stdin/Stdout/Stderr:** Table with `FROM` (which server a host came from; omitted when your home is this machine) and `SOURCE` (`init.lua:<line>`, `stored`, or `held`) columns; other columns (unverified: derive from live rex output). When home is away, the list shows the cached hosts and says how long ago home was reached. Warnings go to stderr.
-- **`--json` Output Schema:** The per-server `hosts.list` result is shown below (`research/rex-api/hosts.list.txt`). The CLI merges home, this machine's server, and held changes, and `hosts.list` has no `from`/`held` fields, so the CLI's merged JSON shape is (unverified: derive from live rex --json output). `hosts.list` reference:
+- **Stdin/Stdout/Stderr:** Table with `FROM` (which server a host came from; omitted when your home is this machine) and `SOURCE` (`init.lua:<line>`, `stored`, or `held`) columns; other columns (unverified: derive from live rex output). With no hosts it prints `No hosts. Add one with: rex hosts add LABEL ENDPOINT` and exits `0` (measured: rex 1.0.1 probe, `a_commands.json:hosts_list_human`). When home is away, the list shows the cached hosts and says how long ago home was reached. Warnings go to stderr.
+- **`--json` Output Schema:** **Not** the `hosts.list` result. The CLI's merged document has top-level `home`, `hosts` and `warnings` (measured: rex 1.0.1 probe, `a_commands.json:hosts_list_json`). `home` is `{ label (string, empty when unset), endpoint (string), this_machine (bool), reached (bool) }`; `hosts` and `warnings` are arrays (empty in the probe):
+  ```json
+  {
+    "home": { "label": "", "endpoint": "unix://<runtime-dir>/rex/server.sock", "this_machine": true, "reached": true },
+    "hosts": [],
+    "warnings": []
+  }
+  ```
+  The per-host object inside `hosts` (and how `FROM`/`held` appear) was not observed: (unverified: derive from live rex --json output). The per-server `hosts.list` reference (`research/rex-api/hosts.list.txt`):
   ```json
   {
     "hosts": [
@@ -1656,7 +1918,8 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `not reachable from here` — nothing answered (may work on another network)
   - `down` — a machine answered, but not a Rex server
   Includes `DETAIL`: why a host could not be reached, or, for a reachable host, that the address now leads to a different machine than the one you added. Per the agent guide, a detail starting with `ssh:` is ssh's own error, and a `down` host whose detail says "no Rex server" or "rex not found on the host" means ssh logged in but Rex isn't set up. **The check succeeds whatever it finds** (exit `0`). Commands that connect to a host later try the address that answered first.
-- **`--json` Output Schema:** Client-side probe with no API method behind it, so not derivable from ground truth: (unverified: derive from live rex --json output). The agent guide uses `rex hosts check --json` to list known hosts and whether each answers.
+- **Human output with no hosts:** `No hosts. Add one with: rex hosts add LABEL ENDPOINT`, exit `0` (measured: rex 1.0.1 probe, `a_commands.json:hosts_check_human`).
+- **`--json` Output Schema:** The wrapper is `{ "hosts": [...] }`; with no hosts, `{"hosts": []}` (measured: rex 1.0.1 probe, `a_commands.json:hosts_check_json`). The per-host result object was not observed (unverified: derive from live rex --json output). The agent guide uses `rex hosts check --json` to list known hosts and whether each answers.
 - **Error Cases & Exit Codes:** Unknown flag → `2`; a named `LABEL` that is not a host: exit code (unverified); otherwise **`0`** regardless of host status.
 - **Rex API Method(s):** `hosts.list` (`hosts.list.txt`) for the list; the per-endpoint probe method is (unverified), `server.status` is likely given the identity check against `host_id`.
 - **Kore Equivalent:** `kore hosts check`
@@ -1671,12 +1934,49 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
   - `-h, --help`: Help for `whoami`.
 - **Positional Args:** None.
 - **Behavior:** Per help: your identity as seen by the server, the server you're connected to and via what mechanism, the server's identifiers, and your Rex location (session, window, block). Per `rex-agent-guide.md`, it "reports only IDs that exist on the connected server", and it may describe another pane when Rex can't tell which pane you're in.
-- **`--json` Output Schema:** Only `.session_id` (top level) is confirmed, by `rex-agent-guide.md` (`rex whoami --json | jq -er '.session_id'`). The identity part presumably comes from `server.whoami` (`research/rex-api/server.whoami.txt`: `principal { kind, transport, display, uid?, gid?, pid?, sid?, login_name?, node?, user_id?, tags?, path?, remote_addr? }`, `account?`). Every other key and the nesting of server identifiers: (unverified: derive from live rex --json output).
-- **Error Cases & Exit Codes:** Unknown flag → `2`; server unreachable/timeout → `4` (proposed, unverified).
+- **Human output:** The `server status` lines (§E.1.3) with `you:` extended by the account (`you: uid 0 over unix, acting as root`), followed by `session:`, `window:` and `block:` lines. Outside a Rex terminal those three are `-`; inside one they hold full IDs (measured: rex 1.0.1 probe, `a_commands.json:whoami_human`, `whoami_in_block_human`):
+  ```
+  you: uid 0 over unix, acting as root
+  endpoint: unix://<state-dir>/server.sock
+  listener: unix://<state-dir>/server.sock (unix, peer_credentials, primary)
+  pid: <pid>
+  instance: <uuid>
+  host: <uuid>
+  started: <RFC 3339 UTC time, seconds>
+  version: 1.0.1
+  api: revision 31 (supports 0 to 31)
+  exit-empty: false
+  sessions: 4
+  tailscale: disabled
+  session: session:<uuid>
+  window: window:<uuid>
+  block: block:<uuid>
+  ```
+- **`--json` Output Schema:** Flat object (measured: rex 1.0.1 probe, `a_commands.json:whoami_json`, `whoami_in_block_json`): `principal` (the `server.whoami` principal: `kind`, `transport`, `display`, `remote_addr`, `uid`, `gid`, `pid`), `account` (string), then the server fields `endpoint`, `pid`, `instance_id`, `host_id`, `started_at`, `rex_version`, `api_revision`, `exit_empty`, `session_count`, `tailscale { state, allow_tailnet_members }`, and, only inside a Rex terminal, top-level `session_id`, `window_id`, `block_id` (left out entirely outside one, not `null`). Unlike `server status --json` it has no `listeners`, `log_path` or `you`. Trimmed example from inside a terminal:
+  ```json
+  {
+    "principal": { "kind": "peer", "transport": "unix", "display": "uid 0", "remote_addr": "@", "uid": 0, "gid": 0, "pid": 4243 },
+    "account": "root",
+    "endpoint": "unix://<state-dir>/server.sock",
+    "pid": 4242,
+    "instance_id": "<uuid>",
+    "host_id": "<uuid>",
+    "started_at": "<RFC 3339 time>",
+    "rex_version": "1.0.1",
+    "api_revision": 31,
+    "exit_empty": false,
+    "session_count": 4,
+    "tailscale": { "state": "disabled", "allow_tailnet_members": false },
+    "session_id": "session:<uuid>",
+    "window_id": "window:<uuid>",
+    "block_id": "block:<uuid>"
+  }
+  ```
+- **Error Cases & Exit Codes:** Unknown flag → `2`; no server → `4`, with nothing on stdout even with `--json` (measured: rex 1.0.1 probe, `b_exit_codes.json:unreachable_whoami`, `unreachable_whoami_json`).
 - **Rex API Method(s):** Presumably `server.whoami` (`server.whoami.txt`), `server.status` (`server.status.txt`), and `target.resolve` (`target.resolve.txt`) to verify inherited `REX_BLOCK`/`REX_SESSION` (unverified which calls the CLI makes).
 - **Kore Equivalent:** `kore whoami`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`net_cmds.rs` (`cmd_whoami`): JSON is `{ server, source, node_ip, kore_block, kore_host, host }` (pretty-printed); does NOT verify `KORE_BLOCK` against the server; lacks `principal`, `account`, `session_id`; swallows `host_info` errors (`.ok()`), so it exits `0` even when the server is unreachable.
+  - Current `main.rs`/`net_cmds.rs` (`cmd_whoami`): JSON is `{ server, source, node_ip, kore_block, kore_host, host }` (pretty-printed); does NOT verify `KORE_BLOCK` against the server; lacks `principal`, `account`, `session_id`/`window_id`/`block_id` and the server identity fields (`instance_id`, `host_id`, `started_at`, `api_revision`, ...); has no human `key: value` format; swallows `host_info` errors (`.ok()`), so it exits `0` even when the server is unreachable (Rex: `4`, measured).
 
 ---
 
@@ -1729,7 +2029,23 @@ All help pages in this group list the standard global options block (§1.1). A b
 - **Flags:** `--json` (`bool`, default `false`, "output the report as JSON"), `-h, --help`.
 - **Positional Args:** None.
 - **Behavior:** Reports the `TERM` a new terminal would be given, what was examined to decide it, and, when the account is not set up, which command fixes it. A server claims `xterm-rex` where safe and keeps `xterm-256color` elsewhere. Naming an entry in `REX_TERM` gives every terminal that name (`REX_TERM=xterm-256color` is the off switch; `auto` asks for the server's default rule). The report covers the terminfo entry, the ssh client, both guard files, the recorded hosts, and which configuration is responsible for what ssh would actually send. Nothing is changed and no host is contacted; the only file written is a throwaway copy of the guard used to query ssh.
-- **`--json` Output Schema:** (unverified: derive from live rex --json output)
+- **Human output:** `key: value` lines `term` (with the reason in parentheses), `entry`, `ssh` (path and version), `guard`, `include`, `system guard`, `hosts`, `downgrade`, then a blank line, a conclusion sentence such as `Ready: a terminal started here is given TERM=xterm-rex.`, and a closing note that a running server decides from its own environment (measured: rex 1.0.1 probe, `a_commands.json:terminfo_status_human`):
+  ```
+  term: xterm-rex (the entry is installed and the ssh guard is active)
+  entry: /usr/share/terminfo/x/xterm-rex
+  ssh: /usr/bin/ssh (<ssh version string>)
+  guard: <config-dir>/rex/ssh_config is missing
+  include: missing from <home>/.ssh/config
+  system guard: /etc/ssh/ssh_config.d/50-rex.conf is current
+  hosts: none recorded in <config-dir>/rex/terminfo-hosts
+  downgrade: in effect, from Rex's guard
+
+  Ready: a terminal started here is given TERM=xterm-rex.
+
+  This is what a server started with this environment would decide. A running server
+  decides from its own environment, which can differ.
+  ```
+- **`--json` Output Schema:** One flat object (measured: rex 1.0.1 probe, `a_commands.json:terminfo_status_json`): `term`, `reason`, `entry` (strings), `searched` (array of terminfo directories), `guard` (e.g. `"active"`), `ssh_client`, `ssh_version` (strings), `ssh_supports_setenv` (bool), `guard_file`, `guard_file_state` (e.g. `"missing"`), `include_line` (e.g. `"added"`), `system_guard_file`, `system_guard_state` (e.g. `"current"`), `hosts_file`, `hosts` (array or `null`), `system_guard_defers_to` (path), `downgrade_in_effect`, `downgrade_unconditional`, `guard_works_alone`, `external_guard_in_effect`, `entry_home_only` (bools), `auto_term`, `auto_reason`, `mode` (empty string when `REX_TERM` is unset), `conclusion` (the human conclusion sentence). In the probe the human `include:` line said `missing` while `include_line` was `"added"`; the two fields do not use the same vocabulary.
 - **Error Cases & Exit Codes:** Unknown flag → `2`. Other failure statuses (unverified: derive from live rex).
 - **Rex API Method(s):** None (local system/ssh inspection).
 - **Kore Equivalent:** `kore terminfo status`
@@ -1836,12 +2152,30 @@ All help pages in this group list the standard global options block (§1.1). A b
   - `-h, --help`.
 - **Positional Args:** None. (`_index.txt` entries such as `skill status current outdated` are crawler artifacts, not subcommands.)
 - **Behavior:** Reports, for each agent Rex knows, whether the agent was found on this machine and whether Rex's skill and hooks are installed in it. Nothing is changed. Each item is one of `current`, `outdated`, `missing`, `foreign`, `unreadable`, `unsupported`.
-- **`--json` Output Schema:** (unverified: derive from live rex --json output)
+- **Human output:** One block per agent, a heading with the agent's display name and `(not found)` when it is not detected, then one indented row per item: kind, state, and the path with the home directory shown as `~` (no path for `unsupported`). Rex 1.0.1 reports four agents in this order: Claude Code, Codex, OpenCode, Pi (measured: rex 1.0.1 probe, `a_commands.json:skill_status_human`):
+  ```
+  Claude Code (not found)
+    skill  missing      ~/.claude/skills/rex
+    hook   missing      ~/.claude/settings.json
+
+  Codex (not found)
+    skill  missing      ~/.agents/skills/rex
+    hook   missing      ~/.codex/hooks.json
+
+  OpenCode (not found)
+    skill  missing      ~/.agents/skills/rex
+    hook   unsupported
+
+  Pi (not found)
+    skill  missing      ~/.agents/skills/rex
+    hook   unsupported
+  ```
+- **`--json` Output Schema:** `{ "scope": "user", "harnesses": [ { "id", "detected", "items": [ { "kind", "path"?, "state" } ] } ] }`, where `id` is `claude`, `codex`, `opencode` or `pi`, `detected` is a bool, `kind` is `skill` or `hook`, `path` is absolute (left out for an `unsupported` hook), and `state` is one of the six item states (measured: rex 1.0.1 probe, `a_commands.json:skill_status_json`). The `scope` value with `--project` was not probed (presumably `"project"`).
 - **Error Cases & Exit Codes:** Unknown flag → `2`. Other statuses (unverified: derive from live rex).
 - **Rex API Method(s):** None (local filesystem inspection).
 - **Kore Equivalent:** `kore skill status`
 - **Kore Status:** `exists-but-differs`
-  - `skill.rs`/`hooks.rs`: no `--project`; no per-agent `found` report; no `unsupported` state, and adds a non-Rex `dangling` state (skill and hook) beside `unreadable`; ignores `CLAUDE_CONFIG_DIR`/`CODEX_HOME` (paths are hard-coded under `$HOME`); skill rows cover `claude`, `agents` (shared `~/.agents/skills`), `gemini`, `opencode`, `pi`, hook rows cover only `claude`, `codex`, `gemini`. Human output is a `KIND AGENT STATUS PATH` table; `--json` (global) prints pretty `{ "ok": true, "skills": [{agent,status,path}], "hooks": [{agent,status,path}] }`.
+  - `skill.rs`/`hooks.rs`: no `--project`; no per-agent `detected` report or per-agent grouping (Rex groups items under each of `claude`, `codex`, `opencode`, `pi`); no `unsupported` state, and adds a non-Rex `dangling` state (skill and hook) beside `unreadable`; ignores `CLAUDE_CONFIG_DIR`/`CODEX_HOME` (paths are hard-coded under `$HOME`); skill rows cover `claude`, `agents` (shared `~/.agents/skills`), `gemini`, `opencode`, `pi`, hook rows cover only `claude`, `codex`, `gemini`. Human output is a `KIND AGENT STATUS PATH` table; `--json` (global) prints pretty `{ "ok": true, "skills": [{agent,status,path}], "hooks": [{agent,status,path}] }` (Rex: `{ scope, harnesses: [{ id, detected, items: [{ kind, path?, state }] }] }`, measured).
 
 ##### F.3.2 `rex skill setup`
 - **Usage:** `rex skill setup [flags]`
@@ -1898,7 +2232,7 @@ All help pages in this group list the standard global options block (§1.1). A b
 - **Positional Args:** `[command]` (optional command path, e.g. `rex help block send`).
 - **Stdin/Stdout/Stderr:** Prints help for the root or the named command path to stdout.
 - **`--json` Output Schema:** None.
-- **Error Cases & Exit Codes:** Success → `0`. An unknown topic also exits `0`: verified live, `rex help <nonexistent>` prints the root help and exits `0`.
+- **Error Cases & Exit Codes:** Success → `0`. An unknown topic also exits `0`: verified live, `rex help <nonexistent>` prints the root help to stdout, writes nothing to stderr, and exits `0` (measured: rex 1.0.1 probe, `b_exit_codes.json:help_unknown`).
 - **Rex API Method(s):** None.
 - **Kore Equivalent:** `kore help`
 - **Kore Status:** `exists-but-differs` (clap's built-in `help` subcommand; output differs because Kore's command tree and flags differ, and clap's unknown-topic behavior must be checked against Rex's exit `0`).
@@ -1930,7 +2264,7 @@ All help pages in this group list the standard global options block (§1.1). A b
     "api_revision": 31
   }
   ```
-  No minimum-revision field appears in the JSON even though the human output shows `supports 0 to 31`. Kore should decide whether to keep the key name `rex_version` for parity or use `kore_version` (**[Kore-only]** rename, if chosen).
+  No minimum-revision field appears in the JSON even though the human output shows `supports 0 to 31`. The probe's Linux build gave the same keys and values with `"platform": "linux_amd64"`, so `platform` is `<os>_<arch>` (measured: rex 1.0.1 probe, `a_commands.json:version_human`, `version_json`). Kore should decide whether to keep the key name `rex_version` for parity or use `kore_version` (**[Kore-only]** rename, if chosen).
 - **Error Cases & Exit Codes:** Unknown flag → `2`; success → `0`.
 - **Rex API Method(s):** None (local CLI metadata).
 - **Kore Equivalent:** `kore version`
@@ -1974,7 +2308,7 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | 6 | `rex send` | `kore send` | `exists-but-differs` | `shared` | Needs `-b/-s/-w`, `KORE_BLOCK` default, optional positional `TEXT`, `com.superlogical.terminal.write` |
 | 7 | `rex send-key` | `kore send-key` | `exists-but-differs` | `shared` | Needs Rex key syntax (`ctrl+c`, `[KeyQ]`), `--action`, `-b/-s/-w`, `block.event` key payload |
 | 8 | `rex capture` | `kore capture` | `exists-but-differs` | `shared` | Needs `-b/-s/-w`, `--format text\|html\|vt`, `--trim`, `--unwrap`, full scrollback + `blob_read` pagination |
-| 9 | `rex kill` | `kore kill` | `exists-but-differs` | `shared` | Kills single block today; must atomically resolve and `session.destroy` multiple `SESSION...` |
+| 9 | `rex kill` | `kore kill` | `exists-but-differs` | `shared` | Kills single block today; must atomically resolve and `session.destroy` multiple `SESSION...`, print nothing on success, exit `3` for not-found or ambiguous sessions |
 | 10 | `rex open` | `kore open URL` | `exists-but-differs` | `shared` | Kore takes one URL and broadcasts an open-url event. Needs client selection (`-C`/`REX_CLIENT` order from `rex_open.txt`), files, multiple `URL\|FILE...`. Rex is also installed as `rex-open` and sets `BROWSER=rex-open` in its terminals (`rex_open.txt`, see §A.10); Kore has no `kore-open` multicall name yet |
 | 11 | `rex cp` | `kore cp` | `exists-but-differs` | `shared` | Needs `fs` block creator, `HOSTLABEL:path`, `-r`, `--progress`, `-s`, multi-source, globs, atomic staging |
 | 12 | `rex forward` (`fwd`) | `kore forward` (`fwd`) | `exists-but-differs` | `shared` | Subcommand set differs (Kore `list/add/rm` vs Rex `new/open/share/ssh-agent/ls/close`). Bare `kore forward` runs `list` |
@@ -2023,8 +2357,8 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | 55 | `rex client` | `kore client` | `missing` | `shared` | Command group for connected client registry |
 | 56 | `rex client ls` (`list`) | `kore client ls` (`list`) | `missing` | `shared` | Needs `client.list` + `-s`, `--all`, `-q`, `--short`, `--json` |
 | 57 | `rex client inspect` | `kore client inspect` | `missing` | `shared` | Needs `client.inspect` |
-| 58 | `rex events` | `kore events` | `exists-but-differs` | `shared` | Needs `-s`, `--all`, `--json` (human default), `session.attach`/`attach_all` event schema |
-| 59 | `rex wait` | `kore wait` | `exists-but-differs` | `shared` | Needs block/window/session targets, `-s`, `-w`, `--for`, `--json`, documented exit codes (`1`/`3`/child status, modulo 256); Kore matches only exact id/name and has no `% 256` |
+| 58 | `rex events` | `kore events` | `exists-but-differs` | `shared` | Needs `-s`, `--all`, `--json` (human default), the `{ type, payload }` / `session_event` envelope (§D.1, measured), exit `130` with `Error: interrupted` on interrupt |
+| 59 | `rex wait` | `kore wait` | `exists-but-differs` | `shared` | Needs block/window/session targets, `-s`, `-w`, `--for`, `--json`, documented exit codes (`1`/`3`/child status, modulo 256; `3` for not-found and ambiguous targets is measured); `--json` payload `{"exit_code":N,"error":"exit status N"}`; Kore matches only exact id/name and has no `% 256` |
 | 60 | `rex api` | `kore api METHOD PATH [-d DATA]` | `exists-but-differs` | `shared` | Kore is a raw REST passthrough; convert to `call`/`list`/`describe` subcommands |
 | 61 | `rex api call` | `kore api call` | `missing` | `shared` | Needs control API dispatch, `-s` attach+inject, `@file`/`-`, TTY/pipe JSON |
 | 62 | `rex api list` (`ls`) | `kore api list` (`ls`) | `missing` | `shared` | Needs `help.all` |
@@ -2056,7 +2390,7 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | 88 | `rex hosts edit` | `kore hosts edit` | `missing` | `shared` | Needs `--label`, `--endpoint`, `--icon` + `hosts.put` |
 | 89 | `rex hosts remove` | `kore hosts remove` | `missing` | `shared` | Kore has only `hosts rm ALIAS` (local `hosts.json`, case-sensitive); Rex removes by LABEL ignoring case via `hosts.remove` |
 | 90 | `rex hosts check` | `kore hosts check` | `missing` | `shared` | Parallel `server.status` reachability probe + `reachable`/`not reachable from here`/`down` + `host_id` check |
-| 91 | `rex whoami` | `kore whoami` | `exists-but-differs` | `shared` | Needs `server.whoami`; `--json` must carry `.session_id` (agent guide). Other fields: (unverified: derive from live rex --json output) |
+| 91 | `rex whoami` | `kore whoami` | `exists-but-differs` | `shared` | Needs `server.whoami` + `server.status`; `--json` is a flat object with `principal`, `account`, server identity fields and, inside a terminal, `session_id`/`window_id`/`block_id` (measured, §E.6); exit `4` with no server |
 | 92 | `rex completion` | `kore completion` | `missing` | `server/CLI` | Shell completion group |
 | 93 | `rex completion bash` | `kore completion bash` | `missing` | `server/CLI` | `clap_complete` Bash |
 | 94 | `rex completion zsh` | `kore completion zsh` | `missing` | `server/CLI` | `clap_complete` Zsh |
@@ -2073,7 +2407,7 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | 105 | `rex terminfo host forget` | `kore terminfo host forget` | `missing` | `server/CLI` | Remove spelling from local ssh guard hosts file |
 | 106 | `rex terminfo host ls` (`list`) | `kore terminfo host ls` (`list`) | `missing` | `server/CLI` | List recorded terminfo hosts (`--json`) |
 | 107 | `rex skill` | `kore skill` | `exists-but-differs` | `server/CLI` | Bare `kore skill` should print help rather than `show` |
-| 108 | `rex skill status` | `kore skill status` | `exists-but-differs` | `server/CLI` | Add `--project`, the `unsupported` state, a per-agent found report, env config dirs (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); drop the Kore-only `dangling` state |
+| 108 | `rex skill status` | `kore skill status` | `exists-but-differs` | `server/CLI` | Add `--project`, the `unsupported` state, a per-agent `detected` report with Rex's `{ scope, harnesses }` JSON, env config dirs (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); drop the Kore-only `dangling` state |
 | 109 | `rex skill setup` | `kore skill setup` | `exists-but-differs` | `server/CLI` | Add `--agent`, `--project`, `--dry-run`, `--session-naming`, `--json`, shared `~/.agents/skills` fallback |
 | 110 | `rex skill remove` | `kore skill remove` | `exists-but-differs` | `server/CLI` | Match the flags in `rex_skill_remove.txt`. Kore's `--force` also deletes foreign files |
 | 111 | `rex skill show` | `kore skill show` | `exists-but-differs` | `server/CLI` | Update embedded guide to full Rex-parity session/window/block CLI |
