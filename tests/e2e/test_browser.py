@@ -30,8 +30,20 @@ def chrome():
         br.close()
 
 
-def open_page(chrome, b, path="/", **kw):
+# The sidebar shows auto titles ("<cwd> · <process>") by default; these tests find sessions by
+# their tmux name, so pin the display setting that renders the name itself.
+NAME_TITLES = "localStorage.setItem('kore.ui.autoTitleMode', 'off')"
+NEW_SESSION = "新建终端或会话"  # aria-label of the sidebar "+" (was a "新建会话" button)
+
+
+def new_page(chrome, **kw):
     pg = chrome.new_page(viewport={"width": 1400, "height": 900}, **kw)
+    pg.add_init_script(NAME_TITLES)
+    return pg
+
+
+def open_page(chrome, b, path="/", **kw):
+    pg = new_page(chrome, **kw)
     errs = []
     pg.on("pageerror", lambda e: errs.append(str(e)))
     pg.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
@@ -74,7 +86,7 @@ def test_new_session_dialog_dirpicker_browses_and_refuses_secrets(chrome):
         os.makedirs(os.path.join(work, "alpha"))
         os.makedirs(os.path.join(work, ".ssh"))
         pg, errs = open_page(chrome, b)
-        pg.get_by_role("button", name="新建会话").first.click()
+        pg.get_by_role("button", name=NEW_SESSION).first.click()
         pg.wait_for_timeout(800)
         # the picker talks to /fs/roots?cwd=1 — assert on the traffic, not on fragile labels
         urls = []
@@ -125,7 +137,7 @@ def test_dashboard_works_behind_a_subpath_proxy(chrome):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             pport = srv.server_address[1]
-            pg = chrome.new_page(viewport={"width": 1400, "height": 900})
+            pg = new_page(chrome)
             bad = []
             pg.on("response", lambda r: bad.append((r.status, r.url)) if r.status >= 400 and "favicon" not in r.url else None)
             pg.goto(f"http://127.0.0.1:{pport}/gw/job/7/?token={b.token}")
@@ -166,7 +178,7 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
 
         # Also check NewSessionDialog does not duplicate the local node label ("本机 本机")
         pg.keyboard.press("Escape")
-        pg.get_by_role("button", name="新建会话").first.click()
+        pg.get_by_role("button", name=NEW_SESSION).first.click()
         dialog = pg.locator("[role='dialog']").first
         dialog.wait_for(timeout=5000)
         dialog_txt = dialog.inner_text()
