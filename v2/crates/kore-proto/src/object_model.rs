@@ -3011,7 +3011,16 @@ pub struct EventDroppedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_id: Option<BlockId>,
     pub size_bytes: u64,
+    /// Why the event was replaced. Left out (or `too_large`): it exceeded
+    /// `max_message_bytes`; re-fetch what it describes. `call_ended`: a
+    /// replayed `client_*_requested` whose call already failed while the
+    /// client was lost; don't act on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
+
+/// [`EventDroppedPayload::reason`] of a call that ended while its client was lost.
+pub const DROP_REASON_CALL_ENDED: &str = "call_ended";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientPayload {
@@ -3206,16 +3215,59 @@ impl Event {
             // about it, including one joined only with `session.attach`.
             Event::SessionDestroyed(r) => rx.scope.is_some() || rx.joined.contains(&r.session_id),
             // An undone session comes back with no client attached.
-            Event::SessionCreated(_) | Event::SessionMoved(_) | Event::HostReachabilityChanged(_) => rx.scope.is_some(),
+            Event::SessionCreated(_) | Event::SessionMoved(_) => rx.scope.is_some(),
+            // Any attachment: a connection joined only with session.attach
+            // can hold a detached block on that node in list_blocks, whose
+            // `reachable` no revision covers.
+            Event::HostReachabilityChanged(_) => rx.scope.is_some() || !rx.joined.is_empty(),
             Event::ClientJoined(_)
             | Event::ClientLeft(_)
             | Event::ClientChanged(_)
             | Event::ClientPerformed(_)
             | Event::ClientScriptEventsDropped(_) => rx.scope == Some(EventScope::All),
             // Every connection hears these.
-            Event::HostsChanged(_) | Event::KeymapChanged(_) | Event::EventDropped(_) => true,
+            Event::HostsChanged(_) | Event::KeymapChanged(_) => true,
+            // Never decided on the replacement: the server decides on the
+            // original event and substitutes `event_dropped` for each
+            // receiving connection afterwards ([`Event::dropped`]).
+            Event::EventDropped(_) => false,
             Event::Unknown => false,
         }
+    }
+
+    /// The `event_dropped` that replaces this event, at the same `seq`, on
+    /// one connection that [`Self::delivered_to`] chose for the original,
+    /// when the event's frame would exceed `max_message_bytes`.
+    pub fn dropped(&self, size_bytes: u64) -> Event {
+        let v = serde_json::to_value(self).unwrap_or(Value::Null);
+        let inner = if v["type"] == "session_event" { &v["payload"]["event"] } else { &v };
+        let str_at = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).map(str::to_owned);
+        Event::EventDropped(EventDroppedPayload {
+            event_type: str_at(inner, "type").unwrap_or_default(),
+            session_id: str_at(&v["payload"], "session_id").map(SessionId::new),
+            block_id: str_at(&inner["payload"], "block_id").map(BlockId::new),
+            size_bytes,
+            reason: None,
+        })
+    }
+
+    /// The tombstone that replaces a `client_*_requested` event in a lost
+    /// client's replay ring, at the same `seq`, once its call failed with
+    /// `client_unavailable`. `None` for other events.
+    pub fn call_ended(&self) -> Option<Event> {
+        let event_type = match self {
+            Event::ClientPerformRequested(_) => "client_perform_requested",
+            Event::ClientCallRequested(_) => "client_call_requested",
+            Event::ClientPromptRequested(_) => "client_prompt_requested",
+            _ => return None,
+        };
+        Some(Event::EventDropped(EventDroppedPayload {
+            event_type: event_type.into(),
+            session_id: None,
+            block_id: None,
+            size_bytes: 0,
+            reason: Some(DROP_REASON_CALL_ENDED.into()),
+        }))
     }
 }
 
@@ -4746,6 +4798,46 @@ mod tests {
         // Everyone hears hosts_changed.
         assert!(Event::HostsChanged(HostsChangedPayload { hash: "h".into() }).delivered_to(None, &rx(None, None, &none)));
 
+        // event_dropped goes where the original would have gone: delivery
+        // is decided on the original, then the replacement is substituted.
+        let big = Event::SessionEvent(SessionEventEnvelope {
+            session_id: s.clone(),
+            event: SessionEvent::BlockEvent(BlockEventPayload {
+                block_id: b(1),
+                creator_name: TERMINAL_CREATOR.into(),
+                name: "title_changed".into(),
+                payload: json!({}),
+            }),
+        });
+        let share_on_t = rx(app, None, &none);
+        assert!(!big.delivered_to(None, &share_on_t), "a connection not on S never gets S's event");
+        assert!(big.delivered_to(None, &rx(app, None, &joined)));
+        let replacement = big.dropped(2_000_000);
+        assert!(!replacement.delivered_to(None, &share_on_t), "the replacement never widens delivery");
+        let Event::EventDropped(d) = &replacement else { panic!() };
+        assert_eq!(
+            (d.event_type.as_str(), d.session_id.as_ref(), d.block_id.as_ref(), d.size_bytes),
+            ("block_event", Some(&s), Some(&b(1)), 2_000_000)
+        );
+        let Event::EventDropped(d) = created.dropped(5) else { panic!() };
+        assert_eq!((d.event_type.as_str(), d.session_id.as_ref(), d.block_id), ("session_created", Some(&s), None));
+
+        // host_reachability_changed reaches any attached connection.
+        let reach = Event::HostReachabilityChanged(HostReachabilityPayload {
+            node_id: "n-gpu".into(),
+            host_id: None,
+            online: false,
+            label: None,
+        });
+        assert!(reach.delivered_to(None, &rx(app, None, &joined)), "joined only: its list_blocks may show the node");
+        assert!(reach.delivered_to(None, &rx(app, Some(EventScope::Session), &none)));
+        assert!(!reach.delivered_to(None, &rx(app, None, &none)));
+
+        // A lost client's replayed call becomes a tombstone it must not act on.
+        let Some(Event::EventDropped(t)) = perform.call_ended() else { panic!() };
+        assert_eq!((t.event_type.as_str(), t.reason.as_deref()), ("client_perform_requested", Some(DROP_REASON_CALL_ENDED)));
+        assert!(ended.call_ended().is_none());
+
         let mut cli = client_info();
         cli.client_id = other.clone();
         let mut web = client_info();
@@ -4842,6 +4934,7 @@ mod tests {
                 session_id: Some(s.clone()),
                 block_id: Some(b(1)),
                 size_bytes: 2_000_000,
+                reason: None,
             }),
             Event::ClientJoined(ClientPayload { client: client_info() }),
             Event::ClientLeft(ClientRef { client_id: ClientId::from_uuid(3) }),
