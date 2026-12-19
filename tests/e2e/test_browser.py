@@ -6,6 +6,7 @@ The terminal is a canvas, so its text is not in the DOM; assertions read the tmu
 
 import http.server
 import os
+import re
 import socketserver
 import threading
 import urllib.request
@@ -108,12 +109,20 @@ class _StripPrefix(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        self._forward(None)
+
+    def do_POST(self):  # the workbench POSTs client telemetry and commands through the prefix too
+        n = int(self.headers.get("Content-Length") or 0)
+        self._forward(self.rfile.read(n) if n else b"")
+
+    def _forward(self, body):
         if not self.path.startswith(self.prefix):
             self.send_response(404); self.end_headers(); return
         up = self.upstream + (self.path[len(self.prefix):] or "/")
         try:
-            req = urllib.request.Request(up, headers={k: v for k, v in self.headers.items()
-                                                      if k.lower() not in ("host", "accept-encoding")})
+            req = urllib.request.Request(up, data=body, method="GET" if body is None else "POST",
+                                         headers={k: v for k, v in self.headers.items()
+                                                  if k.lower() not in ("host", "accept-encoding", "content-length")})
             with urllib.request.urlopen(req, timeout=20) as r:
                 body = r.read()
                 self.send_response(r.status)
@@ -354,7 +363,9 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
 
         assert pg.locator("[data-pane-card]").count() == 2
         header_texts = [t.strip() for t in pg.locator("[data-pane-header]").all_inner_texts()]
-        assert any("term-1" in t for t in header_texts), f"expected term-1 pane header, got {header_texts}"
+        # Ephemeral shells are auto-named `t-<8hex>` (koreops.mint_session_name).
+        eph = re.compile(r"\bt-[0-9a-f]{8}\b")
+        assert any(eph.search(t) for t in header_texts), f"expected t-<hex> pane header, got {header_texts}"
         assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in unified header"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
             "opening new terminal in right split pane hijacked the left Chat pane!"
@@ -365,8 +376,8 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
             "ephemeral split terminal should be grouped into active workspace, not spawn a separate row"
         )
         uni1_row_txt = uni1_ws.inner_text()
-        assert "2分屏" in uni1_row_txt and "term-1" in uni1_row_txt, (
-            f"expected uni1 workspace row to auto-group term-1 (2分屏), got: {uni1_row_txt!r}"
+        assert "2分屏" in uni1_row_txt and eph.search(uni1_row_txt), (
+            f"expected uni1 workspace row to auto-group the t-<hex> shell (2分屏), got: {uni1_row_txt!r}"
         )
 
         # Atomic workspace switching: clicking uni2 swaps the ENTIRE right stage
