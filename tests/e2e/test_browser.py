@@ -219,7 +219,7 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
     2. After ChatView loads a large transcript's tail, waiting >2.5s across WS
        chat_sub ticks must NEVER regress the cursor back to byte 0 or append
        old head messages beneath the tail.
-    3. Splitting right and spawning an ephemeral Native PTY (term-1) auto-groups it
+    3. Splitting right and spawning a new Native PTY shell (t-<hex>) auto-groups it
        into the active Workspace row in the sidebar (2分屏), and switching to another
        Workspace in the sidebar atomically swaps the ENTIRE right-hand stage (and
        switching back restores the full Left Chat + Right Terminal split intact)."""
@@ -354,8 +354,8 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         ws_count_before = pg.locator("aside [data-workspace-row]").count()
 
         # Regression: clicking the direct 向右分屏 visual SVG button & 新开 Shell spawns a
-        # BRAND-NEW ephemeral Native PTY (term-1) on the right, auto-groups it into uni1's
-        # Workspace row in the sidebar (2分屏 + term-1 chip), and keeps left Chat intact.
+        # BRAND-NEW Native PTY shell (t-<hex>) on the right, auto-groups it into uni1's
+        # Workspace row in the sidebar (2分屏 + t-<hex> chip), and keeps left Chat intact.
         pg.get_by_role("button", name="向右分屏", exact=True).first.click()
         pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
         pg.locator("button:has-text('新开 Shell')").first.click()
@@ -366,14 +366,16 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         # Ephemeral shells are auto-named `t-<8hex>` (koreops.mint_session_name).
         eph = re.compile(r"\bt-[0-9a-f]{8}\b")
         assert any(eph.search(t) for t in header_texts), f"expected t-<hex> pane header, got {header_texts}"
-        assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in unified header"
+        # Since c166be6 a split-pane shell is a persistent session (quick terminals default to
+        # ephemeral=False), so it carries no 临时终端 badge and needs no 固定到侧栏 promotion.
+        assert pg.get_by_text("临时终端").count() == 0
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
             "opening new terminal in right split pane hijacked the left Chat pane!"
         )
 
         # Auto-grouped inside uni1's workspace row in sidebar (same total workspace count!)
         assert pg.locator("aside [data-workspace-row]").count() == ws_count_before, (
-            "ephemeral split terminal should be grouped into active workspace, not spawn a separate row"
+            "split-pane shell should be grouped into active workspace, not spawn a separate row"
         )
         uni1_row_txt = uni1_ws.inner_text()
         assert "2分屏" in uni1_row_txt and eph.search(uni1_row_txt), (
@@ -385,17 +387,11 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         pg.wait_for_timeout(300)
         assert pg.locator("[data-pane-card]").count() == 1, "switching to uni2 must replace entire right stage"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").count() == 0
-        assert pg.get_by_text("临时终端").count() == 0
 
-        # Switching back to uni1 atomically restores BOTH left Chat AND right term-1 split!
+        # Switching back to uni1 atomically restores BOTH left Chat AND right shell split!
         uni1_ws.click()
         pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
         pg.locator(".xterm:visible").first.wait_for(timeout=10000)
         assert pg.locator("[data-pane-card]").count() == 2, "switching back to uni1 must restore 2-pane split"
-        assert pg.get_by_text("临时终端").first.is_visible()
-
-        # Promoting the ephemeral terminal turns it into a persistent session (badge disappears)
-        pg.get_by_role("button", name="固定到侧栏").first.click()
-        pg.get_by_text("临时终端").wait_for(state="hidden", timeout=10000)
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()
