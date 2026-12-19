@@ -105,7 +105,6 @@ fn e2e_cold_autostart_concurrent_sigkill_wait_and_secret_stripping() {
     let guard = DirGuard::new("autostart");
     let home = guard.root.join("home");
     let rdir_cold = guard.root.join("cold");
-    let rdir_conc = guard.root.join("conc");
     std::fs::create_dir_all(&home).unwrap();
 
     // 1. Cold autostart from an empty runtime dir (includes gcc shim compile on first boot),
@@ -187,31 +186,30 @@ fn e2e_cold_autostart_concurrent_sigkill_wait_and_secret_stripping() {
         .args(["kill", "sigkill-blk"])
         .output();
 
-    // 4. Two concurrent autostarts against the same empty runtime dir must BOTH succeed!
-    let c1 = base_cmd(&rdir_conc, &home)
-        .args(["--timeout", "30s", "ls", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn concurrent autostart 1");
-    let c2 = base_cmd(&rdir_conc, &home)
-        .args(["--timeout", "30s", "ls", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn concurrent autostart 2");
-    let o1 = c1.wait_with_output().expect("wait c1");
-    let o2 = c2.wait_with_output().expect("wait c2");
-    assert!(
-        o1.status.success(),
-        "concurrent autostart #1 failed (rc={:?}): stderr={}",
-        o1.status.code(),
-        String::from_utf8_lossy(&o1.stderr)
-    );
-    assert!(
-        o2.status.success(),
-        "concurrent autostart #2 failed (rc={:?}): stderr={}",
-        o2.status.code(),
-        String::from_utf8_lossy(&o2.stderr)
-    );
+    // 4. Five rounds of 3-way concurrent first-run autostarts against fresh empty runtime dirs
+    //    must ALL succeed (verifies daemon.lock acquired before token creation + empty-file retry).
+    for round in 0..5 {
+        let rdir_round = guard.root.join(format!("conc-{round}"));
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            children.push(
+                base_cmd(&rdir_round, &home)
+                    .args(["--timeout", "30s", "ls", "--json"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn concurrent autostart"),
+            );
+        }
+        for (idx, child) in children.into_iter().enumerate() {
+            let out = child.wait_with_output().expect("wait concurrent autostart");
+            assert!(
+                out.status.success(),
+                "concurrent autostart round {round} #{idx} failed (rc={:?}): stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        guard.kill_daemons_in(&rdir_round);
+    }
 }

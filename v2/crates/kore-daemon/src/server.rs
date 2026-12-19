@@ -597,6 +597,14 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
     let lock_path = cfg.runtime_dir.join("daemon.lock");
     let daemon_lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
         .map_err(|e| anyhow::anyhow!("acquire daemon lock {}: {e}", lock_path.display()))?;
+    serve_with_lock(cfg, daemon_lock).await
+}
+
+/// Start the daemon using an already-acquired exclusive `daemon.lock` guard.
+/// Used by `kore daemon` so the lock is held before reading or creating `token`.
+pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> Result<()> {
+    kore_proto::fs_sec::ensure_private_dir(&cfg.runtime_dir)
+        .map_err(|e| anyhow::anyhow!("verify runtime directory {}: {e}", cfg.runtime_dir.display()))?;
 
     let pty = PtyManager::boot(cfg.host_id.clone(), cfg.runtime_dir.clone()).await?;
     let hostname = std::fs::read_to_string("/etc/hostname")

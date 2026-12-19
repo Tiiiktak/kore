@@ -318,8 +318,62 @@ pub async fn attach(
     Ok(())
 }
 
-/// Stream live WS v2 `events_sub` JSON lines until Ctrl-C.
-pub async fn stream_events(client: &KoreClient) -> Result<()> {
+/// Format one WS event JSON object as a concise human-readable line for `kore events`
+/// without `--json`.
+pub fn format_event_human(raw: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    let kind = v["t"]
+        .as_str()
+        .or_else(|| v["type"].as_str())
+        .unwrap_or("event");
+    match kind {
+        "hello" => format!(
+            "hello host={} boot={}",
+            v["host_id"].as_str().unwrap_or("-"),
+            v["boot_id"].as_str().unwrap_or("-")
+        ),
+        "roster" => {
+            let n = v["data"]["sessions"]
+                .as_array()
+                .or_else(|| v["data"]["blocks"].as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("roster blocks={n}")
+        }
+        "layout_tree" => format!(
+            "layout_tree rev={} focused={}",
+            v["tree"]["revision"].as_u64().unwrap_or(0),
+            v["tree"]["focused_block"].as_str().unwrap_or("-")
+        ),
+        "activity" => {
+            let n = v["records"].as_array().map(|a| a.len()).unwrap_or(0);
+            format!("activity records={n}")
+        }
+        "child_exited" => format!("child_exited exit_code={}", v["exit_code"]),
+        "program_status_changed" => format!(
+            "program_status_changed id={} state={} app={}",
+            v["id"].as_str().unwrap_or(""),
+            v["record"]["state"].as_str().unwrap_or("-"),
+            v["record"]["app"].as_str().unwrap_or("-")
+        ),
+        "program_status_removed" => format!(
+            "program_status_removed reason={}",
+            v["reason"].as_str().unwrap_or("-")
+        ),
+        other => {
+            if let Some(id) = v["id"].as_str().filter(|s| !s.is_empty()) {
+                format!("{other} id={id}")
+            } else {
+                other.to_string()
+            }
+        }
+    }
+}
+
+/// Stream live WS v2 `events_sub` events until Ctrl-C (human-readable by default, NDJSON with `--json`).
+pub async fn stream_events(client: &KoreClient, json_mode: bool) -> Result<()> {
     let (mut sink, mut stream) = connect_ws(client, None).await?;
     sink.send_json(&json!({ "t": "events_sub" })).await?;
 
@@ -332,13 +386,22 @@ pub async fn stream_events(client: &KoreClient) -> Result<()> {
             next = stream.next() => {
                 match next {
                     Some(Ok(WsMsg::Text(txt))) => {
-                        writeln!(stdout, "{txt}")?;
+                        if json_mode {
+                            writeln!(stdout, "{txt}")?;
+                        } else {
+                            writeln!(stdout, "{}", format_event_human(&txt))?;
+                        }
                         stdout.flush()?;
                     }
                     Some(Ok(WsMsg::Binary(raw))) => {
                         if let Ok(frame) = BinaryFrame::decode(&raw) {
                             if frame.ftype == FrameType::TermEvent {
-                                writeln!(stdout, "{}", String::from_utf8_lossy(&frame.payload))?;
+                                let payload = String::from_utf8_lossy(&frame.payload);
+                                if json_mode {
+                                    writeln!(stdout, "{payload}")?;
+                                } else {
+                                    writeln!(stdout, "{}", format_event_human(&payload))?;
+                                }
                                 stdout.flush()?;
                             }
                         }
@@ -605,5 +668,20 @@ impl Drop for RawModeGuard {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_event_human;
+
+    #[test]
+    fn format_event_human_renders_non_json_summary() {
+        let hello = r#"{"t":"hello","host_id":"node-1","boot_id":"boot-abc"}"#;
+        assert_eq!(format_event_human(hello), "hello host=node-1 boot=boot-abc");
+        let exited = r#"{"type":"child_exited","exit_code":0}"#;
+        assert_eq!(format_event_human(exited), "child_exited exit_code=0");
+        let raw = "not-json";
+        assert_eq!(format_event_human(raw), "not-json");
     }
 }

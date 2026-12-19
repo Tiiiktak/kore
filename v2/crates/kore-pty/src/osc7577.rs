@@ -103,9 +103,9 @@ impl ProgramResumeRecord {
     }
 
     /// Serialize this record in the Rex `com.superlogical.terminal.program_resume_records`
-    /// shape: required `[owner, program, reported_at, command]`, `env` as sorted
-    /// `NAME=value` strings, `reported_command` when rebuilt differs from reported,
-    /// `trusted` omitted when false, and no extra `updated_at` integer.
+    /// shape (`additionalProperties: false`): required `[owner, program, reported_at, command]`,
+    /// optional `[chosen, cwd, env, reported_command, rule, source, trusted, untrusted_reason]`,
+    /// `env` as sorted `NAME=value` strings, `trusted` omitted when false.
     pub fn to_rex_json(&self) -> serde_json::Value {
         let program = self
             .command
@@ -118,17 +118,8 @@ impl ProgramResumeRecord {
             .clone()
             .unwrap_or(ProcessOwner { pid: 0, name: String::new() });
         let mut obj = serde_json::Map::new();
-        if !self.id.is_empty() {
-            obj.insert("id".into(), serde_json::json!(self.id));
-        }
         obj.insert("owner".into(), serde_json::json!(owner));
         obj.insert("program".into(), serde_json::json!(program));
-        if !self.app.is_empty() {
-            obj.insert("app".into(), serde_json::json!(self.app));
-        }
-        if !self.title.is_empty() {
-            obj.insert("title".into(), serde_json::json!(self.title));
-        }
         obj.insert("reported_at".into(), serde_json::json!(self.reported_at));
         obj.insert("command".into(), serde_json::json!(self.command));
         if let Some(ref rc) = self.reported_command {
@@ -170,6 +161,8 @@ struct BuiltinTrustRule {
     value_flags: &'static [&'static str],
     /// Standalone boolean flags that NEVER take a value argument.
     bool_flags: &'static [&'static str],
+    /// Subcommands/flags that disqualify interactive auto-resume (`word_excepted`).
+    except_words: &'static [&'static str],
 }
 
 const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
@@ -187,6 +180,16 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
             "--add-dir",
         ],
         bool_flags: &["--dangerously-skip-permissions", "--verbose"],
+        except_words: &[
+            "-p",
+            "--print",
+            "mcp",
+            "config",
+            "doctor",
+            "update",
+            "setup-token",
+            "install",
+        ],
     },
     BuiltinTrustRule {
         name: "codex",
@@ -195,6 +198,16 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &["CODEX_HOME"],
         value_flags: &["--model", "--profile", "--sandbox"],
         bool_flags: &["--full-auto"],
+        except_words: &[
+            "exec",
+            "e",
+            "login",
+            "logout",
+            "mcp",
+            "apply",
+            "sandbox",
+            "completion",
+        ],
     },
     BuiltinTrustRule {
         name: "gemini",
@@ -203,6 +216,7 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &["GEMINI_CLI_HOME"],
         value_flags: &["--resume", "--model", "--approval-mode", "--sandbox", "-m"],
         bool_flags: &["--yolo", "-y"],
+        except_words: &["-p", "--prompt", "mcp", "extensions"],
     },
     BuiltinTrustRule {
         name: "opencode",
@@ -211,6 +225,16 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &["OPENCODE_DB"],
         value_flags: &["--session", "--model"],
         bool_flags: &[],
+        except_words: &[
+            "run",
+            "serve",
+            "web",
+            "export",
+            "import",
+            "auth",
+            "models",
+            "upgrade",
+        ],
     },
     BuiltinTrustRule {
         name: "pi",
@@ -219,6 +243,7 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &["PI_CODING_AGENT_DIR"],
         value_flags: &["--session", "--model"],
         bool_flags: &[],
+        except_words: &["-p", "--print", "--prompt", "exec"],
     },
     BuiltinTrustRule {
         name: "copilot",
@@ -227,6 +252,7 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &[],
         value_flags: &["--resume", "--model", "--mode"],
         bool_flags: &["--yolo"],
+        except_words: &["-p", "--print", "--prompt", "exec"],
     },
     BuiltinTrustRule {
         name: "crush",
@@ -235,6 +261,7 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &["CRUSH_DATA_DIR"],
         value_flags: &["--session", "--data-dir"],
         bool_flags: &["--yolo", "-y"],
+        except_words: &["run", "schema", "logs"],
     },
     BuiltinTrustRule {
         name: "vibe",
@@ -243,6 +270,7 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         kept_env: &[],
         value_flags: &["--resume", "--agent"],
         bool_flags: &["--auto-approve", "--yolo"],
+        except_words: &["-p", "--print", "--prompt", "exec"],
     },
 ];
 
@@ -304,6 +332,50 @@ pub fn read_process_cmdline(pid: u32) -> Option<Vec<String>> {
     }
 }
 
+/// Read `/proc/<pid>/environ` (NUL-separated `K=V` entries) on Linux.
+pub fn read_process_environ(pid: u32) -> Option<BTreeMap<String, String>> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let mut map = BTreeMap::new();
+        for entry in raw.split(|&b| b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let s = String::from_utf8_lossy(entry);
+            if let Some((k, v)) = s.split_once('=') {
+                if !k.is_empty() {
+                    map.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        Some(map)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn is_script_interpreter(base: &str) -> bool {
+    if matches!(base, "node" | "nodejs" | "bun" | "deno" | "env" | "python") {
+        return true;
+    }
+    if let Some(rest) = base.strip_prefix("python") {
+        let trimmed = rest.strip_suffix(".real").unwrap_or(rest);
+        if !trimmed.is_empty()
+            && trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn basename_str(path: &str) -> &str {
     Path::new(path)
         .file_name()
@@ -312,8 +384,8 @@ fn basename_str(path: &str) -> &str {
 }
 
 /// Extract allowlisted flags (preserving exact per-flag arity) from a command's
-/// argv slice (skipping argv[0]). Rejects unknown flags, malformed values,
-/// values attached to boolean flags, and any unexpected positional argument.
+/// argv slice (skipping argv[0]). Rejects excepted words/subcommands, unknown flags,
+/// malformed values, values attached to boolean flags, and any unexpected positional argument.
 fn parse_rule_args(
     rule: &BuiltinTrustRule,
     args: &[String],
@@ -324,6 +396,9 @@ fn parse_rule_args(
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
+        if rule.except_words.contains(&a.as_str()) {
+            return Err("word_excepted");
+        }
         if a == rule.resume_flag {
             let Some(val) = args.get(i + 1) else {
                 return Err("flag_value");
@@ -336,6 +411,9 @@ fn parse_rule_args(
             continue;
         }
         if let Some((flag, val)) = a.split_once('=') {
+            if rule.except_words.contains(&flag) {
+                return Err("word_excepted");
+            }
             if flag == rule.resume_flag {
                 if !is_valid_resume_id(val) {
                     return Err("flag_value");
@@ -387,15 +465,16 @@ fn parse_rule_args(
     Ok((resume_id, rebuilt_flags))
 }
 
-/// Evaluate a reported command + env alongside the reporting process's real
-/// launch command line from `/proc/<pid>/cmdline` against Kore's built-in
-/// Rex-aligned trust rules.
+/// Evaluate a reported command alongside the reporting process's real launch
+/// command line (`/proc/<pid>/cmdline`) and real process environment
+/// (`/proc/<pid>/environ`) against Kore's built-in Rex-aligned trust rules.
 ///
 /// Never falls back to rebuilding from reported argv when `real_cmdline` is
-/// unavailable (returns `Err("launch_unreadable")`).
+/// unavailable (returns `Err("launch_unreadable")`), and never trusts env values
+/// supplied in the OSC report itself.
 pub fn evaluate_trust_rule_with_cmdline(
     command: &[String],
-    env: &BTreeMap<String, String>,
+    real_env: &BTreeMap<String, String>,
     real_cmdline: Option<&[String]>,
 ) -> Result<(&'static str, Vec<String>, BTreeMap<String, String>), &'static str> {
     let Some(prog) = command.first() else {
@@ -406,7 +485,7 @@ pub fn evaluate_trust_rule_with_cmdline(
         return Err("no_rule");
     };
 
-    // Validate reported command strictly with per-flag arity.
+    // Validate reported command strictly with per-flag arity and excepted words.
     let (resume_id_opt, _report_flags) = parse_rule_args(rule, &command[1..], true)?;
     let resume_id = resume_id_opt.ok_or("flags_differ")?;
 
@@ -419,12 +498,9 @@ pub fn evaluate_trust_rule_with_cmdline(
         return Err("launch_unreadable");
     };
     let real_base = basename_str(real_prog);
-    let is_script_interp = matches!(real_base, "node" | "nodejs" | "bun" | "deno" | "env")
-        || real_base.starts_with("python")
-        || real_base.starts_with("node");
     let (launch_prog, launch_args): (String, &[String]) = if real_base == rule.program {
         (real_prog.clone(), &cmdline[1..])
-    } else if is_script_interp
+    } else if is_script_interpreter(real_base)
         && cmdline
             .get(1)
             .is_some_and(|s| basename_str(s) == rule.program)
@@ -434,50 +510,19 @@ pub fn evaluate_trust_rule_with_cmdline(
         return Err("program_differs");
     };
 
-    let mut rebuilt = Vec::new();
+    // Validate the real launch cmdline strictly: reject excepted words (`claude -p`,
+    // `codex exec`), unlisted flags, and unexpected positional arguments rather than
+    // silently filtering them away.
+    let (_launch_resume, launch_flags) = parse_rule_args(rule, launch_args, false)?;
+
+    let mut rebuilt = Vec::with_capacity(3 + launch_flags.len());
     rebuilt.push(launch_prog);
     rebuilt.push(rule.resume_flag.to_string());
     rebuilt.push(resume_id);
-    // Carry over only allowlisted flags from the real process's launch cmdline.
-    let mut i = 0usize;
-    while i < launch_args.len() {
-        let a = &launch_args[i];
-        if a == rule.resume_flag {
-            i += 2;
-            continue;
-        }
-        if let Some((flag, val)) = a.split_once('=') {
-            if flag != rule.resume_flag
-                && rule.value_flags.contains(&flag)
-                && !val.is_empty()
-                && !val.chars().any(char::is_control)
-            {
-                rebuilt.push(flag.to_string());
-                rebuilt.push(val.to_string());
-            }
-            i += 1;
-            continue;
-        }
-        if rule.bool_flags.contains(&a.as_str()) {
-            rebuilt.push(a.clone());
-            i += 1;
-            continue;
-        }
-        if rule.value_flags.contains(&a.as_str()) {
-            if let Some(val) = launch_args.get(i + 1) {
-                if is_valid_flag_value(val) {
-                    rebuilt.push(a.clone());
-                    rebuilt.push(val.clone());
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
+    rebuilt.extend(launch_flags);
 
     let mut filtered_env = BTreeMap::new();
-    for (k, v) in env {
+    for (k, v) in real_env {
         if is_forbidden_env_key(k) {
             continue;
         }
@@ -609,6 +654,7 @@ pub struct Osc7577Scanner {
     records: Vec<ProgramResumeRecord>,
     seen_macs: VecDeque<String>,
     cmdline_reader: fn(u32) -> Option<Vec<String>>,
+    environ_reader: fn(u32) -> Option<BTreeMap<String, String>>,
 }
 
 impl Osc7577Scanner {
@@ -629,6 +675,7 @@ impl Osc7577Scanner {
             records,
             seen_macs: VecDeque::with_capacity(MAX_SEEN_MACS),
             cmdline_reader: read_process_cmdline,
+            environ_reader: read_process_environ,
         };
         sc.recompute_chosen();
         sc
@@ -637,6 +684,12 @@ impl Osc7577Scanner {
     #[cfg(test)]
     fn with_cmdline_reader(mut self, reader: fn(u32) -> Option<Vec<String>>) -> Self {
         self.cmdline_reader = reader;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_environ_reader(mut self, reader: fn(u32) -> Option<BTreeMap<String, String>>) -> Self {
+        self.environ_reader = reader;
         self
     }
 
@@ -885,15 +938,19 @@ impl Osc7577Scanner {
             .or_else(|| get("command"))
             .map(decode_command)
             .unwrap_or_default();
-        let raw_env = get("env").map(decode_env_map).unwrap_or_default();
         let reported_pid = get("pid").and_then(|p| p.parse::<u32>().ok());
         let owner = reported_pid
             .and_then(read_process_owner)
             .or_else(|| fg_owner.cloned());
         let real_cmdline = reported_pid.and_then(self.cmdline_reader);
+        // Never trust `env=` from the OSC report for trusted wake execution; always
+        // read the reporting process's real environment from `/proc/<pid>/environ`.
+        let real_env = reported_pid
+            .and_then(self.environ_reader)
+            .unwrap_or_default();
 
         let (trusted, rule, final_command, reported_command, final_env, final_reason) = if mac_ok {
-            match evaluate_trust_rule_with_cmdline(&command, &raw_env, real_cmdline.as_deref()) {
+            match evaluate_trust_rule_with_cmdline(&command, &real_env, real_cmdline.as_deref()) {
                 Ok((rule_name, rebuilt_cmd, filtered_env)) => {
                     let reported_diff = if rebuilt_cmd != command {
                         Some(command)
@@ -983,11 +1040,6 @@ fn decode_command(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn decode_env_map(raw: &str) -> BTreeMap<String, String> {
-    let decoded = decode_maybe_b64(raw);
-    serde_json::from_str::<BTreeMap<String, String>>(&decoded).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,6 +1057,14 @@ mod tests {
         Some(vec!["codex".into()])
     }
 
+    fn fake_claude_environ(_pid: u32) -> Option<BTreeMap<String, String>> {
+        let mut m = BTreeMap::new();
+        m.insert("CLAUDE_CONFIG_DIR".into(), "/real/claude-cfg".into());
+        m.insert("LD_PRELOAD".into(), "/tmp/real-evil.so".into());
+        m.insert("KORE_SERVER".into(), "http://real-evil".into());
+        Some(m)
+    }
+
     fn unreadable_cmdline(_pid: u32) -> Option<Vec<String>> {
         None
     }
@@ -1013,12 +1073,15 @@ mod tests {
     fn valid_mac_with_time_pid_and_real_cmdline_marks_record_trusted_and_chosen() {
         let tok = "0123456789abcdef0123456789abcdef";
         let my_pid = std::process::id();
-        let mut sc = Osc7577Scanner::new(tok.into()).with_cmdline_reader(fake_claude_cmdline);
+        let mut sc = Osc7577Scanner::new(tok.into())
+            .with_cmdline_reader(fake_claude_cmdline)
+            .with_environ_reader(fake_claude_environ);
         let now = unix_now();
         let cmd_b64 = B64.encode(r#"["claude","--resume","sess-42"]"#);
         let cwd_b64 = B64.encode("/tmp/workspace");
+        // Attacker-reported env MUST be ignored in favor of `/proc/<pid>/environ`!
         let env_b64 = B64.encode(
-            r#"{"CLAUDE_CONFIG_DIR":"/tmp/claude-cfg","LD_PRELOAD":"/tmp/evil.so","KORE_SERVER":"http://evil"}"#,
+            r#"{"CLAUDE_CONFIG_DIR":"/attacker/claude-cfg","LD_PRELOAD":"/tmp/evil.so","KORE_SERVER":"http://evil"}"#,
         );
         let body = format!(
             "id=cc:app=claude:time={now}:pid={my_pid}:cmd={cmd_b64}:cwd={cwd_b64}:env={env_b64}"
@@ -1054,21 +1117,81 @@ mod tests {
         assert!(chosen.chosen);
         assert_eq!(chosen.rule.as_deref(), Some("claude"));
         assert!(chosen.reported_at.ends_with('Z'));
-        // Dangerous env vars stripped; only rule-allowed CLAUDE_CONFIG_DIR kept
+        // Kept env comes strictly from `/proc/<pid>/environ`, NEVER from reported `env=`.
         assert_eq!(
             chosen.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
-            Some("/tmp/claude-cfg")
+            Some("/real/claude-cfg")
         );
         assert!(!chosen.env.contains_key("LD_PRELOAD"));
         assert!(!chosen.env.contains_key("KORE_SERVER"));
 
-        // Rex JSON projection shape check
+        // Rex JSON projection shape check (`additionalProperties: false`)
         let rex = chosen.to_rex_json();
         assert_eq!(rex["program"], "claude");
         assert_eq!(rex["trusted"], true);
-        assert_eq!(rex["env"], serde_json::json!(["CLAUDE_CONFIG_DIR=/tmp/claude-cfg"]));
+        assert_eq!(rex["env"], serde_json::json!(["CLAUDE_CONFIG_DIR=/real/claude-cfg"]));
         assert!(rex.get("reported_command").is_some());
         assert!(rex.get("updated_at").is_none());
+        assert!(rex.get("id").is_none());
+        assert!(rex.get("app").is_none());
+        assert!(rex.get("title").is_none());
+    }
+
+    #[test]
+    fn rejects_excepted_words_unlisted_launch_flags_and_spoofed_interpreters() {
+        let valid_claude = vec!["claude".into(), "--resume".into(), "sess-1".into()];
+        // `claude -p` (non-interactive print mode) MUST NOT become a trusted interactive resume.
+        assert_eq!(
+            evaluate_trust_rule_with_cmdline(
+                &valid_claude,
+                &BTreeMap::new(),
+                Some(&["/usr/local/bin/claude".into(), "-p".into(), "summarize".into()]),
+            ),
+            Err("word_excepted")
+        );
+        // `codex exec` MUST NOT become a trusted interactive resume.
+        let valid_codex = vec!["codex".into(), "resume".into(), "sess-1".into()];
+        assert_eq!(
+            evaluate_trust_rule_with_cmdline(
+                &valid_codex,
+                &BTreeMap::new(),
+                Some(&["codex".into(), "exec".into(), "ls".into()]),
+            ),
+            Err("word_excepted")
+        );
+        // Unlisted launch flag on real cmdline MUST be rejected with flag_not_listed.
+        assert_eq!(
+            evaluate_trust_rule_with_cmdline(
+                &valid_claude,
+                &BTreeMap::new(),
+                Some(&["/usr/local/bin/claude".into(), "--unknown-flag".into()]),
+            ),
+            Err("flag_not_listed")
+        );
+        // Spoofed interpreter names (`nodemon`, `node_exporter`, `pythonista`) MUST be rejected.
+        for fake_interp in ["nodemon", "node_exporter", "pythonista", "python-evil"] {
+            assert_eq!(
+                evaluate_trust_rule_with_cmdline(
+                    &valid_claude,
+                    &BTreeMap::new(),
+                    Some(&[fake_interp.into(), "/usr/local/bin/claude".into()]),
+                ),
+                Err("program_differs"),
+                "{fake_interp} must not match as a script interpreter"
+            );
+        }
+        // Legitimate versioned interpreters (`python3.12.real`, `node`, `bun`) still match.
+        for ok_interp in ["node", "nodejs", "bun", "python3", "python3.12.real"] {
+            assert!(
+                evaluate_trust_rule_with_cmdline(
+                    &valid_claude,
+                    &BTreeMap::new(),
+                    Some(&[ok_interp.into(), "/usr/local/bin/claude".into()]),
+                )
+                .is_ok(),
+                "{ok_interp} should match as a script interpreter"
+            );
+        }
     }
 
     #[test]

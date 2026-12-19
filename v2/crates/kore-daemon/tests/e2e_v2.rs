@@ -1082,17 +1082,41 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    // Rex GET /program-resume returns records newest-first and omits `trusted` when false.
-    assert_eq!(resume_records[0]["id"], "agent-1");
+    // Rex GET /program-resume returns records newest-first, omits `trusted` when false,
+    // and enforces strict `additionalProperties: false` schema (no `id`/`app`/`title`).
+    let allowed_keys = [
+        "chosen",
+        "command",
+        "cwd",
+        "env",
+        "owner",
+        "program",
+        "reported_at",
+        "reported_command",
+        "rule",
+        "source",
+        "trusted",
+        "untrusted_reason",
+    ];
+    for rec in &resume_records {
+        let obj = rec.as_object().expect("program resume record must be JSON object");
+        for k in obj.keys() {
+            assert!(
+                allowed_keys.contains(&k.as_str()),
+                "unexpected non-Rex property {k:?} in program_resume_records: {rec}"
+            );
+        }
+    }
+    assert_eq!(resume_records[0]["program"], "claude");
     let forged = resume_records
         .iter()
-        .find(|r| r["id"] == "forged")
+        .find(|r| r["untrusted_reason"] == "invalid_mac")
         .expect("forged OSC 7577 record should be tracked as untrusted");
     assert!(forged.get("trusted").is_none());
     assert_eq!(forged["untrusted_reason"], "invalid_mac");
     let sh_rec = resume_records
         .iter()
-        .find(|r| r["id"] == "sh-cmd")
+        .find(|r| r["program"] == "sh")
         .expect("non-allowlisted command should be recorded as untrusted");
     assert!(sh_rec.get("trusted").is_none());
     assert_eq!(sh_rec["untrusted_reason"], "missing_pid");
@@ -1100,7 +1124,7 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
     // Signed allowlisted command emitted without mandatory `pid=` MUST be rejected as missing_pid.
     let no_pid_rec = resume_records
         .iter()
-        .find(|r| r["id"] == "agent-1")
+        .find(|r| r["program"] == "claude")
         .expect("signed OSC 7577 record without pid= should still be recorded");
     assert!(no_pid_rec.get("trusted").is_none());
     assert_eq!(no_pid_rec["untrusted_reason"], "missing_pid");

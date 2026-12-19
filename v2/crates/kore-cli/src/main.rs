@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
-use kore_daemon::{serve as serve_daemon, DaemonConfig};
+use kore_daemon::{serve_with_lock as serve_daemon_with_lock, DaemonConfig};
 use kore_proto::auth::generate_token;
 use kore_proto::{APP_VERSION, PROTOCOL_VERSION};
 use kore_relay::serve as serve_relay;
@@ -92,10 +92,10 @@ enum Command {
         #[arg(long)]
         bind: Option<SocketAddr>,
         /// Allow plaintext HTTP/WS on a non-loopback --bind address
-        #[arg(long, env = "KORE_ALLOW_PLAINTEXT")]
+        #[arg(long, env = "KORE_ALLOW_PLAINTEXT", value_parser = clap::builder::BoolishValueParser::new())]
         allow_plaintext: bool,
         /// Allow running PTY shells as root (uid 0)
-        #[arg(long, env = "KORE_ALLOW_ROOT")]
+        #[arg(long, env = "KORE_ALLOW_ROOT", value_parser = clap::builder::BoolishValueParser::new())]
         allow_root: bool,
         #[arg(long, env = "KORE_HOST_ID")]
         host_id: Option<String>,
@@ -372,6 +372,21 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
+fn read_nonempty_token_with_retry(tok_path: &std::path::Path) -> Result<String> {
+    for attempt in 0..25 {
+        kore_proto::fs_sec::verify_private_file(tok_path)?;
+        let existing = std::fs::read_to_string(tok_path)?;
+        let t = existing.trim();
+        if !t.is_empty() {
+            return Ok(t.to_string());
+        }
+        if attempt < 24 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    anyhow::bail!("token file {} is empty", tok_path.display());
+}
+
 fn load_or_create_token(explicit: Option<&str>, runtime_dir: &std::path::Path) -> Result<String> {
     // Always verify/create private 0700 runtime directory before touching secrets.
     kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
@@ -380,17 +395,16 @@ fn load_or_create_token(explicit: Option<&str>, runtime_dir: &std::path::Path) -
     }
     let tok_path = runtime_dir.join("token");
     if tok_path.exists() {
-        kore_proto::fs_sec::verify_private_file(&tok_path)?;
-        let existing = std::fs::read_to_string(&tok_path)?;
-        let t = existing.trim();
-        if !t.is_empty() {
-            return Ok(t.to_string());
-        }
-        anyhow::bail!("token file {} is empty", tok_path.display());
+        return read_nonempty_token_with_retry(&tok_path);
     }
     let tok = generate_token();
-    kore_proto::fs_sec::write_private_file_new(&tok_path, format!("{tok}\n").as_bytes())?;
-    Ok(tok)
+    match kore_proto::fs_sec::write_private_file_new(&tok_path, format!("{tok}\n").as_bytes()) {
+        Ok(()) => Ok(tok),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_nonempty_token_with_retry(&tok_path)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn color_enabled_for_stream(color: ColorWhen, is_tty: bool) -> bool {
@@ -464,11 +478,16 @@ fn try_autostart_local_daemon(
         .stderr(std::process::Stdio::from(err_file));
     #[cfg(unix)]
     {
-        // Honour explicit root opt-in via KORE_ALLOW_ROOT only; never bypass
-        // `kore daemon`'s root guard silently when euid == 0 without opt-in.
+        // Honour explicit root opt-in via KORE_ALLOW_ROOT only (matching BoolishValueParser);
+        // never bypass `kore daemon`'s root guard silently when euid == 0 without opt-in.
         let env_allow_root = std::env::var("KORE_ALLOW_ROOT")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "y" | "yes" | "t" | "true" | "on"
+                )
+            });
         if env_allow_root {
             cmd.arg("--allow-root");
         }
@@ -488,6 +507,7 @@ fn try_autostart_local_daemon(
     let poll_budget = timeout;
     let deadline = std::time::Instant::now() + poll_budget;
     let mut child_waited = false;
+    let mut early_exit: Option<(std::process::ExitStatus, String)> = None;
     loop {
         #[cfg(unix)]
         if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
@@ -501,19 +521,16 @@ fn try_autostart_local_daemon(
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                let lock_contested = detail.contains("daemon already running")
-                    || detail.contains("acquire daemon lock");
-                if lock_contested {
-                    // Another concurrent CLI autostart won the flock; keep polling
-                    // for the winner's socket until our deadline expires.
-                    let _ = std::fs::remove_file(&err_log_path);
-                } else {
-                    let _ = std::fs::remove_file(&err_log_path);
-                    if detail.is_empty() {
-                        return Err(format!("daemon exited early with {status}"));
-                    }
+                let _ = std::fs::remove_file(&err_log_path);
+                // Hard local config refusal (e.g. root without --allow-root) cannot be
+                // won by a sibling autostart; fail fast. Any other early exit may be a
+                // lost concurrent startup race, so keep polling the socket until deadline.
+                let hard_refusal = detail.contains("refusing to run kore-daemon")
+                    || detail.contains("refusing plaintext");
+                if hard_refusal {
                     return Err(format!("daemon exited early ({status}): {detail}"));
                 }
+                early_exit = Some((status, detail));
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -521,11 +538,19 @@ fn try_autostart_local_daemon(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let detail = std::fs::read_to_string(&err_log_path)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let _ = std::fs::remove_file(&err_log_path);
+    let detail = if let Some((status, detail)) = early_exit {
+        if detail.is_empty() {
+            return Err(format!("daemon exited early with {status}"));
+        }
+        return Err(format!("daemon exited early ({status}): {detail}"));
+    } else {
+        let d = std::fs::read_to_string(&err_log_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let _ = std::fs::remove_file(&err_log_path);
+        d
+    };
     if detail.is_empty() {
         Err(format!("timed out after {poll_budget:?} waiting for daemon socket"))
     } else {
@@ -674,6 +699,16 @@ fn invoked_command_usage(args: &[String]) -> (String, String) {
     (path.join(" "), usage_line)
 }
 
+fn format_clap_error_body(e: &clap::Error) -> String {
+    let raw = e.to_string();
+    let body = raw
+        .split("\n\nUsage:")
+        .next()
+        .unwrap_or(&raw)
+        .trim();
+    body.strip_prefix("error: ").unwrap_or(body).to_string()
+}
+
 #[tokio::main]
 async fn main() {
     pre_init_stderr_color_from_args();
@@ -689,15 +724,9 @@ async fn main() {
                 }
                 _ => {
                     let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
-                    let raw = e.to_string();
-                    let first_line = raw
-                        .lines()
-                        .next()
-                        .unwrap_or(&raw)
-                        .strip_prefix("error: ")
-                        .unwrap_or(&raw);
+                    let err_body = format_clap_error_body(&e);
                     eprintln!(
-                        "{} {first_line}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
+                        "{} {err_body}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
                         format_error_prefix()
                     );
                     std::process::exit(exit::EXIT_USAGE);
@@ -768,6 +797,12 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
             }
             let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
+            // Acquire the exclusive daemon lock BEFORE reading or creating `token`
+            // so concurrent first-run autostarts never race on O_EXCL token creation.
+            kore_proto::fs_sec::ensure_private_dir(&rdir)?;
+            let lock_path = rdir.join("daemon.lock");
+            let daemon_lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
+                .map_err(|e| anyhow::anyhow!("acquire daemon lock {}: {e}", lock_path.display()))?;
             let daemon_token = load_or_create_token(tok, &rdir)?;
             let tok_path = rdir.join("token");
             let hn = default_hostname();
@@ -785,17 +820,20 @@ async fn run_main(cli: Cli) -> Result<()> {
                     rdir.display()
                 );
             }
-            serve_daemon(DaemonConfig {
-                bind,
-                host_id: hid,
-                label: lbl,
-                token: daemon_token,
-                runtime_dir: rdir,
-                relay_url: relay,
-                relay_token,
-                peers,
-                join_url: join,
-            })
+            serve_daemon_with_lock(
+                DaemonConfig {
+                    bind,
+                    host_id: hid,
+                    label: lbl,
+                    token: daemon_token,
+                    runtime_dir: rdir,
+                    relay_url: relay,
+                    relay_token,
+                    peers,
+                    join_url: join,
+                },
+                daemon_lock,
+            )
             .await
         }
         Command::Relay { bind } => {
@@ -917,9 +955,9 @@ async fn run_main(cli: Cli) -> Result<()> {
             let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
             net_cmds::cmd_open(&c, &url, false).await
         }
-        Command::Events { json: _ } => {
+        Command::Events { json } => {
             let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
-            ws::stream_events(&c).await
+            ws::stream_events(&c, json).await
         }
         Command::Wait { target, wait_for, node, json } => {
             let wait_dur = match wait_for {
@@ -1123,5 +1161,27 @@ mod tests {
         let (path, usage) = invoked_command_usage(&["kore".into(), "ls".into()]);
         assert_eq!(path, "kore ls");
         assert!(usage.starts_with("kore ls"), "unexpected usage: {usage}");
+
+        // L5(b): Missing-arg clap errors preserve detail lines such as `<COMMAND>...`.
+        let Err(err) = Cli::try_parse_from(["kore", "run"]) else {
+            panic!("expected clap parse error for missing command");
+        };
+        let body = format_clap_error_body(&err);
+        assert!(
+            body.contains("<COMMAND>..."),
+            "clap error body dropped missing argument details: {body:?}"
+        );
+    }
+
+    #[test]
+    fn daemon_boolish_env_flags_accept_1_and_0() {
+        // L3: `BoolishValueParser` accepts `1`/`0`/`true`/`false` for KORE_ALLOW_ROOT/PLAINTEXT.
+        let p = clap::builder::BoolishValueParser::new();
+        use clap::builder::TypedValueParser as _;
+        let cmd = Cli::command();
+        assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("1")).unwrap(), true);
+        assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("0")).unwrap(), false);
+        assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("true")).unwrap(), true);
+        assert_eq!(p.parse_ref(&cmd, None, std::ffi::OsStr::new("yes")).unwrap(), true);
     }
 }
