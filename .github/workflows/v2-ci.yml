@@ -23,10 +23,13 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LIBGHOSTTY_VT_VERSION: "1.1.0"
-      LIBGHOSTTY_VT_PREFIX: "${{ runner.temp }}/libghostty-vt-1.1.0-gnu"
       RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
+
+      # The runner context is not available in job-level env, so the prefix is set here.
+      - name: Choose the libghostty-vt install prefix
+        run: echo "LIBGHOSTTY_VT_PREFIX=$RUNNER_TEMP/libghostty-vt-1.1.0-gnu" >> "$GITHUB_ENV"
 
       - name: Restore cached libghostty-vt 1.1.0 static library
         id: cache-ghostty
