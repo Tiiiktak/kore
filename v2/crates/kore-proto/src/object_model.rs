@@ -1263,25 +1263,94 @@ impl LocalPty {
     }
 }
 
-/// The result of [`ObjectModelStore::reconcile_boot`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The plan of boot steps 3 and 4 that [`ObjectModelStore::reconcile_boot`]
+/// made. Its fields are private and it has no other constructor, so a plan
+/// only ever comes from `reconcile_boot`, inside the [`UnappliedBoot`] that
+/// also holds the store it was made for. Read it with the accessors.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootReconciliation {
+    removed: Vec<RemovedBlock>,
+    dormant: Vec<BlockId>,
+    exited: Vec<BlockId>,
+    reap: Vec<BlockId>,
+    delete_checkpoints: Vec<BlockId>,
+    foreign: Vec<(BlockId, NodeId)>,
+}
+
+impl BootReconciliation {
+    fn empty() -> Self {
+        Self { removed: Vec::new(), dormant: Vec::new(), exited: Vec::new(), reap: Vec::new(), delete_checkpoints: Vec::new(), foreign: Vec::new() }
+    }
+
     /// Store blocks with no PTY and no checkpoint, removed from the store.
-    pub removed: Vec<RemovedBlock>,
+    pub fn removed(&self) -> &[RemovedBlock] {
+        &self.removed
+    }
+
     /// Local blocks that stay dormant.
-    pub dormant: Vec<BlockId>,
+    pub fn dormant(&self) -> &[BlockId] {
+        &self.dormant
+    }
+
     /// Local blocks kept open after their program exited
     /// ([`BlockEntity::last_exit`]). They stay exited, never dormant.
-    pub exited: Vec<BlockId>,
+    pub fn exited(&self) -> &[BlockId] {
+        &self.exited
+    }
+
     /// Running PTYs homed on this node that the store doesn't name. The
     /// daemon hangs them up and removes their sockets.
-    pub reap: Vec<BlockId>,
+    pub fn reap(&self) -> &[BlockId] {
+        &self.reap
+    }
+
     /// Checkpoints homed on this node that the store doesn't name. The
     /// daemon deletes them.
-    pub delete_checkpoints: Vec<BlockId>,
+    pub fn delete_checkpoints(&self) -> &[BlockId] {
+        &self.delete_checkpoints
+    }
+
     /// PTYs and checkpoints homed on another daemon. They are left as they
     /// are until that home's ID list arrives over the peer link (boot step 5).
-    pub foreign: Vec<(BlockId, NodeId)>,
+    pub fn foreign(&self) -> &[(BlockId, NodeId)] {
+        &self.foreign
+    }
+}
+
+/// A store whose boot plan is made but not yet carried out: what
+/// [`ObjectModelStore::reconcile_boot`] returns. It pairs the plan with the
+/// store it was made for, so neither can be used with another. The daemon
+/// hangs up every PTY in [`BootReconciliation::reap`], deletes every
+/// checkpoint in [`BootReconciliation::delete_checkpoints`], and then calls
+/// [`Self::applied`].
+#[derive(Debug, Clone, PartialEq)]
+#[must_use = "carry out the plan's reaps and deletions, then call applied"]
+pub struct UnappliedBoot {
+    store: ObjectModelStore,
+    plan: BootReconciliation,
+}
+
+impl UnappliedBoot {
+    pub fn plan(&self) -> &BootReconciliation {
+        &self.plan
+    }
+
+    /// The reconciled store, for the `check_invariants` the daemon runs
+    /// before boot step 6.
+    pub fn store(&self) -> &ObjectModelStore {
+        &self.store
+    }
+
+    /// Acknowledges the plan: the daemon has hung up every PTY in its
+    /// `reap` and deleted every checkpoint in its `delete_checkpoints`.
+    /// They are removed from `local`, the PTY manager's current state,
+    /// which the daemon keeps passing to [`BootedStore::reconcile_home_list`].
+    pub fn applied(self, local: &mut BTreeMap<BlockId, LocalPty>) -> BootedStore {
+        for id in self.plan.reap.iter().chain(&self.plan.delete_checkpoints) {
+            local.remove(id);
+        }
+        BootedStore(self.store)
+    }
 }
 
 fn remove_leaf(node: TreeNode, id: &BlockId) -> Option<TreeNode> {
@@ -1386,9 +1455,10 @@ impl ObjectModelStore {
     /// answers. The store is the only record of which session a block
     /// belongs to; the shim's `session_id` is ignored. Its `home_node_id`
     /// is read only to decide whose store may claim the PTY: one homed on
-    /// another daemon is never reaped here.
-    pub fn reconcile_boot(&mut self, local: &BTreeMap<BlockId, LocalPty>) -> BootReconciliation {
-        let mut out = BootReconciliation::default();
+    /// another daemon is never reaped here. It takes the store and returns
+    /// it with the plan ([`UnappliedBoot`]), the only way to a [`BootedStore`].
+    pub fn reconcile_boot(mut self, local: &BTreeMap<BlockId, LocalPty>) -> UnappliedBoot {
+        let mut out = BootReconciliation::empty();
         let ours: Vec<(BlockId, bool)> = self
             .blocks
             .iter()
@@ -1415,7 +1485,7 @@ impl ObjectModelStore {
                 },
             }
         }
-        out
+        UnappliedBoot { store: self, plan: out }
     }
 
     /// Home side of boot step 5: the IDs the home sends a node when their
@@ -1457,35 +1527,65 @@ impl ObjectModelStore {
 }
 
 /// A store whose boot reconciliation ([`ObjectModelStore::reconcile_boot`],
-/// boot steps 3 and 4) is complete. Only [`BootReconciliation::applied`]
-/// makes one, and only a `BootedStore` can take a home's boot step 5 list
+/// boot steps 3 and 4) is complete. Only [`UnappliedBoot::applied`] makes
+/// one, and only a `BootedStore` can take a home's boot step 5 list
 /// ([`Self::reconcile_home_list`]), so no home list can be read before
 /// boot step 4. The type records that the caller acknowledged the reaps
 /// and checkpoint deletions of the plan; it can't prove the PTYs were
 /// actually hung up or the files deleted. The daemon must do that before
 /// calling `applied`.
+///
+/// The only path:
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use kore_proto::object_model::{BlockId, LocalPty, ObjectModelStore};
+/// let mut local: BTreeMap<BlockId, LocalPty> = BTreeMap::new();
+/// let pending = ObjectModelStore::new("h".into(), "n".into()).reconcile_boot(&local);
+/// assert!(pending.plan().reap().is_empty());
+/// let _booted = pending.applied(&mut local);
+/// ```
+///
+/// No plan can be made any other way:
+///
+/// ```compile_fail,E0599
+/// use kore_proto::object_model::BootReconciliation;
+/// let _plan = BootReconciliation::default();
+/// ```
+///
+/// ```compile_fail,E0451
+/// use kore_proto::object_model::BootReconciliation;
+/// let _plan = BootReconciliation { removed: vec![], dormant: vec![], exited: vec![], reap: vec![], delete_checkpoints: vec![], foreign: vec![] };
+/// ```
+///
+/// A plan can't be paired with another store, and a `BootedStore` can't be
+/// built directly:
+///
+/// ```compile_fail,E0451
+/// use kore_proto::object_model::{ObjectModelStore, UnappliedBoot};
+/// let a = ObjectModelStore::new("h".into(), "n".into()).reconcile_boot(&Default::default());
+/// let other = ObjectModelStore::new("h2".into(), "n2".into());
+/// let _mixed = UnappliedBoot { store: other, plan: a.plan().clone() };
+/// ```
+///
+/// ```compile_fail,E0423
+/// use kore_proto::object_model::{BootedStore, ObjectModelStore};
+/// let _booted = BootedStore(ObjectModelStore::new("h".into(), "n".into()));
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct BootedStore(ObjectModelStore);
-
-impl BootReconciliation {
-    /// Acknowledges this plan for `store`, the store `reconcile_boot` ran
-    /// on: the daemon has hung up every PTY in [`Self::reap`] and deleted
-    /// every checkpoint in [`Self::delete_checkpoints`]. They are removed
-    /// from `local`, the PTY manager's current state, which the daemon
-    /// keeps passing to [`BootedStore::reconcile_home_list`].
-    pub fn applied(self, store: ObjectModelStore, local: &mut BTreeMap<BlockId, LocalPty>) -> BootedStore {
-        for id in self.reap.iter().chain(&self.delete_checkpoints) {
-            local.remove(id);
-        }
-        BootedStore(store)
-    }
-}
 
 impl BootedStore {
     pub fn store(&self) -> &ObjectModelStore {
         &self.0
     }
 
+    /// Full access for the daemon's runtime changes. A synchronous write
+    /// applies a change to a copy of the store and swaps the copy in once
+    /// it is on disk ([`FlushAction::Sync`]), which replaces the whole
+    /// store, so this can't be narrowed to a set of mutations. That leaves
+    /// one hole: `std::mem::replace` through it could swap in a store that
+    /// never booted. The daemon only ever swaps in a copy of this store.
     pub fn store_mut(&mut self) -> &mut ObjectModelStore {
         &mut self.0
     }
@@ -1586,7 +1686,7 @@ pub struct GiveUp {
     pub rewrite_home: NodeId,
 }
 
-/// The result of [`ObjectModelStore::reconcile_home_list`].
+/// The result of [`BootedStore::reconcile_home_list`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HomeListReconciliation {
     /// Listed blocks this node still runs; the home removes the rest with
@@ -8044,7 +8144,7 @@ mod tests {
 
     #[test]
     fn boot_reconciliation_keeps_live_dormant_and_reaps_unknown() {
-        let mut store = sample_store();
+        let store = sample_store();
         let here = Some(NodeId::from("n-local"));
         let hub = NodeId::from("n-hub");
         // b(2) runs on another node; b(1) is live, b(3) has a checkpoint, b(4)
@@ -8063,19 +8163,22 @@ mod tests {
         ]
         .into();
         let before = store.sessions[0].revision;
-        let r = store.reconcile_boot(&local);
+        let pending = store.reconcile_boot(&local);
+        let (r, store) = (pending.plan(), pending.store());
         store.check_invariants().unwrap();
-        assert_eq!(r.dormant, [b(3)]);
-        assert_eq!(r.reap, [b(9), b(10)], "an unknown live PTY homed here is hung up");
-        assert_eq!(r.delete_checkpoints, [b(8)], "an unknown checkpoint homed here is deleted");
-        assert_eq!(r.foreign, [(b(11), hub.clone()), (b(12), hub)], "PTYs homed elsewhere wait for their home's list");
-        let removed: Vec<_> = r.removed.iter().map(|x| x.window_id.is_some()).collect();
+        assert_eq!(r.dormant(), [b(3)]);
+        assert_eq!(r.reap(), [b(9), b(10)], "an unknown live PTY homed here is hung up");
+        assert_eq!(r.delete_checkpoints(), [b(8)], "an unknown checkpoint homed here is deleted");
+        assert_eq!(r.foreign(), [(b(11), hub.clone()), (b(12), hub)], "PTYs homed elsewhere wait for their home's list");
+        let removed: Vec<_> = r.removed().iter().map(|x| x.window_id.is_some()).collect();
         assert_eq!(removed, [true, false], "b(4) was placed, b(5) detached");
         assert!(store.block(&b(2)).is_some(), "remote blocks are left to their node");
         assert_eq!(store.sessions[0].revision, before + 1);
-        // Then restore and write back once.
-        let live = store.restore().persist(|_| Ok::<_, ()>(())).unwrap();
-        assert_eq!(live.sessions[0].revision, before + 1 + REVISION_RESTORE_JUMP);
+        // Then apply, restore, and write back once.
+        let mut local = local;
+        let live = pending.applied(&mut local).persist_restored(|_| Ok::<_, ()>(())).unwrap();
+        assert_eq!(live.store().sessions[0].revision, before + 1 + REVISION_RESTORE_JUMP);
+        assert!(!local.contains_key(&b(9)) && !local.contains_key(&b(8)), "applied reaps leave the PTY map");
     }
 
     #[test]
@@ -8091,16 +8194,17 @@ mod tests {
             (b(5), LocalPty::Live { home: None }),
         ]
         .into();
-        let r = store.reconcile_boot(&local);
-        assert_eq!(r.exited, [b(1)]);
-        assert!(r.dormant.is_empty(), "never dormant: input to it is still discarded");
-        assert!(r.removed.is_empty());
+        let pending = store.reconcile_boot(&local);
+        let r = pending.plan();
+        assert_eq!(r.exited(), [b(1)]);
+        assert!(r.dormant().is_empty(), "never dormant: input to it is still discarded");
+        assert!(r.removed().is_empty());
         // Even with the checkpoint gone it stays, exited, in its place.
         let mut store = sample_store();
         store.blocks.iter_mut().find(|e| e.block_id == b(1)).unwrap().last_exit = Some(LastExit { exit_code: 0, error: None });
-        let r = store.reconcile_boot(&BTreeMap::new());
-        assert_eq!(r.exited, [b(1)]);
-        assert!(store.block(&b(1)).is_some());
+        let pending = store.reconcile_boot(&BTreeMap::new());
+        assert_eq!(pending.plan().exited(), [b(1)]);
+        assert!(pending.store().block(&b(1)).is_some());
     }
 
     #[test]
@@ -8428,9 +8532,10 @@ mod tests {
     }
 
     /// Boot steps 3 and 4, acknowledged: the only way to a [`BootedStore`].
-    fn boot(mut store: ObjectModelStore, local: &mut BTreeMap<BlockId, LocalPty>) -> (BootedStore, BootReconciliation) {
-        let plan = store.reconcile_boot(local);
-        (plan.clone().applied(store, local), plan)
+    fn boot(store: ObjectModelStore, local: &mut BTreeMap<BlockId, LocalPty>) -> (BootedStore, BootReconciliation) {
+        let pending = store.reconcile_boot(local);
+        let plan = pending.plan().clone();
+        (pending.applied(local), plan)
     }
 
     #[test]
@@ -8448,7 +8553,7 @@ mod tests {
         let (mut booted, r) = boot(peer.clone(), &mut rewritten);
         assert!(r.reap.is_empty() && r.foreign == [(b(5), hub.clone())], "{r:?}");
         let not_rewritten: BTreeMap<BlockId, LocalPty> = [(b(5), LocalPty::Live { home: None })].into();
-        assert_eq!(peer.clone().reconcile_boot(&not_rewritten).reap, [b(5)], "why the rewrite must come first");
+        assert_eq!(peer.clone().reconcile_boot(&not_rewritten).plan().reap(), [b(5)], "why the rewrite must come first");
         let h = booted.reconcile_home_list(&hub, &[b(5)].into(), &mut rewritten);
         assert_eq!((h.running.as_slice(), h.reap.len()), (std::slice::from_ref(&b(5)), 0));
 
