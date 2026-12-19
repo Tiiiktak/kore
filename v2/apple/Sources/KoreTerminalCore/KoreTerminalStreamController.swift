@@ -382,6 +382,58 @@ public final class KoreTerminalStreamController: ObservableObject {
         }
     }
 
+    // MARK: - Keyboard, text and paste
+
+    /// Encodes a key with the pane's engine (or, without one, from the
+    /// daemon's mode bits) and sends it. Returns false when the key sends
+    /// nothing in the current modes, or nothing could be sent.
+    @discardableResult
+    public func sendKey(blockID: String, _ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Bool {
+        let bytes = encodeKey(blockID: blockID, event, optionAsAlt: optionAsAlt)
+        guard !bytes.isEmpty else { return false }
+        return sendInput(blockID: blockID, bytes: bytes)
+    }
+
+    /// The bytes `sendKey` would send.
+    public func encodeKey(blockID: String, _ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Data {
+        if let engine = streams[blockID]?.render?.engine {
+            return engine.encodeKey(event, optionAsAlt: optionAsAlt)
+        }
+        let options = KoreKeyEncoderOptions(modeBits: panes[blockID]?.viewport.modeBits ?? 0)
+        return KoreKeyEncoder(options: options, optionAsAlt: optionAsAlt).encode(event)
+    }
+
+    /// Committed text from the keyboard or an input method, sent as typed
+    /// (never as a paste, matching Ghostty).
+    @discardableResult
+    public func sendTextInput(blockID: String, _ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return sendInput(blockID: blockID, bytes: Data(text.utf8))
+    }
+
+    /// Clipboard text: control bytes neutralised and framed as a
+    /// bracketed paste when the program enabled mode 2004.
+    @discardableResult
+    public func sendPaste(blockID: String, _ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return sendInput(blockID: blockID, bytes: encodePaste(blockID: blockID, text))
+    }
+
+    /// The bytes `sendPaste` would send.
+    public func encodePaste(blockID: String, _ text: String) -> Data {
+        if let engine = streams[blockID]?.render?.engine { return engine.encodePaste(text) }
+        let bracketed = (panes[blockID]?.viewport.modeBits ?? 0) & KoreTerminalMode.bracketedPaste != 0
+        return KoreTerminalPaste.encode(text, bracketed: bracketed)
+    }
+
+    /// Where the cursor is drawn: the published grid's cursor cell, or the
+    /// viewport's for panes without an engine. Nil for an unknown pane.
+    public func cursorCell(blockID: String) -> KoreGridPoint? {
+        if let cursor = screens[blockID]?.grid?.cursor { return KoreGridPoint(row: cursor.row, col: cursor.col) }
+        guard let viewport = panes[blockID]?.viewport else { return nil }
+        return KoreGridPoint(row: viewport.cursorY, col: viewport.cursorX)
+    }
+
     // MARK: - Mouse (engine panes)
 
     /// Whether clicks on the pane go to the program: it enabled mouse
