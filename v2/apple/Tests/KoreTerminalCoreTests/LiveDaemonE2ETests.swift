@@ -143,6 +143,30 @@ final class LiveDaemonE2ETests: XCTestCase {
         try await live.wait("colour line", timeout: 15) { live.gridLines().contains("red green blue kore-color-42") }
         let finalGrid = try XCTUnwrap(live.lastGrid)
         try renderPNG(finalGrid)
+
+        // (h) Soft-wrapped lines, then a wider PTY: the daemon unwraps them,
+        // the pane resubscribes for a snapshot, and paging its history must
+        // give every line once, in order, with nothing missing.
+        live.send("awk 'BEGIN{for(i=1;i<=300;i++){s=sprintf(\"w-%04d-\",i);while(length(s)<130)s=s \"x\";print s}}'; echo kore-wrap-$((40+2))\r")
+        try await live.wait("wrapped lines", timeout: 30) { live.gridLines().contains("kore-wrap-42") }
+        XCTAssertTrue(live.gridLines().contains { $0.hasPrefix("w-0300-") && $0.count == 100 }, "each line wraps at 100 columns")
+        let snapshotsBefore = live.snapshots
+        live.controller.reportViewportSize(blockID: block.id, cols: 140, rows: 30)
+        try await live.wait("the reflow snapshot", timeout: 15) {
+            live.snapshots > snapshotsBefore && live.render.cols == 140 && live.render.historyAvailable
+        }
+        let reflowSnapshots = live.snapshots - snapshotsBefore
+        try await live.wait("w-0001 paged", timeout: 30) {
+            if live.pane?.scrollback.linesByIndex.values.contains(where: { $0.contains("w-0001-") }) == true { return true }
+            live.controller.loadScrollback(blockID: block.id, count: 500)
+            return false
+        }
+        let reflowed = try await live.scrollDocument()
+        let wrapped = reflowed.filter { $0.hasPrefix("w-") }.map { String($0.prefix(6)) }
+        XCTAssertEqual(wrapped, (1...300).map { String(format: "w-%04d", $0) }, "contiguous and unique after the reflow")
+        XCTAssertTrue(reflowed.contains { $0.hasPrefix("w-0150-") && $0.count == 130 }, "lines are whole at 140 columns")
+        log("(h) ok: 300 lines wrapped at 100 cols, resized to 140 -> \(reflowSnapshots) resubscribe snapshot(s); paged history holds w-0001...w-0300 once each, unwrapped")
+        XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
         XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
     }
 

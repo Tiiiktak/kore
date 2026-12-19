@@ -120,6 +120,10 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// How long a resume ack may wait for its delta before the pane resyncs.
     private let resumeDeltaTimeout: TimeInterval
     private var resumeDeltaTasks: [String: Task<Void, Never>] = [:]
+    /// How long after the last width change a pane resubscribes for a
+    /// snapshot, so a window drag costs one snapshot, not dozens.
+    private let reflowResyncDelay: TimeInterval
+    private var reflowTasks: [String: Task<Void, Never>] = [:]
     private lazy var coalescer = KoreFrameCoalescer<String> { [weak self] in self?.frames.requestFrame() }
 
     // Connection
@@ -170,6 +174,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                 heartbeatInterval: TimeInterval = 15,
                 layoutRefreshInterval: TimeInterval = 15,
                 resumeDeltaTimeout: TimeInterval = 3,
+                reflowResyncDelay: TimeInterval = 0.25,
                 makeSocket: @escaping () throws -> KoreTerminalSocket) {
         self.identity = identity
         self.clientKind = clientKind
@@ -179,6 +184,7 @@ public final class KoreTerminalStreamController: ObservableObject {
         self.heartbeatInterval = heartbeatInterval
         self.layoutRefreshInterval = layoutRefreshInterval
         self.resumeDeltaTimeout = resumeDeltaTimeout
+        self.reflowResyncDelay = reflowResyncDelay
         self.makeSocket = makeSocket
         frameScheduler.onFrame = { [weak self] in self?.publishFrame() }
     }
@@ -218,6 +224,8 @@ public final class KoreTerminalStreamController: ObservableObject {
         coalescer.removeAll()
         resumeDeltaTasks.values.forEach { $0.cancel() }
         resumeDeltaTasks.removeAll()
+        reflowTasks.values.forEach { $0.cancel() }
+        reflowTasks.removeAll()
         hasBoundOnce = false
         state = .idle
     }
@@ -260,6 +268,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             historyLoading.remove(id)
             streams.removeValue(forKey: id)
             screens.removeValue(forKey: id)
+            reflowTasks.removeValue(forKey: id)?.cancel()
             desiredSizes.removeValue(forKey: id)
             panes.removeValue(forKey: id)
             coalescer.remove(id)
@@ -335,18 +344,10 @@ public final class KoreTerminalStreamController: ObservableObject {
         let beforeLine: Int?
         let epoch: UInt64?
         if let render = streams[blockID]?.render {
-            if render.takeHistoryProbe() {
-                // After a width change the daemon numbers lines in a newer
-                // epoch; a request without epoch returns the newest page
-                // with the new coordinates.
-                beforeLine = nil
-                epoch = nil
-            } else {
-                // Pages end where the engine's own scrollback begins.
-                guard let line = render.nextHistoryRequestLine else { return }
-                beforeLine = line
-                epoch = render.historyEpoch
-            }
+            // Pages end where the engine's own scrollback begins.
+            guard let line = render.nextHistoryRequestLine else { return }
+            beforeLine = line
+            epoch = render.historyEpoch
         } else {
             guard let line = panes[blockID]?.scrollback.beginLoadPage(count: count) else { return }
             beforeLine = line
@@ -609,13 +610,16 @@ public final class KoreTerminalStreamController: ObservableObject {
         enqueue { try await $0.subscribeLayoutTree(subID: layoutSub) }
         scheduleLayoutRefresh(subID: layoutSub)
         for id in trackedOrder where !subscribed.contains(id) {
-            subscribe(id)
+            // A pane whose history waits for a snapshot (a reflow resubscribe
+            // was pending when the connection dropped) takes one now
+            // instead of resuming.
+            subscribe(id, resync: streams[id]?.render?.historyAvailable == false)
         }
     }
 
     /// Sends `sub` for a block on the current connection, then its size,
     /// pending input and focus.
-    private func subscribe(_ id: String, resync: Bool = false) {
+    private func subscribe(_ id: String, resync: Bool = false, takeLease: Bool = true) {
         guard isBound, let subID = subIDs[id], let stream = streams[id] else { return }
         if resync { stream.beginResync() }
         stream.beginAttach()
@@ -628,8 +632,10 @@ public final class KoreTerminalStreamController: ObservableObject {
         let focus = selectedBlock == id
         enqueue { socket in
             try await socket.subscribeTerminal(id: id, subID: subID, sinceSeq: since)
-            try await socket.takeLease(name: id, cols: size.map { UInt16(clamping: $0.cols) },
-                                       rows: size.map { UInt16(clamping: $0.rows) })
+            if takeLease {
+                try await socket.takeLease(name: id, cols: size.map { UInt16(clamping: $0.cols) },
+                                           rows: size.map { UInt16(clamping: $0.rows) })
+            }
             for item in pending {
                 try await socket.sendTerminalInput(subID: subID, clientSeq: item.clientSeq, bytes: item.bytes)
             }
@@ -688,10 +694,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             let message = object["error"] as? String ?? "server error"
             if let id = object["id"] as? String, panes[id] != nil {
                 panes[id]?.lastError = message
-                if historyLoading.remove(id) != nil {
-                panes[id]?.scrollback.cancelLoadPage()
-                streams[id]?.render?.cancelHistoryProbe()
-            }
+                if historyLoading.remove(id) != nil { panes[id]?.scrollback.cancelLoadPage() }
             } else {
                 state = .failed(message)
             }
@@ -714,6 +717,9 @@ public final class KoreTerminalStreamController: ObservableObject {
         onUpdate?(id, frame, update)
         switch update {
         case let .snapshot(snapshot):
+            // Taken after any width change before it in the stream, so
+            // history lines up with it: no reflow resubscribe is needed.
+            reflowTasks.removeValue(forKey: id)?.cancel()
             // Pages of the same scrollback epoch stay valid; any other
             // snapshot starts history over.
             let kept = panes[id]?.scrollback.observeSnapshot(
@@ -781,14 +787,13 @@ public final class KoreTerminalStreamController: ObservableObject {
                   let chunk = try? JSONDecoder().decode(KoreScrollbackChunk.self, from: frame.payload) else { return }
             historyLoading.remove(id)
             panes[id]?.scrollback.merge(chunk)
-            if let render = stream.render, let scrollback = panes[id]?.scrollback {
-                if let epoch = chunk.epoch, epoch != scrollback.epoch {
-                    // A late page from an older epoch; merge dropped it.
-                    render.cancelHistoryProbe()
-                } else {
-                    render.updateServerHistory(scrollback.linesByIndex, baseLine: scrollback.baseLine,
-                                               epoch: scrollback.epoch, totalLines: scrollback.totalLines)
-                }
+            // A late page of an older epoch was dropped by merge.
+            if let render = stream.render, let scrollback = panes[id]?.scrollback,
+               chunk.epoch == nil || chunk.epoch == scrollback.epoch,
+               render.updateServerHistory(scrollback.linesByIndex, baseLine: scrollback.baseLine,
+                                          epoch: scrollback.epoch, totalLines: scrollback.totalLines) {
+                // The daemon renumbered its history (reflow, CSI 3 J, reset).
+                scheduleReflowResync(id)
             }
         case .duplicateData, .held, .ignoredResume, .redundantGap, .lost, .malformed:
             break
@@ -832,16 +837,37 @@ public final class KoreTerminalStreamController: ObservableObject {
         panes[id]?.scrollback.reset()
     }
 
-    /// The daemon reflowed its history at a new width. With epochs it moved
-    /// to a newer one: pages of the old one are dropped and refused, and
-    /// the render state probes for the new coordinates. Without epochs the
-    /// numbers simply changed.
+    /// The daemon reflowed its history at a new width (a newer epoch, with
+    /// epochs). History is dropped, pages of older epochs are refused, and
+    /// the pane resubscribes for a snapshot once the width settles.
     private func historyReflowed(_ id: String) {
         historyLoading.remove(id)
-        if panes[id]?.scrollback.epoch != nil || streams[id]?.render?.historyEpoch != nil {
+        if panes[id]?.scrollback.snapshotEpoch != nil {
             panes[id]?.scrollback.expectNewerEpoch()
         } else {
             panes[id]?.scrollback.reset()
+        }
+        scheduleReflowResync(id)
+    }
+
+    /// Resubscribes `id` with `since_seq = 0` once no width change came for
+    /// `reflowResyncDelay`. The snapshot has no scrollback, so the engine
+    /// holds only the screen and the daemon's history lines up with it
+    /// exactly. The lease is taken again only when the PTY already has the
+    /// size this view wants (re-`sub` drops it); a size set by another
+    /// client is left alone, so two windows never fight over it.
+    private func scheduleReflowResync(_ id: String) {
+        guard streams[id]?.render != nil else { return }
+        reflowTasks[id]?.cancel()
+        let generation = connectionGeneration
+        let delay = reflowResyncDelay
+        reflowTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.connectionGeneration == generation,
+                  self.subscribed.contains(id), let render = self.streams[id]?.render else { return }
+            self.reflowTasks[id] = nil
+            let ownsSize = self.desiredSizes[id].map { $0.cols == render.cols && $0.rows == render.rows } ?? false
+            self.subscribe(id, resync: true, takeLease: ownsSize)
         }
     }
 
@@ -879,6 +905,8 @@ public final class KoreTerminalStreamController: ObservableObject {
     private func tearDownConnection() {
         readerTask?.cancel()
         readerTask = nil
+        reflowTasks.values.forEach { $0.cancel() }
+        reflowTasks.removeAll()
         pingTask?.cancel()
         pingTask = nil
         layoutRefreshTask?.cancel()
@@ -893,10 +921,7 @@ public final class KoreTerminalStreamController: ObservableObject {
         isBound = false
         lastPingSentAt = nil
         subscribed.removeAll()
-        for id in historyLoading {
-            panes[id]?.scrollback.cancelLoadPage()
-            streams[id]?.render?.cancelHistoryProbe()
-        }
+        for id in historyLoading { panes[id]?.scrollback.cancelLoadPage() }
         historyLoading.removeAll()
         for id in trackedOrder where panes[id]?.started == true {
             panes[id]?.started = false

@@ -63,13 +63,14 @@ public final class KoreTerminalPaneRenderState {
     public private(set) var historyBaseLine = 0
     /// Scrollback epoch of the last snapshot; nil from older daemons.
     public private(set) var historyEpoch: UInt64?
-    /// False after a width change: the daemon reflowed into a newer epoch
-    /// whose line numbers are unknown. No history is shown or paged until a
-    /// snapshot or a scrollback reply of a newer epoch brings them
-    /// (`needsHistoryProbe` asks for one).
+    /// False from a width change, or a page of a newer epoch, until the next
+    /// snapshot. Both mean the daemon reflowed or renumbered its history,
+    /// and the engine's own rows cannot be lined up with it: rows seeded
+    /// from a snapshot are hard line breaks that do not rejoin at a new
+    /// width, while the daemon's soft-wrapped rows do. The owner
+    /// resubscribes for a snapshot without scrollback, which the daemon's
+    /// history lines up with exactly.
     public private(set) var historyAvailable = true
-    /// A probe for the new epoch's coordinates was handed out.
-    private var historyProbeSent = false
     /// Absolute daemon line index of the first history line shown above the
     /// engine's scrollback. Equals `historyCutoff` when none is loaded.
     public private(set) var serverFirstLine = 0
@@ -125,7 +126,6 @@ public final class KoreTerminalPaneRenderState {
         historyBaseLine = Int(clamping: snapshot.scrollbackBaseLine ?? 0)
         historyCutoff = historyBaseLine + max(0, Int(clamping: snapshot.scrollbackLines) - seededLines)
         historyAvailable = true
-        historyProbeSent = false
         // The owner passes the pages that are still valid for this snapshot
         // (`KoreScrollbackState.observeSnapshot`) to updateServerHistory.
         serverHistory.removeAll()
@@ -172,16 +172,12 @@ public final class KoreTerminalPaneRenderState {
         _ = engine.takePrunedRowCount()
         lastHistoryCount = engineHistoryRows
         if colsChanged {
-            // The daemon reflows its history at the new width, so loaded
-            // pages no longer line up with its line numbers. A daemon with
-            // epochs starts a new one; its numbers are unknown until the
-            // next snapshot.
+            // The daemon reflows its history at the new width (a newer
+            // epoch, with epochs). Nothing lines up any more until the next
+            // snapshot, with or without epochs.
             serverHistory.removeAll()
             serverCells.removeAll()
-            if historyEpoch != nil {
-                historyAvailable = false
-                historyProbeSent = false
-            }
+            historyAvailable = false
             recomputeServerLines()
             clearSelection()
         }
@@ -194,80 +190,30 @@ public final class KoreTerminalPaneRenderState {
     /// engine's own scrollback.
     ///
     /// `baseLine`, `epoch` and `totalLines` are the coordinates the pages
-    /// came with (`KoreScrollbackState`). Epochs only grow (PROTOCOL_V2
-    /// §2.6), so:
-    /// - an older epoch is a late reply from before a reflow and is ignored;
-    /// - the current epoch updates the pages, unless a width change is
-    ///   waiting for a newer epoch, in which case it is stale too;
-    /// - a newer epoch replaces the coordinates: the engine's scrollback is
-    ///   taken to end where the daemon's does (both reflowed the same
-    ///   screen), and paging continues in the new numbering.
+    /// came with (`KoreScrollbackState`). Nothing changes while history is
+    /// unavailable (pages requested before a width change are misaligned).
+    /// Epochs only grow (PROTOCOL_V2 §2.6): a page of an older epoch is a
+    /// late reply and is ignored; a newer epoch means the daemon renumbered
+    /// its history, so history goes unavailable until the next snapshot.
+    /// Returns true in that last case: the owner should resubscribe.
+    @discardableResult
     public func updateServerHistory(_ lines: [Int: String], baseLine: Int = 0, epoch: UInt64? = nil,
-                                    totalLines: Int? = nil) {
-        guard let epoch else {
-            // Older daemons: numbers are only valid for this snapshot.
-            historyBaseLine = baseLine
-            serverHistory = lines
-            recomputeServerLines()
-            return
-        }
-        if let current = historyEpoch {
-            if epoch < current { return }
-            if epoch == current {
-                guard historyAvailable else { return }
-                historyBaseLine = baseLine
-                serverHistory = lines
+                                    totalLines: Int? = nil) -> Bool {
+        guard historyAvailable else { return false }
+        if let epoch, let current = historyEpoch {
+            if epoch < current { return false }
+            if epoch > current {
+                historyAvailable = false
+                serverHistory.removeAll()
+                serverCells.removeAll()
                 recomputeServerLines()
-                return
+                return true
             }
         }
-        guard let totalLines else { return }
-        guard !engine.isAlternateScreen else {
-            // No engine scrollback to line the new numbers up with; probe
-            // again once the primary screen is back.
-            historyEpoch = epoch
-            historyAvailable = false
-            historyProbeSent = false
-            serverHistory.removeAll()
-            serverCells.removeAll()
-            recomputeServerLines()
-            return
-        }
-        adoptCoordinates(epoch: epoch, baseLine: baseLine, totalLines: totalLines)
+        historyBaseLine = baseLine
         serverHistory = lines
         recomputeServerLines()
-    }
-
-    /// The probe from `takeHistoryProbe()` failed (error, disconnect); the
-    /// next scroll to the top may send another.
-    public func cancelHistoryProbe() {
-        if !historyAvailable { historyProbeSent = false }
-    }
-
-    /// True when history is unavailable after a width change and nothing
-    /// has asked for the new coordinates yet. Send one
-    /// `TERM_SCROLLBACK_REQ` without `before_line` and without `epoch`; its
-    /// reply carries them. Calling this marks the probe as sent.
-    public func takeHistoryProbe() -> Bool {
-        guard needsHistoryProbe else { return false }
-        historyProbeSent = true
-        return true
-    }
-
-    public var needsHistoryProbe: Bool {
-        !historyAvailable && historyEpoch != nil && !historyProbeSent && !engine.isAlternateScreen
-    }
-
-    private func adoptCoordinates(epoch: UInt64, baseLine: Int, totalLines: Int) {
-        historyEpoch = epoch
-        historyBaseLine = baseLine
-        historyCutoff = max(baseLine, baseLine + totalLines - engineHistoryRows)
-        historyAvailable = true
-        historyProbeSent = false
-        serverHistory.removeAll()
-        serverCells.removeAll()
-        _ = engine.takePrunedRowCount()
-        lastHistoryCount = engineHistoryRows
+        return false
     }
 
     // MARK: - Scrolling
@@ -296,7 +242,7 @@ public final class KoreTerminalPaneRenderState {
     /// True when the view shows the top of the document and the daemon has
     /// older lines that are not loaded yet.
     public var needsOlderHistory: Bool {
-        (nextHistoryRequestLine != nil || needsHistoryProbe) && scrollOffset >= maxScrollOffset
+        nextHistoryRequestLine != nil && scrollOffset >= maxScrollOffset
     }
 
     /// `before_line` for the next `TERM_SCROLLBACK_REQ`, or nil when the

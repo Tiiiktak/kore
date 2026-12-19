@@ -344,9 +344,13 @@ public struct KoreScrollbackState: Equatable, Sendable {
     /// Oldest line the daemon still keeps.
     public private(set) var baseLine: Int = 0
     public private(set) var epoch: UInt64?
-    /// Chunks from epochs below this are late replies and are dropped.
-    /// Epochs only grow (PROTOCOL_V2 §2.6).
-    public private(set) var epochFloor: UInt64 = 0
+    /// Epoch of the last snapshot, and width changes (reflows) seen since.
+    /// Every reflow moves the daemon to a newer epoch, so pages below
+    /// `snapshotEpoch + reflowsSinceSnapshot` are late replies. An epoch
+    /// learned from a reply does not move this base: that reply may report
+    /// the very reflow whose resize event is still on its way.
+    public private(set) var snapshotEpoch: UInt64?
+    public private(set) var reflowsSinceSnapshot: UInt64 = 0
     public private(set) var oldestLoadedLine: Int?
     public private(set) var isLoadingPage = false
     public private(set) var hasMore: Bool = true
@@ -359,6 +363,13 @@ public struct KoreScrollbackState: Equatable, Sendable {
 
     public var isEmpty: Bool { linesByIndex.isEmpty }
 
+    /// Pages of epochs below this are dropped. Epochs only grow
+    /// (PROTOCOL_V2 §2.6).
+    public var epochFloor: UInt64 {
+        guard let snapshotEpoch else { return 0 }
+        return snapshotEpoch + reflowsSinceSnapshot
+    }
+
     /// Takes the coordinates of a new snapshot. Returns true when loaded
     /// lines were kept (same epoch), false when they were dropped.
     @discardableResult
@@ -367,7 +378,8 @@ public struct KoreScrollbackState: Equatable, Sendable {
         if !kept { reset() }
         self.epoch = epoch
         // Snapshots arrive in stream order, so theirs is the current epoch.
-        epochFloor = epoch ?? 0
+        snapshotEpoch = epoch
+        reflowsSinceSnapshot = 0
         self.baseLine = baseLine
         self.totalLines = totalLines
         // Lines the daemon trimmed since stay loaded; they can only not be
@@ -376,13 +388,17 @@ public struct KoreScrollbackState: Equatable, Sendable {
         return kept
     }
 
-    /// The daemon reflowed (a width change) into a newer epoch whose
-    /// numbers are not known yet: loaded lines are dropped, and chunks of
-    /// the current or older epochs are refused from now on.
+    /// The daemon reflowed (a width change) into a newer epoch: loaded
+    /// lines are dropped, and pages older than that epoch are refused.
     public mutating func expectNewerEpoch() {
-        let floor = (epoch ?? epochFloor) + 1
-        reset()
-        epochFloor = floor
+        linesByIndex.removeAll()
+        totalLines = 0
+        baseLine = 0
+        epoch = nil
+        oldestLoadedLine = nil
+        isLoadingPage = false
+        hasMore = true
+        if snapshotEpoch != nil { reflowsSinceSnapshot += 1 }
     }
 
     /// Merge one server page. Returns false when the page carried no new
@@ -397,10 +413,12 @@ public struct KoreScrollbackState: Equatable, Sendable {
                 return false
             }
             if chunkEpoch != epoch {
-                let floor = epochFloor
-                reset()
+                linesByIndex.removeAll()
+                totalLines = 0
+                baseLine = 0
+                oldestLoadedLine = nil
+                hasMore = true
                 epoch = chunkEpoch
-                epochFloor = max(floor, chunkEpoch)
             }
         }
         // The daemon answers with an empty page and total 0 while the
@@ -447,7 +465,8 @@ public struct KoreScrollbackState: Equatable, Sendable {
         totalLines = 0
         baseLine = 0
         epoch = nil
-        epochFloor = 0
+        snapshotEpoch = nil
+        reflowsSinceSnapshot = 0
         oldestLoadedLine = nil
         isLoadingPage = false
         hasMore = true

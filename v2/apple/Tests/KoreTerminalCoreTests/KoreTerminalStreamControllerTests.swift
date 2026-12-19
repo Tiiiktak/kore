@@ -84,12 +84,13 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
 
     private var socket: FakeTerminalSocket { sockets.last! }
 
-    private func makeController() -> KoreTerminalStreamController {
+    private func makeController(reflowResyncDelay: TimeInterval = 0.05) -> KoreTerminalStreamController {
         sockets = []
         scheduler = ManualFrameScheduler()
         return KoreTerminalStreamController(identity: identity, clientKind: "macos", frameScheduler: scheduler,
                                             reconnectDelay: { _ in 0 }, heartbeatInterval: 3600,
-                                            layoutRefreshInterval: 3600) { [unowned self] in
+                                            layoutRefreshInterval: 3600,
+                                            reflowResyncDelay: reflowResyncDelay) { [unowned self] in
             let socket = FakeTerminalSocket()
             self.sockets.append(socket)
             return socket
@@ -563,14 +564,17 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         await waitUntil("the request after that") { histories(socket).count == 3 }
         XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 50, count: 50, epoch: 1))
 
-        // The daemon answers from a new epoch: everything loaded is dropped.
+        // The daemon answers from a new epoch: everything loaded is
+        // dropped, and the pane resubscribes for a snapshot in it.
         socket.emit(.binary(scrollbackFrame(subID: sub,
             #"{"start_line":0,"total_lines":80,"base_line":0,"epoch":2,"lines":[]}"#)))
         await waitUntil("the epoch reply") { controller.panes["b1"]?.scrollback.epoch == 2 }
         XCTAssertEqual(render.serverFirstLine, render.historyCutoff, "no page of the old epoch is shown")
         XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false)
-        XCTAssertEqual(render.historyEpoch, 2, "the reply's coordinates are adopted")
-        XCTAssertEqual(render.nextHistoryRequestLine, 80, "paging restarts at the newest line of epoch 2")
+        XCTAssertFalse(render.historyAvailable)
+        XCTAssertNil(render.nextHistoryRequestLine, "no line numbers are guessed in epoch 2")
+        await waitUntil("the resubscribe") { subs(socket).count == 2 }
+        XCTAssertEqual(subs(socket).last, .sub("b1", subID: sub, since: 0))
     }
 
     func testHistoryWithoutEpochsIsDroppedOnEverySnapshot() async throws {
@@ -649,53 +653,186 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 100, count: 50, epoch: 1))
     }
 
-    func testLiveResizeProbesForTheNewEpochAndPagingResumes() async throws {
+    private func leases(_ socket: FakeTerminalSocket) -> [FakeTerminalSocket.Call] {
+        socket.calls.filter { if case .lease = $0 { return true } else { return false } }
+    }
+
+    /// Pages lines `range` of a daemon history and returns the document
+    /// rows the pane shows from the top, through the controller.
+    private func pageAll(_ controller: KoreTerminalStreamController, sub: UInt16, epoch: UInt64?,
+                         lines: (Int) -> String, count: Int = 4) async throws -> [String] {
+        let render = try XCTUnwrap(controller.renderState(for: "b1"))
+        while let before = render.nextHistoryRequestLine {
+            let asked = histories(socket).count
+            controller.loadScrollback(blockID: "b1", count: count)
+            await waitUntil("a page request") { histories(socket).count == asked + 1 }
+            let start = max(render.historyBaseLine, before - count)
+            let body = (start..<before).map { "\"\(lines($0))\"" }.joined(separator: ",")
+            let total = render.historyCutoff - render.historyBaseLine
+            let epochField = epoch.map { #","base_line":\#(render.historyBaseLine),"epoch":\#($0)"# } ?? ""
+            socket.emit(.binary(scrollbackFrame(subID: sub,
+                #"{"start_line":\#(start),"total_lines":\#(total)\#(epochField),"lines":[\#(body)]}"#)))
+            await waitUntil("the page at \(start)") { render.serverFirstLine == start }
+        }
+        controller.scroll(blockID: "b1", lines: render.maxScrollOffset)
+        controller.publishFrame()
+        var rows: [String] = []
+        while true {
+            if let grid = controller.screen(for: "b1")?.grid {
+                for row in 0..<grid.rows {
+                    var text = grid.row(row).filter { $0.width > 0 }.map(\.text).joined()
+                    while text.hasSuffix(" ") { text.removeLast() }
+                    rows.append(text)
+                }
+            }
+            guard render.scrollOffset > 0 else { break }
+            let step = min(render.scrollOffset, render.rows)
+            controller.scroll(blockID: "b1", lines: -step)
+            controller.publishFrame()
+            if step < render.rows { rows.removeLast(render.rows - step) }
+        }
+        return rows
+    }
+
+    func testABurstOfResizesResubscribesOnce() async throws {
         try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
-        let controller = makeController()
+        let controller = makeController(reflowResyncDelay: 0.15)
         controller.setTrackedBlocks(["b1"])
+        controller.reportViewportSize(blockID: "b1", cols: 120, rows: 4)
         await connect(controller)
         await waitUntil("the subscription") { subs(socket).count == 1 }
         let sub = subID(controller, "b1")
         socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live",
                                           extra: ["size": ["cols": 80, "rows": 4], "scrollback_lines": 100,
+                                                  "scrollback_epoch": 1])))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        // A window drag: the lease resizes the PTY several times in a row.
+        for cols in [90, 100, 110, 120] {
+            socket.emit(.binary(resizeFrame(subID: sub, cols: cols, rows: 4)))
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await waitUntil("the last resize") { controller.renderState(for: "b1")?.cols == 120 }
+        XCTAssertEqual(subs(socket).count, 1, "nothing while the width keeps changing")
+        await waitUntil("the resubscribe") { subs(socket).count == 2 }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(subs(socket).count, 2, "exactly one resubscribe for the burst")
+        XCTAssertEqual(subs(socket).last, .sub("b1", subID: sub, since: 0))
+        XCTAssertEqual(leases(socket).last, .lease("b1", cols: 120, rows: 4),
+                       "the PTY has this view's size, so the lease is taken again")
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.reflowsSinceSnapshot, 4)
+        XCTAssertEqual(controller.panes["b1"]?.scrollback.epochFloor, 5)
+
+        // The new snapshot brings the history back.
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 20, ansi: "live",
+                                          extra: ["size": ["cols": 120, "rows": 4], "scrollback_lines": 60,
+                                                  "scrollback_epoch": 5])))
+        await waitUntil("the new snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 20 }
+        XCTAssertEqual(controller.renderState(for: "b1")?.historyAvailable, true)
+        XCTAssertEqual(controller.renderState(for: "b1")?.nextHistoryRequestLine, 60)
+    }
+
+    func testAResizeByAnotherClientIsNotFoughtOver() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        controller.reportViewportSize(blockID: "b1", cols: 80, rows: 4)
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live")))
+        await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+        let leasesBefore = leases(socket).count
+        socket.emit(.binary(resizeFrame(subID: sub, cols: 132, rows: 4)))
+        await waitUntil("the resubscribe") { subs(socket).count == 2 }
+        await settle()
+        XCTAssertEqual(leases(socket).count, leasesBefore, "the other client's size is left alone")
+    }
+
+    func testSoftWrappedHistoryIsContiguousAfterAReflow() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        for epoch in [UInt64?.some(1), nil] {
+            let controller = makeController()
+            controller.setTrackedBlocks(["b1"])
+            await connect(controller)
+            await waitUntil("the subscription") { subs(socket).count == 1 }
+            let sub = subID(controller, "b1")
+            func extra(_ cols: Int, _ lines: Int, _ e: UInt64?) -> [String: Any] {
+                var fields: [String: Any] = ["size": ["cols": cols, "rows": 4], "scrollback_lines": lines]
+                if let e { fields["scrollback_epoch"] = e }
+                return fields
+            }
+            // At 20 columns each 30-character line takes two rows. The
+            // snapshot seeds w0 and w1 as hard breaks on the screen; live
+            // output w2...w13 then soft-wraps into the engine's own
+            // scrollback, which a reflow would line up wrongly.
+            let long = { (n: Int) in "w\(n)-" + String(repeating: "x", count: 30 - "w\(n)-".count) }
+            socket.emit(.binary(snapshotFrame(subID: sub, seq: 10,
+                                              ansi: "\(long(0).prefix(20))\r\n\(long(0).dropFirst(20))\r\n\(long(1).prefix(20))\r\n\(long(1).dropFirst(20))",
+                                              extra: extra(20, 0, epoch))))
+            await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
+            let output = Data((2...13).map { "\r\n" + long($0) }.joined().utf8)
+            socket.emit(.binary(dataFrame(subID: sub, seq: 10 + UInt64(output.count), String(decoding: output, as: UTF8.self))))
+            await waitUntil("the output") { (controller.renderState(for: "b1")?.engine.scrollbackRowCount ?? 0) > 20 }
+
+            // The PTY widens to 40: lines unwrap on the daemon, not on the
+            // engine's hard-broken rows. The pane resubscribes.
+            socket.emit(.binary(resizeFrame(subID: sub, cols: 40, rows: 4)))
+            await waitUntil("the resubscribe") { subs(socket).count == 2 }
+            // Daemon at 40 columns: w0...w11 in history (one row each),
+            // w12, w13 and two blank rows on the screen.
+            socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "\(long(12))\r\n\(long(13))",
+                                              extra: extra(40, 12, epoch.map { $0 + 1 }))))
+            await waitUntil("the reflowed snapshot") { controller.renderState(for: "b1")?.historyAvailable == true }
+            let rows = try await pageAll(controller, sub: sub, epoch: epoch.map { $0 + 1 }, lines: long)
+            let words = rows.filter { $0.hasPrefix("w") }.map { String($0.prefix { $0 != "-" }) }
+            XCTAssertEqual(words, (0...13).map { "w\($0)" },
+                           "epoch \(String(describing: epoch)): every line once, in order, nothing missing")
+            controller.stop()
+        }
+    }
+
+    func testMismatchReplyBeforeResizeFrameStillRecovers() async throws {
+        // Regression from the 5c91ab4 review: the mismatch reply (epoch 2)
+        // arrives before the TERM_RESIZE of the same reflow.
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        controller.reportViewportSize(blockID: "b1", cols: 120, rows: 4)
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live",
+                                          extra: ["size": ["cols": 80, "rows": 4], "scrollback_lines": 500,
                                                   "scrollback_base_line": 0, "scrollback_epoch": 1])))
         await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
-        let lines = (80..<100).map { "\"h\($0)\"" }.joined(separator: ",")
-        controller.loadScrollback(blockID: "b1", count: 20)
-        await waitUntil("the first page request") { histories(socket).count == 1 }
+        controller.loadScrollback(blockID: "b1")
+        await waitUntil("the request") { histories(socket).count == 1 }
         socket.emit(.binary(scrollbackFrame(subID: sub,
-            #"{"start_line":80,"total_lines":100,"base_line":0,"epoch":1,"lines":[\#(lines)]}"#)))
-        await waitUntil("the page") { controller.panes["b1"]?.scrollback.linesByIndex.count == 20 }
-
-        // The lease resizes the PTY: the daemon sends TERM_RESIZE, no snapshot.
-        socket.emit(.binary(resizeFrame(subID: sub, cols: 120, rows: 4)))
+            #"{"start_line":0,"total_lines":520,"base_line":0,"epoch":2,"lines":[]}"#)))
+        await waitUntil("the mismatch reply") { controller.panes["b1"]?.scrollback.epoch == 2 }
+        socket.emit(.binary(resizeFrame(subID: sub, cols: 120, rows: 4))) // the reflow that made epoch 2
         await waitUntil("the resize") { controller.renderState(for: "b1")?.cols == 120 }
-        let render = try XCTUnwrap(controller.renderState(for: "b1"))
-        XCTAssertFalse(render.historyAvailable)
-        XCTAssertTrue(controller.panes["b1"]?.scrollback.isEmpty ?? false)
-
-        // Scrolling to the top sends one probe without an epoch.
-        controller.loadScrollback(blockID: "b1", count: 20)
-        controller.loadScrollback(blockID: "b1", count: 20)
-        await waitUntil("the probe") { histories(socket).count == 2 }
+        let scrollback = try XCTUnwrap(controller.panes["b1"]?.scrollback)
+        XCTAssertEqual(scrollback.epochFloor, 2, "one reflow since the epoch-1 snapshot; the reply's epoch is not a base")
+        // A page of epoch 2 is still taken.
+        socket.emit(.binary(scrollbackFrame(subID: sub,
+            #"{"start_line":518,"total_lines":520,"base_line":0,"epoch":2,"lines":["a","b"]}"#)))
+        await waitUntil("the epoch-2 page") { controller.panes["b1"]?.scrollback.linesByIndex.count == 2 }
+        // One resubscribe for both signals, then paging in epoch 2.
+        await waitUntil("the resubscribe") { subs(socket).count == 2 }
         await settle()
-        XCTAssertEqual(histories(socket).count, 2, "one probe")
-        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: nil, count: 20, epoch: nil))
-
-        // A late page of epoch 1 is ignored; the probe's reply moves to epoch 2.
-        socket.emit(.binary(scrollbackFrame(subID: sub,
-            #"{"start_line":60,"total_lines":100,"base_line":0,"epoch":1,"lines":["stale"]}"#)))
-        let newest = (50..<70).map { "\"n\($0)\"" }.joined(separator: ",")
-        socket.emit(.binary(scrollbackFrame(subID: sub,
-            #"{"start_line":50,"total_lines":70,"base_line":0,"epoch":2,"lines":[\#(newest)]}"#)))
-        await waitUntil("the new epoch") { render.historyEpoch == 2 }
-        XCTAssertTrue(render.historyAvailable)
-        XCTAssertEqual(controller.panes["b1"]?.scrollback.epoch, 2)
-        XCTAssertEqual(controller.panes["b1"]?.scrollback.linesByIndex[60], "n60", "the stale page was not merged")
-        XCTAssertEqual(render.nextHistoryRequestLine, 50)
-        controller.loadScrollback(blockID: "b1", count: 20)
-        await waitUntil("paging in epoch 2") { histories(socket).count == 3 }
-        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 50, count: 20, epoch: 2))
+        XCTAssertEqual(subs(socket).count, 2)
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 30, ansi: "live",
+                                          extra: ["size": ["cols": 120, "rows": 4], "scrollback_lines": 520,
+                                                  "scrollback_base_line": 0, "scrollback_epoch": 2])))
+        await waitUntil("the epoch-2 snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 30 }
+        let render = try XCTUnwrap(controller.renderState(for: "b1"))
+        XCTAssertTrue(render.historyAvailable, "paging recovers in epoch 2")
+        XCTAssertEqual(render.historyEpoch, 2)
+        XCTAssertEqual(render.serverFirstLine, 518, "the epoch-2 page is kept")
+        controller.loadScrollback(blockID: "b1", count: 50)
+        await waitUntil("paging") { histories(socket).count == 2 }
+        XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 518, count: 50, epoch: 2))
     }
 
     func testLatePageOfAnOlderEpochAfterANewSnapshotIsIgnored() async throws {

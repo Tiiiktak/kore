@@ -63,78 +63,52 @@ final class KoreTerminalHistoryAndSelectionTests: XCTestCase {
         XCTAssertNil(state.nextHistoryRequestLine)
     }
 
-    func testANewerEpochReplyIsAdopted() throws {
+    func testANewerEpochPageTurnsHistoryOffUntilASnapshot() throws {
         let state = KoreTerminalPaneRenderState()
         state.apply(try snapshot(["scrollback_lines": 10, "scrollback_base_line": 0, "scrollback_epoch": 1]))
         state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 1, totalLines: 10)
         XCTAssertEqual(state.maxScrollOffset, 4)
 
         // The daemon's reply to a request for epoch 1 carries no lines and
-        // its current coordinates: epoch 2, keeping 0..<8.
-        state.updateServerHistory([:], baseLine: 0, epoch: 2, totalLines: 8)
-        XCTAssertTrue(state.historyAvailable)
-        XCTAssertEqual(state.historyEpoch, 2)
+        // epoch 2: it renumbered its history. The owner must resubscribe.
+        XCTAssertTrue(state.updateServerHistory([:], baseLine: 0, epoch: 2, totalLines: 8))
+        XCTAssertFalse(state.historyAvailable)
         XCTAssertEqual(state.maxScrollOffset, 0, "pages of the old epoch are not shown")
-        XCTAssertEqual(state.nextHistoryRequestLine, 8, "paging restarts at the newest line of the new epoch")
-        state.updateServerHistory(pages(3..<8), baseLine: 0, epoch: 2, totalLines: 8)
-        XCTAssertEqual(state.nextHistoryRequestLine, 3)
+        XCTAssertNil(state.nextHistoryRequestLine, "nothing is guessed in the new numbering")
+        XCTAssertFalse(state.updateServerHistory(pages(3..<8), baseLine: 0, epoch: 2, totalLines: 8),
+                       "pages wait for the snapshot")
 
-        // A snapshot of the new epoch keeps working as before.
         state.apply(try snapshot(["scrollback_lines": 5, "scrollback_base_line": 0, "scrollback_epoch": 2]))
+        XCTAssertTrue(state.historyAvailable)
         XCTAssertEqual(state.nextHistoryRequestLine, 5, "nothing loaded yet: the first page ends at the cutoff")
     }
 
-    func testWidthChangeWaitsForANewEpochOnlyWithEpochs() throws {
-        let current = KoreTerminalPaneRenderState()
-        current.apply(try snapshot(["scrollback_lines": 10, "scrollback_epoch": 1]))
-        current.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 1)
-        current.resize(cols: 30, rows: 4)
-        XCTAssertFalse(current.historyAvailable, "the daemon reflowed into a new epoch")
-
-        let legacy = KoreTerminalPaneRenderState()
-        legacy.apply(try snapshot(["scrollback_lines": 10]))
-        legacy.updateServerHistory(pages(6..<10))
-        legacy.resize(cols: 30, rows: 4)
-        XCTAssertTrue(legacy.historyAvailable, "older daemons: pages are reloaded as before")
-        XCTAssertEqual(legacy.nextHistoryRequestLine, 10)
+    func testWidthChangeTurnsHistoryOffWithAndWithoutEpochs() throws {
+        for epoch in [UInt64?.some(1), nil] {
+            let state = KoreTerminalPaneRenderState()
+            var fields: [String: Any] = ["scrollback_lines": 10]
+            if let epoch { fields["scrollback_epoch"] = epoch }
+            state.apply(try snapshot(fields))
+            state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: epoch, totalLines: 10)
+            state.resize(cols: 30, rows: 4)
+            XCTAssertFalse(state.historyAvailable, "epoch \(String(describing: epoch))")
+            XCTAssertNil(state.nextHistoryRequestLine)
+            XCTAssertEqual(state.maxScrollOffset, 0)
+            state.updateServerHistory(pages(0..<10), baseLine: 0, epoch: epoch, totalLines: 10)
+            XCTAssertEqual(state.maxScrollOffset, 0, "a page requested before the resize is misaligned")
+            state.resize(cols: 30, rows: 6)
+            XCTAssertFalse(state.historyAvailable, "a height change does not bring it back")
+        }
     }
 
     func testOlderEpochPagesAreIgnored() throws {
         let state = KoreTerminalPaneRenderState()
         state.apply(try snapshot(["scrollback_lines": 10, "scrollback_epoch": 2]))
         state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 2, totalLines: 10)
-        state.updateServerHistory(pages(0..<10), baseLine: 0, epoch: 1, totalLines: 50)
+        XCTAssertFalse(state.updateServerHistory(pages(0..<10), baseLine: 0, epoch: 1, totalLines: 50))
         XCTAssertTrue(state.historyAvailable, "a late page does not disable history")
         XCTAssertEqual(state.historyEpoch, 2)
         XCTAssertEqual(state.serverFirstLine, 6)
-    }
-
-    func testAfterAWidthChangeAProbeAdoptsTheNewEpoch() throws {
-        let state = KoreTerminalPaneRenderState()
-        state.apply(try snapshot(["scrollback_lines": 10, "scrollback_epoch": 1]))
-        state.updateServerHistory(pages(6..<10), baseLine: 0, epoch: 1, totalLines: 10)
-        state.resize(cols: 30, rows: 4)
-        XCTAssertFalse(state.historyAvailable)
-        XCTAssertNil(state.nextHistoryRequestLine)
-        XCTAssertTrue(state.needsOlderHistory, "at the top: a probe is wanted")
-        XCTAssertTrue(state.takeHistoryProbe())
-        XCTAssertFalse(state.takeHistoryProbe(), "one probe at a time")
-        state.updateServerHistory(pages(0..<6), baseLine: 0, epoch: 1, totalLines: 10)
-        XCTAssertFalse(state.historyAvailable, "the reflowed epoch's pages are stale")
-
-        // The reply: epoch 2, the daemon keeps 3..<12 at the new width, newest page 7..<12.
-        state.updateServerHistory(pages(7..<12), baseLine: 3, epoch: 2, totalLines: 9)
-        XCTAssertTrue(state.historyAvailable)
-        XCTAssertEqual(state.historyEpoch, 2)
-        XCTAssertEqual(state.historyCutoff, 12, "the engine holds no scrollback, so all 9 lines are pages")
-        XCTAssertEqual(state.serverFirstLine, 7)
-        XCTAssertEqual(state.nextHistoryRequestLine, 7, "paging goes on in the new numbering")
-        state.scroll(by: state.maxScrollOffset)
-        let top = try XCTUnwrap(state.publish())
-        XCTAssertEqual(screenText(top), ["h7", "h8", "h9", "h10"])
-
-        state.cancelHistoryProbe()
-        XCTAssertFalse(state.needsHistoryProbe)
     }
 
     func testShrinkingHistoryKeepsTheSelectionInRange() throws {
