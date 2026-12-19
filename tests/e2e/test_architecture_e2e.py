@@ -13,6 +13,9 @@ if E2E_DIR not in sys.path:
 
 from sandbox import PREFIX, WS, board  # noqa: E402
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(E2E_DIR)), "src"))
+from kore.contracts.schema import PROTOCOL_VERSION  # noqa: E402
+
 NODE = "127.0.0.1"
 
 
@@ -34,7 +37,7 @@ class TestArchitectureE2E(unittest.TestCase):
     def test_01_capabilities_manifest_matches_t3_parity(self) -> None:
         status, data = self.b.get("/api/kore/capabilities")
         self.assertEqual(status, 200, data)
-        self.assertEqual(data.get("protocol_version"), 2)
+        self.assertEqual(data.get("protocol_version"), PROTOCOL_VERSION)
         providers = data.get("providers") or {}
         for pid in ("claude", "codex", "agy", "acp", "shell"):
             self.assertIn(pid, providers, f"missing provider {pid}")

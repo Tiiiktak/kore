@@ -54,7 +54,7 @@ jobs:
       - name: End-to-end (isolated board + real tmux + fault injection)
         timeout-minutes: 15
         # faulthandler dumps every thread's stack if one test runs > 300 s, so a hang is legible.
-        run: python -m pytest -v -x --durations=20 -o faulthandler_timeout=300 tests/e2e --ignore=tests/e2e/test_browser.py
+        run: python -m pytest -v --durations=20 -o faulthandler_timeout=300 tests/e2e --ignore=tests/e2e/test_browser.py
 
       - name: Leak gate over the whole tree (generic rules; the local word list is not in CI)
         run: python scripts/leakscan --tree HEAD --no-local
