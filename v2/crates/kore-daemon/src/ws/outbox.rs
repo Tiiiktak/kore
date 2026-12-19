@@ -25,6 +25,28 @@ use super::{
 };
 
 pub const TIER_CAPS: [usize; 4] = [256, 256, 256, 64];
+/// Maximum queued `Lifecycle` (`TERM_EVENT` / `TERM_RESIZE` / `geom`) frames per
+/// subscription in `Active`/`Background` before oldest non-critical lifecycle
+/// frames for that subscription are evicted and a resync is flagged.
+pub const MAX_LIFECYCLE_PER_SUB: usize = 64;
+
+/// Optional per-subscription coalescing key for state-snapshot lifecycle frames.
+/// Enqueuing a newer frame with the same `(sub_id, CoalesceKey)` replaces any
+/// older queued frame with that key in-place so rapid state updates never grow
+/// the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoalesceKey {
+    /// Latest OSC 7501 `program_status` for a specific record ID.
+    ProgramStatus(String),
+    /// Latest OSC 9;4 `progress` state.
+    Progress,
+    /// Latest binary `FTYPE_TERM_RESIZE`.
+    TermResize,
+    /// Latest `TERM_EVENT {"type":"resize"}`.
+    ResizeEvent,
+    /// Latest text `{"t":"geom"}`.
+    Geom,
+}
 
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +88,20 @@ enum FrameKind {
 struct QueuedFrame {
     sub_id: Option<u16>,
     kind: FrameKind,
+    coalesce: Option<CoalesceKey>,
+    critical: bool,
     frame: WsFrame,
+}
+
+fn is_critical_lifecycle_frame(frame: &WsFrame) -> bool {
+    match frame {
+        WsFrame::Binary(b) if b.len() > 12 && b[0] == WIRE_VERSION && b[1] == super::FTYPE_TERM_EVENT => {
+            std::str::from_utf8(&b[12..])
+                .map(|s| s.contains("\"child_exited\"") || s.contains("\"session_woken\""))
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
 }
 
 fn frame_kind_for(frame: &WsFrame) -> FrameKind {
@@ -294,7 +329,64 @@ impl PriorityOutbox {
                 }
             }
 
-            // 4. Only Lifecycle frames remain: never evict them.
+            // 4. Only Lifecycle frames remain: enforce hard TIER_CAPS by evicting
+            //    the oldest non-critical Lifecycle frame from the largest-backlog
+            //    subscription (sparing critical frames like `child_exited` unless
+            //    no non-critical Lifecycle frames exist) and flagging resync.
+            let mut noncrit_counts: std::collections::HashMap<u16, (usize, usize)> =
+                std::collections::HashMap::new();
+            for (pos, item) in g.queues[idx].iter().enumerate() {
+                if item.kind == FrameKind::Lifecycle && !item.critical {
+                    if let Some(sid) = item.sub_id {
+                        noncrit_counts
+                            .entry(sid)
+                            .and_modify(|(cnt, _)| *cnt += 1)
+                            .or_insert((1, pos));
+                    }
+                }
+            }
+            if let Some((_, first_pos)) = noncrit_counts
+                .into_values()
+                .max_by(|(c1, p1), (c2, p2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
+            {
+                if let Some(evicted) = g.queues[idx].remove(first_pos) {
+                    g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                    if let Some(ev_sub) = evicted.sub_id {
+                        g.pending_resync.insert(ev_sub);
+                        g.resync_edge.insert(ev_sub);
+                        return (Some(ev_sub), true, true);
+                    }
+                    return (None, false, true);
+                }
+            }
+
+            // Fallback when all 256 frames are critical or non-sub Lifecycle frames:
+            // evict oldest from largest-backlog sub (or queue head) so TIER_CAPS is
+            // strictly never exceeded.
+            let mut all_counts: std::collections::HashMap<u16, (usize, usize)> =
+                std::collections::HashMap::new();
+            for (pos, item) in g.queues[idx].iter().enumerate() {
+                if let Some(sid) = item.sub_id {
+                    all_counts
+                        .entry(sid)
+                        .and_modify(|(cnt, _)| *cnt += 1)
+                        .or_insert((1, pos));
+                }
+            }
+            let evict_pos = all_counts
+                .into_values()
+                .max_by(|(c1, p1), (c2, p2)| c1.cmp(c2).then_with(|| p2.cmp(p1)))
+                .map(|(_, pos)| pos)
+                .unwrap_or(0);
+            if let Some(evicted) = g.queues[idx].remove(evict_pos) {
+                g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                if let Some(ev_sub) = evicted.sub_id {
+                    g.pending_resync.insert(ev_sub);
+                    g.resync_edge.insert(ev_sub);
+                    return (Some(ev_sub), true, true);
+                }
+                return (None, false, true);
+            }
             return (None, false, false);
         }
 
@@ -322,15 +414,65 @@ impl PriorityOutbox {
         trigger_resync
     }
 
+    /// Evict oldest Lifecycle frames belonging to `sub_id` in tier `idx` while its
+    /// Lifecycle count is `>= MAX_LIFECYCLE_PER_SUB`, preferring non-critical frames.
+    /// Returns `true` if any eviction occurred (flagging `sub_id` for resync).
+    fn enforce_sub_lifecycle_cap(g: &mut OutboxInner, idx: usize, sub_id: u16) -> bool {
+        let mut trig = false;
+        loop {
+            let mut count = 0usize;
+            let mut oldest_noncrit: Option<usize> = None;
+            let mut oldest_any: Option<usize> = None;
+            for (pos, item) in g.queues[idx].iter().enumerate() {
+                if item.sub_id == Some(sub_id) && item.kind == FrameKind::Lifecycle {
+                    count += 1;
+                    if oldest_any.is_none() {
+                        oldest_any = Some(pos);
+                    }
+                    if !item.critical && oldest_noncrit.is_none() {
+                        oldest_noncrit = Some(pos);
+                    }
+                }
+            }
+            if count < MAX_LIFECYCLE_PER_SUB {
+                break;
+            }
+            let Some(evict_pos) = oldest_noncrit.or(oldest_any) else {
+                break;
+            };
+            let _ = g.queues[idx].remove(evict_pos);
+            g.dropped[idx] = g.dropped[idx].saturating_add(1);
+            g.pending_resync.insert(sub_id);
+            g.resync_edge.insert(sub_id);
+            trig = true;
+        }
+        trig
+    }
+
     /// Returns `(enqueued, trigger_resync)`.
     fn push_locked(
         g: &mut OutboxInner,
         idx: usize,
         sub_id: Option<u16>,
         kind: FrameKind,
+        coalesce: Option<CoalesceKey>,
+        critical: bool,
         frame: WsFrame,
     ) -> (bool, bool) {
         let mut trigger_resync = false;
+        if kind == FrameKind::Lifecycle {
+            if let Some(sid) = sub_id {
+                if let Some(ref key) = coalesce {
+                    g.queues[OutboxTier::Active as usize].retain(|item| {
+                        !(item.sub_id == Some(sid) && item.coalesce.as_ref() == Some(key))
+                    });
+                    g.queues[OutboxTier::Background as usize].retain(|item| {
+                        !(item.sub_id == Some(sid) && item.coalesce.as_ref() == Some(key))
+                    });
+                }
+                trigger_resync |= Self::enforce_sub_lifecycle_cap(g, idx, sid);
+            }
+        }
         while g.queues[idx].len() >= TIER_CAPS[idx] {
             let (ev_sub, trig, evicted_any) = Self::evict_one_locked(g, idx);
             trigger_resync |= trig;
@@ -346,6 +488,8 @@ impl PriorityOutbox {
         g.queues[idx].push_back(QueuedFrame {
             sub_id,
             kind,
+            coalesce,
+            critical,
             frame,
         });
         (true, trigger_resync)
@@ -360,7 +504,7 @@ impl PriorityOutbox {
                 return false;
             }
             let kind = frame_kind_for(&frame);
-            Self::push_locked(&mut g, idx, None, kind, frame)
+            Self::push_locked(&mut g, idx, None, kind, None, false, frame)
         };
         self.shared.notify.notify_one();
         if trigger_resync {
@@ -380,7 +524,14 @@ impl PriorityOutbox {
         self.send(tier, WsFrame::Binary(bytes))
     }
 
-    fn send_sub_inner(&self, sub_id: u16, kind: FrameKind, frame: WsFrame) -> bool {
+    fn send_sub_inner(
+        &self,
+        sub_id: u16,
+        kind: FrameKind,
+        coalesce: Option<CoalesceKey>,
+        critical: bool,
+        frame: WsFrame,
+    ) -> bool {
         let (enqueued, trigger_resync) = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
@@ -391,7 +542,7 @@ impl PriorityOutbox {
                 g.dropped[idx] = g.dropped[idx].saturating_add(1);
                 return false;
             }
-            Self::push_locked(&mut g, idx, Some(sub_id), kind, frame)
+            Self::push_locked(&mut g, idx, Some(sub_id), kind, coalesce, critical, frame)
         };
         self.shared.notify.notify_one();
         if trigger_resync {
@@ -404,18 +555,33 @@ impl PriorityOutbox {
     /// (`Active` if focused, `Background` otherwise), preserving strict per-`sub_id` FIFO
     /// across focus changes. Discardable stream frames (`TERM_DATA`, `TERM_VIEWPORT`,
     /// `TERM_RESUME_ACK`) are suppressed while `sub_id` awaits overflow resync, whereas
-    /// non-replayable frames (`TERM_EVENT`, `TERM_RESIZE`) are preserved.
+    /// non-replayable frames (`TERM_EVENT`, `TERM_RESIZE`) are preserved up to the
+    /// bounded per-sub and per-tier lifecycle caps.
     ///
     /// Returns `true` if the frame was enqueued, `false` if dropped due to `pending_resync`
     /// or closed outbox (callers should check `is_closed()` before terminating).
     pub fn send_sub(&self, sub_id: u16, frame: WsFrame) -> bool {
         let kind = frame_kind_for(&frame);
-        self.send_sub_inner(sub_id, kind, frame)
+        let critical = kind == FrameKind::Lifecycle && is_critical_lifecycle_frame(&frame);
+        self.send_sub_inner(sub_id, kind, None, critical, frame)
+    }
+
+    /// Enqueue a non-discardable lifecycle/control frame for `sub_id` with optional
+    /// state-coalescing key and criticality flag.
+    pub fn send_sub_lifecycle(
+        &self,
+        sub_id: u16,
+        coalesce: Option<CoalesceKey>,
+        critical: bool,
+        frame: WsFrame,
+    ) -> bool {
+        self.send_sub_inner(sub_id, FrameKind::Lifecycle, coalesce, critical, frame)
     }
 
     /// Enqueue a non-discardable lifecycle/control frame for `sub_id` (survives overflow & `pending_resync`).
     pub fn send_sub_event(&self, sub_id: u16, frame: WsFrame) -> bool {
-        self.send_sub_inner(sub_id, FrameKind::Lifecycle, frame)
+        let critical = is_critical_lifecycle_frame(&frame);
+        self.send_sub_inner(sub_id, FrameKind::Lifecycle, None, critical, frame)
     }
 
     pub fn send_binary_sub(&self, sub_id: u16, bytes: Bytes) -> bool {
@@ -427,6 +593,61 @@ impl PriorityOutbox {
             Ok(s) => self.send_sub_event(sub_id, WsFrame::Text(s)),
             Err(_) => false,
         }
+    }
+
+    /// Atomically enqueue a FIFO batch of frames for `sub_id` WITHOUT purging
+    /// previously queued frames for `sub_id` (used for plain delta
+    /// `TERM_RESUME_ACK` + `TERM_DATA` so queued-but-undelivered frames ahead of
+    /// the resume watermark are never silently dropped).
+    ///
+    /// Returns `true` if the entire batch was enqueued, or `false` if the outbox
+    /// is closed or `sub_id` hit overflow / `pending_resync`.
+    pub fn send_sub_batch(&self, sub_id: u16, frames: Vec<WsFrame>) -> bool {
+        let (enqueued, trigger_resync) = {
+            let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return false;
+            }
+            let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
+            if g.pending_resync.contains(&sub_id) {
+                g.dropped[idx] = g.dropped[idx].saturating_add(frames.len() as u64);
+                return false;
+            }
+            let mut trig = false;
+            let target_len = TIER_CAPS[idx].saturating_sub(frames.len());
+            while g.queues[idx].len() > target_len {
+                let (ev_sub, t, evicted_any) = Self::evict_one_locked(&mut g, idx);
+                trig |= t;
+                if ev_sub == Some(sub_id) {
+                    g.dropped[idx] = g.dropped[idx].saturating_add(frames.len() as u64);
+                    drop(g);
+                    if trig {
+                        self.shared.resync_notify.notify_waiters();
+                    }
+                    return false;
+                }
+                if !evicted_any {
+                    break;
+                }
+            }
+            for f in frames {
+                let kind = frame_kind_for(&f);
+                let critical = kind == FrameKind::Lifecycle && is_critical_lifecycle_frame(&f);
+                g.queues[idx].push_back(QueuedFrame {
+                    sub_id: Some(sub_id),
+                    kind,
+                    coalesce: None,
+                    critical,
+                    frame: f,
+                });
+            }
+            (true, trig)
+        };
+        self.shared.notify.notify_one();
+        if trigger_resync {
+            self.shared.resync_notify.notify_waiters();
+        }
+        enqueued
     }
 
     /// Enqueue a batch of attach/resync frames (e.g. `seq_gap` + `TERM_VIEWPORT`)
@@ -447,7 +668,7 @@ impl PriorityOutbox {
             g.queues[OutboxTier::Background as usize]
                 .retain(|item| item.sub_id != Some(sub_id) || item.kind == FrameKind::Lifecycle);
             // Make room for the full resync batch BEFORE pushing so a resync pair can
-            // never split itself or evict a neighbor's Lifecycle frame.
+            // never split itself or exceed TIER_CAPS.
             let mut trig = false;
             let target_len = TIER_CAPS[idx].saturating_sub(frames.len());
             while g.queues[idx].len() > target_len {
@@ -461,6 +682,8 @@ impl PriorityOutbox {
                 g.queues[idx].push_back(QueuedFrame {
                     sub_id: Some(sub_id),
                     kind: FrameKind::Resync,
+                    coalesce: None,
+                    critical: false,
                     frame: f,
                 });
             }
@@ -940,6 +1163,141 @@ mod rv_hard_tests {
             vps,
             vec![200],
             "only the newest resync viewport should remain queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn rv4_lifecycle_coalescing_and_hard_caps_bound_memory_and_spare_neighbor_exit() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        // Neighbor sub 2 has a critical child_exited queued in Background.
+        tx.send_sub_lifecycle(
+            2,
+            None,
+            true,
+            WsFrame::Binary(pack_frame(
+                FTYPE_TERM_EVENT,
+                2,
+                1,
+                br#"{"type":"child_exited","exit_code":0}"#,
+            )),
+        );
+
+        // 1. Flood 10,000 coalescable progress + program_status + resize frames on sub 1.
+        for i in 0..10_000u64 {
+            tx.send_sub_lifecycle(
+                1,
+                Some(CoalesceKey::Progress),
+                false,
+                WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_EVENT,
+                    1,
+                    i,
+                    format!(r#"{{"type":"progress","progress":{}}}"#, i % 101).as_bytes(),
+                )),
+            );
+            tx.send_sub_lifecycle(
+                1,
+                Some(CoalesceKey::ProgramStatus("build".into())),
+                false,
+                WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_EVENT,
+                    1,
+                    i,
+                    format!(r#"{{"type":"program_status","seq":{i}}}"#).as_bytes(),
+                )),
+            );
+            tx.send_sub_lifecycle(
+                1,
+                Some(CoalesceKey::ResizeEvent),
+                false,
+                WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_EVENT,
+                    1,
+                    0,
+                    format!(r#"{{"type":"resize","cols":{}}}"#, 80 + (i % 40)).as_bytes(),
+                )),
+            );
+        }
+        // Only 3 coalesced frames for sub 1 + 1 child_exited for sub 2!
+        assert_eq!(lens(&tx)[2], 4, "coalescable state events must collapse to latest");
+        assert!(!tx.needs_resync(1));
+
+        // 2. Flood 5,000 non-coalescable OSC 9 notifications across 6 subs (> TIER_CAPS[2]).
+        for i in 0..5_000u64 {
+            let sid = 10 + (i % 6) as u16;
+            tx.send_sub_lifecycle(
+                sid,
+                None,
+                false,
+                WsFrame::Binary(pack_frame(
+                    FTYPE_TERM_EVENT,
+                    sid,
+                    i,
+                    format!(r#"{{"type":"notification","body":"n-{i}"}}"#).as_bytes(),
+                )),
+            );
+            assert!(
+                lens(&tx)[2] <= TIER_CAPS[2],
+                "Background tier exceeded TIER_CAPS during lifecycle flood: {} > {}",
+                lens(&tx)[2],
+                TIER_CAPS[2]
+            );
+        }
+        // Flooding subs got flagged for resync; quiet neighbor sub 2 was NEVER flagged or evicted!
+        assert!(tx.needs_resync(10));
+        assert!(!tx.needs_resync(2));
+
+        tx.close();
+        let mut saw_sub2_exit = false;
+        while let Some(f) = rx.recv().await {
+            if let WsFrame::Binary(raw) = f {
+                if let Some((FTYPE_TERM_EVENT, 2, _, pl)) = unpack_frame(&raw) {
+                    if std::str::from_utf8(pl).unwrap_or("").contains("child_exited") {
+                        saw_sub2_exit = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_sub2_exit,
+            "quiet neighbor's critical child_exited must survive lifecycle flood from other subs"
+        );
+    }
+
+    #[tokio::test]
+    async fn rv4_send_sub_batch_preserves_prior_queued_term_data_fifo() {
+        let (tx, mut rx) = PriorityOutbox::new();
+        tx.set_focused_sub(1);
+        tx.send_binary_sub(1, pack_frame(FTYPE_TERM_DATA, 1, 10, b"0123456789"));
+        tx.send_binary_sub(1, pack_frame(FTYPE_TERM_DATA, 1, 20, b"abcdefghij"));
+        // Plain delta resume appends ACK + delta AFTER queued frames without purging them!
+        assert!(tx.send_sub_batch(
+            1,
+            vec![
+                WsFrame::Binary(pack_frame(
+                    super::FTYPE_TERM_RESUME_ACK,
+                    1,
+                    25,
+                    br#"{"resumed":true,"delta_bytes":5}"#,
+                )),
+                WsFrame::Binary(pack_frame(FTYPE_TERM_DATA, 1, 25, b"KLMNO")),
+            ]
+        ));
+        tx.close();
+        let mut seqs = Vec::new();
+        while let Some(WsFrame::Binary(raw)) = rx.recv().await {
+            if let Some((ft, 1, seq, _)) = unpack_frame(&raw) {
+                seqs.push((ft, seq));
+            }
+        }
+        assert_eq!(
+            seqs,
+            vec![
+                (FTYPE_TERM_DATA, 10),
+                (FTYPE_TERM_DATA, 20),
+                (super::FTYPE_TERM_RESUME_ACK, 25),
+                (FTYPE_TERM_DATA, 25),
+            ]
         );
     }
 }

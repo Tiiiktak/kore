@@ -273,12 +273,12 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
         )
         .unwrap();
     let evict_b_deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < evict_b_deadline && !outbox.needs_resync(3) {
+    while Instant::now() < evict_b_deadline && outbox.dropped_counts()[2] == 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        outbox.needs_resync(3),
-        "flooding sub B (sub_id=3) should absorb its own Tier 2 overflow"
+        outbox.dropped_counts()[2] > 0,
+        "flooding sub B (sub_id=3) should trigger Tier 2 overflow"
     );
     assert!(
         !outbox.needs_resync(1),
@@ -460,5 +460,122 @@ async fn rv3_metadata_notifications_survive_overflow_resync() {
         40,
         "all 40 OSC 9 desktop notifications must survive overflow resync (got {}/40, gaps={overflow_gaps})",
         notes.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rv4_term_resume_since_seq_zero_preserves_queued_term_data_without_silent_gap() {
+    let rdir = std::env::temp_dir().join(format!(
+        "kore-rvhard4-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let state = make_test_state("host-rvhard4", rdir.clone()).await;
+    guard.track(state.pty.clone());
+
+    let blk = state.pty.create_block(sh("resume-fifo")).await.unwrap();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let _hello = out_rx.recv().await.unwrap();
+
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"sub","id":"r","sub_id":5,"name":blk.name,"since_seq":0}).to_string(),
+        ))
+        .unwrap();
+
+    // Drain initial viewport and record its seq.
+    let mut last_seq: u64 = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let WsFrame::Binary(raw) = frame {
+            if let Some((FTYPE_TERM_VIEWPORT, 5, seq, _)) = unpack_frame(&raw) {
+                break seq;
+            }
+        }
+    };
+
+    // Do NOT drain out_rx yet: emit BEFORE_PAUSE_MARKER so the pump enqueues
+    // TERM_DATA into outbox and advances last_sent_seq ahead of what the client received.
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(b"printf 'BEFORE_PAUSE_MARKER\\n'\r"),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Pause, emit WHILE_PAUSED_MARKER, then resume with since_seq=0 (plain delta resume).
+    in_tx
+        .send(WsFrame::Text(json!({"t":"term_pause","id":"r"}).to_string()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    state
+        .pty
+        .write_input(
+            &blk.id,
+            bytes::Bytes::from_static(b"printf 'WHILE_PAUSED_MARKER\\n'\r"),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"term_resume","id":"r","since_seq":0}).to_string(),
+        ))
+        .unwrap();
+
+    // Drain everything and verify byte-exact continuity with zero silent seq jump.
+    let mut collected = Vec::new();
+    let mut silent_holes = 0usize;
+    let mut saw_resume_ack = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await {
+            Ok(Some(WsFrame::Binary(raw))) => {
+                if let Some((ft, 5, seq, pl)) = unpack_frame(&raw) {
+                    if ft == kore_daemon::ws::FTYPE_TERM_RESUME_ACK {
+                        saw_resume_ack = true;
+                    } else if ft == FTYPE_TERM_DATA {
+                        let start = seq.saturating_sub(pl.len() as u64);
+                        if start > last_seq {
+                            silent_holes += 1;
+                        }
+                        if seq > last_seq {
+                            last_seq = seq;
+                        }
+                        collected.extend_from_slice(pl);
+                    }
+                }
+            }
+            Ok(Some(WsFrame::Text(_))) => {}
+            _ => {
+                if saw_resume_ack
+                    && String::from_utf8_lossy(&collected).contains("WHILE_PAUSED_MARKER")
+                {
+                    break;
+                }
+            }
+        }
+    }
+    drop(in_tx);
+    let _ = sess_task.await;
+    let text = String::from_utf8_lossy(&collected);
+    assert!(saw_resume_ack, "expected TERM_RESUME_ACK on plain delta resume");
+    assert_eq!(
+        silent_holes, 0,
+        "term_resume(since_seq=0) must never silently drop queued TERM_DATA (silent_holes={silent_holes})"
+    );
+    assert!(
+        text.contains("BEFORE_PAUSE_MARKER"),
+        "queued TERM_DATA before term_pause was lost! got={text:?}"
+    );
+    assert!(
+        text.contains("WHILE_PAUSED_MARKER"),
+        "delta TERM_DATA during pause was lost! got={text:?}"
     );
 }

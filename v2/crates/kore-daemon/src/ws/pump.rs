@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kore_proto::terminal_event::TermEventPayload;
+use kore_proto::terminal_event::{ProgramStatusEvent, TermEventPayload, TerminalMetadataEvent};
 use kore_pty::BlockEvent;
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
-use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
+use crate::ws::outbox::{CoalesceKey, OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::{
     pack_frame, BroadcastEvent, FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_RESIZE,
     FTYPE_TERM_RESUME_ACK, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_VIEWPORT,
@@ -130,11 +130,48 @@ pub(crate) fn emit_attach_payload(
         // The binary frame header is the single source of truth for the resume
         // watermark (`seq`); `delta_bytes` tells clients whether a `TERM_DATA`
         // frame at the same `seq` immediately follows.
+        // Plain delta resume: append in strict FIFO order WITHOUT purging
+        // previously queued `Discardable` frames (e.g. unsent `TERM_DATA` up to
+        // `last_sent_seq` when `term_resume` was called with `since_seq == 0`).
+        // If `send_sub_batch` hits overflow on this sub, fall back immediately
+        // to an explicit `seq_gap(outbox_overflow)` + fresh `TERM_VIEWPORT`.
         batch.push(WsFrame::Binary(pack_frame(FTYPE_TERM_RESUME_ACK, sub_id, seq, &ack)));
         if !delta.is_empty() {
             batch.push(WsFrame::Binary(pack_frame(FTYPE_TERM_DATA, sub_id, seq, delta)));
         }
-        outbox.send_resync_frames(sub_id, batch);
+        if outbox.send_sub_batch(sub_id, batch) {
+            return seq;
+        }
+        if !outbox.is_closed() {
+            if let Ok(full) = st.pty.attach(block_id, 0) {
+                if let Some(vp) = full.viewport {
+                    let mut resync = Vec::with_capacity(2);
+                    let ev = serde_json::to_vec(&json!({
+                        "type": "seq_gap",
+                        "seq": vp.seq,
+                        "reason": "outbox_overflow",
+                    }))
+                    .unwrap_or_default();
+                    resync.push(WsFrame::Binary(pack_frame(
+                        FTYPE_TERM_EVENT,
+                        sub_id,
+                        vp.seq,
+                        &ev,
+                    )));
+                    if let Ok(snap_bytes) = vp.to_bytes(true) {
+                        resync.push(WsFrame::Binary(pack_frame(
+                            FTYPE_TERM_VIEWPORT,
+                            sub_id,
+                            vp.seq,
+                            &snap_bytes,
+                        )));
+                    }
+                    outbox.send_resync_frames(sub_id, resync);
+                    emit_fresh_program_status(&st.pty, block_id, sub_id, outbox);
+                    return vp.seq;
+                }
+            }
+        }
         return seq;
     }
     if let Some(ref vp) = attach.viewport {
@@ -161,6 +198,9 @@ pub(crate) fn emit_attach_payload(
             )));
         }
         outbox.send_resync_frames(sub_id, batch);
+        if force_overflow_gap {
+            emit_fresh_program_status(&st.pty, block_id, sub_id, outbox);
+        }
         if want_scrollback && vp.scrollback_lines > 0 {
             if let Ok(chunk) =
                 st.pty
@@ -180,6 +220,41 @@ pub(crate) fn emit_attach_payload(
         outbox.send_resync_frames(sub_id, batch);
     }
     attach.block.seq
+}
+
+/// Re-emit the authoritative OSC 7501 `program_status` snapshot for `block_id`
+/// after an overflow resync so coalesced/evicted lifecycle metadata is refreshed.
+fn emit_fresh_program_status(
+    pty: &kore_pty::PtyManager,
+    block_id: &str,
+    sub_id: u16,
+    outbox: &PriorityOutbox,
+) {
+    let Some(ps) = pty.program_status(block_id) else {
+        return;
+    };
+    for rec in ps.records {
+        let key = CoalesceKey::ProgramStatus(rec.id.clone());
+        let at = if rec.updated_at > 0 {
+            rec.updated_at
+        } else {
+            crate::share_store::unix_now()
+        };
+        let seq = rec.seq;
+        if let Ok(payload) = serde_json::to_vec(&TermEventPayload::Metadata {
+            event: TerminalMetadataEvent::ProgramStatus(ProgramStatusEvent { record: rec }),
+            block_id: block_id.to_string(),
+            at,
+            seq,
+        }) {
+            outbox.send_sub_lifecycle(
+                sub_id,
+                Some(key),
+                false,
+                WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &payload)),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -235,6 +310,7 @@ pub(crate) fn spawn_local_pump(
                                 if !outbox.send_resync_frames(sub_id, frames) && outbox.is_closed() {
                                     break;
                                 }
+                                emit_fresh_program_status(&pty, &block_id, sub_id, &outbox);
                             }
                         } else {
                             // Block no longer exists; stop the pump cleanly rather than spinning.
@@ -257,8 +333,15 @@ pub(crate) fn spawn_local_pump(
                         if paused.load(Ordering::Relaxed) {
                             continue;
                         }
+                        let coalesce = match &event {
+                            TerminalMetadataEvent::ProgramStatus(st) => {
+                                Some(CoalesceKey::ProgramStatus(st.record.id.clone()))
+                            }
+                            TerminalMetadataEvent::Progress(_) => Some(CoalesceKey::Progress),
+                            _ => None,
+                        };
                         let at = match &mut event {
-                            kore_proto::terminal_event::TerminalMetadataEvent::ProgramStatus(st) => {
+                            TerminalMetadataEvent::ProgramStatus(st) => {
                                 if st.record.updated_at == 0 {
                                     st.record.updated_at = crate::share_store::unix_now();
                                 }
@@ -275,16 +358,24 @@ pub(crate) fn spawn_local_pump(
                             Ok(payload) => payload,
                             Err(_) => continue,
                         };
-                        if !outbox
-                            .send_binary_sub(sub_id, pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &payload))
-                            && outbox.is_closed()
+                        if !outbox.send_sub_lifecycle(
+                            sub_id,
+                            coalesce,
+                            false,
+                            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &payload)),
+                        ) && outbox.is_closed()
                         {
                             break;
                         }
                     }
                     Ok(BlockEvent::Resized { size }) => {
                         if let Ok(pl) = serde_json::to_vec(&size) {
-                            outbox.send_binary_sub(sub_id, pack_frame(FTYPE_TERM_RESIZE, sub_id, 0, &pl));
+                            outbox.send_sub_lifecycle(
+                                sub_id,
+                                Some(CoalesceKey::TermResize),
+                                false,
+                                WsFrame::Binary(pack_frame(FTYPE_TERM_RESIZE, sub_id, 0, &pl)),
+                            );
                         }
                         let ev = serde_json::to_vec(&json!({
                             "type": "resize",
@@ -292,13 +383,27 @@ pub(crate) fn spawn_local_pump(
                             "rows": size.rows,
                         }))
                         .unwrap_or_default();
-                        outbox.send_binary_sub(sub_id, pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &ev));
-                        if !outbox.send_json_sub(
+                        outbox.send_sub_lifecycle(
                             sub_id,
-                            &json!({ "t": "geom", "id": id, "cols": size.cols, "rows": size.rows }),
-                        ) && outbox.is_closed()
-                        {
-                            break;
+                            Some(CoalesceKey::ResizeEvent),
+                            false,
+                            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &ev)),
+                        );
+                        if let Ok(geom) = serde_json::to_string(&json!({
+                            "t": "geom",
+                            "id": id,
+                            "cols": size.cols,
+                            "rows": size.rows,
+                        })) {
+                            if !outbox.send_sub_lifecycle(
+                                sub_id,
+                                Some(CoalesceKey::Geom),
+                                false,
+                                WsFrame::Text(geom),
+                            ) && outbox.is_closed()
+                            {
+                                break;
+                            }
                         }
                     }
                     Ok(BlockEvent::Exited { exit_code, seq }) => {
@@ -307,12 +412,22 @@ pub(crate) fn spawn_local_pump(
                             "exit_code": exit_code,
                         }))
                         .unwrap_or_default();
-                        outbox.send_binary_sub(sub_id, pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &ev));
+                        outbox.send_sub_lifecycle(
+                            sub_id,
+                            None,
+                            true,
+                            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, seq, &ev)),
+                        );
                     }
                     Ok(BlockEvent::Woken { .. }) => {
                         let ev =
                             serde_json::to_vec(&json!({ "type": "session_woken" })).unwrap_or_default();
-                        outbox.send_binary_sub(sub_id, pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &ev));
+                        outbox.send_sub_lifecycle(
+                            sub_id,
+                            None,
+                            true,
+                            WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &ev)),
+                        );
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !paused.load(Ordering::Relaxed) {
@@ -340,6 +455,7 @@ pub(crate) fn spawn_local_pump(
                                         )));
                                     }
                                     outbox.send_resync_frames(sub_id, frames);
+                                    emit_fresh_program_status(&pty, &block_id, sub_id, &outbox);
                                 }
                             }
                         }
