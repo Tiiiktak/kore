@@ -352,8 +352,12 @@ pub fn decode_term_event_payload(raw: &[u8]) -> Result<TermEventPayload, serde_j
     if is_known_metadata || probe.event_type.is_some() {
         let mut value: serde_json::Value = serde_json::from_slice(raw)?;
         if let Some(object) = value.as_object_mut() {
-            let seq = object.get("at").cloned().unwrap_or(serde_json::Value::Null);
-            object.insert("seq".into(), seq);
+            // Older producers only sent `at`; it is the same stream position.
+            if !object.contains_key("seq") {
+                if let Some(at) = object.get("at").cloned() {
+                    object.insert("seq".into(), at);
+                }
+            }
         }
         return match serde_json::from_value::<TermEventPayloadRepr>(value.clone()) {
             Ok(payload) => Ok(payload.into()),
@@ -429,7 +433,6 @@ mod tests {
             br#"{"type":"progress","state":"future_state","progress":-1,"seq":0}"#,
         )
         .unwrap();
-        eprintln!("decoded progress = {decoded:?}");
         assert!(matches!(
             decoded,
             TermEventPayload::Metadata {

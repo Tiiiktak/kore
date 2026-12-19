@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus};
+use kore_proto::terminal_event::TerminalMetadataEvent;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -120,7 +121,10 @@ impl PtyManager {
                                 }
                             }
                             let _ = blk.tx.send(BlockEvent::Data { seq, bytes });
-                            for event in blk.vt.take_pending_events() {
+                            for mut event in blk.vt.take_pending_events() {
+                                if let TerminalMetadataEvent::ProgramStatus(status) = &mut event {
+                                    status.record.seq = seq;
+                                }
                                 let _ = blk.tx.send(BlockEvent::Metadata { seq, event });
                             }
                         }

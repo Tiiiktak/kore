@@ -227,6 +227,8 @@ pub(crate) extern "C" fn on_program_status(
         title: unsafe { ghostty_string_lossy(report.title, MAX_EVENT_TITLE_CHARS) },
         message: unsafe { ghostty_string_lossy(report.message, MAX_EVENT_MESSAGE_CHARS) },
         updated_at: unix_now(),
+        // The VT has no stream position; the PTY pump stamps it on emit.
+        seq: 0,
     };
     state.push_event(TerminalMetadataEvent::ProgramStatus(ProgramStatusEvent {
         record,

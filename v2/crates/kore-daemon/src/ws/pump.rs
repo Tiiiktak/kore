@@ -208,6 +208,7 @@ pub(crate) fn spawn_local_pump(
                         event,
                         block_id: block_id.clone(),
                         at: seq,
+                        seq,
                     }) {
                         Ok(payload) => payload,
                         Err(_) => continue,
