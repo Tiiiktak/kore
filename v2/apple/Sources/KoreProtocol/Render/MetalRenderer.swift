@@ -266,7 +266,7 @@ public final class KoreMetalRenderer {
         // references.
         let staging = upload.copies.map(\.buffer)
         commandBuffer.addCompletedHandler { _ in
-            withExtendedLifetime(staging) { semaphore.signal() }
+            withExtendedLifetime(staging) { _ = semaphore.signal() }
         }
         let slot = frameIndex % Self.maxFramesInFlight
         frameIndex &+= 1
