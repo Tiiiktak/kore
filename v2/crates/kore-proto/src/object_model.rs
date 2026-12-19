@@ -3087,8 +3087,12 @@ impl ErrorCode {
         }
     }
 
-    /// The `kore` CLI exit code (kore-cli/src/exit.rs): 1 runtime,
-    /// 2 usage, 3 not found, 4 unreachable/auth/timeout.
+    /// The `kore` CLI exit code for this error: 1 runtime, 2 usage,
+    /// 3 not found, 4 unreachable/auth/timeout (the levels of
+    /// kore-cli/src/exit.rs). The CLI classifies by this code, read from the
+    /// response's `error.code`, never by HTTP status alone, because several
+    /// codes share a status with a different level (404 is both
+    /// `not_found`, 3, and `method_not_found`, 2).
     pub fn cli_exit_code(self) -> i32 {
         match self {
             ErrorCode::BadRequest
@@ -3097,13 +3101,35 @@ impl ErrorCode {
             | ErrorCode::MethodNotFound
             | ErrorCode::TooLarge => 2,
             ErrorCode::NotFound | ErrorCode::SessionNotFound => 3,
-            ErrorCode::Unauthorized
-            | ErrorCode::Refused
-            | ErrorCode::ClientUnavailable
-            | ErrorCode::HostUnreachable
-            | ErrorCode::Timeout => 4,
-            ErrorCode::Conflict | ErrorCode::Internal => 1,
+            ErrorCode::Unauthorized | ErrorCode::ClientUnavailable | ErrorCode::HostUnreachable | ErrorCode::Timeout => 4,
+            // Another client deliberately declined: a runtime outcome, not a
+            // transport or auth failure.
+            ErrorCode::Refused | ErrorCode::Conflict | ErrorCode::Internal => 1,
         }
+    }
+}
+
+/// The exit level for an HTTP status with no readable error code: the
+/// status table kore-cli/src/exit.rs uses today.
+pub fn cli_exit_code_for_status(status: u16) -> i32 {
+    match status {
+        401 | 403 | 408 | 502 | 503 | 504 => 4,
+        404 | 410 => 3,
+        400 | 413 | 422 => 2,
+        _ => 1,
+    }
+}
+
+/// Classifies a failed REST call (`POST /api/v2/call/<method>`): the
+/// `{"error":{"code",...}}` body's code decides; the HTTP status is used
+/// only when the body has no code. An unknown code is `internal` (1).
+pub fn cli_exit_code_for_rest(status: u16, body: &[u8]) -> i32 {
+    let code = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error")?.get("code")?.as_str().map(str::to_owned));
+    match code {
+        Some(c) => serde_json::from_value::<ErrorCode>(Value::String(c)).map_or(1, ErrorCode::cli_exit_code),
+        None => cli_exit_code_for_status(status),
     }
 }
 
@@ -4235,6 +4261,44 @@ mod tests {
         assert_eq!(ErrorCode::Conflict.http_status(), 409);
         let unknown: ErrorCode = serde_json::from_str(r#""quota_exceeded""#).unwrap();
         assert_eq!(unknown, ErrorCode::Internal);
+    }
+
+    #[test]
+    fn cli_exit_codes_come_from_the_rest_error_code() {
+        // The table in PROTOCOL_V2.md "Errors and CLI exit codes".
+        let table = [
+            ("bad_request", 400, 2),
+            ("not_supported", 400, 2),
+            ("revision_too_low", 400, 2),
+            ("unauthorized", 401, 4),
+            ("refused", 403, 1),
+            ("not_found", 404, 3),
+            ("method_not_found", 404, 2),
+            ("session_not_found", 404, 3),
+            ("conflict", 409, 1),
+            ("client_unavailable", 409, 4),
+            ("too_large", 413, 2),
+            ("host_unreachable", 502, 4),
+            ("timeout", 504, 4),
+            ("internal", 500, 1),
+        ];
+        assert_eq!(table.len(), ErrorCode::ALL.len());
+        for (name, status, exit) in table {
+            let code: ErrorCode = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(code.http_status(), status, "{name}");
+            assert_eq!(code.cli_exit_code(), exit, "{name}");
+            let body = serde_json::to_vec(&json!({"error": RpcError::new(code, "m")})).unwrap();
+            assert_eq!(cli_exit_code_for_rest(status, &body), exit, "{name} over REST");
+        }
+        // Codes whose status alone gives a different level: only the code is right.
+        for (name, status) in [("method_not_found", 404), ("client_unavailable", 409), ("refused", 403)] {
+            let body = serde_json::to_vec(&json!({"error": {"code": name, "message": "m", "status": status}})).unwrap();
+            assert_ne!(cli_exit_code_for_rest(status, &body), cli_exit_code_for_status(status), "{name}");
+        }
+        // No code: fall back to the status.
+        assert_eq!(cli_exit_code_for_rest(502, b"Bad Gateway"), 4);
+        assert_eq!(cli_exit_code_for_rest(404, br#"{"ok":false,"error":"no such block"}"#), 3, "v2.0 string errors");
+        assert_eq!(cli_exit_code_for_rest(500, br#"{"error":{"code":"quota_exceeded"}}"#), 1, "unknown code");
     }
 
     #[test]
