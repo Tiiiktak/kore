@@ -1,3 +1,7 @@
+// These tests exercise libghostty-vt. On the x86_64 iOS simulator, which
+// has no libghostty-vt slice, KoreVTEngine is KoreVTUnavailableEngine and
+// KoreVTEngineInterfaceTests covers it instead.
+#if !(targetEnvironment(simulator) && arch(x86_64))
 import XCTest
 import KoreProtocol
 @testable import KoreTerminalCore
@@ -611,3 +615,5 @@ final class KoreVTEngineTests: XCTestCase {
         return ~crc
     }
 }
+
+#endif
