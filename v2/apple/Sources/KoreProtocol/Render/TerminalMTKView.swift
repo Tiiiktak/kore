@@ -21,7 +21,13 @@ public final class KoreTerminalMTKView: MTKView {
 
     public var grid: KoreTerminalGrid? {
         didSet {
-            guard let grid else { return }
+            guard let grid else {
+                // Nothing to show: drop the old screen and stop blinking.
+                renderer.clearGrid()
+                updateBlinkTimer()
+                requestDraw()
+                return
+            }
             renderer.update(grid: grid)
             // Like other terminals, show the cursor solid again whenever it
             // moves or the text on its row changes (typing, output).
@@ -53,11 +59,24 @@ public final class KoreTerminalMTKView: MTKView {
     }
 
     public var fontName: String? {
-        didSet { if fontName != oldValue { applyFont() } }
+        didSet { if fontName != oldValue, !settingFont { applyFont() } }
     }
 
     public var fontSize: CGFloat {
-        didSet { if fontSize != oldValue { applyFont() } }
+        didSet { if fontSize != oldValue, !settingFont { applyFont() } }
+    }
+
+    private var settingFont = false
+
+    /// Changes font name and size together with one atlas rebuild.
+    /// Setting `fontName` and `fontSize` one after the other rebuilds twice.
+    public func setFont(name: String?, size: CGFloat) {
+        guard name != fontName || size != fontSize else { return }
+        settingFont = true
+        fontName = name
+        fontSize = size
+        settingFont = false
+        applyFont()
     }
 
     /// Padding around the grid, in points.
@@ -96,6 +115,10 @@ public final class KoreTerminalMTKView: MTKView {
         layer?.isOpaque = true
         #else
         isOpaque = true
+        // Moving between screens or a changed display zoom.
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: KoreTerminalMTKView, _: UITraitCollection) in
+            view.applyBackingScale()
+        }
         #endif
     }
 
@@ -106,17 +129,19 @@ public final class KoreTerminalMTKView: MTKView {
 
     public var cellMetrics: KoreCellMetrics { renderer.metrics }
 
-    private var backingScale: CGFloat {
+    /// The display scale, always at least 1. Off-window, UIKit reports a
+    /// trait display scale of 0; keep the renderer's current scale then.
+    var backingScale: CGFloat {
         #if canImport(AppKit)
-        return window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 0
         #else
-        return window?.screen.scale ?? traitCollection.displayScale
+        let scale = window?.screen.scale ?? traitCollection.displayScale
         #endif
+        return scale >= 1 ? scale : max(1, renderer.font.scale)
     }
 
     private func applyFont() {
-        let scale = max(1, backingScale)
-        renderer.setFont(name: fontName, size: fontSize, scale: scale)
+        renderer.setFont(name: fontName, size: fontSize, scale: backingScale)
         reportLayout()
         requestDraw()
     }
@@ -191,7 +216,14 @@ public final class KoreTerminalMTKView: MTKView {
     #else
     public override func didMoveToWindow() {
         super.didMoveToWindow()
-        contentScaleFactor = backingScale
+        // Removal from a window has no scale to adopt.
+        guard window != nil else { return }
+        applyBackingScale()
+    }
+
+    private func applyBackingScale() {
+        let scale = backingScale
+        if contentScaleFactor != scale { contentScaleFactor = scale }
         applyFont()
     }
 
@@ -202,11 +234,14 @@ public final class KoreTerminalMTKView: MTKView {
     #endif
 
     public override func draw(_ rect: CGRect) {
+        // A collapsed view has no drawable worth asking for, and the
+        // shaders divide by the viewport size.
+        let size = drawableSize
+        guard size.width >= 1, size.height >= 1 else { return }
         guard let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let commandBuffer = renderer.commandQueue.makeCommandBuffer() else { return }
         let scale = Float(renderer.metrics.scale)
         renderer.gridOffset = SIMD2(repeating: (Float(contentInset) * scale).rounded())
-        let size = drawableSize
         guard renderer.encode(into: commandBuffer, pass: pass, viewportSize: SIMD2(Float(size.width), Float(size.height))) else { return }
         commandBuffer.present(drawable)
         commandBuffer.commit()

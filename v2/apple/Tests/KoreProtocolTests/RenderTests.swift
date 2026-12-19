@@ -848,6 +848,22 @@ final class MetalRendererTests: XCTestCase {
         XCTAssertEqual(try target.render(renderer), try target.render(fresh), "no rows of session A remain")
     }
 
+    func testZeroViewportEncodesNothingAndKeepsFrameSlot() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.update(grid: KoreSampleGrid.make(cols: 8, rows: 2))
+        let target = try OffscreenTarget(renderer: renderer, cols: 8, rows: 2)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target.texture
+        // More rejected frames than slots: a leaked slot would block here.
+        for size in [SIMD2<Float>(0, 10), SIMD2(10, 0), SIMD2(.nan, 10), SIMD2(0, 0), SIMD2(-1, 5)] {
+            let commandBuffer = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
+            XCTAssertFalse(renderer.encode(into: commandBuffer, pass: pass, viewportSize: size))
+        }
+        _ = try target.render(renderer)
+        XCTAssertEqual(renderer.lastUploadedRows, IndexSet(0..<2), "rejected frames did not consume uploads")
+    }
+
     func testMalformedCellCountIsNormalized() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
@@ -1229,6 +1245,47 @@ final class TerminalMTKViewTests: XCTestCase {
         view.grid = grid
         XCTAssertNil(view.blinkTimer)
         XCTAssertTrue(view.renderer.blinkOn)
+    }
+
+    func testClearingGridDropsScreenAndStopsBlink() throws {
+        let view = try makeView()
+        var grid = KoreSampleGrid.make(cols: 10, rows: 4)
+        grid.cursor.blinking = true
+        view.grid = grid
+        XCTAssertNotNil(view.blinkTimer)
+        view.renderer.blinkOn = false
+
+        view.grid = nil
+        XCTAssertNil(view.renderer.grid)
+        XCTAssertEqual(view.renderer.builder.cols * view.renderer.builder.rows, 0)
+        XCTAssertNil(view.blinkTimer)
+        XCTAssertTrue(view.renderer.blinkOn)
+
+        // A later grid is rebuilt in full.
+        view.grid = grid
+        XCTAssertEqual(view.renderer.lastRebuiltRows, IndexSet(0..<4))
+    }
+
+    func testFontNameAndSizeChangeTogetherRebuildOnce() throws {
+        let view = try makeView()
+        view.grid = KoreSampleGrid.make(cols: 10, rows: 4)
+        let before = view.renderer.fontChangeCount
+        view.setFont(name: "Menlo", size: 17)
+        XCTAssertEqual(view.renderer.fontChangeCount, before + 1)
+        XCTAssertEqual(view.fontName, "Menlo")
+        XCTAssertEqual(view.fontSize, 17)
+        XCTAssertEqual(view.renderer.font.pointSize, 17)
+        view.setFont(name: "Menlo", size: 17)
+        XCTAssertEqual(view.renderer.fontChangeCount, before + 1, "unchanged font is a no-op")
+        // Single property setters still apply.
+        view.fontSize = 15
+        XCTAssertEqual(view.renderer.font.pointSize, 15)
+    }
+
+    func testBackingScaleIsNeverZeroOffWindow() throws {
+        let view = try makeView()
+        XCTAssertNil(view.window)
+        XCTAssertGreaterThanOrEqual(view.backingScale, 1)
     }
 
     func testLayoutChangesAreDeliveredAsynchronouslyAndCoalesced() throws {

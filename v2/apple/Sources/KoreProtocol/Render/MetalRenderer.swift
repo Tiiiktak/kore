@@ -108,8 +108,12 @@ public final class KoreMetalRenderer {
     }
 
     /// Changes font or backing scale. Rebuilds the atlas and every row.
+    /// Atlas rebuilds caused by `setFont`, for tests.
+    public private(set) var fontChangeCount = 0
+
     public func setFont(name: String?, size: CGFloat, scale: CGFloat) {
         guard name != font.name || size != font.pointSize || scale != font.scale else { return }
+        fontChangeCount += 1
         font = KoreTerminalFont(name: name, pointSize: size, scale: scale)
         atlas = Self.makeAtlas(font: font, limits: atlasLimits)
         builder.metrics = font.metrics
@@ -151,6 +155,15 @@ public final class KoreMetalRenderer {
         let hint = newGrid.directlyFollows(previous) ? newGrid.dirtyRows : nil
         let dirty = hint ?? KoreGridDiff.changedRows(from: previous, to: newGrid) ?? IndexSet(integersIn: 0..<newGrid.rows)
         rebuild(newGrid, rows: dirty)
+    }
+
+    /// Forgets the grid: later frames draw only the background, and the
+    /// next `update(grid:)` rebuilds every row.
+    public func clearGrid() {
+        grid = nil
+        builder.resize(cols: 0, rows: 0)
+        tracker.markAllDirty(rows: 0)
+        lastRebuiltRows = IndexSet()
     }
 
     private func rebuildAll(_ grid: KoreTerminalGrid) {
@@ -235,6 +248,10 @@ public final class KoreMetalRenderer {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: background.red, green: background.green, blue: background.blue, alpha: 1)
         pass.colorAttachments[0].storeAction = .store
 
+        // The vertex shaders divide by the viewport size.
+        guard viewportSize.x > 0, viewportSize.y > 0, viewportSize.x.isFinite, viewportSize.y.isFinite else {
+            return false
+        }
         inFlight.wait()
         guard let upload = planAtlasUpload(), encodeAtlasUpload(upload, into: commandBuffer),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
