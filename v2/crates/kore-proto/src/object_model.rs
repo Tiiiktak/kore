@@ -986,6 +986,13 @@ pub struct BlockEntity {
     /// ("Migration", step 3); such a block is unreachable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
+    /// Migration only: the v2.0 `node_ip` that `LayoutTree.remote_blocks`
+    /// gave for a remote leaf whose node's `node_id` wasn't known yet. The
+    /// block is bound to that peer: only that peer can claim it, and it is
+    /// removed only when that peer answers without it. Cleared once
+    /// `node_id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_node_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
     #[serde(default)]
@@ -1382,6 +1389,85 @@ impl ObjectModelStore {
         }
         out
     }
+
+    /// Home side of boot step 5: the IDs the home sends a node when their
+    /// peer link comes up. It names every block of this store that runs on
+    /// `node` and every block on `node` held in memory (`held`: undo holds
+    /// of blocks, windows, and destroyed sessions), so a link that flaps
+    /// during a hold never hangs up a PTY the hold keeps running.
+    pub fn home_list_for<'a>(&self, node: &NodeId, held: impl IntoIterator<Item = (&'a BlockId, &'a NodeId)>) -> BTreeSet<BlockId> {
+        let stored = self.blocks.iter().filter(|b| b.node_id.as_ref() == Some(node)).map(|b| b.block_id.clone());
+        let held = held.into_iter().filter(|(_, n)| *n == node).map(|(b, _)| b.clone());
+        stored.chain(held).collect()
+    }
+
+    /// Peer side of migration step 3: `hub` asked this node to give up a
+    /// block the hub's tree places. It leaves this store, and the daemon
+    /// must rewrite the block's shim metadata and checkpoint meta to
+    /// `GiveUp::rewrite_home` *before* it writes this store and
+    /// acknowledges. A shim from v2.0 has no home, which boot step 4 would
+    /// read as this node's own and reap once the block is out of the store.
+    /// `None` if this store doesn't hold the block.
+    pub fn give_up_block(&mut self, id: &BlockId, hub: &NodeId) -> Option<GiveUp> {
+        let removed = self.remove_block(id)?;
+        Some(GiveUp { block_id: id.clone(), removed, rewrite_home: hub.clone() })
+    }
+
+    /// Node side of boot step 5: `home` sent `listed`
+    /// ([`Self::home_list_for`]). The node reports the listed blocks it
+    /// still runs; gives up a listed block its own store still holds (a
+    /// give-up the node didn't finish before a crash); and hangs up every
+    /// PTY, and deletes every checkpoint, homed on `home` that the list
+    /// doesn't name. A PTY whose home is unknown is never touched here.
+    pub fn reconcile_home_list(
+        &mut self,
+        home: &NodeId,
+        listed: &BTreeSet<BlockId>,
+        local: &BTreeMap<BlockId, LocalPty>,
+    ) -> HomeListReconciliation {
+        let mut out = HomeListReconciliation::default();
+        for id in listed {
+            if local.contains_key(id) {
+                out.running.push(id.clone());
+            }
+            if self.block(id).is_some_and(|b| self.is_local(b)) {
+                out.give_up.extend(self.give_up_block(id, home));
+            }
+        }
+        for (id, pty) in local {
+            if pty.home() == Some(home) && !listed.contains(id) && self.block(id).is_none() {
+                match pty {
+                    LocalPty::Live { .. } => out.reap.push(id.clone()),
+                    LocalPty::Checkpoint { .. } => out.delete_checkpoints.push(id.clone()),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A block a node gave up to its hub ([`ObjectModelStore::give_up_block`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiveUp {
+    pub block_id: BlockId,
+    pub removed: RemovedBlock,
+    /// The `home_node_id` to write into the block's shim metadata and
+    /// checkpoint meta before this node's store is written.
+    pub rewrite_home: NodeId,
+}
+
+/// The result of [`ObjectModelStore::reconcile_home_list`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HomeListReconciliation {
+    /// Listed blocks this node still runs; the home removes the rest with
+    /// `block_closed` (or drops them from their hold).
+    pub running: Vec<BlockId>,
+    /// Listed blocks this node's own store still held, now given up.
+    pub give_up: Vec<GiveUp>,
+    /// PTYs homed on that home that the list doesn't name: hang them up.
+    pub reap: Vec<BlockId>,
+    /// Checkpoints homed on that home that the list doesn't name: delete.
+    pub delete_checkpoints: Vec<BlockId>,
 }
 
 /// A loaded store whose revisions jumped but aren't on disk yet.
@@ -4933,54 +5019,71 @@ pub enum MigrationError {
     Malformed(String),
 }
 
+/// What [`migrate_layout_tree`] needs besides the old tree.
+#[derive(Debug, Clone, Copy)]
+pub struct MigrationInput<'a> {
+    pub host_id: &'a HostId,
+    pub node_id: &'a NodeId,
+    /// Every local block, and the remote blocks reachable peers reported.
+    pub blocks: &'a [LegacyBlock],
+    /// v2.0 `node_ip` (as the peer table and `remote_blocks` write it) to
+    /// `node_id`, for every peer whose `node_id` is known.
+    pub peer_nodes: &'a BTreeMap<String, NodeId>,
+    /// Some peer in the host list hasn't answered yet.
+    pub peers_pending: bool,
+    pub session_label: &'a str,
+}
+
 /// The result of [`migrate_layout_tree`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Migration {
     pub store: ObjectModelStore,
-    /// Leaves no known block matched, kept as unreachable remote blocks with
-    /// no node until a peer claims them. Empty when no peer was pending.
+    /// Placed blocks whose node hasn't answered: kept, unreachable, until a
+    /// peer claims them. A leaf `remote_blocks` names is bound to its peer
+    /// (`node_id`, or [`BlockEntity::legacy_node_ip`] while that is unknown).
     pub unresolved: Vec<BlockId>,
-    /// IDs two nodes both use (8-hex IDs were minted per node). The local
-    /// block keeps the ID in this store; the other stays in its own node's
-    /// store.
+    /// IDs two nodes both use (8-hex IDs were minted per node). The block
+    /// the tree places keeps the ID in this store: the remote one when
+    /// `remote_blocks` names the leaf, else the local one. A remote block
+    /// that loses stays in its own node's store.
     pub collisions: Vec<BlockId>,
+    /// Local blocks that lost a collision to a remote leaf, with the fresh
+    /// ID each now has in this store, as a detached block. Before boot
+    /// reconciliation the daemon re-keys their shims and checkpoints to the
+    /// new ID, so they are never reaped. Their shells keep the old
+    /// `KORE_BLOCK`, which now names the remote block; the daemon logs it.
+    pub renamed: Vec<(BlockId, BlockId)>,
 }
 
 /// Converts v2.0 `layout_tree.json` (`{revision, root, focused_block,
-/// zoomed_block}`, nodes `{"type":"leaf",block_id}` and
+/// zoomed_block, remote_blocks?}`, nodes `{"type":"leaf",block_id}` and
 /// `{"type":"split",id,dir:"row"|"col",ratio,a,b}`) into a store with one
 /// session holding one window. Local blocks the tree doesn't place become
-/// detached; remote blocks join only if the tree places them. A leaf naming
-/// no known block is kept as an unresolved remote block while
-/// `peers_pending` (some peer in the host list hasn't answered), and
-/// dropped otherwise. `mint` returns fresh UUIDs.
+/// detached; remote blocks join only if the tree places them.
+///
+/// `remote_blocks` (`block_id -> node_ip`, main's `LayoutTree`) marks a
+/// leaf as remote, so it is never taken for a local block: it gets the
+/// block of the peer at that `node_ip`, wins a collision over a local
+/// block with the same ID, and is kept bound to that peer while the peer
+/// is down, even with no other peer pending. Any other leaf naming no
+/// known block is kept unresolved while `peers_pending`, and dropped
+/// otherwise. `mint` returns fresh UUIDs.
 pub fn migrate_layout_tree(
     old: Option<&Value>,
-    host_id: HostId,
-    node_id: NodeId,
-    blocks: &[LegacyBlock],
-    peers_pending: bool,
-    session_label: &str,
+    input: MigrationInput<'_>,
     mint: &mut dyn FnMut() -> u128,
 ) -> Result<Migration, MigrationError> {
-    let mut store = ObjectModelStore::new(host_id, node_id.clone());
+    let MigrationInput { host_id, node_id, blocks, peer_nodes, peers_pending, session_label } = input;
+    let mut store = ObjectModelStore::new(host_id.clone(), node_id.clone());
     let session_id = SessionId::from_uuid(mint());
-    let mut known: BTreeMap<&BlockId, &LegacyBlock> = BTreeMap::new();
-    let mut collisions = BTreeSet::new();
-    for b in blocks {
-        match known.get(&b.block_id) {
-            Some(prev) if prev.node_id != b.node_id => {
-                collisions.insert(b.block_id.clone());
-                if b.node_id == node_id {
-                    known.insert(&b.block_id, b);
-                }
-            }
-            Some(_) => {}
-            None => {
-                known.insert(&b.block_id, b);
-            }
-        }
-    }
+
+    // remote_blocks: which leaves are remote, and on which peer.
+    let remote_ip: BTreeMap<BlockId, String> = old
+        .and_then(|v| v.get("remote_blocks"))
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, v)| Some((BlockId::new(k), v.as_str()?.to_string()))).collect())
+        .unwrap_or_default();
+    let remote_node = |id: &BlockId| remote_ip.get(id).and_then(|ip| peer_nodes.get(ip));
 
     fn convert(
         v: &Value,
@@ -5016,7 +5119,8 @@ pub fn migrate_layout_tree(
         }
     }
 
-    let keep = |id: &BlockId| peers_pending || known.contains_key(id);
+    let all_ids: BTreeSet<&BlockId> = blocks.iter().map(|b| &b.block_id).collect();
+    let keep = |id: &BlockId| peers_pending || all_ids.contains(id) || remote_ip.contains_key(id);
     let (root, old_revision, focused, zoomed) = match old {
         None | Some(Value::Null) => (None, 0, None, None),
         Some(v) => {
@@ -5028,8 +5132,36 @@ pub fn migrate_layout_tree(
             (root, v.get("revision").and_then(Value::as_u64).unwrap_or(0), id_field("focused_block"), id_field("zoomed_block"))
         }
     };
-
     let placed: Vec<BlockId> = root.as_ref().map(|r| r.block_ids().into_iter().cloned().collect()).unwrap_or_default();
+
+    // Which block each ID names in this store. A placed leaf that
+    // remote_blocks marks remote takes the block of that peer (or none yet,
+    // if the peer is down); everything else prefers the local block.
+    let mut by_id: BTreeMap<&BlockId, Vec<&LegacyBlock>> = BTreeMap::new();
+    for b in blocks {
+        by_id.entry(&b.block_id).or_default().push(b);
+    }
+    let mut collisions = BTreeSet::new();
+    let mut chosen: BTreeMap<BlockId, Option<&LegacyBlock>> = BTreeMap::new();
+    let mut losers: Vec<&LegacyBlock> = Vec::new();
+    for (id, list) in &by_id {
+        let nodes: BTreeSet<&NodeId> = list.iter().map(|b| &b.node_id).collect();
+        if nodes.len() > 1 {
+            collisions.insert((*id).clone());
+        }
+        let local = list.iter().copied().find(|b| &b.node_id == node_id);
+        let is_placed = placed.contains(id);
+        if is_placed && remote_ip.contains_key(*id) {
+            let remote = remote_node(id).and_then(|n| list.iter().copied().find(|b| &b.node_id == n));
+            chosen.insert((*id).clone(), remote);
+            losers.extend(local);
+        } else if let Some(l) = local {
+            chosen.insert((*id).clone(), Some(l));
+        } else if is_placed {
+            chosen.insert((*id).clone(), list.first().copied());
+        }
+    }
+
     let mut windows = Vec::new();
     let mut active_window_id = None;
     if let Some(root) = root {
@@ -5064,23 +5196,29 @@ pub fn migrate_layout_tree(
         creator_name: TERMINAL_CREATOR.into(),
         flavor: TERMINAL_SHELL_FLAVOR.into(),
         host_id: b.map(|b| b.host_id.clone()).unwrap_or_default(),
-        node_id: b.map(|b| b.node_id.clone()),
+        node_id: b.map(|b| b.node_id.clone()).or_else(|| remote_node(id).cloned()),
+        legacy_node_ip: if b.is_none() && remote_node(id).is_none() { remote_ip.get(id).cloned() } else { None },
         options: None,
         created_at_ms: b.map_or(0, |b| b.created_at_ms),
         last_exit: None,
     };
     let mut entities: BTreeMap<BlockId, BlockEntity> = BTreeMap::new();
-    for (id, b) in &known {
-        if b.node_id == node_id || placed.contains(id) {
-            entities.insert((*id).clone(), entity(id, Some(b)));
-        }
+    for (id, b) in &chosen {
+        entities.insert(id.clone(), entity(id, *b));
     }
     let mut unresolved = Vec::new();
     for id in &placed {
-        if !entities.contains_key(id) {
+        let resolved = entities.get(id).is_some_and(|e| chosen.get(id).is_some_and(Option::is_some) && e.node_id.is_some());
+        if !resolved {
             unresolved.push(id.clone());
-            entities.insert(id.clone(), entity(id, None));
+            entities.entry(id.clone()).or_insert_with(|| entity(id, None));
         }
+    }
+    let mut renamed = Vec::new();
+    for l in losers {
+        let new_id = BlockId::from_uuid(mint());
+        entities.insert(new_id.clone(), entity(&new_id, Some(l)));
+        renamed.push((l.block_id.clone(), new_id));
     }
     let detached_block_ids = entities.keys().filter(|id| !placed.contains(id)).cloned().collect();
 
@@ -5094,7 +5232,7 @@ pub fn migrate_layout_tree(
         detached_block_ids,
     });
     store.blocks = entities.into_values().collect();
-    Ok(Migration { store, unresolved, collisions: collisions.into_iter().collect() })
+    Ok(Migration { store, unresolved, collisions: collisions.into_iter().collect(), renamed })
 }
 
 // ---------------------------------------------------------------------------
@@ -6911,6 +7049,7 @@ mod tests {
             flavor: TERMINAL_SHELL_FLAVOR.into(),
             host_id: host.into(),
             node_id: Some(if host == "h-local" { "n-local" } else { "n-gpu" }.into()),
+            legacy_node_ip: None,
             options: None,
             created_at_ms: n as u64,
             last_exit: None,
@@ -7343,6 +7482,18 @@ mod tests {
         assert!(v.blocks.is_empty());
     }
 
+    fn migrate(
+        old: Option<&Value>,
+        blocks: &[LegacyBlock],
+        peer_nodes: &BTreeMap<String, NodeId>,
+        peers_pending: bool,
+        mint: &mut dyn FnMut() -> u128,
+    ) -> Result<Migration, MigrationError> {
+        let (host_id, node_id) = (HostId::from("h-local"), NodeId::from("n-local"));
+        let input = MigrationInput { host_id: &host_id, node_id: &node_id, blocks, peer_nodes, peers_pending, session_label: "default" };
+        migrate_layout_tree(old, input, mint)
+    }
+
     #[test]
     fn migrates_v2_0_layout_tree() {
         let old = json!({
@@ -7377,7 +7528,7 @@ mod tests {
             n += 1;
             uuid_v7(1_797_612_000_000, n)
         };
-        let m = migrate_layout_tree(Some(&old), "h-local".into(), "n-local".into(), &blocks, false, "default", &mut mint).unwrap();
+        let m = migrate(Some(&old), &blocks, &BTreeMap::new(), false, &mut mint).unwrap();
         let store = &m.store;
         store.check_invariants().unwrap();
         roundtrip(store);
@@ -7401,7 +7552,7 @@ mod tests {
         assert!(store.is_local(store.block(&BlockId::new("block:cccc0001")).unwrap()), "the local block keeps a colliding ID");
 
         // A peer that is down: its leaf is kept, unreachable, with no node.
-        let m = migrate_layout_tree(Some(&old), "h-local".into(), "n-local".into(), &blocks, true, "default", &mut mint).unwrap();
+        let m = migrate(Some(&old), &blocks, &BTreeMap::new(), true, &mut mint).unwrap();
         m.store.check_invariants().unwrap();
         assert_eq!(m.unresolved, [BlockId::new("block:gone0000")]);
         let kept = m.store.block(&BlockId::new("block:gone0000")).unwrap();
@@ -7409,11 +7560,129 @@ mod tests {
         assert!(kept.host_id.is_empty());
         assert!(m.store.sessions[0].windows[0].block_ids().contains(&&kept.block_id));
 
-        let empty = migrate_layout_tree(None, "h-local".into(), "n-local".into(), &blocks[2..3], false, "default", &mut mint).unwrap();
+        let empty = migrate(None, &blocks[2..3], &BTreeMap::new(), false, &mut mint).unwrap();
         empty.store.check_invariants().unwrap();
         assert!(empty.store.sessions[0].windows.is_empty());
         assert_eq!(empty.store.sessions[0].revision, REVISION_RESTORE_JUMP);
-        assert!(migrate_layout_tree(Some(&json!({"root": {"type": "tab"}})), "h".into(), "n".into(), &[], false, "d", &mut mint).is_err());
+        assert!(migrate(Some(&json!({"root": {"type": "tab"}})), &[], &BTreeMap::new(), false, &mut mint).is_err());
+    }
+
+    #[test]
+    fn migration_follows_remote_blocks() {
+        // Round 3 finding 8: main's LayoutTree.remote_blocks marks remote
+        // leaves. A colliding 8-hex ID goes to the remote block the leaf
+        // names; a known-remote leaf whose peer is down stays bound to it.
+        let old = json!({
+            "revision": 3,
+            "root": {"type": "split", "id": "sp-1", "dir": "row", "ratio": 0.5,
+                "a": {"type": "leaf", "block_id": "block:abcd1234"},
+                "b": {"type": "split", "id": "sp-2", "dir": "col", "ratio": 0.5,
+                    "a": {"type": "leaf", "block_id": "block:aaaa0001"},
+                    "b": {"type": "leaf", "block_id": "block:dddd0001"}}},
+            "focused_block": "block:abcd1234",
+            "remote_blocks": {"block:abcd1234": "10.0.0.2", "block:dddd0001": "10.0.0.3"}
+        });
+        let legacy = |id: &str, label: &str, host: &str, node: &str| LegacyBlock {
+            block_id: BlockId::new(id),
+            label: label.into(),
+            host_id: host.into(),
+            node_id: node.into(),
+            created_at_ms: 1,
+        };
+        let blocks = [
+            legacy("block:abcd1234", "local", "h-local", "n-local"),
+            legacy("block:abcd1234", "remote", "h-peer", "n-peer"),
+            legacy("block:aaaa0001", "mine", "h-local", "n-local"),
+        ];
+        let peers: BTreeMap<String, NodeId> = [("10.0.0.2".to_string(), NodeId::from("n-peer"))].into();
+        let mut n = 0u128;
+        let mut mint = || {
+            n += 1;
+            uuid_v7(1_797_612_000_000, n)
+        };
+        // No peer pending: without remote_blocks the down peer's leaf would be dropped.
+        let m = migrate(Some(&old), &blocks, &peers, false, &mut mint).unwrap();
+        m.store.check_invariants().unwrap();
+        roundtrip(&m.store);
+        let id = BlockId::new("block:abcd1234");
+        let placed = m.store.block(&id).unwrap();
+        assert_eq!((placed.label.as_str(), placed.node_id.as_ref().map(|n| n.0.as_str())), ("remote", Some("n-peer")), "the leaf keeps the remote block");
+        assert_eq!(m.collisions, std::slice::from_ref(&id));
+        // The local block that lost the ID keeps running under a fresh one, detached.
+        let [(old_id, new_id)] = m.renamed.as_slice() else { panic!("{:?}", m.renamed) };
+        assert_eq!(old_id, &id);
+        let moved = m.store.block(new_id).unwrap();
+        assert!(m.store.is_local(moved) && moved.label == "local");
+        assert!(m.store.sessions[0].detached_block_ids.contains(new_id));
+        // The down peer's leaf is kept, bound to its node_ip until its node_id is learned.
+        let down = m.store.block(&BlockId::new("block:dddd0001")).unwrap();
+        assert_eq!((down.node_id.as_ref(), down.legacy_node_ip.as_deref()), (None, Some("10.0.0.3")));
+        assert!(m.unresolved.contains(&down.block_id));
+        assert!(m.store.sessions[0].windows[0].block_ids().contains(&&down.block_id));
+        // A known peer that didn't report its leaf: bound by node_id, and
+        // boot step 5 closes it if the peer doesn't run it.
+        let peers2: BTreeMap<String, NodeId> = [("10.0.0.2".into(), "n-peer".into()), ("10.0.0.3".into(), "n-gpu".into())].into();
+        let m = migrate(Some(&old), &blocks, &peers2, false, &mut mint).unwrap();
+        let bound = m.store.block(&BlockId::new("block:dddd0001")).unwrap();
+        assert_eq!((bound.node_id.as_ref().map(|n| n.0.as_str()), bound.legacy_node_ip.as_ref()), (Some("n-gpu"), None));
+        assert!(m.store.home_list_for(&"n-gpu".into(), []).contains(&bound.block_id));
+        // Without remote_blocks, the local block keeps a colliding ID, as before.
+        let mut plain = old.clone();
+        plain.as_object_mut().unwrap().remove("remote_blocks");
+        let m = migrate(Some(&plain), &blocks, &peers, false, &mut mint).unwrap();
+        assert!(m.store.is_local(m.store.block(&id).unwrap()) && m.renamed.is_empty());
+    }
+
+    #[test]
+    fn give_ups_and_flapping_links_never_reap_a_remote_pty() {
+        let hub = NodeId::from("n-hub");
+        // Round 3 finding 2: the peer (this store, node n-local) gives up
+        // b(1), whose v2.0 shim has no home, to the hub. The daemon rewrites
+        // the shim's home before writing the store, so the next boot leaves
+        // it for the hub instead of reaping it.
+        let mut peer = sample_store();
+        let g = peer.give_up_block(&b(1), &hub).unwrap();
+        assert_eq!(g.rewrite_home, hub);
+        assert!(peer.block(&b(1)).is_none());
+        let rewritten: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: Some(hub.clone()) })].into();
+        let r = peer.clone().reconcile_boot(&rewritten);
+        assert!(r.reap.is_empty() && r.foreign == [(b(1), hub.clone())], "{r:?}");
+        let not_rewritten: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: None })].into();
+        assert_eq!(peer.clone().reconcile_boot(&not_rewritten).reap, [b(1)], "why the rewrite must come first");
+        // The hub's list then confirms it.
+        let listed: BTreeSet<BlockId> = [b(1)].into();
+        let h = peer.reconcile_home_list(&hub, &listed, &rewritten);
+        assert_eq!((h.running.as_slice(), h.reap.len()), (std::slice::from_ref(&b(1)), 0));
+        // A peer that crashed before its give-up: the hub's list finishes it.
+        let mut crashed = sample_store();
+        let local: BTreeMap<BlockId, LocalPty> = [(b(1), LocalPty::Live { home: None })].into();
+        let h = crashed.reconcile_home_list(&hub, &listed, &local);
+        assert_eq!(h.give_up.iter().map(|g| &g.block_id).collect::<Vec<_>>(), [&b(1)]);
+        assert!(crashed.block(&b(1)).is_none() && h.reap.is_empty());
+        assert!(crashed.give_up_block(&b(77), &hub).is_none());
+
+        // Finding 7: the hub holds b(9) for undo on n-gpu, out of its
+        // store. Its step 5 list names it, so the node keeps it running.
+        let home = sample_store();
+        let (held, gpu) = (b(9), NodeId::from("n-gpu"));
+        let list = home.home_list_for(&gpu, [(&held, &gpu)]);
+        assert!(list.contains(&held) && list.contains(&b(2)), "{list:?}");
+        assert!(!home.home_list_for(&gpu, []).contains(&held), "without the holds it would be missing");
+        let home_id = home.node_id.clone();
+        let on_gpu: BTreeMap<BlockId, LocalPty> = [
+            (held.clone(), LocalPty::Live { home: Some(home_id.clone()) }),
+            (b(2), LocalPty::Live { home: Some(home_id.clone()) }),
+            (b(8), LocalPty::Live { home: Some(home_id.clone()) }),
+            (b(10), LocalPty::Checkpoint { home: Some(home_id.clone()) }),
+            (b(11), LocalPty::Live { home: Some("n-elsewhere".into()) }),
+            (b(12), LocalPty::Live { home: None }),
+        ]
+        .into();
+        let mut node = ObjectModelStore::new("h-gpu".into(), gpu.clone());
+        let h = node.reconcile_home_list(&home_id, &list, &on_gpu);
+        assert_eq!(h.reap, [b(8)], "only the closed block is hung up");
+        assert_eq!(h.delete_checkpoints, [b(10)]);
+        assert!(h.running.contains(&held) && h.running.contains(&b(2)));
     }
 
     #[test]
