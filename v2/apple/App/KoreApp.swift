@@ -45,7 +45,7 @@ struct KoreApp: App {
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
-        .commands { WorkspaceCommands(actions: actions, model: model) }
+        .commands { WorkspaceCommands(actions: actions, model: model, settings: KoreSettingsWindowController.shared.store) }
         #endif
     }
 

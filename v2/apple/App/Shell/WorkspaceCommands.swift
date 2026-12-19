@@ -1,196 +1,197 @@
 #if os(macOS)
 import SwiftUI
+import KoreDesign
 import KoreWorkbench
 
-/// Rex's menu bar: File, Edit, View, Session, Tab, Pane, Window and Help,
-/// with titles from Rex 1.0.1's action catalog (`rex client inspect`) and
-/// each item's live shortcut from the layered keymap.
+/// Rex's menu bar, item for item, as Rex 1.0.1 shows it through the
+/// accessibility API (`research/rex-ui-compare/rex-menubar.txt`): the app
+/// menu, File, Edit, View (with the Pane and Customize View submenus),
+/// Window and Help. Rex has no Session, Tab or Pane top-level menus; tab
+/// and session navigation sit in the Window menu.
 ///
-/// An item runs its action through `WorkspaceActions`, the same path a key
-/// takes, so the two can't disagree. Items whose action Kore can't run yet
-/// are shown disabled rather than hidden, so the menus keep Rex's shape.
+/// Each item runs its action through `WorkspaceActions`, the same path a
+/// key takes, and shows the action's live shortcut from the keymap. Titles
+/// are the menu's own where they differ from the action catalog's ("Split
+/// Left" for `pane.split.left`, whose catalog title is "Split Pane Left").
+/// Items Kore can't run yet stay visible and disabled.
 struct WorkspaceCommands: Commands {
     @ObservedObject var actions: WorkspaceActions
     /// Read so the menus refresh when the connection, selection or undo
     /// list changes availability.
     @ObservedObject var model: WorkspaceModel
+    @ObservedObject var settings: KoreSettingsStore
 
     var body: some Commands {
+        // Rex: About Rex, Check for Updates..., Settings… ⌘,, Services,
+        // Hide/Show, Quit.
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates...") {}.disabled(true)
+        }
         CommandGroup(replacing: .appSettings) {
             item("client.settings")
         }
-        CommandGroup(after: .appSettings) {
-            Divider()
-            item("client.pair_device")
-            item("client.agents.setup")
-        }
 
+        // File
         CommandGroup(replacing: .newItem) {
-            item("client.tab.new")
             item("session.new")
-            item("session.new.on_host")
             item("client.window.new")
-            item("pane.new_floating")
+            item("client.host.add")
+            item("client.tab.new")
+            item("pane.go_to_directory")
             Divider()
-            Menu("Remote Hosts") {
-                item("client.host.add")
-                item("client.host.connect")
-                item("client.host.disconnect")
-                item("client.host.switch")
-                item("client.host.remove")
-                Divider()
-                item("client.host.forward_port")
-                item("client.host.close_port_forward")
-            }
-        }
-        CommandGroup(replacing: .saveItem) {
-            item("pane.close")
-            item("pane.close_others")
+            closeItem
             item("client.tab.close")
-            item("client.tab.close_others")
+            item("session.close")
             item("client.window.close")
-            Divider()
-            item("session.undo_close")
         }
+        CommandGroup(replacing: .saveItem) {}
+        CommandGroup(replacing: .printItem) {}
+        CommandGroup(replacing: .importExport) {}
 
-        // Copy, Paste and Select All stay AppKit's (`copy:`, `paste:`,
-        // `selectAll:`), as in Rex, so they work in text fields too; the
-        // terminal view answers them for the focused pane.
+        // Edit: the standard Undo…Select All stay AppKit's (`copy:`,
+        // `paste:`, `selectAll:`) so they also work in text fields; the
+        // terminal answers them for the focused pane.
         CommandGroup(after: .pasteboard) {
             Divider()
-            Menu("Copy Mode") {
-                item("pane.copy_mode.enter")
-                item("pane.copy_mode.exit")
-            }
+            item("pane.insert_path")
+        }
+
+        CommandGroup(replacing: .textEditing) {
             Menu("Find") {
                 item("client.find.open")
+                Divider()
                 item("client.find.next")
                 item("client.find.previous")
             }
-            Menu("Insert") {
-                item("pane.insert_path")
-                item("pane.insert_file")
-                item("pane.insert_photo")
-            }
         }
 
+        // View
         CommandGroup(replacing: .sidebar) {
             item("client.palette.toggle")
-            item("pane.go_to")
             item("session.switch")
-            item("pane.go_to_directory")
-            Divider()
-            item("client.sidebar.toggle")
-            item("client.sidebar.activity.toggle")
-            item("client.sidebar.activity.by_priority")
-            item("client.sidebar.activity.by_session")
-            item("client.tab_style.toggle")
-            item("client.pane_header.reveal")
-            Divider()
-            item("client.quick_look")
-            Menu("Text Size") {
-                item("client.font.increase")
-                item("client.font.decrease")
-                item("client.font.reset")
-            }
-            Menu("Scroll & Prompts") {
-                item("client.scroll.top")
-                item("client.scroll.bottom")
-                item("client.scroll.page_up")
-                item("client.scroll.page_down")
-                item("client.prompt.previous")
-                item("client.prompt.next")
-            }
-            Divider()
-            item("client.navigate.back")
-            item("client.navigate.forward")
-        }
-        CommandGroup(replacing: .toolbar) {
-            item("client.window.fullscreen.toggle")
-        }
-
-        CommandMenu("Session") {
-            item("session.new")
-            item("session.new.on_host")
-            Divider()
-            item("session.select")
-            item("session.next")
-            item("session.previous")
-            item("session.rename")
-            Divider()
-            item("session.collapse")
-            item("session.expand")
-            item("session.collapse_others")
             item("session.refresh")
             Divider()
-            item("session.close")
-        }
-
-        CommandMenu("Tab") {
-            item("client.tab.new")
-            item("client.tab.rename")
-            item("client.tab.close")
-            item("client.tab.close_others")
-            Divider()
-            item("client.tab.next")
-            item("client.tab.previous")
-            Menu("Go to Tab") {
-                ForEach(1...8, id: \.self) { index in
-                    item("client.tab.goto", ["index": .integer(index)], title: "Tab \(index)")
-                }
-                item("client.tab.goto", ["index": .integer(-1)], title: "Last Tab")
+            Menu("Pane") {
+                item("pane.split.left", title: "Split Left")
+                item("pane.split.right", title: "Split Right")
+                item("pane.split.up", title: "Split Up")
+                item("pane.split.down", title: "Split Down")
+                item("pane.split.auto", title: "Split Best Fit")
+                Divider()
+                item("pane.float")
+                item("pane.new_floating")
+                item("pane.minimize_floating")
+                item("pane.minimize_all_floating")
+                item("pane.zoom")
+                Divider()
+                item("pane.focus.left", title: "Focus Left")
+                item("pane.focus.right", title: "Focus Right")
+                item("pane.focus.up", title: "Focus Up")
+                item("pane.focus.down", title: "Focus Down")
+                item("pane.focus_previous", title: "Focus Previous Pane")
+                item("pane.focus_next", title: "Focus Next Pane")
+                Divider()
+                item("pane.move.left")
+                item("pane.move.right")
+                item("pane.move.up")
+                item("pane.move.down")
             }
+            Divider()
+            customizeView
+            Divider()
+            item("client.font.reset")
+            item("client.font.increase")
+            item("client.font.decrease")
+            Divider()
+            item("client.sidebar.toggle")
+            item("client.sidebar.activity.toggle",
+                 title: actions.shell?.showsActivity == true ? "Hide Activity" : "Show Activity")
             item("client.sidebar.filter.focus")
             Divider()
-            item("client.tab.move.forward")
-            item("client.tab.move.backward")
-            item("client.tab.move_to_next_session")
-            item("client.tab.move_to_previous_session")
-            item("client.tab.move_to_new_window")
+            item("client.toolbar.reveal")
+            item("client.pane_header.reveal")
             Divider()
-            item("client.tab.unread")
-            item("client.tab.mute")
         }
 
-        CommandMenu("Pane") {
-            item("pane.split.auto")
-            item("pane.split.right")
-            item("pane.split.down")
-            item("pane.split.left")
-            item("pane.split.up")
-            item("pane.balance")
+        // Window: after the system's window commands, before Bring All to
+        // Front, as in Rex.
+        CommandGroup(after: .windowSize) {
             Divider()
-            item("pane.focus.left")
-            item("pane.focus.right")
-            item("pane.focus.up")
-            item("pane.focus.down")
-            item("pane.focus_next")
-            item("pane.focus_previous")
-            Divider()
-            item("pane.move.left")
-            item("pane.move.right")
-            item("pane.move.up")
-            item("pane.move.down")
-            item("pane.move_to_new_tab")
-            item("pane.move_to_tab")
-            Divider()
-            item("pane.zoom")
-            item("pane.float")
-            item("pane.minimize_floating")
-            item("pane.minimize_all_floating")
-            Divider()
-            item("pane.rename")
-            item("pane.copy_id")
-            item("pane.close")
-            item("pane.close_others")
-        }
-
-        CommandGroup(replacing: .help) {
-            item("client.onboarding")
+            item("client.diagnostics", title: "Kore Diagnostics")
             item("client.version.copy")
             item("client.debug.copy")
-            item("client.diagnostics")
+            Divider()
+            item("client.tab.previous")
+            item("client.tab.next")
+            item("client.tab.move.backward")
+            item("client.tab.move.forward")
+            Divider()
+            item("session.previous")
+            item("session.next")
         }
+        // Rex's Help menu has only the search field and "Rex Help", with no
+        // shortcut.
+        CommandGroup(replacing: .help) {
+            Button("Kore Help") {}.disabled(true)
+        }
+    }
+
+    // MARK: View > Customize View
+
+    @ViewBuilder private var customizeView: some View {
+        Menu("Customize View") {
+            item("client.theme.change")
+            Divider()
+            Menu("Color Scheme") {
+                choice("interface.appearance.scheme", [("auto", "Auto")])
+                Divider()
+                choice("interface.appearance.scheme", [("light", "Light"), ("dark", "Dark")])
+            }
+            Menu("Toolbar Layout") {
+                choice("interface.toolbar.layout", [("above", "Above"), ("left", "Left"), ("right", "Right")])
+                // Rex 1.0.1 lists Below, but its setting's choices are
+                // above/left/right.
+                Button("Below") {}.disabled(true)
+                Divider()
+                choice("interface.toolbar.auto_hide_toolbar",
+                       [("always_show", "Always Show"), ("on_hover", "Show on Hover"), ("hidden", "Hidden")])
+            }
+            Menu("Pane Style") {
+                choice("interface.panes.density", [("comfortable", "Comfortable"), ("compact", "Compact")])
+                Divider()
+                Menu("Pane Headers") {
+                    choice("interface.panes.headers",
+                           [("always_show", "Always Show"), ("on_hover", "Show on Hover"), ("hidden", "Hidden")])
+                }
+            }
+            Menu("Interface Style") {
+                choice("interface.appearance.style", [("classic", "Classic"), ("glass", "Glass")])
+                Divider()
+                Toggle("Tint with theme", isOn: Binding(
+                    get: { settings.bool(forKey: "interface.appearance.tint") },
+                    set: { settings.setBool($0, forKey: "interface.appearance.tint") }))
+            }
+        }
+    }
+
+    /// Checkmarked items that set one choice setting.
+    @ViewBuilder
+    private func choice(_ key: String, _ options: [(value: String, title: String)]) -> some View {
+        ForEach(options, id: \.value) { option in
+            Toggle(option.title, isOn: Binding(
+                get: { settings.choice(forKey: key) == option.value },
+                set: { if $0 { settings.setChoice(option.value, forKey: key) } }))
+        }
+    }
+
+    // MARK: Items
+
+    /// Rex's single ⌘W item: it closes the pane when there is one, and
+    /// otherwise the tab or window (`pane.close`, then `client.close`).
+    private var closeItem: some View {
+        let pane = actions.canPerform(KoreActionInvocation(action: "pane.close"))
+        return Button("Close") { actions.perform(pane ? "pane.close" : "client.close") }
+            .keyboardShortcut(actions.shortcut("pane.close") ?? actions.shortcut("client.close"))
     }
 
     /// A menu item for an action: Rex's title, the live shortcut, and

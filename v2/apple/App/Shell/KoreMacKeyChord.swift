@@ -88,6 +88,15 @@ enum KoreMacKeyChord {
     // MARK: Menus
 
     static func keyboardShortcut(_ chord: KoreKeyChord) -> KeyboardShortcut? {
+        // Rex shows shift+cmd+= as ⌘+, the key the shifted = types; other
+        // shifted keys keep ⇧ (⇧⌘, for Diagnostics).
+        if case .character("=") = chord.key, chord.modifiers.contains(.shift) {
+            var mods: EventModifiers = []
+            if chord.modifiers.contains(.ctrl) { mods.insert(.control) }
+            if chord.modifiers.contains(.alt) { mods.insert(.option) }
+            if chord.modifiers.contains(.cmd) { mods.insert(.command) }
+            return KeyboardShortcut("+", modifiers: mods)
+        }
         let equivalent: KeyEquivalent
         switch chord.key {
         case .character(let c):
