@@ -58,6 +58,18 @@ impl fmt::Display for CliExitError {
 
 impl std::error::Error for CliExitError {}
 
+/// Reject targets containing ASCII/Unicode control characters before sending
+/// any request to the server (Rex Batch-E measured: exit 2).
+pub fn validate_target(target: &str) -> anyhow::Result<()> {
+    if target.chars().any(char::is_control) {
+        return Err(
+            CliExitError::usage(format!("invalid target {:?}: control characters are not allowed", target))
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Normalize a child process exit code for pass-through (`run --wait` / `wait`).
 ///
 /// - Known exit code: mapped modulo 256 into `0..=255`.
@@ -304,6 +316,9 @@ mod tests {
         assert_eq!(classify_error(&CliExitError::not_found("gone").into()), EXIT_NOT_FOUND);
         assert_eq!(classify_error(&CliExitError::unreachable("down").into()), EXIT_UNREACHABLE);
         assert_eq!(classify_error(&CliExitError::interrupted("interrupted").into()), EXIT_INTERRUPTED);
+        assert_eq!(classify_error(&validate_target("bad\x07target").unwrap_err()), EXIT_USAGE);
+        assert_eq!(classify_error(&validate_target("bad\ntarget").unwrap_err()), EXIT_USAGE);
+        assert!(validate_target("block:abcd1234").is_ok());
         // Plain untyped errors with "not found" text must NOT trigger substring heuristics.
         let untyped = anyhow::anyhow!("arbitrary message mentioning not found");
         assert_eq!(classify_error(&untyped), EXIT_RUNTIME);

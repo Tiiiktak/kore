@@ -26,9 +26,9 @@ pub async fn cmd_cp(
     let src_remote = src.starts_with(':');
     let dst_remote = dst.starts_with(':');
     if src_remote == dst_remote {
-        return Err(anyhow!(
+        return Err(crate::exit::CliExitError::usage(
             "exactly one of <src> or <dst> must start with ':' (e.g. `kore cp :remote/f local/f` or `kore cp local/f :remote/f`)"
-        ));
+        ).into());
     }
 
     if src_remote {
@@ -44,7 +44,21 @@ pub async fn cmd_cp(
             .with_context(|| format!("create local file {}", local_path.display()))?;
         let mut offset: u64 = 0;
         loop {
-            let resp = client.fs_readb(remote, offset, READ_CHUNK_SIZE, node).await?;
+            let resp = match client.fs_readb(remote, offset, READ_CHUNK_SIZE, node).await {
+                Ok(v) => v,
+                Err(err) => {
+                    // Method-level remote file not-found exits 1 (not target-resolution exit 3).
+                    if let Some(he) = err.downcast_ref::<crate::client::HttpStatusError>() {
+                        if he.status == 404 {
+                            return Err(crate::exit::CliExitError::runtime(format!(
+                                "not found: {remote}"
+                            ))
+                            .into());
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let b64 = resp["data"].as_str().unwrap_or("");
             let chunk = B64.decode(b64).context("decode base64 chunk from fs/readb")?;
             if !chunk.is_empty() {
@@ -72,6 +86,12 @@ pub async fn cmd_cp(
         }
     } else {
         let remote = &dst[1..];
+        if Path::new(src).is_dir() {
+            return Err(crate::exit::CliExitError::usage(format!(
+                "cannot copy directory '{src}' without -r"
+            ))
+            .into());
+        }
         let mut file = File::open(src).with_context(|| format!("open local file {src}"))?;
         let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
         let mut offset: u64 = 0;
@@ -108,15 +128,15 @@ pub async fn cmd_cp(
 pub fn parse_host_port(spec: &str) -> Result<(String, u16)> {
     let (host, port_str) = spec
         .rsplit_once(':')
-        .ok_or_else(|| anyhow!("expected <target_host:port>, got '{spec}'"))?;
+        .ok_or_else(|| crate::exit::CliExitError::usage(format!("expected <target_host:port>, got '{spec}'")))?;
     let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
     if clean_host.is_empty() {
-        return Err(anyhow!("empty target host in '{spec}'"));
+        return Err(crate::exit::CliExitError::usage(format!("empty target host in '{spec}'")).into());
     }
     let port: u16 = port_str
         .trim()
         .parse()
-        .with_context(|| format!("invalid target port in '{spec}'"))?;
+        .map_err(|_| crate::exit::CliExitError::usage(format!("invalid target port in '{spec}'")))?;
     Ok((clean_host.to_string(), port))
 }
 
@@ -187,6 +207,12 @@ pub async fn cmd_forward_rm(
 
 pub async fn cmd_open(client: &KoreClient, url: &str, json_out: bool) -> Result<()> {
     let resp = client.open_url(url).await?;
+    if resp["delivered"].as_u64() == Some(0) {
+        return Err(
+            crate::exit::CliExitError::not_found("no connected app client available to open URL")
+                .into(),
+        );
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
@@ -308,7 +334,7 @@ pub fn cmd_hosts_add(
 
 pub fn cmd_hosts_rm(cfg: &mut HostsConfig, alias: &str, json_out: bool) -> Result<()> {
     if !cfg.remove(alias) {
-        return Err(crate::exit::CliExitError::not_found(format!("host alias '{alias}' not found")).into());
+        return Err(crate::exit::CliExitError::runtime(format!("host alias '{alias}' not found")).into());
     }
     cfg.save_default()?;
     if json_out {

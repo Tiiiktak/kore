@@ -224,6 +224,7 @@ impl KoreClient {
     }
 
     pub async fn get_block(&self, target: &str, node_ip: Option<&str>) -> Result<Value> {
+        crate::exit::validate_target(target)?;
         let mut path = format!("/api/v2/blocks/{}", pct_encode(target));
         if let Some(n) = self.effective_node(node_ip) {
             path.push_str(&format!("?node_ip={}", pct_encode(n)));
@@ -250,6 +251,7 @@ impl KoreClient {
         node_ip: Option<&str>,
         skip_undo: bool,
     ) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         let mut body = json!({ "name": name });
         if skip_undo {
             body["skip_undo"] = json!(true);
@@ -261,6 +263,7 @@ impl KoreClient {
     }
 
     pub async fn wake_block(&self, name: &str, node_ip: Option<&str>) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         let mut body = json!({ "name": name });
         if let Some(n) = self.effective_node(node_ip) {
             body["node_ip"] = json!(n);
@@ -274,6 +277,7 @@ impl KoreClient {
         node_ip: Option<&str>,
         mut payload: Value,
     ) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("name".into(), json!(name));
             if let Some(n) = self.effective_node(node_ip) {
@@ -291,6 +295,7 @@ impl KoreClient {
         ansi: bool,
         screen: bool,
     ) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         let mut path = format!(
             "/api/v2/blocks/capture?name={}&lines={}&ansi={}&screen={}",
             pct_encode(name),
@@ -411,26 +416,37 @@ impl KoreClient {
     }
 
     pub async fn layout_focus(&self, target: &str) -> Result<Value> {
+        crate::exit::validate_target(target)?;
         self.api("POST", "/api/v2/layout/focus", Some(&json!({ "target": target })))
             .await
     }
 
     pub async fn layout_zoom(&self, block_id: Option<&str>) -> Result<Value> {
+        if let Some(id) = block_id {
+            crate::exit::validate_target(id)?;
+        }
         let body = block_id.map_or_else(|| json!({}), |id| json!({ "block_id": id }));
         self.api("POST", "/api/v2/layout/zoom", Some(&body)).await
     }
 
     pub async fn layout_move(&self, block_id: &str, target_block_id: &str, dir: &str) -> Result<Value> {
+        crate::exit::validate_target(block_id)?;
+        crate::exit::validate_target(target_block_id)?;
         let body = json!({ "block_id": block_id, "target_block_id": target_block_id, "dir": dir });
         self.api("POST", "/api/v2/layout/move", Some(&body)).await
     }
 
     pub async fn layout_swap(&self, block_a: &str, block_b: &str) -> Result<Value> {
+        crate::exit::validate_target(block_a)?;
+        crate::exit::validate_target(block_b)?;
         let body = json!({ "block_a": block_a, "block_b": block_b });
         self.api("POST", "/api/v2/layout/swap", Some(&body)).await
     }
 
     pub async fn layout_resize(&self, body: Value) -> Result<Value> {
+        if let Some(id) = body.get("block_id").and_then(Value::as_str) {
+            crate::exit::validate_target(id)?;
+        }
         self.api("POST", "/api/v2/layout/resize", Some(&body)).await
     }
 }

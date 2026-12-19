@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use kore_proto::model::{mode_bits, PaneSize};
@@ -58,27 +58,39 @@ impl WsStream {
 }
 
 /// Connect to unified `/ws` (or relay `/ws/client/{host_id}`) over TCP or local UDS.
+/// Connection-phase timeouts and HTTP 401/403 handshake rejections always exit 4.
 pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result<(WsSink, WsStream)> {
     if let Some(sock_path) = client.uds_path() {
         if relay_host.is_some() {
-            return Err(anyhow!("--relay-host cannot be used with a local unix:// daemon socket"));
+            return Err(crate::exit::CliExitError::usage(
+                "--relay-host cannot be used with a local unix:// daemon socket",
+            )
+            .into());
         }
-        let stream = UnixStream::connect(sock_path).await.map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound && !client.autostart {
-                format!("no Kore server is running at {sock_path}, and autostart is disabled")
-            } else {
-                format!("connect UDS {sock_path}: {e}")
-            };
-            anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
-        })?;
         let url = if client.token.is_empty() {
             "ws://localhost/ws".to_string()
         } else {
             format!("ws://localhost/ws?token={}", pct_encode(&client.token))
         };
-        let (ws, _) = client_async(url.as_str(), stream)
-            .await
-            .with_context(|| format!("WS handshake over UDS {sock_path}"))?;
+        let (ws, _) = tokio::time::timeout(client.timeout, async {
+            let stream = UnixStream::connect(sock_path).await.map_err(|e| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound && !client.autostart {
+                    format!("no Kore server is running at {sock_path}, and autostart is disabled")
+                } else {
+                    format!("connect UDS {sock_path}: {e}")
+                };
+                anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
+            })?;
+            client_async(url.as_str(), stream)
+                .await
+                .map_err(|e| anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                    "WS handshake over UDS {sock_path}: {e}"
+                ))))
+        })
+        .await
+        .map_err(|_| {
+            crate::exit::CliExitError::unreachable(format!("WS connect timed out ({sock_path})"))
+        })??;
         let (sink, strm) = ws.split();
         return Ok((WsSink::Uds(sink), WsStream::Uds(strm)));
     }
@@ -96,9 +108,14 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
     } else {
         format!("{ws_base}{path}?token={}", pct_encode(&client.token))
     };
-    let (ws, _) = connect_async(ws_url.as_str())
+    let (ws, _) = tokio::time::timeout(client.timeout, connect_async(ws_url.as_str()))
         .await
-        .with_context(|| format!("connect WS {ws_url}"))?;
+        .map_err(|_| {
+            crate::exit::CliExitError::unreachable(format!("connect WS timed out ({ws_base}{path})"))
+        })?
+        .map_err(|e| {
+            crate::exit::CliExitError::unreachable(format!("connect WS {ws_base}{path}: {e}"))
+        })?;
     let (sink, strm) = ws.split();
     Ok((WsSink::Tcp(sink), WsStream::Tcp(strm)))
 }
@@ -147,6 +164,7 @@ pub async fn attach(
     node_ip: Option<&str>,
     relay_host: Option<&str>,
 ) -> Result<()> {
+    crate::exit::validate_target(target)?;
     let (mut sink, mut stream) = connect_ws(client, relay_host).await?;
     let eff_node = client.effective_node(node_ip).unwrap_or("");
     let _raw_guard = RawModeGuard::enter().ok();
@@ -330,6 +348,7 @@ pub async fn wait_block(
 ) -> Result<i32> {
     // Resolve target through the daemon's authoritative `resolve_block_id_checked`
     // (handles labels, ID suffixes, ambiguity -> exit 3, and missing -> exit 3).
+    crate::exit::validate_target(target)?;
     let initial = client.get_block(target, node_ip).await?;
     let blk = &initial["block"];
     let canonical_id = blk["id"]
