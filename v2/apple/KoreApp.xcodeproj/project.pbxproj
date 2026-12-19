@@ -3,46 +3,43 @@
 	archiveVersion = 1;
 	classes = {
 	};
-	objectVersion = 54;
+	objectVersion = 77;
 	objects = {
-		A1000001 /* PBXBuildFile */ = {isa = PBXBuildFile; fileRef = A2000002 /* App.swift */; };
-		A1000002 = {isa = PBXBuildFile; fileRef = A2000003 /* WorkspaceModel.swift */; };
-		A1000003 = {isa = PBXBuildFile; fileRef = A2000004 /* WorkspaceView.swift */; };
-		A1000005 = {isa = PBXBuildFile; fileRef = A2000005 /* TerminalStreamModel.swift */; };
-		A1000006 = {isa = PBXBuildFile; fileRef = A2000006 /* TerminalViewportView.swift */; };
-		A1000007 = {isa = PBXBuildFile; fileRef = A2000007 /* TerminalGridView.swift */; };
 		A1000004 /* KoreProtocol */ = {isa = PBXBuildFile; productRef = A3000001 /* KoreProtocol */; };
 
 /* Begin PBXFileReference section */
 		A2000001 /* KoreApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KoreApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		A2000002 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/KoreApp.swift; sourceTree = "<group>"; };
-		A2000003 /* WorkspaceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/WorkspaceModel.swift; sourceTree = "<group>"; };
-		A2000004 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/WorkspaceView.swift; sourceTree = "<group>"; };
-		A2000005 /* TerminalStreamModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TerminalStreamModel.swift; sourceTree = "<group>"; };
-		A2000006 /* TerminalViewportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TerminalViewportView.swift; sourceTree = "<group>"; };
-		A2000007 /* TerminalGridView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/TerminalGridView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		AB000001 /* Exceptions for "App" folder in "KoreApp" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				README.md,
+			);
+			target = A4000001 /* KoreApp */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		AA000001 /* App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				AB000001 /* Exceptions for "App" folder in "KoreApp" target */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXGroup section */
 		A3000002 = {
 			isa = PBXGroup;
 			children = (
-				A3000003 /* Kore */,
+				AA000001 /* App */,
 				A3000004 /* Products */,
 			);
-			sourceTree = "<group>";
-		};
-		A3000003 /* Kore */ = {
-			isa = PBXGroup;
-			children = (
-				A2000002,
-				A2000003,
-				A2000004,
-				A2000005,
-				A2000006,
-				A2000007,
-			);
-			path = .;
 			sourceTree = "<group>";
 		};
 		A3000004 /* Products */ = {
@@ -60,9 +57,13 @@
 			buildPhases = (
 				A6000001 /* Sources */,
 				A6000002 /* Frameworks */,
+				A6000003 /* Resources */,
 			);
 			buildRules = ( );
 			dependencies = ( );
+			fileSystemSynchronizedGroups = (
+				AA000001 /* App */,
+			);
 			name = KoreApp;
 			packageProductDependencies = ( A3000001 /* KoreProtocol */, );
 			productName = KoreApp;
@@ -79,20 +80,27 @@
 				TargetAttributes = { A4000001 = { CreatedOnToolsVersion = 27.0; }; };
 			};
 			buildConfigurationList = A5000002 /* Build configuration list for PBXProject "KoreApp" */;
-			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = ( en, Base, );
 			mainGroup = A3000002;
+			minimizedProjectReferenceProxies = 1;
 			packageReferences = ( A8000001 /* XCLocalSwiftPackageReference "KoreProtocol" */, );
+			preferredProjectObjectVersion = 77;
 			productRefGroup = A3000004 /* Products */;
-			projectDirPath = .;
+			projectDirPath = "";
 			projectRoot = "";
 			targets = ( A4000001 /* KoreApp */, );
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		A6000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ( );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -108,7 +116,7 @@
 		A6000001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ( A1000001, A1000002, A1000003, A1000005, A1000006, A1000007, );
+			files = ( );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
@@ -213,7 +221,7 @@
 /* Begin XCLocalSwiftPackageReference section */
 		A8000001 /* XCLocalSwiftPackageReference "KoreProtocol" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = ".";
+			relativePath = .;
 		};
 /* End XCLocalSwiftPackageReference section */
 	};
