@@ -12,6 +12,8 @@ export interface TermSubHandlers {
   onGeom?: (cols: number, rows: number) => void
   onError?: (err: string) => void
   onDisconnect?: () => void
+  /** Called right after bound `hello` completes and BEFORE `sub` is sent on open/reconnect. */
+  onHelloReady?: (restarted: boolean) => void
   onReconnect?: (restarted: boolean) => void
 }
 
@@ -48,7 +50,8 @@ class KoreWsClient {
   private nextSubId = 1
   private focusedId: string | null = null
   private lastBootId: string | null = null
-  private pendingReconnectReplay = false
+  private helloReady = false
+  private pendingOpenIsReconnect = false
   private readonly clientId = `web_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID().replace(/-/g, '').slice(0, 12) : Math.random().toString(36).slice(2, 14)}`
 
   constructor() {
@@ -102,7 +105,8 @@ class KoreWsClient {
     this.attempt = 0
     this.hasOpenedOnce = false
     this.lastBootId = null
-    this.pendingReconnectReplay = false
+    this.helloReady = false
+    this.pendingOpenIsReconnect = false
     this.closeSocketOnly()
     this.connectNow()
   }
@@ -117,6 +121,7 @@ class KoreWsClient {
 
   private closeSocketOnly(): void {
     this.clearTimers()
+    this.helloReady = false
     if (!this.ws) return
     const sock = this.ws
     this.ws = null
@@ -144,13 +149,10 @@ class KoreWsClient {
       this.setStatus('open')
       this.startHeartbeat()
 
+      this.helloReady = false
+      this.pendingOpenIsReconnect = isReconnect
       this.sendJson({ t: 'hello', client_id: this.clientId, client_kind: 'web', protocol_version: 2 })
-      this.pendingReconnectReplay = isReconnect
       this.sendJson({ t: 'roster_sub' })
-      for (const sub of this.subsById.values()) {
-        this.sendSub(sub)
-      }
-      if (this.focusedId && this.subsById.has(this.focusedId)) this.sendJson({ t: 'focus', id: this.focusedId })
       this.sendBinaryPing()
     }
 
@@ -229,15 +231,22 @@ class KoreWsClient {
       const echoClient = typeof msg.dedup_client_id === 'string' && msg.dedup_client_id
         ? msg.dedup_client_id
         : (typeof msg.client_id === 'string' ? msg.client_id : '')
-      if (this.pendingReconnectReplay) {
+      if (!this.helloReady) {
         // Wait for the bound hello reply (or accept any hello on older daemons
-        // that omit client_id/dedup_client_id) before replaying unacked inputs.
+        // that omit client_id/dedup_client_id) before subscribing or replaying inputs.
         if (!echoClient || echoClient === this.clientId || !echoClient.startsWith('ws_')) {
-          const restarted = Boolean(this.lastBootId && (!bootId || bootId !== this.lastBootId))
+          const isReconnect = this.pendingOpenIsReconnect
+          const restarted = isReconnect && Boolean(this.lastBootId && (!bootId || bootId !== this.lastBootId))
           this.lastBootId = bootId
-          this.pendingReconnectReplay = false
+          this.helloReady = true
+          this.pendingOpenIsReconnect = false
           for (const sub of this.subsById.values()) {
+            try { sub.handlers.onHelloReady?.(restarted) } catch { /* ignore */ }
+            this.sendSub(sub)
             try { sub.handlers.onReconnect?.(restarted) } catch { /* ignore */ }
+          }
+          if (this.focusedId && this.subsById.has(this.focusedId)) {
+            this.sendJson({ t: 'focus', id: this.focusedId })
           }
         }
       } else if (bootId) {
@@ -301,7 +310,7 @@ class KoreWsClient {
     const rec: SubRecord = { id, subId, node_ip, name, handlers }
     this.subsById.set(id, rec)
     this.subIdToKey.set(subId, id)
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.sendSub(rec)
+    if (this.helloReady && this.ws && this.ws.readyState === WebSocket.OPEN) this.sendSub(rec)
     return subId
   }
 
@@ -311,10 +320,11 @@ class KoreWsClient {
     this.subsById.delete(id)
     this.subIdToKey.delete(existing.subId)
     if (this.focusedId === id) this.focusedId = null
-    this.sendJson({ t: 'unsub', id })
+    if (this.helloReady) this.sendJson({ t: 'unsub', id })
   }
 
   sendInput(subId: number, clientSeq: number, bytes: Uint8Array): boolean {
+    if (!this.helloReady) return false
     return this.sendBinary(packFrame(FTYPE_TERM_INPUT, subId, clientSeq, bytes))
   }
 

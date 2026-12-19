@@ -112,10 +112,12 @@ pub(crate) fn emit_attach_payload(
             "resumed": true,
             "cols": attach.block.size.cols,
             "rows": attach.block.size.rows,
+            "delta_bytes": delta.len(),
         }))
         .unwrap_or_default();
         // The binary frame header is the single source of truth for the resume
-        // watermark (`seq`); the JSON payload carries geometry only.
+        // watermark (`seq`); `delta_bytes` tells clients whether a `TERM_DATA`
+        // frame at the same `seq` immediately follows.
         outbox.send_binary(tier, pack_frame(FTYPE_TERM_RESUME_ACK, sub_id, seq, &ack));
         if !delta.is_empty() {
             outbox.send_binary(tier, pack_frame(FTYPE_TERM_DATA, sub_id, seq, delta));
@@ -188,15 +190,16 @@ pub(crate) fn spawn_local_pump(
                         break;
                     }
                 }
-                Ok(BlockEvent::Metadata { seq, event }) => {
+                Ok(BlockEvent::Metadata { seq, mut event }) => {
                     if paused.load(Ordering::Relaxed) {
                         continue;
                     }
                     let tier = tier_for_sub(&focused, sub_id);
-                    let at = match &event {
-                        kore_proto::terminal_event::TerminalMetadataEvent::ProgramStatus(st)
-                            if st.record.updated_at > 0 =>
-                        {
+                    let at = match &mut event {
+                        kore_proto::terminal_event::TerminalMetadataEvent::ProgramStatus(st) => {
+                            if st.record.updated_at == 0 {
+                                st.record.updated_at = crate::share_store::unix_now();
+                            }
                             st.record.updated_at
                         }
                         _ => crate::share_store::unix_now(),
@@ -259,7 +262,7 @@ pub(crate) fn spawn_local_pump(
                                 last_sent_seq.store(vp.seq, Ordering::Relaxed);
                                 let tier = tier_for_sub(&focused, sub_id);
                                 let ev = serde_json::to_vec(
-                                    &json!({ "type": "seq_gap", "seq": vp.seq }),
+                                    &json!({ "type": "seq_gap", "seq": vp.seq, "reason": "lagged" }),
                                 )
                                 .unwrap_or_default();
                                 outbox.send_binary(

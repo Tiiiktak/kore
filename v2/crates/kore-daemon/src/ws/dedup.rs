@@ -76,8 +76,52 @@ impl InputDedupCache {
         false
     }
 
+    /// Atomically check and reserve a non-zero `client_seq` for `(client_id, block_id)`.
+    ///
+    /// Returns `true` if newly reserved (caller should proceed with PTY write and call
+    /// `rollback` on write error), or `false` if already seen/in-flight (duplicate!).
+    /// Always returns `true` for `client_seq == 0` without recording.
+    pub fn try_reserve(&mut self, client_id: &str, block_id: &str, client_seq: u64) -> bool {
+        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        let key = (client_id.to_string(), block_id.to_string());
+        if let Some(win) = self.entries.get_mut(&key) {
+            if now.duration_since(win.last_used) > ENTRY_TTL {
+                self.entries.remove(&key);
+            } else if win.contains(client_seq) {
+                win.last_used = now;
+                return false;
+            }
+        }
+        if self.entries.len() >= MAX_KEYS {
+            self.evict_stale(now);
+        }
+        let win = self.entries.entry(key).or_insert_with(|| DedupWindow::new(now));
+        win.insert(client_seq, now);
+        true
+    }
+
+    /// Remove a previously reserved `client_seq` after a failed PTY write so the
+    /// client can retry cleanly once the block recovers or wakes.
+    pub fn rollback(&mut self, client_id: &str, block_id: &str, client_seq: u64) {
+        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
+            return;
+        }
+        let key = (client_id.to_string(), block_id.to_string());
+        if let Some(win) = self.entries.get_mut(&key) {
+            if win.seen.remove(&client_seq) {
+                if let Some(pos) = win.order.iter().position(|&s| s == client_seq) {
+                    win.order.remove(pos);
+                }
+            }
+        }
+    }
+
     /// Record a successfully executed non-zero `client_seq` for `(client_id, block_id)`.
     /// Call ONLY after `pty.write_input(...)` succeeds so transient failures can be retried.
+    #[allow(dead_code)]
     pub fn record_success(&mut self, client_id: &str, block_id: &str, client_seq: u64) {
         if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
             return;
@@ -171,5 +215,19 @@ mod tests {
         assert_eq!(sanitize_client_id(""), None);
         assert_eq!(sanitize_client_id("bad id with space"), None);
         assert_eq!(sanitize_client_id(&"a".repeat(129)), None);
+    }
+
+    #[test]
+    fn try_reserve_and_rollback_prevent_concurrent_double_write() {
+        let mut c = InputDedupCache::new();
+        assert!(c.try_reserve("cli-a", "blk-1", 42));
+        // Second concurrent attempt with same seq is rejected atomically.
+        assert!(!c.try_reserve("cli-a", "blk-1", 42));
+        // Rollback after failed PTY write allows clean retry.
+        c.rollback("cli-a", "blk-1", 42);
+        assert!(c.try_reserve("cli-a", "blk-1", 42));
+        // Seq 0 always succeeds without recording.
+        assert!(c.try_reserve("cli-a", "blk-1", 0));
+        assert!(c.try_reserve("cli-a", "blk-1", 0));
     }
 }

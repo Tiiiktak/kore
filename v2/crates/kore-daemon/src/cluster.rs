@@ -126,6 +126,14 @@ impl ClusterRegistry {
         out
     }
 
+    /// Reap expired dynamic (`--join`) peers that have not heartbeated within `ttl_secs`.
+    pub fn reap_stale_dynamic_peers(&self, now: u64, ttl_secs: u64) {
+        self.peers
+            .lock()
+            .unwrap()
+            .retain(|_, p| p.static_peer || now.saturating_sub(p.last_seen) <= ttl_secs);
+    }
+
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }

@@ -3,6 +3,7 @@
 //! Owns split topology, focus navigation (exact id, next/prev, and directional
 //! `[0..1, 0..1]` rect geometry), zoom toggle, swap, move, and ratio resize.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, bail, Result};
@@ -43,6 +44,11 @@ pub struct LayoutTree {
     pub root: Option<SplitNode>,
     pub focused_block: Option<String>,
     pub zoomed_block: Option<String>,
+    /// Explicit remote ownership (`block_id -> node_ip`) for hub-managed remote
+    /// panes so startup and local roster reconciliation never mistake them for
+    /// stale local leaves.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub remote_blocks: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,7 +161,18 @@ impl LayoutTree {
         true
     }
 
+    pub fn mark_remote(&mut self, block_id: &str, node_ip: &str) {
+        if !block_id.is_empty() && !node_ip.is_empty() {
+            self.remote_blocks.insert(block_id.to_string(), node_ip.to_string());
+        }
+    }
+
+    pub fn remote_owner(&self, block_id: &str) -> Option<&str> {
+        self.remote_blocks.get(block_id).map(String::as_str)
+    }
+
     pub fn remove_leaf(&mut self, block_id: &str) -> bool {
+        self.remote_blocks.remove(block_id);
         if !self.contains(block_id) { return false; }
         self.root = self.root.take().and_then(|n| remove_from_node(n, block_id));
         if self.zoomed_block.as_deref() == Some(block_id) { self.zoomed_block = None; }

@@ -63,7 +63,9 @@ fn reconcile_layout_tree_for_blocks(
     blocks: &[kore_proto::model::BlockInfo],
     layout_tree: &Arc<Mutex<LayoutTree>>,
     preserve_unknown_remote: bool,
-    known_remote_live: Option<&HashSet<String>>,
+    healthy_remote_by_peer: Option<&HashMap<String, HashSet<String>>>,
+    all_peers_healthy: bool,
+    expected_revision: Option<u64>,
 ) -> Option<LayoutTree> {
     let live_ids: HashSet<String> = blocks
         .iter()
@@ -85,6 +87,11 @@ fn reconcile_layout_tree_for_blocks(
     });
     let snap = {
         let mut tree = layout_tree.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp_rev) = expected_revision {
+            if tree.revision != exp_rev {
+                return None;
+            }
+        }
         // `ensure_leaf` assigns a topology revision of 0 for a tree rebuilt
         // from scratch (for example after a missing or corrupt persisted
         // layout file). Clients only accept authoritative layout updates when
@@ -99,8 +106,14 @@ fn reconcile_layout_tree_for_blocks(
                 true
             } else if live_ids.contains(&id) {
                 false
-            } else if let Some(remote_live) = known_remote_live {
-                !remote_live.contains(&id)
+            } else if let Some(owner_ip) = tree.remote_owner(&id) {
+                // Explicitly owned by a remote peer: only prune if that exact
+                // peer responded healthy and no longer reports this block.
+                healthy_remote_by_peer
+                    .and_then(|m| m.get(owner_ip))
+                    .is_some_and(|peer_live| !peer_live.contains(&id))
+            } else if let Some(by_peer) = healthy_remote_by_peer {
+                all_peers_healthy && !by_peer.values().any(|s| s.contains(&id))
             } else {
                 !preserve_unknown_remote
             };
@@ -133,12 +146,12 @@ fn reconcile_layout_tree(
     preserve_unknown_remote: bool,
 ) -> Option<LayoutTree> {
     let blocks = pty.list_blocks();
-    reconcile_layout_tree_for_blocks(&blocks, layout_tree, preserve_unknown_remote, None)
+    reconcile_layout_tree_for_blocks(&blocks, layout_tree, preserve_unknown_remote, None, false, None)
 }
 
 pub(crate) fn sync_layout_from_blocks(st: &DaemonState, blocks: &[kore_proto::model::BlockInfo]) {
     let has_peers = !st.cluster.list_peers().is_empty();
-    let Some(tree) = reconcile_layout_tree_for_blocks(blocks, &st.layout_tree, has_peers, None)
+    let Some(tree) = reconcile_layout_tree_for_blocks(blocks, &st.layout_tree, has_peers, None, false, None)
     else {
         return;
     };
@@ -152,13 +165,17 @@ pub(crate) fn sync_layout_from_blocks(st: &DaemonState, blocks: &[kore_proto::mo
 pub(crate) fn sync_layout_from_cluster(
     st: &DaemonState,
     local_blocks: &[kore_proto::model::BlockInfo],
-    remote_live_ids: &HashSet<String>,
+    healthy_remote_by_peer: &HashMap<String, HashSet<String>>,
+    all_peers_healthy: bool,
+    expected_revision: u64,
 ) {
     let Some(tree) = reconcile_layout_tree_for_blocks(
         local_blocks,
         &st.layout_tree,
         false,
-        Some(remote_live_ids),
+        Some(healthy_remote_by_peer),
+        all_peers_healthy,
+        Some(expected_revision),
     ) else {
         return;
     };
@@ -225,9 +242,53 @@ impl DaemonState {
         pty: Arc<PtyManager>,
         runtime_dir: &Path,
     ) -> Self {
+        Self::new_with_peers(
+            host_id,
+            label,
+            hostname,
+            self_ip,
+            bind_port,
+            token,
+            relay_url,
+            relay_token,
+            &[],
+            pty,
+            runtime_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_peers(
+        host_id: String,
+        label: String,
+        hostname: String,
+        self_ip: String,
+        bind_port: u16,
+        token: String,
+        relay_url: Option<String>,
+        relay_token: Option<String>,
+        cli_peers: &[String],
+        pty: Arc<PtyManager>,
+        runtime_dir: &Path,
+    ) -> Self {
         let store = WorkbenchStore::open(runtime_dir);
         let initial_peers = store.list_peers();
         let cluster = ClusterRegistry::new(initial_peers, &token);
+        for raw_peer in cli_peers {
+            if let Some(p) = ClusterRegistry::parse_peer_spec(raw_peer, &token) {
+                cluster.upsert_peer(crate::cluster::PeerEntry {
+                    node_ip: p.node_ip.clone(),
+                    hostname: p.label.clone(),
+                    label: p.label.clone(),
+                    base_url: p.base_url.clone(),
+                    token: p.token.clone(),
+                    version: String::new(),
+                    sessions: 0,
+                    last_seen: unix_now(),
+                    static_peer: true,
+                });
+            }
+        }
         let notify = NotifyDispatcher::new(store.clone());
         let tunnels = TunnelManager::new();
         let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
@@ -397,7 +458,7 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         cfg.host_id.clone(),
     );
 
-    let state = DaemonState::new(
+    let state = DaemonState::new_with_peers(
         cfg.host_id.clone(),
         cfg.label.clone(),
         hostname.clone(),
@@ -406,25 +467,10 @@ pub async fn serve(cfg: DaemonConfig) -> Result<()> {
         cfg.token.clone(),
         cfg.relay_url.clone(),
         cfg.relay_token.clone(),
+        &cfg.peers,
         Arc::clone(&pty),
         &cfg.runtime_dir,
     );
-
-    for raw_peer in &cfg.peers {
-        if let Some(p) = ClusterRegistry::parse_peer_spec(raw_peer, &cfg.token) {
-            state.cluster.upsert_peer(crate::cluster::PeerEntry {
-                node_ip: p.node_ip.clone(),
-                hostname: p.label.clone(),
-                label: p.label.clone(),
-                base_url: p.base_url.clone(),
-                token: p.token.clone(),
-                version: String::new(),
-                sessions: 0,
-                last_seen: unix_now(),
-                static_peer: true,
-            });
-        }
-    }
 
     if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
         spawn_hub_join_task(
@@ -658,7 +704,8 @@ mod tests {
             block("b-late", 20, false, BlockStatus::Running),
             block("b-early", 10, false, BlockStatus::Running),
         ];
-        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree, false, None).unwrap();
+        let reconciled =
+            reconcile_layout_tree_for_blocks(&blocks, &tree, false, None, false, None).unwrap();
         assert_eq!(reconciled.leaf_ids(), vec!["b-early".to_string(), "b-late".to_string()]);
         assert!(reconciled.revision > 0);
         assert_eq!(reconciled.focused_block.as_deref(), Some("b-early"));
@@ -676,7 +723,8 @@ mod tests {
             block("a", 1, false, BlockStatus::Running),
             block("b", 2, false, BlockStatus::Running),
         ];
-        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree, false, None).unwrap();
+        let reconciled =
+            reconcile_layout_tree_for_blocks(&blocks, &tree, false, None, false, None).unwrap();
         assert_eq!(reconciled.leaf_ids(), vec!["a".to_string(), "b".to_string()]);
         match reconciled.root.as_ref().unwrap() {
             crate::layout_tree::SplitNode::Split { .. } => {}
@@ -694,40 +742,66 @@ mod tests {
             block("temp", 2, true, BlockStatus::Running),
             block("done", 3, false, BlockStatus::Exited),
         ];
-        let reconciled = reconcile_layout_tree_for_blocks(&blocks, &tree, false, None).unwrap();
+        let reconciled =
+            reconcile_layout_tree_for_blocks(&blocks, &tree, false, None, false, None).unwrap();
         assert_eq!(reconciled.leaf_ids(), vec!["live".to_string()]);
     }
 
     #[test]
-    fn reconcile_preserves_remote_panes_on_hub_and_prunes_only_with_full_cluster_view() {
+    fn reconcile_preserves_remote_panes_per_peer_and_skips_stale_revision() {
         let tree = Arc::new(Mutex::new(LayoutTree::new()));
-        {
+        let rev_before = {
             let mut t = tree.lock().unwrap();
             t.split(None, "right", 0.5, "local-1").unwrap();
-            t.split(Some("local-1"), "right", 0.5, "remote-1").unwrap();
-            t.split(Some("remote-1"), "down", 0.5, "local-dead").unwrap();
-        }
+            t.split(Some("local-1"), "right", 0.5, "remote-a").unwrap();
+            t.mark_remote("remote-a", "198.51.100.10");
+            t.split(Some("remote-a"), "down", 0.5, "remote-b").unwrap();
+            t.mark_remote("remote-b", "198.51.100.11");
+            t.split(Some("remote-b"), "down", 0.5, "local-dead").unwrap();
+            t.revision
+        };
         let local_blocks = vec![
             block("local-1", 1, false, BlockStatus::Running),
             block("local-dead", 2, false, BlockStatus::Exited),
         ];
-        // Local-only refresh on a multi-host hub must remove dead local panes
-        // without wiping remote peer panes.
+        // Even with preserve_unknown_remote=false (e.g. hub reboot before --join peers
+        // heartbeat), explicitly marked remote leaves survive local reconciliation!
         let after_local =
-            reconcile_layout_tree_for_blocks(&local_blocks, &tree, true, None).unwrap();
+            reconcile_layout_tree_for_blocks(&local_blocks, &tree, false, None, false, None)
+                .unwrap();
         assert_eq!(
             after_local.leaf_ids(),
-            vec!["local-1".to_string(), "remote-1".to_string()]
+            vec!["local-1".to_string(), "remote-a".to_string(), "remote-b".to_string()]
         );
 
-        // Full cluster view keeps live remote panes and prunes dead remote ones.
-        let remote_live: HashSet<String> = ["remote-1".to_string()].into_iter().collect();
-        assert!(reconcile_layout_tree_for_blocks(&local_blocks, &tree, false, Some(&remote_live)).is_none());
+        // Stale revision from an in-flight fan-out must be skipped completely.
+        let mut only_peer_a: HashMap<String, HashSet<String>> = HashMap::new();
+        only_peer_a.insert("198.51.100.10".into(), HashSet::new());
+        assert!(reconcile_layout_tree_for_blocks(
+            &local_blocks,
+            &tree,
+            false,
+            Some(&only_peer_a),
+            false,
+            Some(rev_before),
+        )
+        .is_none());
 
-        let empty_remote: HashSet<String> = HashSet::new();
-        let after_remote_gone =
-            reconcile_layout_tree_for_blocks(&local_blocks, &tree, false, Some(&empty_remote))
-                .unwrap();
-        assert_eq!(after_remote_gone.leaf_ids(), vec!["local-1".to_string()]);
+        // Matching revision: Peer A responded healthy with empty live set -> prunes
+        // remote-a, while unreachable Peer B's remote-b stays untouched!
+        let cur_rev = tree.lock().unwrap().revision;
+        let after_partial_cluster = reconcile_layout_tree_for_blocks(
+            &local_blocks,
+            &tree,
+            false,
+            Some(&only_peer_a),
+            false,
+            Some(cur_rev),
+        )
+        .unwrap();
+        assert_eq!(
+            after_partial_cluster.leaf_ids(),
+            vec!["local-1".to_string(), "remote-b".to_string()]
+        );
     }
 }

@@ -338,14 +338,8 @@ impl Serialize for TermEventPayload {
 
 /// Route a `TERM_EVENT` JSON payload to typed metadata or the generic fallback.
 pub fn decode_term_event_payload(raw: &[u8]) -> Result<TermEventPayload, serde_json::Error> {
-    #[derive(Deserialize)]
-    struct TypeProbe {
-        #[serde(rename = "type")]
-        event_type: Option<String>,
-    }
-
-    let probe: TypeProbe = serde_json::from_slice(raw)?;
-    let event_type = probe.event_type.as_deref();
+    let value: serde_json::Value = serde_json::from_slice(raw)?;
+    let event_type = value.get("type").and_then(|v| v.as_str());
     let is_lifecycle = matches!(
         event_type,
         Some(
@@ -358,19 +352,13 @@ pub fn decode_term_event_payload(raw: &[u8]) -> Result<TermEventPayload, serde_j
                 | "theme"
         )
     );
-    if is_lifecycle {
-        let value: serde_json::Value = serde_json::from_slice(raw)?;
+    if is_lifecycle || event_type.is_none() {
         return Ok(TermEventPayload::Other(value));
     }
-    if event_type.is_some() {
-        let value: serde_json::Value = serde_json::from_slice(raw)?;
-        return match serde_json::from_value::<TermEventPayloadRepr>(value.clone()) {
-            Ok(payload) => Ok(payload.into()),
-            Err(_) => Ok(TermEventPayload::Other(value)),
-        };
+    match serde_json::from_value::<TermEventPayloadRepr>(value.clone()) {
+        Ok(payload) => Ok(payload.into()),
+        Err(_) => Ok(TermEventPayload::Other(value)),
     }
-    let payload: TermEventPayloadRepr = serde_json::from_slice(raw)?;
-    Ok(payload.into())
 }
 
 impl<'de> Deserialize<'de> for TermEventPayload {
@@ -441,6 +429,11 @@ mod tests {
             future,
             TermEventPayload::UnknownMetadata { at: 1797612000, seq: 0, .. }
         ));
+        // Non-object or non-string `type` valid JSON must fall back to Other instead of erroring.
+        let non_str = decode_term_event_payload(br#"{"type":123}"#).unwrap();
+        assert!(matches!(non_str, TermEventPayload::Other(_)));
+        let arr = decode_term_event_payload(br#"[1,2,3]"#).unwrap();
+        assert!(matches!(arr, TermEventPayload::Other(_)));
     }
 
     #[test]

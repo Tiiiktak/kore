@@ -9,7 +9,7 @@ use kore_pty::CreateBlockOpts;
 use serde_json::{json, Value};
 
 use crate::api::blocks::full_session_name;
-use crate::api::{check_auth, remote_peer_for, TokenQ};
+use crate::api::{check_auth, resolve_remote_peer, TokenQ};
 use crate::layout_tree::parse_split_dir;
 use crate::server::{DaemonState, IsLocalUds};
 use crate::ws::BroadcastEvent;
@@ -88,9 +88,14 @@ async fn api_layout_split(
         }
     }
 
+    let target_remote_peer = match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+
     let (new_bid, created_block, created_now, created_remote_peer) = if let Some(nb) = explicit_new {
-        (nb, None, false, None)
-    } else if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        (nb, None, false, target_remote_peer)
+    } else if let Some(peer) = target_remote_peer {
         let mut req = json!({ "provider": "shell" });
         if let Some(c) = body["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
             req["cwd"] = json!(c);
@@ -131,9 +136,6 @@ async fn api_layout_split(
         {
             Ok(blk) => {
                 let blk_json = json!(blk);
-                let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
-                    "t": "block_created", "node_ip": st.self_ip, "block": blk_json,
-                })));
                 (blk.id, Some(blk_json), true, None)
             }
             Err(e) => {
@@ -151,25 +153,37 @@ async fn api_layout_split(
     // error cleanup to avoid re-entrant locking via `layout_remove_leaf`.
     let tree_result = {
         let mut tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
-        let split_result = if tree.contains(&new_bid) {
-            // A concurrently reconciled leaf can already contain the id. The
-            // split call below would reject it, so surface the duplicate.
+        let split_result = if !created_now && tree.contains(&new_bid) {
             Err(format!("block already in layout tree: {new_bid}"))
-        } else if tree.root.is_none() {
-            if let Some(ref a) = anchor {
-                if a == &new_bid {
+        } else {
+            // If a concurrent roster refresh already inserted our brand-new
+            // block as a leaf, remove that leaf first so `split` places it at
+            // the requested anchor/direction instead of failing with duplicate.
+            if created_now && tree.contains(&new_bid) {
+                tree.remove_leaf(&new_bid);
+            }
+            let res = if tree.root.is_none() {
+                if let Some(ref a) = anchor {
+                    if a == &new_bid {
+                        tree.ensure_leaf(&new_bid);
+                        Ok(())
+                    } else {
+                        tree.split(Some(a), dir, ratio, &new_bid).map_err(|e| e.to_string())
+                    }
+                } else {
+                    // First block in an empty window becomes the root leaf.
                     tree.ensure_leaf(&new_bid);
                     Ok(())
-                } else {
-                    tree.split(Some(a), dir, ratio, &new_bid).map_err(|e| e.to_string())
                 }
             } else {
-                // First block in an empty window becomes the root leaf.
-                tree.ensure_leaf(&new_bid);
-                Ok(())
+                tree.split(anchor.as_deref(), dir, ratio, &new_bid).map_err(|e| e.to_string())
+            };
+            if res.is_ok() {
+                if let Some(ref peer) = created_remote_peer {
+                    tree.mark_remote(&new_bid, &peer.node_ip);
+                }
             }
-        } else {
-            tree.split(anchor.as_deref(), dir, ratio, &new_bid).map_err(|e| e.to_string())
+            res
         };
         split_result.map(|()| tree.clone())
     };
@@ -188,6 +202,13 @@ async fn api_layout_split(
             return bad_req(e);
         }
     };
+    if created_now && created_remote_peer.is_none() {
+        if let Some(ref blk_json) = created_block {
+            let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(json!({
+                "t": "block_created", "node_ip": st.self_ip, "block": blk_json,
+            })));
+        }
+    }
     st.broadcast_layout_tree(&tree_snap);
     if created_now {
         st.notify_roster();
