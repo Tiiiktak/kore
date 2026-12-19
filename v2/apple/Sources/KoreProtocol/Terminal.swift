@@ -73,7 +73,12 @@ public struct KoreInputTrackingState: Equatable, Sendable {
     public private(set) var nextClientSeq: UInt64 = 1
     public private(set) var pending: [KorePendingInput] = []
 
-    public init() {}
+    /// `nextClientSeq` continues a counter kept elsewhere, so a rebuilt pane
+    /// never reuses a `client_seq` the daemon's dedup cache still holds for
+    /// the same client identity.
+    public init(nextClientSeq: UInt64 = 1) {
+        self.nextClientSeq = max(1, nextClientSeq)
+    }
 
     /// Allocate the next sequence and queue the payload. `clientSeq == 0` is
     /// reserved for fire-and-forget writes and therefore returns nil.
@@ -115,6 +120,29 @@ public struct KoreInputTrackingState: Equatable, Sendable {
     }
 }
 
+/// JSON payload of `TERM_RESUME_ACK`. The resume watermark itself is the
+/// frame header's `seq`.
+public struct KoreResumeAck: Decodable, Equatable, Sendable {
+    public var resumed: Bool
+    public var cols: Int?
+    public var rows: Int?
+    /// Length of the delta `TERM_DATA` that follows; nil from daemons that
+    /// predate the field.
+    public var deltaBytes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case resumed, cols, rows, deltaBytes = "delta_bytes"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resumed = try c.decodeIfPresent(Bool.self, forKey: .resumed) ?? true
+        cols = try c.decodeIfPresent(Int.self, forKey: .cols)
+        rows = try c.decodeIfPresent(Int.self, forKey: .rows)
+        deltaBytes = try c.decodeIfPresent(Int.self, forKey: .deltaBytes)
+    }
+}
+
 /// Observed daemon lifecycle and output watermark for a terminal subscription.
 public struct KoreTerminalSyncState: Equatable, Sendable {
     public private(set) var bootID: String?
@@ -123,6 +151,10 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
     public private(set) var sawGap = false
     /// Stream position of the last full snapshot applied.
     public private(set) var snapshotSeq: UInt64?
+    /// Header `seq` of a `TERM_RESUME_ACK` whose delta `TERM_DATA` has not
+    /// been applied yet. `lastAppliedSeq` stays behind it until that frame
+    /// arrives, so a reconnect in between resumes from before the delta.
+    public private(set) var pendingResumeSeq: UInt64?
 
     public init() {}
 
@@ -137,6 +169,7 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
             snapshotSeq = nil
             needsFullSnapshot = true
             sawGap = false
+            pendingResumeSeq = nil
         }
         return restarted
     }
@@ -146,24 +179,101 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
         snapshotSeq = seq
         needsFullSnapshot = false
         sawGap = false
+        pendingResumeSeq = nil
     }
 
-    public mutating func observeData(seq: UInt64) {
-        if seq > lastAppliedSeq { lastAppliedSeq = seq }
+    /// What to do with one `TERM_DATA` frame.
+    public enum DataDisposition: Equatable, Sendable {
+        /// Apply the payload after dropping its first `dropPrefix` bytes,
+        /// which overlap output already applied.
+        case apply(dropPrefix: Int)
+        /// Entirely covered by output already applied.
+        case duplicate
+        /// Starts after `lastAppliedSeq`: bytes are missing in between.
+        case gap
+        /// No screen to apply it to until a full snapshot arrives.
+        case awaitingSnapshot
     }
 
-    /// Returns `true` when the caller must discard its screen. A gap that is
-    /// already covered by a snapshot at or after `seq` (the daemon may report
-    /// the gap again right after the snapshot) changes nothing.
+    /// Classifies a `TERM_DATA` frame without changing the watermark. Its
+    /// header `seq` is the stream offset after the payload, so the payload
+    /// starts at `seq - length`. `seq == 0` is untracked and always applied
+    /// (once a snapshot exists).
+    public func classifyData(seq: UInt64, length: Int) -> DataDisposition {
+        guard !needsFullSnapshot else { return .awaitingSnapshot }
+        guard seq != 0 else { return .apply(dropPrefix: 0) }
+        guard seq > lastAppliedSeq else { return .duplicate }
+        let length = UInt64(max(0, length))
+        let start = seq >= length ? seq - length : 0
+        guard start <= lastAppliedSeq else { return .gap }
+        return .apply(dropPrefix: Int(lastAppliedSeq - start))
+    }
+
+    /// Classifies a `TERM_DATA` frame and, when it is to be applied, moves
+    /// the watermark to its end. The caller must apply exactly the payload
+    /// suffix the result names, or nothing for any other result.
+    @discardableResult
+    public mutating func observeData(seq: UInt64, length: Int) -> DataDisposition {
+        let disposition = classifyData(seq: seq, length: length)
+        if case .apply = disposition, seq != 0 {
+            lastAppliedSeq = seq
+            if let pending = pendingResumeSeq, seq >= pending { pendingResumeSeq = nil }
+        }
+        return disposition
+    }
+
+    /// Records a `TERM_RESUME_ACK` (header `seq` = resume watermark).
+    ///
+    /// With `deltaBytes == 0` nothing follows and the watermark is applied
+    /// at once. With `deltaBytes > 0` one `TERM_DATA` frame with the same
+    /// `seq` follows, carrying the missed bytes; the watermark only advances
+    /// when `observeData` sees it. An ack without `delta_bytes` (older
+    /// daemons) is treated as "data may follow".
+    ///
+    /// Returns `false` and changes nothing while a full snapshot is needed:
+    /// a resume continues a screen, and there is none to continue.
+    @discardableResult
+    public mutating func observeResumeAck(seq: UInt64, deltaBytes: Int?) -> Bool {
+        guard !needsFullSnapshot else { return false }
+        sawGap = false
+        if deltaBytes == 0 {
+            if seq > lastAppliedSeq { lastAppliedSeq = seq }
+            pendingResumeSeq = nil
+        } else if seq > lastAppliedSeq {
+            pendingResumeSeq = seq
+        } else {
+            pendingResumeSeq = nil
+        }
+        return true
+    }
+
+    /// Returns `true` when the caller must discard its screen. Only a repeat
+    /// of the gap the last snapshot was taken for (same `seq`) changes
+    /// nothing; any other gap, including one at a lower `seq` after the
+    /// daemon's stream restarted, needs a fresh snapshot.
     @discardableResult
     public mutating func observeGap(seq: UInt64) -> Bool {
-        if !needsFullSnapshot && lastAppliedSeq >= seq && snapshotSeq.map({ $0 >= seq }) == true {
+        if !needsFullSnapshot, snapshotSeq == seq {
             return false
         }
         sawGap = true
-        needsFullSnapshot = true
-        lastAppliedSeq = seq
+        requireFullSnapshot()
         return true
+    }
+
+    /// `session_woken`: the daemon restarted the block's byte stream at 0,
+    /// so earlier positions mean nothing. A full snapshot is needed.
+    public mutating func observeWoken() {
+        sawGap = true
+        requireFullSnapshot()
+    }
+
+    /// Drops the position; the next subscribe must ask for a full snapshot.
+    public mutating func requireFullSnapshot() {
+        needsFullSnapshot = true
+        lastAppliedSeq = 0
+        snapshotSeq = nil
+        pendingResumeSeq = nil
     }
 
     /// Resume request watermark. A gap or an unconfirmed daemon boot must force
@@ -175,20 +285,32 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
 
 /// One lazy page of ANSI-formatted scrollback lines returned by
 /// `TERM_SCROLLBACK` (0x06) in response to `TERM_SCROLLBACK_REQ` (0x07).
+///
+/// With monotonic coordinates (PROTOCOL_V2 §2.6) `startLine` is an absolute
+/// line index within `epoch`, and the daemon keeps lines
+/// `baseLine ..< baseLine + totalLines`. Older daemons send neither field;
+/// their line numbers start at 0 in the current ring (`baseLine` 0).
 public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
     public let startLine: Int
     public let totalLines: Int
+    public let baseLine: Int
+    /// Nil from older daemons (or 0, the daemon's "unknown").
+    public let epoch: UInt64?
     public let lines: [String]
 
     enum CodingKeys: String, CodingKey {
         case startLine = "start_line"
         case totalLines = "total_lines"
+        case baseLine = "base_line"
+        case epoch
         case lines
     }
 
-    public init(startLine: Int, totalLines: Int, lines: [String]) {
+    public init(startLine: Int, totalLines: Int, lines: [String], baseLine: Int = 0, epoch: UInt64? = nil) {
         self.startLine = startLine
         self.totalLines = totalLines
+        self.baseLine = baseLine
+        self.epoch = epoch
         self.lines = lines
     }
 
@@ -196,8 +318,13 @@ public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         startLine = try c.decode(Int.self, forKey: .startLine)
         totalLines = try c.decode(Int.self, forKey: .totalLines)
+        baseLine = try c.decodeIfPresent(Int.self, forKey: .baseLine) ?? 0
+        epoch = try c.decodeIfPresent(UInt64.self, forKey: .epoch).flatMap { $0 == 0 ? nil : $0 }
         lines = try c.decode([String].self, forKey: .lines)
     }
+
+    /// One past the newest line the daemon keeps.
+    public var endLine: Int { baseLine + totalLines }
 }
 
 /// Client-side paging state for lazily loaded scrollback history.
@@ -205,9 +332,25 @@ public struct KoreScrollbackChunk: Decodable, Equatable, Sendable {
 /// Lines are keyed by their absolute index so overlapping pages from retries or
 /// reconnects merge idempotently. `oldestLoadedLine` is the next line to request
 /// when the user scrolls toward the top of the viewport.
+///
+/// With monotonic coordinates (`epoch` non-nil) indices stay valid while the
+/// daemon trims old lines, so loaded lines are kept across snapshots of the
+/// same epoch and dropped when the epoch changes. Without them (older
+/// daemons) indices shift on every trim, and the owner must `reset()` on
+/// every snapshot, gap or width change.
 public struct KoreScrollbackState: Equatable, Sendable {
     public private(set) var linesByIndex: [Int: String] = [:]
     public private(set) var totalLines: Int = 0
+    /// Oldest line the daemon still keeps.
+    public private(set) var baseLine: Int = 0
+    public private(set) var epoch: UInt64?
+    /// Epoch of the last snapshot, and width changes (reflows) seen since.
+    /// Every reflow moves the daemon to a newer epoch, so pages below
+    /// `snapshotEpoch + reflowsSinceSnapshot` are late replies. An epoch
+    /// learned from a reply does not move this base: that reply may report
+    /// the very reflow whose resize event is still on its way.
+    public private(set) var snapshotEpoch: UInt64?
+    public private(set) var reflowsSinceSnapshot: UInt64 = 0
     public private(set) var oldestLoadedLine: Int?
     public private(set) var isLoadingPage = false
     public private(set) var hasMore: Bool = true
@@ -220,23 +363,86 @@ public struct KoreScrollbackState: Equatable, Sendable {
 
     public var isEmpty: Bool { linesByIndex.isEmpty }
 
-    /// Merge one server page. Returns false when the page carried no new lines.
+    /// Pages of epochs below this are dropped. Epochs only grow
+    /// (PROTOCOL_V2 §2.6).
+    public var epochFloor: UInt64 {
+        guard let snapshotEpoch else { return 0 }
+        return snapshotEpoch + reflowsSinceSnapshot
+    }
+
+    /// Takes the coordinates of a new snapshot. Returns true when loaded
+    /// lines were kept (same epoch), false when they were dropped.
+    @discardableResult
+    public mutating func observeSnapshot(epoch: UInt64?, baseLine: Int, totalLines: Int) -> Bool {
+        let kept = epoch != nil && epoch == self.epoch
+        if !kept { reset() }
+        self.epoch = epoch
+        // Snapshots arrive in stream order, so theirs is the current epoch.
+        snapshotEpoch = epoch
+        reflowsSinceSnapshot = 0
+        self.baseLine = baseLine
+        self.totalLines = totalLines
+        // Lines the daemon trimmed since stay loaded; they can only not be
+        // requested again.
+        hasMore = (oldestLoadedLine ?? (baseLine + totalLines)) > baseLine
+        return kept
+    }
+
+    /// The daemon reflowed (a width change) into a newer epoch: loaded
+    /// lines are dropped, and pages older than that epoch are refused.
+    public mutating func expectNewerEpoch() {
+        linesByIndex.removeAll()
+        totalLines = 0
+        baseLine = 0
+        epoch = nil
+        oldestLoadedLine = nil
+        isLoadingPage = false
+        hasMore = true
+        if snapshotEpoch != nil { reflowsSinceSnapshot += 1 }
+    }
+
+    /// Merge one server page. Returns false when the page carried no new
+    /// lines. Pages travel on a lower-priority queue than snapshots, so a
+    /// page from an older epoch can still arrive after a newer snapshot; it
+    /// is dropped. A page from a newer epoch drops every loaded line first.
     @discardableResult
     public mutating func merge(_ chunk: KoreScrollbackChunk) -> Bool {
-        totalLines = max(totalLines, chunk.totalLines)
+        if let chunkEpoch = chunk.epoch {
+            if chunkEpoch < max(epochFloor, epoch ?? 0) {
+                isLoadingPage = false
+                return false
+            }
+            if chunkEpoch != epoch {
+                linesByIndex.removeAll()
+                totalLines = 0
+                baseLine = 0
+                oldestLoadedLine = nil
+                hasMore = true
+                epoch = chunkEpoch
+            }
+        }
+        // The daemon answers with an empty page and total 0 while the
+        // alternate screen is active. That says nothing about the primary
+        // screen's history, so it must not end paging for good.
+        if chunk.totalLines == 0 && chunk.lines.isEmpty {
+            isLoadingPage = false
+            return false
+        }
+        baseLine = chunk.baseLine
+        totalLines = chunk.epoch == nil ? max(totalLines, chunk.totalLines) : chunk.totalLines
         var inserted = false
         for (offset, line) in chunk.lines.enumerated() {
             let index = chunk.startLine + offset
-            guard index >= 0, index < chunk.totalLines else { continue }
+            guard index >= chunk.baseLine, index < chunk.endLine else { continue }
             if linesByIndex[index] == nil { inserted = true }
             linesByIndex[index] = line
         }
         if let first = linesByIndex.keys.min() {
             oldestLoadedLine = first
-        } else if chunk.startLine > 0 {
+        } else if chunk.startLine > baseLine {
             oldestLoadedLine = chunk.startLine
         }
-        hasMore = (oldestLoadedLine ?? 0) > 0
+        hasMore = (oldestLoadedLine ?? baseLine) > baseLine
         isLoadingPage = false
         return inserted
     }
@@ -247,7 +453,7 @@ public struct KoreScrollbackState: Equatable, Sendable {
     public mutating func beginLoadPage(count _: Int = 200) -> Int? {
         guard !isLoadingPage, hasMore else { return nil }
         isLoadingPage = true
-        return oldestLoadedLine ?? totalLines
+        return oldestLoadedLine ?? (baseLine + totalLines)
     }
 
     public mutating func cancelLoadPage() {
@@ -257,6 +463,10 @@ public struct KoreScrollbackState: Equatable, Sendable {
     public mutating func reset() {
         linesByIndex.removeAll()
         totalLines = 0
+        baseLine = 0
+        epoch = nil
+        snapshotEpoch = nil
+        reflowsSinceSnapshot = 0
         oldestLoadedLine = nil
         isLoadingPage = false
         hasMore = true

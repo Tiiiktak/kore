@@ -36,6 +36,13 @@ public final class KoreVTEngine: KoreVTEngineInterface {
     private var cellPixelHeight: UInt32
     private var cachedCells: [KoreCell]?
     private var utf8Scratch = [UInt8](repeating: 0, count: 64)
+    private let mouseEncoder: GhosttyMouseEncoder
+    private let mouseEvent: GhosttyMouseEvent
+    private var mouseScratch = [UInt8](repeating: 0, count: 128)
+    /// Follows the primary screen's bottom row to count rows pruned from
+    /// the top of the scrollback (`takePrunedRowCount()`).
+    private var pruneMarker: GhosttyTrackedGridRef?
+    private var pruneMarkerRow = 0
 
     /// The version string reported by the linked libghostty-vt.
     public static var libraryVersion: String {
@@ -71,6 +78,17 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         precondition(ghostty_render_state_row_iterator_new(nil, &rowIterator) == GHOSTTY_SUCCESS)
         precondition(ghostty_render_state_row_cells_new(nil, &rowCells) == GHOSTTY_SUCCESS)
 
+        var mouseEncoder: GhosttyMouseEncoder?
+        precondition(ghostty_mouse_encoder_new(nil, &mouseEncoder) == GHOSTTY_SUCCESS && mouseEncoder != nil)
+        self.mouseEncoder = mouseEncoder!
+        var mouseEvent: GhosttyMouseEvent?
+        precondition(ghostty_mouse_event_new(nil, &mouseEvent) == GHOSTTY_SUCCESS && mouseEvent != nil)
+        self.mouseEvent = mouseEvent!
+        // Report motion only when the pointer enters another cell, like
+        // xterm and Ghostty.
+        var trackLastCell = true
+        _ = ghostty_mouse_encoder_set(self.mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL, &trackLastCell)
+
         applyConfiguration()
         _ = ghostty_terminal_resize(self.terminal, UInt16(self.cols), UInt16(self.rows), self.cellPixelWidth, self.cellPixelHeight)
     }
@@ -82,6 +100,9 @@ public final class KoreVTEngine: KoreVTEngineInterface {
     }
 
     deinit {
+        ghostty_tracked_grid_ref_free(pruneMarker)
+        ghostty_mouse_event_free(mouseEvent)
+        ghostty_mouse_encoder_free(mouseEncoder)
         ghostty_render_state_row_cells_free(rowCells)
         ghostty_render_state_row_iterator_free(rowIterator)
         ghostty_render_state_free(renderState)
@@ -128,6 +149,9 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         self.cellPixelWidth = newWidth
         self.cellPixelHeight = newHeight
         cachedCells = nil
+        syncMouseSize()
+        // Reflow renumbers rows; start counting again from here.
+        dropPruneMarker()
     }
 
     /// Full reset (RIS): clears screen, scrollback, modes, title and cwd. The
@@ -139,6 +163,57 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         feed("\u{1B}]104\u{1B}\\\u{1B}]110\u{1B}\\\u{1B}]111\u{1B}\\\u{1B}]112\u{1B}\\")
         applyConfiguration()
         cachedCells = nil
+        dropPruneMarker()
+    }
+
+    // MARK: - Scrollback pruning
+
+    /// Rows removed from the top of the primary screen's scrollback since
+    /// the previous call (or since a reset or resize, which start the count
+    /// again at 0). Once the scrollback is full, every new line prunes the
+    /// oldest one while `scrollbackRowCount` stays the same; callers that
+    /// keep positions in scrollback coordinates shift them by this count.
+    /// libghostty prunes whole pages (hundreds of rows) at a time. Nil means
+    /// the count is unknown: the pruning reached the row measured from, so
+    /// every row that existed at the previous call is gone.
+    public func takePrunedRowCount() -> Int? {
+        var pruned: Int? = 0
+        if let marker = pruneMarker {
+            var point = GhosttyPointCoordinate()
+            if ghostty_tracked_grid_ref_point(marker, GHOSTTY_POINT_TAG_SCREEN, &point) == GHOSTTY_SUCCESS {
+                pruned = max(0, pruneMarkerRow - Int(point.y))
+            } else {
+                pruned = nil
+            }
+        }
+        placePruneMarker()
+        return pruned
+    }
+
+    /// A row's screen-space index is the number of rows above it, which
+    /// only falls when rows above are pruned. The marker sits on the
+    /// primary screen's bottom row; on the alternate screen the existing
+    /// marker is kept, since the primary screen does not change there.
+    private func placePruneMarker() {
+        guard !isAlternateScreen else { return }
+        let row = getSize(GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS) + rows - 1
+        var target = GhosttyPoint()
+        target.tag = GHOSTTY_POINT_TAG_SCREEN
+        target.value.coordinate = GhosttyPointCoordinate(x: 0, y: UInt32(clamping: max(0, row)))
+        if let marker = pruneMarker {
+            guard ghostty_tracked_grid_ref_set(marker, terminal, target) == GHOSTTY_SUCCESS else { return }
+        } else {
+            var marker: GhosttyTrackedGridRef?
+            guard ghostty_terminal_grid_ref_track(terminal, target, &marker) == GHOSTTY_SUCCESS, let marker else { return }
+            pruneMarker = marker
+        }
+        pruneMarkerRow = row
+    }
+
+    private func dropPruneMarker() {
+        ghostty_tracked_grid_ref_free(pruneMarker)
+        pruneMarker = nil
+        pruneMarkerRow = 0
     }
 
     /// Replaces all terminal state with a daemon `TERM_VIEWPORT` snapshot.
@@ -392,6 +467,122 @@ public final class KoreVTEngine: KoreVTEngineInterface {
              in: .viewport, unwrap: false) ?? ""
     }
 
+    // MARK: - Mouse
+
+    /// Whether a mouse tracking mode (9, 1000, 1002 or 1003) is on.
+    public var reportsMouse: Bool {
+        getBool(GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING)
+    }
+
+    /// Encodes one mouse event at a 0-based screen cell with libghostty's
+    /// mouse encoder, using the tracking mode (9/1000/1002/1003) and format
+    /// (X10/1005/1006/1015/1016) the program set. The cell is clamped into
+    /// the grid first. `button` nil is motion with no button; `buttonsHeld`
+    /// says whether any button is down, which mode 1002 needs to report drags.
+    /// Motion that stays in the cell of the previous report is dropped.
+    /// Returns empty data when the current modes do not report the event.
+    public func encodeMouse(_ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
+                            modifiers: KoreMouseModifiers = [], buttonsHeld: Bool = false) -> Data {
+        _ = ghostty_mouse_encoder_set_from_terminal(mouseEncoder, terminal)
+        syncMouseSize()
+        var anyPressed = buttonsHeld
+        _ = ghostty_mouse_encoder_set(mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &anyPressed)
+
+        _ = ghostty_mouse_event_set_action(mouseEvent, Self.ghosttyAction(action))
+        if let button {
+            _ = ghostty_mouse_event_set_button(mouseEvent, Self.ghosttyButton(button))
+        } else {
+            _ = ghostty_mouse_event_clear_button(mouseEvent)
+        }
+        _ = ghostty_mouse_event_set_mods(mouseEvent, Self.ghosttyMods(modifiers))
+        // One pixel per cell (see syncMouseSize); the cell centre avoids
+        // rounding at cell edges.
+        let col = min(max(cell.col, 0), cols - 1)
+        let row = min(max(cell.row, 0), rows - 1)
+        _ = ghostty_mouse_event_set_position(mouseEvent, GhosttyMousePosition(x: Float(col) + 0.5, y: Float(row) + 0.5))
+
+        for _ in 0..<2 {
+            var written = 0
+            let result = mouseScratch.withUnsafeMutableBufferPointer {
+                ghostty_mouse_encoder_encode(mouseEncoder, mouseEvent, $0.baseAddress, $0.count, &written)
+            }
+            if result == GHOSTTY_SUCCESS { return Data(mouseScratch.prefix(written)) }
+            guard result == GHOSTTY_OUT_OF_SPACE, written > mouseScratch.count else { break }
+            mouseScratch = [UInt8](repeating: 0, count: written)
+        }
+        return Data()
+    }
+
+    /// Wheel input for `lines` notches (positive scrolls toward older
+    /// output, i.e. wheel up), following Ghostty:
+    /// - mouse reporting on: one wheel-button press per notch at `cell`
+    ///   (empty data when the mode, e.g. X10 mode 9, does not report wheels);
+    /// - otherwise, on the alternate screen with alternate scroll (1007) on:
+    ///   one up/down arrow per notch, `ESC O A` under DECCKM, so pagers such
+    ///   as less and man scroll;
+    /// - otherwise nil, and the caller scrolls its own view.
+    public func encodeWheel(lines: Int, cell: KoreGridPoint, modifiers: KoreMouseModifiers = []) -> Data? {
+        let count = lines.magnitude
+        if reportsMouse {
+            guard count > 0 else { return Data() }
+            var data = Data()
+            for _ in 0..<count {
+                data.append(encodeMouse(.press, button: lines > 0 ? .wheelUp : .wheelDown, cell: cell,
+                                        modifiers: modifiers, buttonsHeld: false))
+            }
+            return data
+        }
+        guard isAlternateScreen, mode(.mouseAlternateScroll) else { return nil }
+        guard count > 0 else { return Data() }
+        let arrow = KoreTerminalInput.key(lines > 0 ? .arrowUp : .arrowDown,
+                                          applicationCursorKeys: mode(.cursorKeys))
+        var data = Data()
+        for _ in 0..<count { data.append(arrow) }
+        return data
+    }
+
+    /// The encoder sees a surface of one pixel per cell, so positions are
+    /// cell coordinates. Setting an unchanged size is a no-op and keeps the
+    /// motion dedup cell.
+    private func syncMouseSize() {
+        var size = GhosttyMouseEncoderSize()
+        size.size = MemoryLayout<GhosttyMouseEncoderSize>.stride
+        size.screen_width = UInt32(cols)
+        size.screen_height = UInt32(rows)
+        size.cell_width = 1
+        size.cell_height = 1
+        _ = ghostty_mouse_encoder_set(mouseEncoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size)
+    }
+
+    private static func ghosttyAction(_ action: KoreMouseAction) -> GhosttyMouseAction {
+        switch action {
+        case .press: return GHOSTTY_MOUSE_ACTION_PRESS
+        case .release: return GHOSTTY_MOUSE_ACTION_RELEASE
+        case .motion: return GHOSTTY_MOUSE_ACTION_MOTION
+        }
+    }
+
+    private static func ghosttyButton(_ button: KoreMouseButton) -> GhosttyMouseButton {
+        switch button {
+        case .left: return GHOSTTY_MOUSE_BUTTON_LEFT
+        case .middle: return GHOSTTY_MOUSE_BUTTON_MIDDLE
+        case .right: return GHOSTTY_MOUSE_BUTTON_RIGHT
+        case .wheelUp: return GHOSTTY_MOUSE_BUTTON_FOUR
+        case .wheelDown: return GHOSTTY_MOUSE_BUTTON_FIVE
+        case .wheelLeft: return GHOSTTY_MOUSE_BUTTON_SIX
+        case .wheelRight: return GHOSTTY_MOUSE_BUTTON_SEVEN
+        }
+    }
+
+    private static func ghosttyMods(_ modifiers: KoreMouseModifiers) -> GhosttyMods {
+        var mods: GhosttyMods = 0
+        if modifiers.contains(.shift) { mods |= GhosttyMods(GHOSTTY_MODS_SHIFT) }
+        if modifiers.contains(.option) { mods |= GhosttyMods(GHOSTTY_MODS_ALT) }
+        if modifiers.contains(.control) { mods |= GhosttyMods(GHOSTTY_MODS_CTRL) }
+        if modifiers.contains(.command) { mods |= GhosttyMods(GHOSTTY_MODS_SUPER) }
+        return mods
+    }
+
     // MARK: - Private helpers
 
     private static let maxTitleCharacters = 200
@@ -575,6 +766,7 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         case mouseEventNormal = 1000
         case focusEvent = 1004
         case mouseFormatSGR = 1006
+        case mouseAlternateScroll = 1007
         case bracketedPaste = 2004
         case synchronizedOutput = 2026
 

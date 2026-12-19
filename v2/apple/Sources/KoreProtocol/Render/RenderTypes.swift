@@ -132,15 +132,23 @@ public struct KoreRenderTheme: Equatable, Sendable {
     public var cursorTextColor: KoreANSIColor?
     public var selectionColor: KoreANSIColor
     public var selectionOpacity: Double
+    /// Opacity of the default background (and of the area around the grid)
+    /// when the renderer is not opaque (`KoreMetalRenderer.isOpaque ==
+    /// false`), so a backdrop behind the view shows through. 0 is fully
+    /// clear. Cells with an explicit background stay opaque. Ignored by an
+    /// opaque renderer.
+    public var backgroundOpacity: Double
 
     public init(cursorColor: KoreANSIColor = KoreANSIColor(red: 0.55, green: 0.75, blue: 1.0),
                 cursorTextColor: KoreANSIColor? = nil,
                 selectionColor: KoreANSIColor = KoreANSIColor(red: 0.35, green: 0.55, blue: 0.95),
-                selectionOpacity: Double = 0.38) {
+                selectionOpacity: Double = 0.38,
+                backgroundOpacity: Double = 0) {
         self.cursorColor = cursorColor
         self.cursorTextColor = cursorTextColor
         self.selectionColor = selectionColor
         self.selectionOpacity = selectionOpacity
+        self.backgroundOpacity = backgroundOpacity
     }
 
     public static let standard = KoreRenderTheme()

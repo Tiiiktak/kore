@@ -29,6 +29,20 @@ public final class KoreMetalRenderer {
     public var metrics: KoreCellMetrics { font.metrics }
 
     public var theme = KoreRenderTheme.standard
+    /// When true (the default) every frame is cleared to the grid's default
+    /// background at full opacity. When false the default background is
+    /// drawn with `theme.backgroundOpacity` (0 = clear) so content behind a
+    /// non-opaque layer shows through; cells with an explicit background,
+    /// glyphs, selection and cursor still draw as usual. The output is
+    /// premultiplied alpha, as a non-opaque `CAMetalLayer` expects.
+    public var isOpaque = true
+    /// Alpha the default background is cleared with: 1 when `isOpaque`,
+    /// otherwise `theme.backgroundOpacity` clamped to 0...1.
+    public var clearAlpha: Double {
+        guard !isOpaque else { return 1 }
+        let alpha = theme.backgroundOpacity
+        return alpha.isFinite ? min(1, max(0, alpha)) : 0
+    }
     public var selection: KoreGridSelection?
     public var focused = true
     public var blinkOn = true
@@ -245,7 +259,11 @@ public final class KoreMetalRenderer {
     public func encode(into commandBuffer: MTLCommandBuffer, pass: MTLRenderPassDescriptor, viewportSize: SIMD2<Float>) -> Bool {
         let background = grid?.defaultBackground ?? KoreANSIStyle.defaultBackground
         pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: background.red, green: background.green, blue: background.blue, alpha: 1)
+        // Premultiplied, like everything the shaders blend over it. Default-
+        // background cells draw no quad, so this alpha is theirs too.
+        let alpha = clearAlpha
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: background.red * alpha, green: background.green * alpha,
+                                                            blue: background.blue * alpha, alpha: alpha)
         pass.colorAttachments[0].storeAction = .store
 
         // The vertex shaders divide by the viewport size.

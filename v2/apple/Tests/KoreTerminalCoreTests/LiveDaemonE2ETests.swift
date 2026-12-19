@@ -1,0 +1,406 @@
+import XCTest
+import KoreProtocol
+@testable import KoreTerminalCore
+#if canImport(Metal) && canImport(ImageIO)
+import Metal
+import ImageIO
+import UniformTypeIdentifiers
+#endif
+
+/// End-to-end run against a real v2 daemon. Skipped unless both
+/// `KORE_E2E_URL` (for example `http://127.0.0.1:18298`) and
+/// `KORE_E2E_TOKEN_FILE` (a file holding the bearer token) are set.
+///
+/// It creates a fresh block over REST and drives it through
+/// `KoreTerminalStreamController` with the real `KoreWebSocket`, the path
+/// the app uses, then deletes the block. Shell markers are computed by the
+/// shell (`$((40+2))`) so the echoed command line never matches the output
+/// being waited for.
+@MainActor
+final class LiveDaemonE2ETests: XCTestCase {
+    private var resources: KoreResources!
+    private var endpoint: KoreEndpoint!
+    private var blockID: String?
+
+    override func setUp() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let url = env["KORE_E2E_URL"].flatMap(URL.init(string:)), let tokenFile = env["KORE_E2E_TOKEN_FILE"] else {
+            throw XCTSkip("set KORE_E2E_URL and KORE_E2E_TOKEN_FILE to run against a live daemon")
+        }
+        let token = try await KoreAutoConnect.readToken(at: tokenFile)
+        endpoint = try KoreEndpoint(baseURL: url, token: token)
+        resources = KoreResources(http: KoreHTTPClient(endpoint: endpoint, session: URLSession(configuration: .ephemeral)))
+    }
+
+    override func tearDown() async throws {
+        if let blockID {
+            try? await resources.deleteBlock(id: blockID)
+            log("deleted \(blockID)")
+        }
+    }
+
+    func testLivePipeline() async throws {
+        try XCTSkipUnless(KoreTerminalStreamController.usesEngine, "needs the VT engine")
+        // (a) Fresh block, connect, bind identity, subscribe, first snapshot.
+        var create = KoreCreateBlock(name: "kore-e2e-swift-\(UUID().uuidString.prefix(6).lowercased())")
+        create.size = KoreCreateSize(cols: 80, rows: 24)
+        let block = try await resources.createBlock(create)
+        blockID = block.id
+        log("(a) created \(block.id) \(block.size.cols)x\(block.size.rows)")
+
+        let live = LiveSession(endpoint: endpoint, blockID: block.id)
+        defer { live.controller.stop() }
+        live.controller.setTrackedBlocks([block.id])
+        live.controller.reportViewportSize(blockID: block.id, cols: 80, rows: 24)
+        live.controller.start()
+        try await live.wait("first snapshot", timeout: 15) { live.snapshots > 0 }
+        try await live.wait("shell prompt", timeout: 15) { live.gridLines().contains { $0.contains("#") || $0.contains("$") } }
+        let firstGrid = try XCTUnwrap(live.lastGrid)
+        XCTAssertEqual(firstGrid.cols, 80)
+        XCTAssertEqual(firstGrid.rows, 24)
+        XCTAssertEqual(live.boundHellos, [live.controller.identity.clientID], "only our binding was taken")
+        XCTAssertGreaterThan(live.unboundHellos, 0, "the daemon's unbound greeting arrived and was ignored")
+        log("(a) ok: \(live.unboundHellos) unbound hello ignored, bound as \(live.controller.identity.clientID), boot \(live.controller.lastBootID ?? "?"), snapshot seq \(live.stream.sync.snapshotSeq ?? 0), grid \(firstGrid.cols)x\(firstGrid.rows) gen \(firstGrid.generation)")
+
+        // (b) TERM_INPUT, then wait for the output in a published grid.
+        let printSeq = live.send("printf 'kore-e2e-%s\\n' 42\r")
+        try await live.wait("kore-e2e-42 in the grid", timeout: 15) { live.gridLines().contains("kore-e2e-42") }
+        try await live.wait("ack for input \(printSeq)", timeout: 5) { live.acks[printSeq] != nil }
+        XCTAssertEqual(live.acks[printSeq]?.deduped, false)
+        log("(b) ok: client_seq \(printSeq) acked, published grid gen \(live.lastGrid?.generation ?? 0) shows kore-e2e-42")
+
+        // (c) Burst: 5000 lines must all arrive, in order, without a gap.
+        let framesBefore = live.dataFrames
+        live.send("seq 1 5000; echo kore-burst-$((40+2))\r")
+        try await live.wait("burst end marker", timeout: 30) { live.gridLines().contains("kore-burst-42") }
+        XCTAssertEqual(live.allLines().compactMap { Int($0) }, Array(1...5000), "engine screen + scrollback hold 1...5000 contiguously")
+        let rows = live.gridLines()
+        let markerRow = try XCTUnwrap(rows.firstIndex(of: "kore-burst-42"))
+        XCTAssertGreaterThan(markerRow, 0)
+        XCTAssertEqual(rows[markerRow - 1], "5000", "the published grid ends at 5000")
+        XCTAssertEqual(live.resyncs, 0)
+        let burstFrames = live.dataFrames - framesBefore
+        let document = try await live.scrollDocument()
+        XCTAssertEqual(document.compactMap { Int($0) }, Array(1...5000), "scrolling the pane pages through the whole document")
+        log("(c) ok: 5000 lines in \(burstFrames) TERM_DATA frames; engine scrollback \(live.render.engine.scrollbackRowCount) rows; scrolled document holds 1...5000; resyncs \(live.resyncs)")
+
+        // (d) Drop the socket mid-stream; the controller reconnects, resumes
+        // with since_seq and takes the missed bytes from the delta once.
+        live.send("i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo r-$i; [ $((i%150)) -eq 0 ] && sleep 0.1; done; echo kore-resume-$((40+2))\r")
+        try await live.wait("resume loop running", timeout: 15) { live.allLines().contains("r-300") }
+        let connections = live.controller.connectionsOpened
+        live.controller.dropConnectionForTesting()
+        try await live.wait("reconnect", timeout: 15) { live.controller.connectionsOpened > connections && live.controller.state == .open }
+        try await live.wait("resume ack", timeout: 10) { !live.resumeAcks.isEmpty }
+        let resume = try XCTUnwrap(live.resumeAcks.last)
+        try await live.wait("resume marker", timeout: 30) { live.gridLines().contains("kore-resume-42") }
+        XCTAssertEqual(live.allLines().filter { $0.hasPrefix("r-") }, (1...3000).map { "r-\($0)" }, "contiguous, no duplicates, nothing missing")
+        XCTAssertGreaterThan(resume.deltaBytes ?? 0, 0, "the reconnect missed output, so the ack carries a delta")
+        XCTAssertGreaterThan(resume.seq, resume.lastAppliedAtAck)
+        XCTAssertEqual(resume.pendingAtAck, resume.seq, "the watermark waits for the delta")
+        let delta = try XCTUnwrap(live.framesSinceConnect.first { $0.type == .termData && $0.seq == resume.seq })
+        XCTAssertEqual(delta.bytes, resume.deltaBytes)
+        XCTAssertEqual(delta.lastAppliedAfter, resume.seq, "the watermark reaches the ack's seq once the delta is applied")
+        XCTAssertFalse(live.framesSinceConnect.contains { $0.type == .termViewport }, "resumed by delta, not a snapshot")
+        XCTAssertEqual(live.resyncs, 0)
+        log("(d) ok: reconnect \(live.controller.connectionsOpened) resumed from seq \(resume.lastAppliedAtAck); ack seq \(resume.seq) delta_bytes \(resume.deltaBytes ?? -1) applied once (\(live.heldFrames) frames held, \(live.stream.duplicateFrames) duplicates, \(live.stream.trimmedBytes) bytes trimmed); 3000 r-lines contiguous")
+
+        // (e) Input whose ack is treated as lost is replayed by the
+        // controller with the same client_seq after a reconnect; the daemon
+        // must run it once.
+        let dedupSeq = live.send("printf 'kore-dedup-%s\\n' $((7*6))\r", ignoreAck: true)
+        try await live.wait("dedup output", timeout: 15) { live.gridLines().contains("kore-dedup-42") }
+        try await live.wait("first ack", timeout: 5) { live.acks[dedupSeq] != nil }
+        XCTAssertEqual(live.acks[dedupSeq]?.deduped, false)
+        XCTAssertEqual(live.pane?.input.pending.map(\.clientSeq), [dedupSeq], "ack ignored, so the input stays pending")
+        live.acks[dedupSeq] = nil
+        live.controller.ignoredInputAcks.removeAll()
+        let beforeReplay = live.controller.connectionsOpened
+        live.controller.dropConnectionForTesting()
+        try await live.wait("replay ack", timeout: 15) {
+            live.controller.connectionsOpened > beforeReplay && live.acks[dedupSeq]?.deduped == true
+        }
+        try await live.wait("pending cleared", timeout: 5) { live.pane?.input.pending.isEmpty == true }
+        let afterSeq = live.send("printf 'kore-after-%s\\n' $((7*6))\r")
+        XCTAssertEqual(afterSeq, dedupSeq + 1, "client_seq keeps counting across reconnects")
+        try await live.wait("after marker", timeout: 15) { live.gridLines().contains("kore-after-42") }
+        let runs = live.allLines().filter { $0 == "kore-dedup-42" }.count
+        XCTAssertEqual(runs, 1, "the replayed input must not run again")
+        log("(e) ok: client_seq \(dedupSeq) replayed by the controller after reconnect -> ack deduped=true, kore-dedup-42 printed \(runs) time(s), next client_seq \(afterSeq)")
+
+        // (f) Resize through the lease, as the app does on layout changes.
+        live.controller.reportViewportSize(blockID: block.id, cols: 100, rows: 30)
+        try await live.wait("grid 100x30", timeout: 10) { live.lastGrid?.cols == 100 && live.lastGrid?.rows == 30 }
+        live.send("echo size=$(stty size) kore-size-$((40+2))\r")
+        try await live.wait("stty size", timeout: 15) { live.gridLines().contains("size=30 100 kore-size-42") }
+        let restSize = try await resources.blocks().first { $0.id == block.id }?.size
+        XCTAssertEqual(restSize?.cols, 100)
+        XCTAssertEqual(restSize?.rows, 30)
+        log("(f) ok: grid \(live.lastGrid!.cols)x\(live.lastGrid!.rows), stty says 30 100, REST says \(restSize.map { "\($0.cols)x\($0.rows)" } ?? "?")")
+
+        // (g) Render the final grid offscreen and keep it as a PNG.
+        live.send("printf '\\033[1;31mred \\033[32mgreen \\033[34mblue\\033[0m kore-color-%s\\n' $((40+2))\r")
+        try await live.wait("colour line", timeout: 15) { live.gridLines().contains("red green blue kore-color-42") }
+        let finalGrid = try XCTUnwrap(live.lastGrid)
+        try renderPNG(finalGrid)
+
+        // (h) Soft-wrapped lines, then a wider PTY: the daemon unwraps them,
+        // the pane resubscribes for a snapshot, and paging its history must
+        // give every line once, in order, with nothing missing.
+        live.send("awk 'BEGIN{for(i=1;i<=300;i++){s=sprintf(\"w-%04d-\",i);while(length(s)<130)s=s \"x\";print s}}'; echo kore-wrap-$((40+2))\r")
+        try await live.wait("wrapped lines", timeout: 30) { live.gridLines().contains("kore-wrap-42") }
+        XCTAssertTrue(live.gridLines().contains { $0.hasPrefix("w-0300-") && $0.count == 100 }, "each line wraps at 100 columns")
+        let snapshotsBefore = live.snapshots
+        live.controller.reportViewportSize(blockID: block.id, cols: 140, rows: 30)
+        try await live.wait("the reflow snapshot", timeout: 15) {
+            live.snapshots > snapshotsBefore && live.render.cols == 140 && live.render.historyAvailable
+        }
+        let reflowSnapshots = live.snapshots - snapshotsBefore
+        try await live.wait("w-0001 paged", timeout: 30) {
+            if live.pane?.scrollback.linesByIndex.values.contains(where: { $0.contains("w-0001-") }) == true { return true }
+            live.controller.loadScrollback(blockID: block.id, count: 500)
+            return false
+        }
+        let reflowed = try await live.scrollDocument()
+        let wrapped = reflowed.filter { $0.hasPrefix("w-") }.map { String($0.prefix(6)) }
+        XCTAssertEqual(wrapped, (1...300).map { String(format: "w-%04d", $0) }, "contiguous and unique after the reflow")
+        XCTAssertTrue(reflowed.contains { $0.hasPrefix("w-0150-") && $0.count == 130 }, "lines are whole at 140 columns")
+        log("(h) ok: 300 lines wrapped at 100 cols, resized to 140 -> \(reflowSnapshots) resubscribe snapshot(s); paged history holds w-0001...w-0300 once each, unwrapped")
+        XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
+        XCTAssertTrue(live.errors.isEmpty, "server errors: \(live.errors)")
+    }
+
+    private func renderPNG(_ grid: KoreTerminalGrid) throws {
+        #if canImport(Metal) && canImport(ImageIO)
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.update(grid: grid)
+        let width = Int(renderer.metrics.cellWidth) * grid.cols
+        let height = Int(renderer.metrics.cellHeight) * grid.rows
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: KoreMetalRenderer.colorPixelFormat,
+                                                                  width: width, height: height, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .private
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let readback = try XCTUnwrap(device.makeBuffer(length: width * height * 4, options: .storageModeShared))
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        let commands = try XCTUnwrap(renderer.commandQueue.makeCommandBuffer())
+        XCTAssertTrue(renderer.encode(into: commands, pass: pass, viewportSize: SIMD2(Float(width), Float(height))))
+        let blit = try XCTUnwrap(commands.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                  sourceSize: MTLSize(width: width, height: height, depth: 1), to: readback,
+                  destinationOffset: 0, destinationBytesPerRow: width * 4, destinationBytesPerImage: width * height * 4)
+        blit.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        XCTAssertNil(commands.error)
+        let pixels = Array(UnsafeRawBufferPointer(start: readback.contents(), count: readback.length))
+
+        // The "red" word must come out red: look inside its first cell.
+        let rows = (0..<grid.rows).map { row in grid.row(row).filter { $0.width > 0 }.map(\.text).joined() }
+        let colourRow = try XCTUnwrap(rows.lastIndex { $0.hasPrefix("red green blue kore-color-42") })
+        let cellW = Int(renderer.metrics.cellWidth), cellH = Int(renderer.metrics.cellHeight)
+        var redPixels = 0
+        for y in (colourRow * cellH)..<((colourRow + 1) * cellH) {
+            for x in 0..<(cellW * 3) {
+                let i = (y * width + x) * 4
+                if pixels[i + 2] > 150 && pixels[i + 1] < 110 && pixels[i] < 110 { redPixels += 1 }
+            }
+        }
+        XCTAssertGreaterThan(redPixels, 10, "SGR 31 text is drawn red")
+        let background = KoreColorResolver.rgba(grid.defaultBackground)
+        var inked = 0
+        for i in stride(from: 0, to: pixels.count, by: 4)
+        where pixels[i] != background.z || pixels[i + 1] != background.y || pixels[i + 2] != background.x {
+            inked += 1
+        }
+        XCTAssertGreaterThan(inked, 1000, "the frame has text on it")
+
+        let path = "/tmp/kore-e2e-\(UUID().uuidString.prefix(8).lowercased()).png"
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                          bytesPerRow: width * 4, space: space, bitmapInfo: info, provider: provider,
+                                          decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL,
+                                                                         UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        log("(g) ok: rendered \(grid.cols)x\(grid.rows) grid gen \(grid.generation) to \(path) (\(width)x\(height) px, \(inked) inked px, \(redPixels) red px in 'red')")
+        #else
+        throw XCTSkip("Metal unavailable")
+        #endif
+    }
+
+}
+
+private func log(_ message: String) {
+    print("[kore-e2e] \(message)")
+}
+
+/// The app's stream controller on a real daemon, plus counters fed by its
+/// observer hooks.
+@MainActor
+private final class LiveSession {
+    struct Ack { let seq: UInt64; let ok: Bool; let deduped: Bool }
+    struct FrameRecord { let type: FrameType; let seq: UInt64; let bytes: Int; let lastAppliedAfter: UInt64 }
+    struct ResumeRecord { let seq: UInt64; let deltaBytes: Int?; let lastAppliedAtAck: UInt64; let pendingAtAck: UInt64? }
+
+    let blockID: String
+    let controller: KoreTerminalStreamController
+    var acks: [UInt64: Ack] = [:]
+    private(set) var boundHellos: [String] = []
+    private(set) var unboundHellos = 0
+    private(set) var snapshots = 0
+    private(set) var dataFrames = 0
+    private(set) var heldFrames = 0
+    private(set) var resyncs = 0
+    private(set) var lastGrid: KoreTerminalGrid?
+    private(set) var resumeAcks: [ResumeRecord] = []
+    private(set) var framesSinceConnect: [FrameRecord] = []
+    private(set) var errors: [String] = []
+    private var connection = 0
+
+    init(endpoint: KoreEndpoint, blockID: String) {
+        self.blockID = blockID
+        let identity = KoreClientIdentity.generate(kind: "macos")
+        // Frames are published by `wait`, once per 16 ms, like a display link.
+        controller = KoreTerminalStreamController(identity: identity, clientKind: "macos",
+                                                  frameScheduler: IdleFrameScheduler(),
+                                                  reconnectDelay: { _ in 0.5 }) {
+            try KoreWebSocket(endpoint: endpoint, session: URLSession(configuration: .ephemeral))
+        }
+        controller.onEvent = { [unowned self] in self.observe($0) }
+        controller.onUpdate = { [unowned self] in self.observe(frame: $1, update: $2) }
+    }
+
+    var pane: KoreTerminalPaneState? { controller.panes[blockID] }
+    var stream: KoreTerminalPaneStream { controller.paneStream(for: blockID)! }
+    var render: KoreTerminalPaneRenderState { controller.renderState(for: blockID)! }
+
+    /// Sends one sequenced input through the controller and returns its
+    /// `client_seq`. With `ignoreAck` its ack is dropped, as if lost.
+    @discardableResult
+    func send(_ text: String, ignoreAck: Bool = false) -> UInt64 {
+        let seq = pane?.input.nextClientSeq ?? 0
+        if ignoreAck { controller.ignoredInputAcks.insert(seq) }
+        XCTAssertTrue(controller.sendInput(blockID: blockID, bytes: Data(text.utf8)), "input was sent")
+        return seq
+    }
+
+    /// Publishes once per 16 ms until the condition holds.
+    func wait(_ what: String, timeout: TimeInterval, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            publish()
+            if condition() { return }
+            guard Date() < deadline else {
+                XCTFail("timed out waiting for \(what); errors: \(errors); screen:\n\(gridLines().joined(separator: "\n"))")
+                throw CancellationError()
+            }
+            try await Task.sleep(nanoseconds: 16_000_000)
+        }
+    }
+
+    func publish() {
+        controller.publishFrame()
+        guard let grid = controller.screen(for: blockID)?.grid, grid.generation != lastGrid?.generation || grid.sourceID != lastGrid?.sourceID else { return }
+        if let previous = lastGrid {
+            XCTAssertEqual(grid.generation, previous.generation + 1, "one generation per published grid")
+            if grid.sourceID == previous.sourceID, grid.cols == previous.cols, grid.rows == previous.rows {
+                XCTAssertEqual(grid.dirtyRows, KoreGridDiff.changedRows(from: previous, to: grid), "dirtyRows match a full diff")
+            }
+        }
+        XCTAssertNotEqual(grid.sourceID, 0)
+        lastGrid = grid
+    }
+
+    func gridLines() -> [String] {
+        guard let grid = lastGrid else { return [] }
+        return (0..<grid.rows).map { row in
+            var text = grid.row(row).filter { $0.width > 0 }.map(\.text).joined()
+            while text.hasSuffix(" ") { text.removeLast() }
+            return text
+        }
+    }
+
+    /// Engine scrollback plus screen, soft-wrapped lines joined.
+    func allLines() -> [String] {
+        let engine = render.engine
+        let last = engine.scrollbackRowCount + engine.rows - 1
+        let text = engine.text(from: KoreVTPoint(row: 0, col: 0), to: KoreVTPoint(row: last, col: engine.cols - 1),
+                               in: .screen, rectangle: false, unwrap: true) ?? ""
+        return text.components(separatedBy: "\n")
+    }
+
+    /// Scrolls the pane through the controller from the top of its document
+    /// to the bottom and returns every document row once.
+    func scrollDocument() async throws -> [String] {
+        var rows: [Int: String] = [:]
+        let maxOffset = render.maxScrollOffset
+        controller.scroll(blockID: blockID, lines: maxOffset)
+        var offset = render.scrollOffset
+        XCTAssertEqual(offset, maxOffset)
+        while true {
+            publish()
+            let top = maxOffset - offset
+            for (index, line) in gridLines().enumerated() { rows[top + index] = line }
+            if offset == 0 { break }
+            let step = min(offset, render.rows)
+            controller.scroll(blockID: blockID, lines: -step)
+            offset -= step
+            XCTAssertEqual(render.scrollOffset, offset)
+        }
+        return rows.keys.sorted().compactMap { rows[$0] }
+    }
+
+    private func observe(_ event: KoreWebSocketEvent) {
+        switch event {
+        case let .hello(hello):
+            let bound = hello.dedupClientID ?? hello.clientID
+            if bound == controller.identity.clientID { boundHellos.append(bound) } else { unboundHellos += 1 }
+        case let .text(text):
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  let type = object["t"] as? String else { return }
+            if type == "term_input_ack", let seq = (object["client_seq"] as? NSNumber)?.uint64Value {
+                acks[seq] = Ack(seq: seq, ok: object["ok"] as? Bool ?? false, deduped: object["deduped"] as? Bool ?? false)
+            } else if type == "err" {
+                errors.append(object["error"] as? String ?? text)
+            }
+        case .binary:
+            break
+        }
+    }
+
+    private func observe(frame: BinaryFrame, update: KoreTerminalPaneStream.Update) {
+        if controller.connectionsOpened != connection {
+            connection = controller.connectionsOpened
+            framesSinceConnect.removeAll()
+        }
+        switch update {
+        case .snapshot: snapshots += 1
+        case .data: dataFrames += 1
+        case .held: heldFrames += 1
+        case .lost, .woken, .gap: resyncs += 1
+        case let .resumed(ack):
+            resumeAcks.append(ResumeRecord(seq: frame.seq, deltaBytes: ack?.deltaBytes,
+                                           lastAppliedAtAck: stream.sync.lastAppliedSeq,
+                                           pendingAtAck: stream.sync.pendingResumeSeq))
+        default: break
+        }
+        if [.termData, .termViewport, .termResumeAck].contains(frame.type) {
+            framesSinceConnect.append(FrameRecord(type: frame.type, seq: frame.seq, bytes: frame.payload.count,
+                                                  lastAppliedAfter: stream.sync.lastAppliedSeq))
+        }
+    }
+}
+
+/// Leaves publishing to `LiveSession.wait`.
+@MainActor
+private final class IdleFrameScheduler: KoreFrameScheduler {
+    var onFrame: (() -> Void)?
+    func requestFrame() {}
+    func invalidate() {}
+}

@@ -710,6 +710,84 @@ private final class OffscreenTarget {
 }
 
 final class MetalRendererTests: XCTestCase {
+    /// BGRA pixel at the centre of a cell.
+    private func cellPixel(_ pixels: [UInt8], target: OffscreenTarget, renderer: KoreMetalRenderer,
+                           row: Int, col: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+        let x = Int(renderer.metrics.cellWidth) * col + Int(renderer.metrics.cellWidth) / 2
+        let y = Int(renderer.metrics.cellHeight) * row + Int(renderer.metrics.cellHeight) / 2
+        let index = (y * target.width + x) * 4
+        return (pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3])
+    }
+
+    /// One blank cell, one with an explicit SGR background, one inverse.
+    private func opacityGrid() -> KoreTerminalGrid {
+        var grid = KoreTerminalGrid(cols: 3, rows: 1)
+        var red = KoreANSIStyle()
+        red.background = KoreANSIColor(red: 1, green: 0, blue: 0)
+        grid[0, 1] = KoreCell(text: " ", style: red)
+        var inverse = KoreANSIStyle()
+        inverse.inverse = true
+        grid[0, 2] = KoreCell(text: " ", style: inverse)
+        grid.cursor.visible = false
+        return grid
+    }
+
+    func testOpaqueIsTheDefaultAndClearsWithFullAlpha() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        XCTAssertTrue(renderer.isOpaque)
+        XCTAssertEqual(renderer.clearAlpha, 1)
+        XCTAssertEqual(KoreRenderTheme.standard.backgroundOpacity, 0)
+        renderer.update(grid: opacityGrid())
+        let target = try OffscreenTarget(renderer: renderer, cols: 3, rows: 1)
+        let pixels = try target.render(renderer)
+        let blank = cellPixel(pixels, target: target, renderer: renderer, row: 0, col: 0)
+        XCTAssertEqual(blank.a, 255)
+        let background = KoreColorResolver.rgba(KoreANSIStyle.defaultBackground)
+        XCTAssertEqual([blank.r, blank.g, blank.b], [background.x, background.y, background.z])
+    }
+
+    func testNonOpaqueClearsDefaultBackgroundButKeepsExplicitBackgrounds() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.isOpaque = false
+        XCTAssertEqual(renderer.clearAlpha, 0)
+        renderer.update(grid: opacityGrid())
+        let target = try OffscreenTarget(renderer: renderer, cols: 3, rows: 1)
+        let pixels = try target.render(renderer)
+
+        let blank = cellPixel(pixels, target: target, renderer: renderer, row: 0, col: 0)
+        XCTAssertEqual([blank.r, blank.g, blank.b, blank.a], [0, 0, 0, 0], "a blank cell is fully clear")
+        let red = cellPixel(pixels, target: target, renderer: renderer, row: 0, col: 1)
+        XCTAssertEqual([red.r, red.g, red.b, red.a], [255, 0, 0, 255], "an SGR background stays opaque")
+        let inverse = cellPixel(pixels, target: target, renderer: renderer, row: 0, col: 2)
+        XCTAssertEqual(inverse.a, 255, "inverse paints the foreground as an opaque background")
+    }
+
+    func testNonOpaqueUsesThemeBackgroundOpacityPremultiplied() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
+        let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
+        renderer.isOpaque = false
+        renderer.theme.backgroundOpacity = 0.5
+        XCTAssertEqual(renderer.clearAlpha, 0.5)
+        var grid = KoreTerminalGrid(cols: 1, rows: 1, defaultForeground: KoreANSIColor(red: 1, green: 1, blue: 1),
+                                    defaultBackground: KoreANSIColor(red: 1, green: 1, blue: 1))
+        grid.cursor.visible = false
+        renderer.update(grid: grid)
+        let target = try OffscreenTarget(renderer: renderer, cols: 1, rows: 1)
+        let pixel = cellPixel(try target.render(renderer), target: target, renderer: renderer, row: 0, col: 0)
+        for channel in [pixel.r, pixel.g, pixel.b, pixel.a] {
+            XCTAssertEqual(Int(channel), 128, accuracy: 1, "premultiplied white at half opacity")
+        }
+
+        renderer.theme.backgroundOpacity = 7
+        XCTAssertEqual(renderer.clearAlpha, 1, "clamped")
+        renderer.theme.backgroundOpacity = .nan
+        XCTAssertEqual(renderer.clearAlpha, 0)
+        renderer.isOpaque = true
+        XCTAssertEqual(renderer.clearAlpha, 1, "an opaque renderer ignores the theme opacity")
+    }
+
     func testAtlasTexturesArePrivate() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("no Metal device") }
         let renderer = try KoreMetalRenderer(device: device, fontSize: 13, scale: 2)
@@ -1203,6 +1281,22 @@ final class TerminalMTKViewTests: XCTestCase {
     private func makeView() throws -> KoreTerminalMTKView {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
         return try XCTUnwrap(KoreTerminalMTKView(fontSize: 13))
+    }
+
+    func testOpaqueBackgroundSwitchesTheLayerAndRenderer() throws {
+        let view = try makeView()
+        XCTAssertTrue(view.drawsOpaqueBackground)
+        XCTAssertEqual(view.layer?.isOpaque, true)
+        XCTAssertTrue(view.renderer.isOpaque)
+
+        view.drawsOpaqueBackground = false
+        XCTAssertEqual(view.layer?.isOpaque, false)
+        XCTAssertTrue(view.layer is CAMetalLayer)
+        XCTAssertFalse(view.renderer.isOpaque)
+
+        view.drawsOpaqueBackground = true
+        XCTAssertEqual(view.layer?.isOpaque, true)
+        XCTAssertTrue(view.renderer.isOpaque)
     }
 
     func testBlinkPhaseRestartsWhenCursorMovesOrItsRowChanges() throws {

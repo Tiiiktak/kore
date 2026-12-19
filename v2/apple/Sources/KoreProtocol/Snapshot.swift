@@ -30,6 +30,13 @@ public struct ViewportSnapshot: Decodable, Equatable, Sendable {
     public let modeBits: UInt32
     public let seq: UInt64
     public let scrollbackLines: UInt64
+    /// Monotonic index of the oldest scrollback line the daemon keeps,
+    /// within `scrollbackEpoch` (PROTOCOL_V2 §2.6). Nil from daemons that
+    /// predate monotonic scrollback coordinates.
+    public let scrollbackBaseLine: UInt64?
+    /// Scrollback coordinate epoch, from 1; nil (or 0) from older daemons.
+    /// Line indices of different epochs are unrelated.
+    public let scrollbackEpoch: UInt64?
     public let title: String
     public let cwd: String
     public let viewportANSI: String
@@ -37,6 +44,7 @@ public struct ViewportSnapshot: Decodable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case size, cursor, modeBits = "mode_bits", seq, scrollbackLines = "scrollback_lines"
+        case scrollbackBaseLine = "scrollback_base_line", scrollbackEpoch = "scrollback_epoch"
         case title, cwd, viewportANSI = "viewport_ansi", scrollbackANSI = "scrollback_ansi"
     }
     public init(from decoder: Decoder) throws {
@@ -46,6 +54,9 @@ public struct ViewportSnapshot: Decodable, Equatable, Sendable {
         modeBits = try c.decode(UInt32.self, forKey: .modeBits)
         seq = try c.decode(UInt64.self, forKey: .seq)
         scrollbackLines = try c.decode(UInt64.self, forKey: .scrollbackLines)
+        scrollbackBaseLine = try c.decodeIfPresent(UInt64.self, forKey: .scrollbackBaseLine)
+        // The daemon's serde default is 0 for "unknown"; real epochs start at 1.
+        scrollbackEpoch = try c.decodeIfPresent(UInt64.self, forKey: .scrollbackEpoch).flatMap { $0 == 0 ? nil : $0 }
         title = try c.contains(.title) ? c.decode(String.self, forKey: .title) : ""
         cwd = try c.contains(.cwd) ? c.decode(String.self, forKey: .cwd) : ""
         viewportANSI = try c.decode(String.self, forKey: .viewportANSI)

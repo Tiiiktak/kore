@@ -16,7 +16,13 @@ struct KoreMetalTerminalView: View {
     var fontName: String? = nil
     var fontSize: CGFloat = 13
     var theme: KoreRenderTheme = .standard
+    /// False lets a backdrop behind the view show through the default
+    /// background (with `theme.backgroundOpacity`).
+    var drawsOpaqueBackground: Bool = true
     var onLayoutChange: ((KoreTerminalLayout) -> Void)? = nil
+
+    /// Padding between the view edge and the grid, in points.
+    static let contentInset: CGFloat = 4
 
     /// Checked once: whether this device has a Metal GPU at all.
     private static let metalAvailable = MTLCreateSystemDefaultDevice() != nil
@@ -40,9 +46,11 @@ struct KoreMetalTerminalView: View {
 
     fileprivate func apply(to view: KoreTerminalMTKView) {
         view.onLayoutChange = onLayoutChange
+        view.contentInset = Self.contentInset
         // One atlas rebuild when name and size change together.
         view.setFont(name: fontName, size: fontSize)
         if view.theme != theme { view.theme = theme }
+        view.drawsOpaqueBackground = drawsOpaqueBackground
         view.isTerminalFocused = isFocused
         view.selection = selection
         // Tracked grids compare (sourceID, generation) in O(1) instead of
