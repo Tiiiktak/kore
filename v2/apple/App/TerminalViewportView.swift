@@ -753,7 +753,9 @@ final class TerminalInputUIView: UIView, UITextInput {
     var smartDashesType: UITextSmartDashesType = .no
     var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
     var inlinePredictionType: UITextInlinePredictionType = .no
-    var keyboardType: UIKeyboardType = .asciiCapable
+    /// `.default`: `.asciiCapable` limits the keyboard
+    /// switcher to ASCII-capable keyboards (no emoji keyboard).
+    var keyboardType: UIKeyboardType = .default
     var keyboardAppearance: UIKeyboardAppearance = .dark
     var returnKeyType: UIReturnKeyType = .default
 
@@ -935,8 +937,17 @@ final class TerminalInputUIView: UIView, UITextInput {
     func insertText(_ text: String) {
         guard isActive else { return }
         let wasMarked = composer.hasMarkedText
-        if wasMarked { inputDelegate?.textWillChange(self) }
-        defer { if wasMarked { inputDelegate?.textDidChange(self) } }
+        // UIKit started this edit, so no textWillChange/textDidChange here
+        // (those are for changes the view makes itself). Committing empties
+        // the document and moves the selection to 0; say so afterwards.
+        defer {
+            if wasMarked {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.inputDelegate?.selectionDidChange(self)
+                }
+            }
+        }
         // Return and Tab from the software keyboard are keys, so kitty
         // modes and the encoder see them.
         if !wasMarked, text == "\n" || text == "\r" {
