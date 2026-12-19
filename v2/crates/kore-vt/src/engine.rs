@@ -460,12 +460,20 @@ impl VtEngine for GhosttyVtEngine {
         }
         if !snap.scrollback_ansi.is_empty() {
             self.feed(snap.scrollback_ansi.as_bytes());
-            self.feed(b"\r\n");
+            // Drop the history's last SGR before the line feeds: with a
+            // background set, each scrolled-in row would be painted with it
+            // (background color erase).
+            self.feed(b"\x1b[0m");
+            // One CRLF per screen row pushes every history line above the
+            // screen; the ED 2 below would otherwise drop the ones still on it.
+            self.feed(&b"\r\n".repeat(usize::from(self.size.rows)));
         }
         if (snap.mode_bits & mode_bits::ALT_SCREEN) != 0 {
             self.feed(b"\x1b[?1049h");
         }
-        if !snap.viewport_ansi.is_empty() {
+        // Erase with a default pen even when the viewport is empty (e.g.
+        // right after `clear`), so nothing from the history replay remains.
+        if !snap.scrollback_ansi.is_empty() || !snap.viewport_ansi.is_empty() {
             self.feed(b"\x1b[0m\x1b[H\x1b[2J");
             self.feed(snap.viewport_ansi.as_bytes());
         }
@@ -500,6 +508,13 @@ impl VtEngine for GhosttyVtEngine {
         );
         if (snap.mode_bits & mode_bits::MOUSE_ANY) != 0 {
             self.set_mode(MODE_MOUSE_EVENT_NORMAL, true);
+        }
+        // KITTY_KEYBOARD only says the flags were non-zero. Push the
+        // disambiguate flag (1), the base level every kitty-aware program
+        // requests; it lands on the active screen's stack. Same as the Apple
+        // client's KoreVTEngine.apply.
+        if (snap.mode_bits & mode_bits::KITTY_KEYBOARD) != 0 {
+            self.feed(b"\x1b[>1u");
         }
 
         if !snap.title.is_empty() {
@@ -689,6 +704,167 @@ mod tests {
             &events[0],
             TerminalMetadataEvent::Progress(event) if event.state == ProgressState::Remove
         ));
+    }
+
+    #[test]
+    fn restore_snapshot_keeps_every_history_line_across_the_viewport_erase() {
+        // Six history lines on a four-row screen: after feeding them, the
+        // last four still sit on the screen. restore_snapshot must push all
+        // of them into scrollback before its ED 2 clears the screen.
+        let snap = ViewportSnapshot {
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                pixel_w: 0,
+                pixel_h: 0,
+            },
+            cursor: CursorState {
+                x: 3,
+                y: 1,
+                visible: true,
+                style: 0,
+            },
+            mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
+            seq: 42,
+            scrollback_lines: 6,
+            title: String::new(),
+            cwd: String::new(),
+            viewport_ansi: "top\r\nnow".to_string(),
+            scrollback_ansi: (0..6)
+                .map(|i| format!("old {i}"))
+                .collect::<Vec<_>>()
+                .join("\r\n"),
+        };
+        let mut engine = GhosttyVtEngine::new(PaneSize::default(), 100);
+        engine.restore_snapshot(&snap);
+
+        assert_eq!(engine.scrollback_len(), 6);
+        let (start, total, lines) = engine.scrollback_slice(None, 6);
+        assert_eq!((start, total), (0, 6));
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|line| strip_ansi(line).trim_end().to_string())
+            .collect();
+        assert_eq!(
+            plain,
+            (0..6).map(|i| format!("old {i}")).collect::<Vec<_>>()
+        );
+
+        let screen = engine.plain_text_tail(4, true);
+        let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert_eq!(rows.first().copied(), Some("top"));
+        assert_eq!(rows.get(1).copied(), Some("now"));
+        assert_eq!(engine.cursor().y, 1);
+        assert_eq!(engine.cursor().x, 3);
+    }
+
+    #[test]
+    fn restore_snapshot_does_not_leak_scrollback_sgr_into_an_empty_viewport() {
+        // The last history line leaves a blue background pen set and the
+        // viewport is empty (the user just ran `clear`). Neither the line
+        // feeds that push history off the screen nor later output may pick
+        // up that background.
+        let snap = ViewportSnapshot {
+            size: PaneSize {
+                cols: 10,
+                rows: 3,
+                pixel_w: 0,
+                pixel_h: 0,
+            },
+            cursor: CursorState {
+                x: 0,
+                y: 0,
+                visible: true,
+                style: 0,
+            },
+            mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
+            seq: 1,
+            scrollback_lines: 2,
+            title: String::new(),
+            cwd: String::new(),
+            viewport_ansi: String::new(),
+            scrollback_ansi: "plain\r\n\x1b[44mblue".to_string(),
+        };
+        let mut engine = GhosttyVtEngine::new(PaneSize::default(), 100);
+        engine.restore_snapshot(&snap);
+        assert_eq!(engine.scrollback_len(), 2);
+
+        // A blank cell with a background would show up as an SGR in the
+        // formatted screen; a clean screen formats to nothing.
+        let screen = engine.ansi_text_tail(3, true);
+        assert!(
+            !screen.contains("\x1b["),
+            "screen rows picked up the history pen: {screen:?}"
+        );
+
+        engine.feed(b"x");
+        let screen = engine.ansi_text_tail(3, true);
+        assert_eq!(strip_ansi(&screen).trim_end(), "x");
+        assert!(
+            !screen.contains("\x1b["),
+            "output after the seed picked up the history pen: {screen:?}"
+        );
+    }
+
+    #[test]
+    fn restore_snapshot_restores_kitty_keyboard() {
+        let snapshot = |bits: u32| ViewportSnapshot {
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                pixel_w: 0,
+                pixel_h: 0,
+            },
+            cursor: CursorState {
+                x: 0,
+                y: 0,
+                visible: true,
+                style: 0,
+            },
+            mode_bits: bits,
+            seq: 1,
+            scrollback_lines: 0,
+            title: String::new(),
+            cwd: String::new(),
+            viewport_ansi: "x".to_string(),
+            scrollback_ansi: String::new(),
+        };
+        // The flags live on each screen's own stack; the bit must survive
+        // a restore on either screen.
+        for screen in [0, mode_bits::ALT_SCREEN] {
+            let bits = screen | mode_bits::CURSOR_VISIBLE | mode_bits::KITTY_KEYBOARD;
+            let mut engine = engine();
+            engine.restore_snapshot(&snapshot(bits));
+            assert_eq!(engine.mode_bits(), bits, "screen bit {screen}");
+        }
+
+        // A restore without the bit drops flags pushed before it.
+        let mut engine = engine();
+        engine.feed(b"\x1b[>1u");
+        engine.restore_snapshot(&snapshot(mode_bits::CURSOR_VISIBLE));
+        assert_eq!(engine.mode_bits() & mode_bits::KITTY_KEYBOARD, 0);
+    }
+
+    fn strip_ansi(value: &str) -> String {
+        let mut out = String::new();
+        let mut chars = value.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                } else {
+                    chars.next();
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 
     #[test]

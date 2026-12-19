@@ -60,9 +60,20 @@ public struct KoreTerminalGrid: Equatable, Sendable {
     public init(cols: Int, rows: Int,
                 defaultForeground: KoreANSIColor = KoreANSIColor(red: 0.85, green: 0.86, blue: 0.88),
                 defaultBackground: KoreANSIColor = KoreANSIColor(red: 0.04, green: 0.045, blue: 0.055)) {
+        self.init(cols: cols, rows: rows,
+                  cells: Array(repeating: .blank, count: max(0, cols) * max(0, rows)),
+                  defaultForeground: defaultForeground, defaultBackground: defaultBackground)
+    }
+
+    /// Wraps cells the caller already filled, without allocating a blank
+    /// screen first. `cells.count` must be `cols * rows`.
+    public init(cols: Int, rows: Int, cells: [KoreCell],
+                defaultForeground: KoreANSIColor = KoreANSIColor(red: 0.85, green: 0.86, blue: 0.88),
+                defaultBackground: KoreANSIColor = KoreANSIColor(red: 0.04, green: 0.045, blue: 0.055)) {
         self.cols = max(0, cols)
         self.rows = max(0, rows)
-        self.cells = Array(repeating: .blank, count: self.cols * self.rows)
+        precondition(cells.count == self.cols * self.rows, "cells.count \(cells.count) != \(self.cols) x \(self.rows)")
+        self.cells = cells
         self.cursor = KoreGridCursor()
         self.defaultForeground = defaultForeground
         self.defaultBackground = defaultBackground
