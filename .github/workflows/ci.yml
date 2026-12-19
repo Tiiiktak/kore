@@ -23,7 +23,10 @@ on:
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    # actions/setup-python has no CPython 3.9 build for ubuntu-latest (26.04);
+    # keep the promised >= 3.9 floor tested on 24.04, everything else on latest.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +52,9 @@ jobs:
         run: python -m pytest -q tests --ignore=tests/e2e
 
       - name: End-to-end (isolated board + real tmux + fault injection)
-        run: python -m pytest -q tests/e2e --ignore=tests/e2e/test_browser.py
+        timeout-minutes: 15
+        # faulthandler dumps every thread's stack if one test runs > 300 s, so a hang is legible.
+        run: python -m pytest -v --durations=20 -o faulthandler_timeout=300 tests/e2e --ignore=tests/e2e/test_browser.py
 
       - name: Leak gate over the whole tree (generic rules; the local word list is not in CI)
         run: python scripts/leakscan --tree HEAD --no-local
@@ -116,6 +121,7 @@ jobs:
 
   browser:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

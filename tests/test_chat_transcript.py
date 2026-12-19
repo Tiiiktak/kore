@@ -1028,9 +1028,9 @@ def test_koreops_remote_404_fallback_history_delta_send_cancel_handoff(tmp_path,
         def mark_busy(self, _ip: str, _name: str) -> None:
             pass
 
-        def kore_keys(self, ip: str, name: str, key: str) -> dict:
+        def send_keys(self, ip: str, name: str, literal: str | None = None, key: str | None = None) -> None:
+            # Mirrors kore-bridge.send_keys (raises on failure, returns None).
             keys_calls.append((ip, name, key))
-            return {"ok": True, "name": name, "sent_key": key}
 
         def node_runtime_call(self, _ip: str, op: str, _params: dict, _timeout: int = 30) -> dict:
             raise urllib.error.HTTPError(

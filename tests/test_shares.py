@@ -69,7 +69,7 @@ def test_share_tokens_redacted_in_log():
     src = open(os.path.join(HERE, "workbench", "server.py"), encoding="utf-8").read()
     ns = {"re": re}
     for node in ast.parse(src).body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") in ("_TOKEN_IN_URL", "_SHARE_IN_URL") for t in node.targets):
+        if isinstance(node, ast.Assign) and any(str(getattr(t, "id", "")).endswith("_IN_URL") for t in node.targets):
             exec(compile(ast.Module([node], []), "server.py", "exec"), ns)
         if isinstance(node, ast.FunctionDef) and node.name == "_redact":
             exec(compile(ast.Module([node], []), "server.py", "exec"), ns)
