@@ -3763,29 +3763,21 @@ pub struct CreatorChangedPayload {
 }
 
 impl Event {
-    /// The snapshot state this event changes, for [`SeqTracker`]. Events
+    /// The snapshot this event falls under, for [`SeqTracker`]. Events
     /// without one are never suppressed by a snapshot.
     ///
-    /// A session's snapshot is its view, so only the events whose whole
-    /// effect is in [`SessionView`] are covered: `session_view_changed`,
-    /// `session_label_changed`, and the `window_*` and
-    /// `active_window_changed` events. `block_event`, the `client_*`
-    /// session events, `creator_changed`, and `block_created`,
-    /// `block_closed`, `block_owner_changed` (which also describe detached
-    /// blocks, which the view leaves out) are never suppressed. A placed
-    /// block's change in them also raises the revision, so the view catches
-    /// up through `session_view_changed`.
+    /// Rex's rule, taken literally: a session snapshot (`session.attach`,
+    /// and each session `session.bootstrap` attaches) holds back every
+    /// event of that session, `block_event`, `block_*`, and `client_*`
+    /// included ("every event from the session, including `block_event`",
+    /// rex-api/session.attach.txt). The client drops those at or below the
+    /// response's `seq` and applies the rest after the snapshot. What it
+    /// drops is history: a bell or notification from before the attach
+    /// shouldn't fire, and lasting terminal state is re-read with block
+    /// methods.
     pub fn snapshot_scope(&self) -> Option<SnapshotScope> {
         match self {
-            Event::SessionEvent(e) => match e.event {
-                SessionEvent::SessionViewChanged(_)
-                | SessionEvent::SessionLabelChanged(_)
-                | SessionEvent::WindowCreated(_)
-                | SessionEvent::WindowClosed(_)
-                | SessionEvent::WindowLabelChanged(_)
-                | SessionEvent::ActiveWindowChanged(_) => Some(SnapshotScope::Session(e.session_id.clone())),
-                _ => None,
-            },
+            Event::SessionEvent(e) => Some(SnapshotScope::Session(e.session_id.clone())),
             Event::SessionCreated(_) | Event::SessionDestroyed(_) | Event::SessionMoved(_) => Some(SnapshotScope::SessionList),
             _ => None,
         }
@@ -4151,16 +4143,17 @@ pub struct EventFrame {
 /// (rex-api/session.attach.txt, rex-api/session.attach_all.txt,
 /// rex-api/session.bootstrap.txt). `session.view` and `session.list` are not
 /// snapshots: a view refresh follows the revision rule, and a list result
-/// is applied as it arrives.
+/// never overwrites a newer event ([`ReplacingRead`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SnapshotScope {
     /// The session list and its order: `session.attach_all` and the
     /// `attach_all` part of `session.bootstrap`. Covers `session_created`,
     /// `session_destroyed`, and `session_moved`.
     SessionList,
-    /// One session's view: `session.attach` and each session that
-    /// `session.bootstrap` attaches. Covers the session events listed at
-    /// [`Event::snapshot_scope`], never `block_event` or the client events.
+    /// One session: `session.attach` and each session that
+    /// `session.bootstrap` attaches. Covers every `session_event` of the
+    /// session, `block_event` and the client events included
+    /// ([`Event::snapshot_scope`]).
     Session(SessionId),
 }
 
@@ -4251,9 +4244,26 @@ impl SeqTracker {
         Self { applied: last_seq, ..Self::default() }
     }
 
-    /// The highest `seq` seen.
+    /// The highest `seq` observed, deferred events included. Send it as
+    /// `hello.last_seq` on reconnect, and keep the deferred events: the
+    /// server replays only what comes after it.
     pub fn applied(&self) -> u64 {
         self.applied
+    }
+
+    /// The tracker to continue with after a resume with `replayed: true`.
+    /// Responses aren't replayed, so a snapshot that was in flight on the
+    /// dropped connection never answers. The client sends each of them
+    /// again before it reads any replayed event and passes them here as
+    /// `reissued`. Coverage and the `seq` position carry over, and the
+    /// events the client still holds stay deferred until the new responses
+    /// arrive. After `replayed: false`, start from `SeqTracker::default()`.
+    pub fn resumed(&self, reissued: &[PendingSnapshot]) -> SeqTracker {
+        let mut t = SeqTracker { applied: self.applied, covered: self.covered.clone(), ..SeqTracker::default() };
+        for p in reissued {
+            t.begin_snapshot(p);
+        }
+        t
     }
 
     /// The `seq` of the newest snapshot of `scope`, 0 if none.
@@ -4328,6 +4338,36 @@ impl SeqTracker {
         } else {
             SeqVerdict::Apply
         }
+    }
+}
+
+/// The client side of a result that replaces state but is not a snapshot:
+/// `session.list`, `session.list_blocks`, `session.list_clients`, and
+/// block methods such as `title`, `pwd`, or `size`. (`session.view`
+/// follows the revision rule instead.) Such a result never
+/// overwrites a newer event. While the request is in flight, [`Self::note`]
+/// every event of the state it replaces that the client applies; when the
+/// result arrives, apply it, then apply again, in order, the events
+/// [`Self::finish`] returns: those with a `seq` above the result's, which
+/// arrived before it and which the result may not reflect.
+///
+/// Object-model reads are queued under the store lock (ordering rule 2),
+/// so for them no such event can arrive first and `finish` returns
+/// nothing. Block methods read terminal state outside that lock, and
+/// `block_event` is queued outside it, so for them it can.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplacingRead {
+    seen: Vec<u64>,
+}
+
+impl ReplacingRead {
+    pub fn note(&mut self, seq: u64) {
+        self.seen.push(seq);
+    }
+
+    /// The noted events to apply again on top of a result with `result_seq`.
+    pub fn finish(self, result_seq: u64) -> Vec<u64> {
+        self.seen.into_iter().filter(|s| *s > result_seq).collect()
     }
 }
 
@@ -6004,8 +6044,9 @@ mod tests {
     }
 
     #[test]
-    fn session_view_and_list_are_not_snapshots_and_block_events_are_never_suppressed() {
+    fn a_session_snapshot_holds_back_every_event_of_the_session() {
         let s = SessionId::from_uuid(7);
+        let other = SessionId::from_uuid(8);
         let req = json!({"session_id": s.as_str()});
         // Rex's seq rule is only on attach, attach_all, and bootstrap.
         assert!(PendingSnapshot::for_request("session.view", &req).is_none());
@@ -6013,6 +6054,8 @@ mod tests {
         assert!(SnapshotScope::covered_by("session.view", &req, &json!({})).is_empty());
         assert!(SnapshotScope::covered_by("session.list", &json!({}), &json!({})).is_empty());
 
+        // Round 3: Rex's literal rule. Every event of the session falls
+        // under its snapshot, block_event and the client events included.
         let in_session = |event: SessionEvent| Event::SessionEvent(SessionEventEnvelope { session_id: s.clone(), event });
         let child_exited = in_session(SessionEvent::BlockEvent(BlockEventPayload {
             block_id: b(1),
@@ -6020,41 +6063,92 @@ mod tests {
             name: "child_exited".into(),
             payload: json!({"exit_code": 0}),
         }));
-        let not_in_view = [
+        let every = [
             child_exited.clone(),
+            view_changed(&s, 3),
+            in_session(SessionEvent::SessionLabelChanged(LabelPayload { label: "x".into() })),
+            in_session(SessionEvent::WindowClosed(WindowRef { window_id: WindowId::from_uuid(1) })),
+            in_session(SessionEvent::ActiveWindowChanged(ActiveWindowPayload { window_id: None })),
             in_session(SessionEvent::BlockCreated(BlockRef { block_id: b(1) })),
             in_session(SessionEvent::BlockClosed(BlockRef { block_id: b(1) })),
             in_session(SessionEvent::BlockOwnerChanged(BlockOwnerChangedPayload { block_id: b(1), owner: None, previous: None, reason: "create".into() })),
             in_session(SessionEvent::ClientConnected(ClientConnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal, connected_at: "t".into() })),
             in_session(SessionEvent::ClientDisconnected(ClientDisconnectedPayload { client_id: ClientId::from_uuid(3), principal: client_info().principal })),
             in_session(SessionEvent::CreatorChanged(CreatorChangedPayload { creator_name: TERMINAL_CREATOR.into() })),
+            in_session(SessionEvent::Unknown),
         ];
-        for e in &not_in_view {
-            assert_eq!(e.snapshot_scope(), None, "{e:?}");
-        }
-        let in_view = [
-            view_changed(&s, 3),
-            in_session(SessionEvent::SessionLabelChanged(LabelPayload { label: "x".into() })),
-            in_session(SessionEvent::WindowClosed(WindowRef { window_id: WindowId::from_uuid(1) })),
-            in_session(SessionEvent::ActiveWindowChanged(ActiveWindowPayload { window_id: None })),
-        ];
-        for e in &in_view {
+        for e in &every {
             assert_eq!(e.snapshot_scope(), Some(SnapshotScope::Session(s.clone())), "{e:?}");
         }
+        assert_eq!(Event::HostsChanged(HostsChangedPayload { hash: "h".into() }).snapshot_scope(), None);
 
-        // Even while an attach of S is in flight, a block_event of S that
-        // arrives at or below the response's seq is applied, not dropped.
+        // While an attach of S is in flight, S's block_event is held back;
+        // the one at or below the response's seq is dropped, the one above
+        // it is applied after the view, even though it arrived first.
         let mut t = SeqTracker::default();
         let p = PendingSnapshot::for_request("session.attach", &req).unwrap();
         t.begin_snapshot(&p);
-        assert_eq!(t.observe(1, child_exited.snapshot_scope().as_ref()), SeqVerdict::Apply);
+        let sc = child_exited.snapshot_scope();
+        assert_eq!(t.observe(1, sc.as_ref()), SeqVerdict::Defer);
         assert_eq!(t.observe(2, view_changed(&s, 3).snapshot_scope().as_ref()), SeqVerdict::Defer);
+        assert_eq!(t.observe(3, sc.as_ref()), SeqVerdict::Defer);
+        let elsewhere = Event::SessionEvent(SessionEventEnvelope { session_id: other.clone(), event: SessionEvent::BlockClosed(BlockRef { block_id: b(2) }) });
+        assert_eq!(t.observe(4, elsewhere.snapshot_scope().as_ref()), SeqVerdict::Apply, "another session's events go on");
         let covers = SnapshotScope::covered_by("session.attach", &req, &json!({}));
         t.end_snapshot(&p, 2, &covers);
-        assert_eq!(t.settle(2, Some(&SnapshotScope::Session(s.clone()))), SeqVerdict::Stale);
-        // A session.view in flight defers nothing.
-        assert_eq!(t.observe(3, child_exited.snapshot_scope().as_ref()), SeqVerdict::Apply);
-        assert_eq!(t.observe(4, view_changed(&s, 4).snapshot_scope().as_ref()), SeqVerdict::Apply);
+        assert_eq!(t.settle(1, sc.as_ref()), SeqVerdict::Stale, "a block_event the view already follows is dropped");
+        assert_eq!(t.settle(2, sc.as_ref()), SeqVerdict::Stale);
+        assert_eq!(t.settle(3, sc.as_ref()), SeqVerdict::Apply, "newer than the view: applied after it");
+        // Once the snapshot is in, S's events apply as they arrive.
+        assert_eq!(t.observe(5, sc.as_ref()), SeqVerdict::Apply);
+    }
+
+    #[test]
+    fn a_replacing_result_never_overwrites_a_newer_event() {
+        // Round 3 finding 5: session_created at seq 11 arrives before the
+        // session.list response read at seq 10. The client applies the
+        // event, then the list, then the event again.
+        let mut t = SeqTracker::default();
+        for s in 1..=10 {
+            assert_eq!(t.observe(s, None), SeqVerdict::Apply);
+        }
+        let created = Event::SessionCreated(SessionCreatedPayload { session: SessionSummary { session_id: SessionId::from_uuid(1), label: "s".into() } });
+        let mut read = ReplacingRead::default();
+        assert_eq!(t.observe(11, created.snapshot_scope().as_ref()), SeqVerdict::Apply);
+        read.note(11);
+        assert_eq!(read.clone().finish(10), [11], "the event above the result wins");
+        assert!(read.finish(11).is_empty(), "the result already reflects it");
+        // A title result read before a title_changed it doesn't reflect.
+        let mut title = ReplacingRead::default();
+        title.note(4);
+        title.note(9);
+        assert_eq!(title.finish(6), [9]);
+    }
+
+    #[test]
+    fn a_resume_keeps_deferred_events_and_reissues_the_snapshot() {
+        // Round 3: applied() counts deferred events; the client keeps them,
+        // sends applied() as last_seq, and sends the snapshot again.
+        let s = SnapshotScope::Session(SessionId::from_uuid(1));
+        let p = PendingSnapshot::Scope(s.clone());
+        let mut t = SeqTracker::default();
+        t.begin_snapshot(&p);
+        assert_eq!(t.observe(1, Some(&s)), SeqVerdict::Defer);
+        assert_eq!(t.applied(), 1, "held, and counted for last_seq");
+        // The connection drops before the response; welcome says replayed.
+        assert_eq!(decide_resume(true, Some(t.applied()), Some(EventRing { first_seq: Some(1), next_seq: 3 })), ResumeDecision::Resumed { replayed: true });
+        let mut r = t.resumed(std::slice::from_ref(&p));
+        assert_eq!(r.settle(1, Some(&s)), SeqVerdict::Defer, "still held for the reissued snapshot");
+        assert_eq!(r.observe(2, Some(&s)), SeqVerdict::Defer, "the replayed event is held too");
+        assert_eq!(r.observe(1, Some(&s)), SeqVerdict::Stale, "nothing at or below last_seq is replayed twice");
+        r.end_snapshot(&p, 1, std::slice::from_ref(&s));
+        assert_eq!(r.settle(1, Some(&s)), SeqVerdict::Stale);
+        assert_eq!(r.settle(2, Some(&s)), SeqVerdict::Apply);
+        // Coverage carries over.
+        let mut covered = SeqTracker::default();
+        covered.begin_snapshot(&p);
+        covered.end_snapshot(&p, 5, std::slice::from_ref(&s));
+        assert_eq!(covered.resumed(&[]).covered(&s), 5);
     }
 
     #[test]
