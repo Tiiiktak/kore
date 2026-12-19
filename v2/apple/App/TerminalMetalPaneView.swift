@@ -72,6 +72,7 @@ private struct TerminalMetalScreenView: View {
         }
         .overlay {
             TerminalInputBridge(
+                blockID: id,
                 isActive: isActive,
                 keyboard: model.terminalKeyboard(blockID: id) { text, caret in
                     markedText = text
@@ -106,7 +107,9 @@ private struct TerminalMetalScreenView: View {
     /// The marked text placed at the cursor of the published grid, so it
     /// follows the cursor while output arrives during composition.
     private var preedit: KorePreedit? {
-        guard !markedText.isEmpty, let cursor = screen.grid?.cursor else { return nil }
+        // Only on the live screen: a scrolled-back grid's cursor is not
+        // where the text goes (the view scrolls to the bottom on composing).
+        guard !markedText.isEmpty, screen.scrollOffset == 0, let cursor = screen.grid?.cursor else { return nil }
         return KorePreedit(text: markedText, cursorCol: cursor.col, cursorRow: cursor.row, caret: markedCaret)
     }
 

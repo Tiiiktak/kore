@@ -50,6 +50,7 @@ struct TerminalViewportView: View {
         .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
         .overlay(alignment: .topLeading) {
             TerminalInputBridge(
+                blockID: pane?.blockID ?? "",
                 isActive: isActive,
                 keyboard: .legacy(modeBits: pane?.viewport.modeBits ?? 0, onInput: onInput)
             )
@@ -116,6 +117,8 @@ struct TerminalKeyboardConfig {
     var onPaste: (String) -> Void
     /// The cursor cell, which input-method windows are placed next to.
     var cursorCell: () -> KoreGridPoint?
+    /// Columns of the screen, to lay the preedit out as it is drawn.
+    var gridColumns: () -> Int? = { nil }
     var onPreedit: (String, Int?) -> Void
 
     /// For panes without an engine: keys are encoded from the daemon's
@@ -235,18 +238,24 @@ private struct TerminalANSIView: View {
 import AppKit
 
 struct TerminalInputBridge: NSViewRepresentable {
+    /// The block the view types into. SwiftUI may reuse the view for
+    /// another block; an unfinished composition is dropped then, so it is
+    /// never committed into the wrong pane.
+    let blockID: String
     let isActive: Bool
     let keyboard: TerminalKeyboardConfig
     var pointer: TerminalPointerConfig? = nil
 
     func makeNSView(context: Context) -> TerminalInputNSView {
         let view = TerminalInputNSView()
+        view.blockID = blockID
         view.keyboard = keyboard
         view.pointer = pointer
         return view
     }
 
     func updateNSView(_ nsView: TerminalInputNSView, context: Context) {
+        nsView.blockID = blockID
         nsView.keyboard = keyboard
         nsView.pointer = pointer
         let activated = isActive && !nsView.isActive
@@ -267,6 +276,10 @@ struct TerminalInputBridge: NSViewRepresentable {
 /// Option-composed characters work, and `KoreTextInputComposer` decides
 /// what reaches the PTY, as in Ghostty's `SurfaceView`.
 final class TerminalInputNSView: NSView, NSTextInputClient {
+    /// Changing it drops an unfinished composition (pane reuse).
+    var blockID = "" {
+        didSet { if blockID != oldValue { endComposition() } }
+    }
     var keyboard: TerminalKeyboardConfig?
     var pointer: TerminalPointerConfig?
     var isActive = false {
@@ -515,7 +528,7 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     }
 
     /// Drops an unfinished composition without sending it.
-    private func endComposition() {
+    func endComposition() {
         guard composer.hasMarkedText else { return }
         inputContext?.discardMarkedText()
         composer.discardMarkedText()
@@ -586,22 +599,19 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         return window.convertToScreen(convert(local, to: nil))
     }
 
-    /// The cursor cell in this view's coordinates, moved right by the
-    /// marked text before `offset`.
+    /// The cell of the caret `offset` units into the marked text, in this
+    /// view's coordinates, laid out as the preedit is drawn.
     func caretRect(atUTF16Offset offset: Int) -> NSRect {
         guard let pointer, let cursor = keyboard?.cursorCell() else {
             return NSRect(x: 0, y: 0, width: 1, height: max(bounds.height, 1))
         }
-        let prefix = (composer.markedText as NSString).substring(to: min(max(0, offset), (composer.markedText as NSString).length))
-        let cells = prefix.reduce(0) { $0 + Self.cellWidth($1) }
-        let x = pointer.contentInset + CGFloat(cursor.col + cells) * pointer.cellSize.width
-        let top = pointer.contentInset + CGFloat(cursor.row) * pointer.cellSize.height
+        // Where the renderer draws it: shifted left at the right edge.
+        let cell = KoreTextInputComposer.caretCell(markedText: composer.markedText, utf16Offset: offset, cursor: cursor,
+                                                   cols: keyboard?.gridColumns() ?? Int.max / 4)
+        let x = pointer.contentInset + CGFloat(cell.col) * pointer.cellSize.width
+        let top = pointer.contentInset + CGFloat(cell.row) * pointer.cellSize.height
         let y = isFlipped ? top : bounds.height - top - pointer.cellSize.height
         return NSRect(x: x, y: y, width: pointer.cellSize.width, height: pointer.cellSize.height)
-    }
-
-    static func cellWidth(_ character: Character) -> Int {
-        min(2, max(1, character.unicodeScalars.map { KoreANSIParser.cellWidth(of: $0) }.max() ?? 1))
     }
 
     private static func plainString(_ string: Any) -> String? {
@@ -633,12 +643,17 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
 import UIKit
 
 struct TerminalInputBridge: UIViewRepresentable {
+    /// The block the view types into. SwiftUI may reuse the view for
+    /// another block; an unfinished composition is dropped then, so it is
+    /// never committed into the wrong pane.
+    let blockID: String
     let isActive: Bool
     let keyboard: TerminalKeyboardConfig
     var pointer: TerminalPointerConfig? = nil
 
     func makeUIView(context: Context) -> TerminalInputUIView {
         let view = TerminalInputUIView()
+        view.blockID = blockID
         view.keyboard = keyboard
         view.pointer = pointer
         view.backgroundColor = .clear
@@ -646,6 +661,7 @@ struct TerminalInputBridge: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TerminalInputUIView, context: Context) {
+        uiView.blockID = blockID
         uiView.keyboard = keyboard
         uiView.pointer = pointer
         let deactivated = !isActive && uiView.isActive
@@ -679,6 +695,10 @@ final class TerminalTextRange: UITextRange {
 /// committed text is sent as is (never as a paste), and hardware keys go
 /// through `pressesBegan`/`pressesEnded` and the key encoder.
 final class TerminalInputUIView: UIView, UITextInput {
+    /// Changing it drops an unfinished composition (pane reuse).
+    var blockID = "" {
+        didSet { if blockID != oldValue { endComposition() } }
+    }
     var keyboard: TerminalKeyboardConfig?
     var isActive = false {
         didSet { if !isActive, oldValue { endComposition() } }
@@ -800,7 +820,7 @@ final class TerminalInputUIView: UIView, UITextInput {
         return super.resignFirstResponder()
     }
 
-    private func endComposition() {
+    func endComposition() {
         guard composer.hasMarkedText else { return }
         inputDelegate?.textWillChange(self)
         composer.discardMarkedText()
@@ -1028,17 +1048,16 @@ final class TerminalInputUIView: UIView, UITextInput {
         return CGRect(x: rect.minX, y: rect.minY, width: 2, height: rect.height)
     }
 
-    /// The cursor cell in this view's coordinates, moved right by the
-    /// marked text before `offset`.
+    /// The cell of the caret `offset` units into the marked text, in this
+    /// view's coordinates, laid out as the preedit is drawn.
     func caretRect(atUTF16Offset offset: Int) -> CGRect {
         guard let pointer, let cursor = keyboard?.cursorCell() else {
             return CGRect(x: 0, y: 0, width: 1, height: max(bounds.height, 1))
         }
-        let marked = composer.markedText as NSString
-        let prefix = marked.substring(to: min(max(0, offset), marked.length))
-        let cells = prefix.reduce(0) { $0 + min(2, max(1, $1.unicodeScalars.map { KoreANSIParser.cellWidth(of: $0) }.max() ?? 1)) }
-        return CGRect(x: pointer.contentInset + CGFloat(cursor.col + cells) * pointer.cellSize.width,
-                      y: pointer.contentInset + CGFloat(cursor.row) * pointer.cellSize.height,
+        let cell = KoreTextInputComposer.caretCell(markedText: composer.markedText, utf16Offset: offset, cursor: cursor,
+                                                   cols: keyboard?.gridColumns() ?? Int.max / 4)
+        return CGRect(x: pointer.contentInset + CGFloat(cell.col) * pointer.cellSize.width,
+                      y: pointer.contentInset + CGFloat(cell.row) * pointer.cellSize.height,
                       width: pointer.cellSize.width, height: pointer.cellSize.height)
     }
 

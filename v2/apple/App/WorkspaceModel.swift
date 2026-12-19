@@ -266,7 +266,13 @@ final class WorkspaceModel: ObservableObject {
             onText: { [weak self] in self?.sendTerminalText(blockID: id, $0) },
             onPaste: { [weak self] in self?.sendTerminalPaste(blockID: id, $0) },
             cursorCell: { [weak self] in self?.terminalCursorCell(blockID: id) },
-            onPreedit: onPreedit
+            gridColumns: { [weak self] in self?.terminalStream?.gridColumns(blockID: id) },
+            onPreedit: { [weak self] text, caret in
+                // Composition happens at the live cursor: a scrolled-back
+                // view returns to the bottom, as terminals do on typing.
+                if !text.isEmpty { self?.scrollTerminalToBottom(blockID: id) }
+                onPreedit(text, caret)
+            }
         )
     }
 
