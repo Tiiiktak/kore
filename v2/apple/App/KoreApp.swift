@@ -16,6 +16,9 @@ struct KoreApp: App {
                 WorkspaceView()
                     .environmentObject(model)
                     .task { await model.autoConnectFromLaunchArguments() }
+                    #if os(macOS)
+                    .onAppear { KoreInputSelfTest.runIfRequested() }
+                    #endif
             }
         }
     }
