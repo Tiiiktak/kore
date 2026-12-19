@@ -141,7 +141,10 @@ public enum KoreTerminalMetadataEvent: Equatable, Sendable {
         case type
         case record
         case source, title, body
-        case kind, promptKind, hasExitCode, exitCode, command, error
+        case kind, command, error
+        case promptKind = "prompt_kind"
+        case hasExitCode = "has_exit_code"
+        case exitCode = "exit_code"
         case state, progress
     }
 

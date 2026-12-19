@@ -121,6 +121,8 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
     public private(set) var lastAppliedSeq: UInt64 = 0
     public private(set) var needsFullSnapshot = true
     public private(set) var sawGap = false
+    /// Stream position of the last full snapshot applied.
+    public private(set) var snapshotSeq: UInt64?
 
     public init() {}
 
@@ -132,6 +134,7 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
         if let bootID { self.bootID = bootID }
         if restarted {
             lastAppliedSeq = 0
+            snapshotSeq = nil
             needsFullSnapshot = true
             sawGap = false
         }
@@ -140,6 +143,7 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
 
     public mutating func observeViewport(seq: UInt64) {
         lastAppliedSeq = seq
+        snapshotSeq = seq
         needsFullSnapshot = false
         sawGap = false
     }
@@ -148,10 +152,18 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
         if seq > lastAppliedSeq { lastAppliedSeq = seq }
     }
 
-    public mutating func observeGap(seq: UInt64) {
+    /// Returns `true` when the caller must discard its screen. A gap that is
+    /// already covered by a snapshot at or after `seq` (the daemon may report
+    /// the gap again right after the snapshot) changes nothing.
+    @discardableResult
+    public mutating func observeGap(seq: UInt64) -> Bool {
+        if !needsFullSnapshot && lastAppliedSeq >= seq && snapshotSeq.map({ $0 >= seq }) == true {
+            return false
+        }
         sawGap = true
         needsFullSnapshot = true
         lastAppliedSeq = seq
+        return true
     }
 
     /// Resume request watermark. A gap or an unconfirmed daemon boot must force

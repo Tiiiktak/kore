@@ -103,6 +103,7 @@ public actor KoreWebSocket {
     private let identityLock = NSLock()
     private var _identityRequest: (id: UUID, clientID: String, kind: String)?
     private var _sentIdentityID: UUID?
+    private var helloReceived = false
 
     private func setIdentityRequest(_ request: (id: UUID, clientID: String, kind: String)?) {
         identityLock.lock(); _identityRequest = request; identityLock.unlock()
@@ -112,10 +113,6 @@ public actor KoreWebSocket {
         guard let request = _identityRequest, _sentIdentityID != request.id else { return nil }
         _sentIdentityID = request.id
         return request
-    }
-    private func pendingIdentityRequest() -> (id: UUID, clientID: String, kind: String)? {
-        identityLock.lock(); defer { identityLock.unlock() }
-        return _identityRequest
     }
 
     public init(endpoint: KoreEndpoint, session: URLSession = .shared, clientKind: String? = nil,
@@ -182,6 +179,7 @@ public actor KoreWebSocket {
                           let hello = try? JSONDecoder().decode(KoreWebSocketHello.self, from: data)
                     else { throw KoreWebSocketError.invalidHello }
                     guard hello.proto == 2 else { throw KoreWebSocketError.unsupportedProtocol(hello.proto) }
+                    helloReceived = true
                     await sendPendingIdentityIfNeeded()
                     continuation?.yield(.hello(hello))
                     needsHello = false
@@ -271,14 +269,12 @@ public actor KoreWebSocket {
             throw KoreWebSocketError.invalidClientIdentity
         }
         setIdentityRequest((id: UUID(), clientID: clientID, kind: kind))
-        // The first server hello is consumed inside readLoop. Sending a probe
-        // here wakes the reader if the connection is already open so the actual
-        // identity frame is emitted immediately after (or alongside) it.
-        if state == .running {
-            try await sendControl(IdentityProbe())
-            if let request = pendingIdentityRequest() {
-                try? await sendIdentity(request.clientID, kind: request.kind)
-            }
+        // Before the server hello arrives, readLoop sends the binding right
+        // after consuming it. Afterwards send it now. Never send a bare hello
+        // first: the daemon binds the first hello on a connection, so a probe
+        // would pin a temporary ws_* identity and break input dedup.
+        if state == .running, helloReceived {
+            await sendPendingIdentityIfNeeded()
         }
     }
 
@@ -384,7 +380,6 @@ private struct IdentityControl: Encodable {
         case t, protocolVersion = "protocol_version", clientID = "client_id", clientKind = "client_kind"
     }
 }
-private struct IdentityProbe: Encodable { let t = "hello" }
 private struct Subscription: Encodable {
     let t = "sub"
     let id: String

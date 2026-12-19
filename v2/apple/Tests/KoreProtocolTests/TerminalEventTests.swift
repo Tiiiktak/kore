@@ -34,6 +34,18 @@ final class TerminalEventTests: XCTestCase {
         XCTAssertEqual(progressEvent.progress, 64)
     }
 
+    func testSemanticPromptEncodesSnakeCaseAndRoundTrips() throws {
+        let event = KoreTerminalMetadataEvent.semanticPrompt(KoreSemanticPromptEvent(
+            kind: .commandEnd, promptKind: .continuation, hasExitCode: true, exitCode: 3, command: "make", error: ""))
+        let data = try JSONEncoder().encode(event)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(json["prompt_kind"] as? String, "continuation")
+        XCTAssertEqual(json["has_exit_code"] as? Bool, true)
+        XCTAssertEqual(json["exit_code"] as? Int, 3)
+        XCTAssertNil(json["promptKind"])
+        XCTAssertEqual(try JSONDecoder().decode(KoreTerminalMetadataEvent.self, from: data), event)
+    }
+
     func testProgramStatusProjectionClearsDescendantsAndComputesPriority() {
         var state = KoreProgramStatusState()
         state.apply(KoreProgramStatusRecord(id: "root", state: "working", updatedAt: 1))

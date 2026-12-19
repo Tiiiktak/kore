@@ -505,7 +505,7 @@ final class TerminalStreamModel: ObservableObject {
                 applyTerminalMetadata(metadata, to: blockID)
             case let .lifecycle(type, _, _):
                 if type == "seq_gap" {
-                    panes[blockID]?.sync.observeGap(seq: frame.seq)
+                    guard panes[blockID]?.sync.observeGap(seq: frame.seq) == true else { break }
                     panes[blockID]?.rawOutput.removeAll()
                     panes[blockID]?.viewport.ansi.removeAll()
                     panes[blockID]?.programStatus.clear()

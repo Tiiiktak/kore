@@ -28,6 +28,19 @@ final class TerminalTests: XCTestCase {
         XCTAssertNil(state.enqueue(Data("x".utf8), sequenced: false))
     }
 
+    func testGapAlreadyCoveredBySnapshotKeepsScreen() {
+        var state = KoreTerminalSyncState()
+        // seq_gap, snapshot, then the same seq_gap repeated after the snapshot
+        XCTAssertTrue(state.observeGap(seq: 500))
+        state.observeViewport(seq: 500)
+        XCTAssertFalse(state.observeGap(seq: 500), "a gap covered by the snapshot must not wipe it")
+        XCTAssertFalse(state.needsFullSnapshot)
+        XCTAssertEqual(state.resumeSinceSeq, 500)
+        // a later gap still forces a fresh snapshot
+        XCTAssertTrue(state.observeGap(seq: 900))
+        XCTAssertEqual(state.resumeSinceSeq, 0)
+    }
+
     func testGapRequiresFullSnapshotAndBootChangeResetsWatermark() {
         var state = KoreTerminalSyncState()
         XCTAssertEqual(state.resumeSinceSeq, 0)

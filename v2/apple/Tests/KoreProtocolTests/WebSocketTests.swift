@@ -102,6 +102,15 @@ final class WebSocketTests: XCTestCase {
             return object["t"] as? String == "hello" && object["client_id"] as? String == "apple-client-1"
         }
         guard case .string(let raw) = identityFrame else { return XCTFail("missing handshake") }
+        // The daemon binds the first hello on a connection, so the identity
+        // frame must be the first hello the client sends; a bare probe would
+        // pin a temporary ws_* identity.
+        let firstHello = preConfirmation.first { message -> Bool in
+            guard case .string(let text) = message,
+                  let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return false }
+            return object["t"] as? String == "hello"
+        }
+        XCTAssertEqual(firstHello.flatMap { if case .string(let t) = $0 { return t } else { return nil } }, raw)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
         XCTAssertEqual(json["client_id"] as? String, "apple-client-1")
         XCTAssertEqual(json["client_kind"] as? String, "macos")
