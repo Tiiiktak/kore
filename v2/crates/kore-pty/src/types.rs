@@ -9,12 +9,15 @@ use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::terminal_event::TerminalMetadataEvent;
 use kore_vt::VtEngine;
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 pub(crate) const DEFAULT_RING_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 pub(crate) const RESIZE_LEASE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const SHIM_INPUT_CHUNK: usize = 64 * 1024;
+/// Bounded per-block shim input queue capacity so slow PTY backpressure reaches
+/// callers and WebSocket `term_input_ack` without unbounded memory growth.
+pub(crate) const SHIM_INPUT_QUEUE_CAP: usize = 16;
 
 /// Live event broadcast to attached clients for a single block.
 #[derive(Debug, Clone)]
@@ -65,8 +68,12 @@ pub struct CreateBlockOpts {
     pub ephemeral: bool,
 }
 
-pub(crate) enum ShimCmd {
-    Input(Bytes),
+pub(crate) struct ShimInput {
+    pub(crate) data: Bytes,
+    pub(crate) done: Option<oneshot::Sender<()>>,
+}
+
+pub(crate) enum ShimCtrl {
     Resize(PaneSize),
     KillAndExit(u32),
     AckExit,
@@ -90,7 +97,8 @@ pub(crate) struct ManagedBlock {
     pub(crate) vt: Box<dyn VtEngine>,
     pub(crate) ring: crate::ring::ByteRing,
     pub(crate) tx: broadcast::Sender<BlockEvent>,
-    pub(crate) cmd_tx: Option<mpsc::UnboundedSender<ShimCmd>>,
+    pub(crate) input_tx: Option<mpsc::Sender<ShimInput>>,
+    pub(crate) ctrl_tx: Option<mpsc::UnboundedSender<ShimCtrl>>,
     pub(crate) lease: Option<ResizeLease>,
     pub(crate) fg_pgid: u32,
     pub(crate) shim_mode_bits: u8,
