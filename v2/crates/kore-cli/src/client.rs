@@ -142,15 +142,29 @@ impl KoreClient {
         };
 
         if status >= 400 {
-            let msg = parsed["error"]
+            let msg = parsed["error"]["message"]
                 .as_str()
+                .or_else(|| parsed["error"].as_str())
                 .or_else(|| parsed["raw"].as_str())
                 .unwrap_or("request failed");
-            let code = parsed["code"].as_str().map(String::from);
+            let code = parsed["error"]["code"]
+                .as_str()
+                .or_else(|| parsed["code"].as_str())
+                .map(String::from);
             return Err(HttpStatusError::with_code(status, method, norm_path, msg, code).into());
         }
         if parsed.get("ok") == Some(&Value::Bool(false)) {
-            let msg = parsed["error"].as_str().unwrap_or("request returned ok=false");
+            let msg = parsed["error"]["message"]
+                .as_str()
+                .or_else(|| parsed["error"].as_str())
+                .unwrap_or("request returned ok=false");
+            if let Some(code) = parsed["error"]["code"]
+                .as_str()
+                .or_else(|| parsed["code"].as_str())
+                .map(String::from)
+            {
+                return Err(HttpStatusError::with_code(status, method, norm_path, msg, Some(code)).into());
+            }
             return Err(anyhow!("{method} {norm_path}: {msg}"));
         }
         Ok(parsed)

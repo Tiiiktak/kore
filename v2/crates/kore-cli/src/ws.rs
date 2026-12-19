@@ -292,7 +292,9 @@ pub async fn stream_events(client: &KoreClient) -> Result<()> {
     let mut stdout = io::stdout();
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::signal::ctrl_c() => {
+                return Err(crate::exit::CliExitError::interrupted("interrupted").into());
+            }
             next = stream.next() => {
                 match next {
                     Some(Ok(WsMsg::Text(txt))) => {
@@ -307,13 +309,14 @@ pub async fn stream_events(client: &KoreClient) -> Result<()> {
                             }
                         }
                     }
-                    Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {
+                        return Err(crate::exit::CliExitError::unreachable("server connection closed").into());
+                    }
                     _ => {}
                 }
             }
         }
     }
-    Ok(())
 }
 
 /// Wait until `target` block exits via WS v2 `TERM_EVENT child_exited` (with 1s REST poll fallback).

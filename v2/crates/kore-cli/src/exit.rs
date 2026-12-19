@@ -19,8 +19,9 @@ pub const EXIT_RUNTIME: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_UNREACHABLE: i32 = 4;
+pub const EXIT_INTERRUPTED: i32 = 130;
 
-/// Typed CLI error carrying an explicit 5-level exit code.
+/// Typed CLI error carrying an explicit exit code aligned with Rex / Q16.
 #[derive(Debug)]
 pub struct CliExitError {
     pub code: i32,
@@ -42,6 +43,10 @@ impl CliExitError {
 
     pub fn unreachable(msg: impl Into<String>) -> Self {
         Self { code: EXIT_UNREACHABLE, message: msg.into() }
+    }
+
+    pub fn interrupted(msg: impl Into<String>) -> Self {
+        Self { code: EXIT_INTERRUPTED, message: msg.into() }
     }
 }
 
@@ -187,23 +192,40 @@ pub fn parse_duration(raw: &str) -> anyhow::Result<Duration> {
     Ok(Duration::new(secs, nanos))
 }
 
-/// Classify any `anyhow::Error` into the standard 5-level exit code strictly by error type.
+/// Map a machine-readable API `error.code` to its CLI exit code (Q16 / Rex 1.0.1 measured).
+///
+/// Server errors NEVER exit 2 (exit 2 is reserved strictly for CLI command-line usage errors).
+pub fn classify_error_code(code: &str) -> i32 {
+    match code {
+        "not_found" | "session_not_found" | "method_not_found" | "ambiguous" => EXIT_NOT_FOUND,
+        "unauthorized" | "host_unreachable" => EXIT_UNREACHABLE,
+        // bad_request, conflict, not_supported, revision_too_low, refused,
+        // client_unavailable, too_large, timeout, internal, and unknown codes.
+        _ => EXIT_RUNTIME,
+    }
+}
+
+/// Fallback HTTP status classification when the response body carries no `error.code`
+/// (e.g. proxy error page or legacy v2.0 string error).
+pub fn classify_http_status(status: u16) -> i32 {
+    match status {
+        401 | 403 | 408 | 502 | 503 | 504 => EXIT_UNREACHABLE,
+        404 | 410 => EXIT_NOT_FOUND,
+        _ => EXIT_RUNTIME,
+    }
+}
+
+/// Classify any `anyhow::Error` into the Rex-aligned exit code strictly by error type.
 pub fn classify_error(err: &anyhow::Error) -> i32 {
     for cause in err.chain() {
         if let Some(ce) = cause.downcast_ref::<CliExitError>() {
             return ce.code;
         }
         if let Some(he) = cause.downcast_ref::<HttpStatusError>() {
-            if he.code.as_deref() == Some("ambiguous") {
-                return EXIT_NOT_FOUND;
+            if let Some(code) = he.code.as_deref() {
+                return classify_error_code(code);
             }
-            return match he.status {
-                401 | 403 | 408 | 502 | 503 | 504 => EXIT_UNREACHABLE,
-                404 | 410 => EXIT_NOT_FOUND,
-                // Server-side 400/422 bad_request maps to runtime exit 1 (Rex reserves 2 for CLI usage).
-                400 | 422 => EXIT_RUNTIME,
-                _ => EXIT_RUNTIME,
-            };
+            return classify_http_status(he.status);
         }
         if cause.downcast_ref::<reqwest::Error>().is_some() {
             return EXIT_UNREACHABLE;
@@ -232,25 +254,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_status_and_typed_errors_map_to_five_level_exit_codes() {
-        let e401: anyhow::Error = HttpStatusError::new(401, "GET", "/api/v2/blocks", "unauthorized").into();
-        let e404: anyhow::Error = HttpStatusError::new(404, "POST", "/api/v2/blocks/kill", "missing").into();
-        let e409_amb: anyhow::Error =
-            HttpStatusError::with_code(409, "POST", "/api/v2/blocks/kill", "ambiguous", Some("ambiguous".into())).into();
-        let e409_lim: anyhow::Error =
-            HttpStatusError::with_code(409, "POST", "/api/v2/blocks", "limit reached", Some("conflict".into())).into();
-        let e400: anyhow::Error = HttpStatusError::new(400, "POST", "/api/v2/layout/swap", "bad arg").into();
-        let e500: anyhow::Error = HttpStatusError::new(500, "GET", "/api/v2/blocks", "boom").into();
+    fn http_status_and_typed_errors_map_to_q16_rex_exit_codes() {
+        // Code-less HTTP status fallbacks (proxy / v2.0 string errors)
+        for status in [401, 403, 408, 502, 503, 504] {
+            let e: anyhow::Error = HttpStatusError::new(status, "GET", "/api/v2/blocks", "err").into();
+            assert_eq!(classify_error(&e), EXIT_UNREACHABLE, "status {status}");
+        }
+        for status in [404, 410] {
+            let e: anyhow::Error = HttpStatusError::new(status, "POST", "/api/v2/blocks/kill", "missing").into();
+            assert_eq!(classify_error(&e), EXIT_NOT_FOUND, "status {status}");
+        }
+        for status in [400, 409, 413, 422, 500] {
+            let e: anyhow::Error = HttpStatusError::new(status, "POST", "/api/v2/call/x", "err").into();
+            assert_eq!(classify_error(&e), EXIT_RUNTIME, "status {status}");
+        }
 
-        assert_eq!(classify_error(&e401), EXIT_UNREACHABLE);
-        assert_eq!(classify_error(&e404), EXIT_NOT_FOUND);
-        assert_eq!(classify_error(&e409_amb), EXIT_NOT_FOUND);
-        assert_eq!(classify_error(&e409_lim), EXIT_RUNTIME);
-        assert_eq!(classify_error(&e400), EXIT_RUNTIME);
-        assert_eq!(classify_error(&e500), EXIT_RUNTIME);
+        // Code-driven Q16 classification overrides HTTP status (e.g. 403+refused -> 1, 504+timeout -> 1)
+        let code_cases: &[(&str, u16, i32)] = &[
+            ("bad_request", 400, EXIT_RUNTIME),
+            ("not_supported", 400, EXIT_RUNTIME),
+            ("revision_too_low", 400, EXIT_RUNTIME),
+            ("unauthorized", 401, EXIT_UNREACHABLE),
+            ("refused", 403, EXIT_RUNTIME),
+            ("not_found", 404, EXIT_NOT_FOUND),
+            ("method_not_found", 404, EXIT_NOT_FOUND),
+            ("session_not_found", 404, EXIT_NOT_FOUND),
+            ("ambiguous", 409, EXIT_NOT_FOUND),
+            ("conflict", 409, EXIT_RUNTIME),
+            ("client_unavailable", 409, EXIT_RUNTIME),
+            ("too_large", 413, EXIT_RUNTIME),
+            ("host_unreachable", 502, EXIT_UNREACHABLE),
+            ("timeout", 504, EXIT_RUNTIME),
+            ("internal", 500, EXIT_RUNTIME),
+            ("future_unknown_code", 403, EXIT_RUNTIME),
+        ];
+        for (code, status, want) in code_cases {
+            let e: anyhow::Error = HttpStatusError::with_code(
+                *status,
+                "POST",
+                "/api/v2/call/test",
+                "msg",
+                Some((*code).to_string()),
+            )
+            .into();
+            assert_eq!(classify_error(&e), *want, "code={code} status={status}");
+        }
+
         assert_eq!(classify_error(&CliExitError::usage("bad flag").into()), EXIT_USAGE);
         assert_eq!(classify_error(&CliExitError::not_found("gone").into()), EXIT_NOT_FOUND);
         assert_eq!(classify_error(&CliExitError::unreachable("down").into()), EXIT_UNREACHABLE);
+        assert_eq!(classify_error(&CliExitError::interrupted("interrupted").into()), EXIT_INTERRUPTED);
         // Plain untyped errors with "not found" text must NOT trigger substring heuristics.
         let untyped = anyhow::anyhow!("arbitrary message mentioning not found");
         assert_eq!(classify_error(&untyped), EXIT_RUNTIME);
