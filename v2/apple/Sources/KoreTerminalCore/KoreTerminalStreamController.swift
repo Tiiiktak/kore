@@ -466,7 +466,8 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// nothing in the current modes, or nothing could be sent.
     ///
     /// Anything that reaches the program as input (text, a legacy repeat,
-    /// which encodes like a press, committed IME text) and every release is
+    /// which encodes like a press, a text key's report under kitty
+    /// report-all, committed IME text) and every release is
     /// sequenced and never dropped; under a backlog it waits in the send
     /// queue. Only a kitty repeat *report* (event type 2, sent because the
     /// program asked for report-events) is disposable: a held key can make
@@ -479,7 +480,9 @@ public final class KoreTerminalStreamController: ObservableObject {
     public func sendKey(blockID: String, _ event: KoreKeyEvent, optionAsAlt: KoreOptionAsAlt = .none) -> Bool {
         let bytes = encodeKey(blockID: blockID, event, optionAsAlt: optionAsAlt)
         guard !bytes.isEmpty else { return false }
-        if event.action == .repeat, event.key != .unidentified, Self.isKittyRepeatReport(bytes),
+        // Under report-all (flag 8) a text key is a CSI report too, and the
+        // program inserts its text, so only keys without text qualify.
+        if event.action == .repeat, event.key != .unidentified, event.text.isEmpty, Self.isKittyRepeatReport(bytes),
            let input = panes[blockID]?.input, input.backlog >= Self.keyEventLowWater {
             guard input.outgoing.isEmpty else { return false }
             return sendInput(blockID: blockID, bytes: bytes, sequenced: false)

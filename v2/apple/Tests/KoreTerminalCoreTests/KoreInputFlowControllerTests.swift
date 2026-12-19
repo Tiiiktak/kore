@@ -247,9 +247,9 @@ final class KoreInputFlowControllerTests: XCTestCase {
     }
 
     /// Kitty keyboard: disambiguate (1) and report event types (2).
-    private func enableKittyReportEvents(_ controller: Controller) async {
+    private func enableKittyReportEvents(_ controller: Controller, flags: Int = 3) async {
         let sub = controller.panes["b1"]!.subID
-        let kitty = "\u{1B}[>3u"
+        let kitty = "\u{1B}[>\(flags)u"
         socket.emit(.binary(BinaryFrame(type: .termData, subID: sub, seq: 10 + UInt64(kitty.utf8.count),
                                         payload: Data(kitty.utf8)).encode()))
         let release = KoreKeyEvent(action: .release, key: .a, text: "")
@@ -287,6 +287,28 @@ final class KoreInputFlowControllerTests: XCTestCase {
         assertConsecutive(sent.map(\.seq))
         XCTAssertEqual(Array(sent.suffix(3).map(\.bytes)), [imeBytes, textBytes, releaseBytes],
                        "text and the release follow the press in order")
+    }
+
+    func testInputFlowReportAllTextRepeatsDuringAPasteAreKept() async throws {
+        try XCTSkipUnless(Controller.usesEngine)
+        for flags in [1 | 2 | 8, 1 | 2 | 8 | 16] {
+            let controller = await connectedPane()
+            defer { controller.stop() }
+            await enableKittyReportEvents(controller, flags: flags)
+            let textRepeat = KoreKeyEvent(action: .repeat, key: .a, text: "a")
+            let bytes = controller.encodeKey(blockID: "b1", textRepeat)
+            XCTAssertTrue(Controller.isKittyRepeatReport(bytes), "flags \(flags): a text key reports as CSI")
+            let paste = String(repeating: "x", count: Controller.maxInputChunkBytes * (Controller.keyEventLowWater + 4))
+            XCTAssertTrue(controller.sendPaste(blockID: "b1", paste))
+            XCTAssertTrue(controller.sendKey(blockID: "b1", textRepeat), "flags \(flags): a text repeat is never dropped")
+
+            var acked = Set<UInt64>()
+            await drain(controller, acked: &acked)
+            let sent = inputs(socket)
+            XCTAssertEqual(sent.last?.bytes, bytes, "flags \(flags)")
+            XCTAssertFalse(sent.contains { $0.seq == 0 }, "flags \(flags)")
+            assertConsecutive(sent.map(\.seq))
+        }
     }
 
     func testInputFlowKittyRepeatReportsBeyondTheLowWaterGoUnsequenced() async throws {
