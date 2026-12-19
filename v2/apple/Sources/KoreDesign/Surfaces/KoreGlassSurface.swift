@@ -43,6 +43,7 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
         case .opaque:
             // Solid surface with a crisp border when Reduce Transparency is on.
             content
+                .environment(\.koreInsideGlassSurface, true)
                 .background(theme.cardBackground, in: shape)
                 .overlay(
                     shape.strokeBorder(
@@ -53,8 +54,8 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
         case .glass:
             if #available(macOS 26.0, iOS 26.0, *) {
                 content
-                    .glassEffect(resolveGlass(), in: shape)
                     .environment(\.koreInsideGlassSurface, true)
+                    .glassEffect(resolveGlass(), in: shape)
                     .overlay {
                         if contrast == .increased {
                             shape.strokeBorder(theme.primaryText.opacity(0.35), lineWidth: 1)
@@ -71,6 +72,7 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     /// Classic / macOS 15 fallback.
     private func materialSurface(_ content: Content) -> some View {
         content
+            .environment(\.koreInsideGlassSurface, true)
             .background(classicMaterial, in: shape)
             .overlay(
                 shape.strokeBorder(
@@ -99,28 +101,39 @@ private struct KoreGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
 
 private struct KoreGlassButtonModifier: ViewModifier {
     @Environment(\.koreAppearanceStyle) private var style
+    @Environment(\.koreInsideGlassSurface) private var insideGlass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     let tint: Color?
     let prominent: Bool
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         let resolved = KoreResolvedAppearance.resolve(requested: style, reduceTransparency: reduceTransparency)
-        if resolved.usesGlass, #available(macOS 26.0, iOS 26.0, *) {
-            if prominent {
-                content.buttonStyle(.glassProminent).tint(tint)
-            } else if let tint {
-                // `.glass(_:)` is available from 26.0; `GlassButtonStyle.init(_:)` needs 26.1.
-                content.buttonStyle(.glass(.regular.tint(tint).interactive()))
-            } else {
-                content.buttonStyle(.glass)
-            }
-        } else {
-            if prominent {
-                content.buttonStyle(.borderedProminent).tint(tint)
+        switch resolved.buttonStyleKind(prominent: prominent, insideGlass: insideGlass) {
+        case .glass:
+            if #available(macOS 26.0, iOS 26.0, *) {
+                if let tint {
+                    // `.glass(_:)` is available from 26.0; `GlassButtonStyle.init(_:)` needs 26.1.
+                    content.buttonStyle(.glass(.regular.tint(tint).interactive()))
+                } else {
+                    content.buttonStyle(.glass)
+                }
             } else {
                 content.buttonStyle(.bordered).tint(tint)
             }
+        case .glassProminent:
+            if #available(macOS 26.0, iOS 26.0, *) {
+                content.buttonStyle(.glassProminent).tint(tint)
+            } else {
+                content.buttonStyle(.borderedProminent).tint(tint)
+            }
+        case .bordered:
+            content.buttonStyle(.bordered).tint(tint)
+        case .borderedProminent:
+            content.buttonStyle(.borderedProminent).tint(tint)
+        case .borderless:
+            content.buttonStyle(.borderless).tint(tint)
         }
     }
 }
@@ -134,7 +147,9 @@ public extension View {
         modifier(KoreGlassSurfaceModifier(variant: variant, shape: shape, classicMaterial: classicFallback))
     }
 
-    /// Glass button on macOS 26+ / iOS 26+ in Glass mode; bordered button otherwise.
+    /// Glass button on macOS 26+ / iOS 26+ in Glass mode; bordered button in Classic mode.
+    /// Inside a `koreGlassSurface` it uses `.borderless` (or `.borderedProminent` when prominent),
+    /// so it never draws glass over glass.
     func koreGlassButton(tint: Color? = nil, prominent: Bool = false) -> some View {
         modifier(KoreGlassButtonModifier(tint: tint, prominent: prominent))
     }
