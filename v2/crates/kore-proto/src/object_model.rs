@@ -2603,7 +2603,7 @@ impl FocusHistory {
                 && (req.window_id.is_none() || req.window_id.as_ref() == Some(&place.window_id))
                 && req.not_session_id.as_ref() != Some(&place.session_id)
                 && req.not_window_id.as_ref() != Some(&place.window_id);
-            ok.then(|| FocusEntry { seq: e.seq, place })
+            ok.then_some(FocusEntry { seq: e.seq, place })
         })
     }
 }
@@ -6402,7 +6402,7 @@ mod tests {
     fn boot_reconciliation_keeps_live_dormant_and_reaps_unknown() {
         let mut store = sample_store();
         let here = Some(NodeId::from("n-local"));
-        let hub = Some(NodeId::from("n-hub"));
+        let hub = NodeId::from("n-hub");
         // b(2) runs on another node; b(1) is live, b(3) has a checkpoint, b(4)
         // and b(5) are gone, b(9) is a live shim the store doesn't name and
         // b(8) a stray checkpoint, both homed here. b(10) (pre-v2.1, no home)
@@ -6414,8 +6414,8 @@ mod tests {
             (b(9), LocalPty::Live { home: here.clone() }),
             (b(8), LocalPty::Checkpoint { home: here }),
             (b(10), LocalPty::Live { home: None }),
-            (b(11), LocalPty::Live { home: hub.clone() }),
-            (b(12), LocalPty::Checkpoint { home: hub.clone() }),
+            (b(11), LocalPty::Live { home: Some(hub.clone()) }),
+            (b(12), LocalPty::Checkpoint { home: Some(hub.clone()) }),
         ]
         .into();
         let before = store.sessions[0].revision;
@@ -6424,7 +6424,6 @@ mod tests {
         assert_eq!(r.dormant, [b(3)]);
         assert_eq!(r.reap, [b(9), b(10)], "an unknown live PTY homed here is hung up");
         assert_eq!(r.delete_checkpoints, [b(8)], "an unknown checkpoint homed here is deleted");
-        let hub = hub.unwrap();
         assert_eq!(r.foreign, [(b(11), hub.clone()), (b(12), hub)], "PTYs homed elsewhere wait for their home's list");
         let removed: Vec<_> = r.removed.iter().map(|x| x.window_id.is_some()).collect();
         assert_eq!(removed, [true, false], "b(4) was placed, b(5) detached");
