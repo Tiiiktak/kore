@@ -3,6 +3,8 @@
 
 use std::ffi::{c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kore_proto::model::{mode_bits, CursorState, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
@@ -180,6 +182,38 @@ pub fn libghostty_version() -> &'static str {
     }
 }
 
+/// Monotonic JS-safe (<= 52-bit) scrollback epoch namespace allocator.
+/// High 36 bits encode 16ms monotonic wall-clock ticks since 2020-01-01 (forced
+/// strictly increasing across instances within the same process via `LAST_NS`),
+/// leaving the low 16 bits (65,535 bumps) for in-lifetime epoch increments.
+/// Even after a SIGKILL crash following post-checkpoint epoch bumps, the next
+/// daemon process / restored engine lands in a disjoint epoch namespace.
+const EPOCH_2020_SECS: u64 = 1_577_836_800;
+const EPOCH_COUNTER_BITS: u32 = 16;
+const EPOCH_MAX_JS_SAFE: u64 = (1u64 << 52) - 1;
+
+fn next_scrollback_epoch_base() -> u64 {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs().saturating_sub(EPOCH_2020_SECS);
+    let ticks_16ms = secs
+        .saturating_mul(64)
+        .saturating_add(u64::from(dur.subsec_millis() / 16));
+    let ns = loop {
+        let prev = LAST_NS.load(Ordering::Relaxed);
+        let cand = ticks_16ms.max(prev.saturating_add(1)).max(1);
+        if LAST_NS
+            .compare_exchange_weak(prev, cand, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break cand;
+        }
+    };
+    ((ns << EPOCH_COUNTER_BITS) | 1).min(EPOCH_MAX_JS_SAFE)
+}
+
 impl GhosttyVtEngine {
     pub fn new(size: PaneSize, max_scrollback: usize) -> Self {
         let sz = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
@@ -193,7 +227,7 @@ impl GhosttyVtEngine {
             size: sz,
             max_scrollback,
             decscusr: DecscusrTracker::default(),
-            scrollback_epoch: 1,
+            scrollback_epoch: next_scrollback_epoch_base(),
             scrollback_base_line: 0,
             scrollback_anchor: None,
             scrollback_anchor_abs: 0,
@@ -394,7 +428,30 @@ impl GhosttyVtEngine {
         }
         let after_len = self.scrollback_len();
         if after_len == 0 {
-            if before_len > 0 {
+            if allow_active_pull {
+                if let Some(anchor) = self.scrollback_anchor {
+                    let mut pt = GhosttyPointCoordinate { x: 0, y: 0 };
+                    let ok = unsafe {
+                        ghostty_tracked_grid_ref_has_value(anchor)
+                            && ghostty_tracked_grid_ref_point(
+                                anchor,
+                                GHOSTTY_POINT_TAG_SCREEN,
+                                &mut pt,
+                            ) == GHOSTTY_SUCCESS
+                    };
+                    if ok && u64::from(pt.y) <= self.scrollback_anchor_abs {
+                        let new_base = self.scrollback_anchor_abs - u64::from(pt.y);
+                        if new_base >= self.scrollback_base_line {
+                            // Rows-only grow pulled all scrollback rows into the active
+                            // viewport; preserve anchor, base_line, and epoch so a later
+                            // shrink returns those rows with identical coordinates.
+                            self.scrollback_base_line = new_base;
+                            return;
+                        }
+                    }
+                }
+            }
+            if before_len > 0 || self.scrollback_anchor.is_some() || self.scrollback_base_line > 0 {
                 self.bump_scrollback_epoch();
             } else {
                 self.clear_scrollback_anchor();
@@ -694,12 +751,13 @@ impl VtEngine for GhosttyVtEngine {
         let base_u64 = self.scrollback_base_line;
         let epoch = self.scrollback_epoch;
         let base = usize::try_from(base_u64).unwrap_or(usize::MAX);
+        let legacy = req_epoch.is_none();
         if self.is_alt_screen() {
             return ScrollbackChunk {
-                start_line: base,
+                start_line: if legacy { 0 } else { base },
                 total_lines: 0,
-                base_line: base_u64,
-                epoch,
+                base_line: if legacy { 0 } else { base_u64 },
+                epoch: if legacy { 0 } else { epoch },
                 lines: Vec::new(),
             };
         }
@@ -714,26 +772,27 @@ impl VtEngine for GhosttyVtEngine {
             };
         }
         let abs_end_max = base.saturating_add(total);
-        // When `req_epoch` is supplied, `before_line` is a monotonic coordinate in
-        // `[base, base + total]`. When `req_epoch` is omitted (legacy client that
-        // initializes `before_line = vp.scrollback_lines`), interpret `before_line`
-        // relative to `base` (`0..=total`) so tail pagination never breaks after eviction.
+        // Modern clients (`req_epoch: Some(e)`) speak monotonic absolute indices in
+        // `[base, base + total]`. Legacy clients (`req_epoch: None`) speak relative
+        // indices in `0..=total` for BOTH `before_line` and returned `start_line`,
+        // so walking backward via `before_line = prev.start_line` paginates cleanly
+        // down to `0` even after `base_line > 0`.
         let abs_end = match (req_epoch, before_line) {
             (Some(_), Some(b)) => b.clamp(base, abs_end_max),
             (None, Some(rel)) => base.saturating_add(rel.min(total)),
             (_, None) => abs_end_max,
         };
         let abs_start = abs_end.saturating_sub(count.clamp(1, 2000)).max(base);
+        let rel_start = abs_start - base;
         if abs_start >= abs_end {
             return ScrollbackChunk {
-                start_line: abs_start,
+                start_line: if legacy { rel_start } else { abs_start },
                 total_lines: total,
-                base_line: base_u64,
-                epoch,
+                base_line: if legacy { 0 } else { base_u64 },
+                epoch: if legacy { 0 } else { epoch },
                 lines: Vec::new(),
             };
         }
-        let rel_start = abs_start - base;
         let rel_end = abs_end - base;
         let want = rel_end - rel_start;
         let mut lines = format_range_lines(
@@ -752,10 +811,10 @@ impl VtEngine for GhosttyVtEngine {
             lines.push(String::new());
         }
         ScrollbackChunk {
-            start_line: abs_start,
+            start_line: if legacy { rel_start } else { abs_start },
             total_lines: total,
-            base_line: base_u64,
-            epoch,
+            base_line: if legacy { 0 } else { base_u64 },
+            epoch: if legacy { 0 } else { epoch },
             lines,
         }
     }
@@ -901,12 +960,13 @@ impl VtEngine for GhosttyVtEngine {
         self.cb.replies.clear();
         self.cb.events.clear();
         self.cb.reset_seen = false;
-        // Guarantee scrollback_epoch stays strictly monotonic across daemon
-        // restarts so clients never see a repeated epoch for different content.
-        self.scrollback_epoch = self
-            .scrollback_epoch
-            .max(snap.scrollback_epoch)
-            .saturating_add(1);
+        // Allocate a fresh unique epoch namespace so even restoring a stale
+        // checkpoint after a SIGKILL crash never collides with live epochs that
+        // clients saw before the crash.
+        let fresh = next_scrollback_epoch_base();
+        self.scrollback_epoch = fresh
+            .max(self.scrollback_epoch.saturating_add(1))
+            .max(snap.scrollback_epoch.saturating_add(1));
         self.scrollback_base_line = 0;
         self.clear_scrollback_anchor();
         self.repin_scrollback_anchor();
@@ -1377,12 +1437,13 @@ mod tests {
             engine.feed(format!("L{i:04}\r\n").as_bytes());
         }
         let vp1 = engine.viewport_snapshot(10, false);
-        assert_eq!(vp1.scrollback_epoch, 1);
+        let e0 = vp1.scrollback_epoch;
+        assert!(e0 >= 1 && e0 <= EPOCH_MAX_JS_SAFE);
         assert_eq!(vp1.scrollback_base_line, 0);
         assert!(vp1.scrollback_lines >= 15);
         // Record the exact line content at monotonic index 10 before eviction.
-        let before = engine.scrollback_slice(Some(11), 1, Some(1));
-        assert_eq!(before.epoch, 1);
+        let before = engine.scrollback_slice(Some(11), 1, Some(e0));
+        assert_eq!(before.epoch, e0);
         assert_eq!(before.base_line, 0);
         assert_eq!(before.start_line, 10);
         let line_at_10 = strip_ansi(&before.lines[0]).trim_end().to_string();
@@ -1395,8 +1456,8 @@ mod tests {
         }
         let vp2 = engine.viewport_snapshot(20, false);
         assert_eq!(
-            vp2.scrollback_epoch, 1,
-            "incremental eviction should stay in epoch 1 and advance base_line"
+            vp2.scrollback_epoch, e0,
+            "incremental eviction should stay in epoch {e0} and advance base_line"
         );
         assert!(
             vp2.scrollback_base_line > 0,
@@ -1404,8 +1465,8 @@ mod tests {
             vp2.scrollback_lines,
             vp2.scrollback_base_line
         );
-        let tail = engine.scrollback_slice(None, 5, Some(1));
-        assert_eq!(tail.epoch, 1);
+        let tail = engine.scrollback_slice(None, 5, Some(e0));
+        assert_eq!(tail.epoch, e0);
         assert_eq!(tail.base_line, vp2.scrollback_base_line);
         assert_eq!(tail.lines.len(), 5);
         // Verify monotonic coordinate matches the exact printed line number!
@@ -1422,18 +1483,18 @@ mod tests {
         // Horizontal resize (cols change) MUST bump scrollback_epoch and reset base_line to 0.
         engine.resize(PaneSize::clamped(60, 4, 480, 64));
         let vp3 = engine.viewport_snapshot(30, false);
-        assert_eq!(vp3.scrollback_epoch, 2);
+        assert_eq!(vp3.scrollback_epoch, e0 + 1);
         assert_eq!(vp3.scrollback_base_line, 0);
 
-        // Requesting with stale epoch 1 returns empty lines and advertises epoch 2.
-        let stale = engine.scrollback_slice(None, 5, Some(1));
-        assert_eq!(stale.epoch, 2);
+        // Requesting with stale epoch e0 returns empty lines and advertises e0 + 1.
+        let stale = engine.scrollback_slice(None, 5, Some(e0));
+        assert_eq!(stale.epoch, e0 + 1);
         assert!(stale.lines.is_empty());
 
         // CSI 3 J (clear scrollback) MUST bump scrollback_epoch.
         engine.feed(b"\x1b[3J");
         let vp4 = engine.viewport_snapshot(40, false);
-        assert_eq!(vp4.scrollback_epoch, 3);
+        assert_eq!(vp4.scrollback_epoch, e0 + 2);
         assert_eq!(vp4.scrollback_base_line, 0);
         assert_eq!(vp4.scrollback_lines, 0);
     }

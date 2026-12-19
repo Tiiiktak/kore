@@ -734,6 +734,7 @@ impl SessionCtx {
                         match &e.backend {
                             SubBackend::Local { paused, .. } => paused.store(true, Ordering::Relaxed),
                             SubBackend::Remote(b) => {
+                                b.set_paused(true);
                                 let _ = b.forward_text(txt);
                             }
                         }
@@ -869,7 +870,7 @@ impl SessionCtx {
         let sub_id = entry.sub_id;
         match &mut entry.backend {
             SubBackend::Remote(b) => {
-                if let Err(err) = b.forward_text(json!({ "t": "term_resume", "id": id, "since_seq": explicit_since }).to_string()) {
+                if let Err(err) = b.resume(id, explicit_since) {
                     self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": err }));
                 }
             }

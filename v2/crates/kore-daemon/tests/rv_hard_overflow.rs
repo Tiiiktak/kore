@@ -350,3 +350,115 @@ async fn rv_hard_paused_sub_evicted_by_noisy_neighbor_does_not_spin_and_resyncs_
         "resuming an overflowed paused sub must emit seq_gap(outbox_overflow) + TERM_VIEWPORT (gap={saw_a_gap}, vp={saw_a_vp})"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rv3_metadata_notifications_survive_overflow_resync() {
+    let rdir = std::env::temp_dir().join(format!(
+        "kore-rvhard3-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
+    let mut guard = common::TestRuntimeGuard::new(rdir.clone());
+    let state = make_test_state("host-rvhard3", rdir.clone()).await;
+    guard.track(state.pty.clone());
+
+    let blk = state.pty.create_block(sh("meta-flood")).await.unwrap();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (outbox, mut out_rx) = PriorityOutbox::new();
+    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+
+    let _hello = out_rx.recv().await.unwrap();
+    in_tx
+        .send(WsFrame::Text(
+            json!({"t":"sub","id":"m","sub_id":4,"name":blk.name,"since_seq":0}).to_string(),
+        ))
+        .unwrap();
+
+    // Wait for initial attach viewport.
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let WsFrame::Binary(raw) = frame {
+            if let Some((FTYPE_TERM_VIEWPORT, 4, _, _)) = unpack_frame(&raw) {
+                break;
+            }
+        }
+    }
+
+    // Emit 4000 lines with an OSC 9 desktop notification every 100 lines (40 total).
+    // Use python3 so each line is a separate write and deterministically triggers
+    // outbox_overflow resyncs while the reader stalls between batches.
+    let cmd = concat!(
+        "python3 -c 'import sys\n",
+        "for i in range(1, 4001):\n",
+        "    sys.stdout.write(f\"LINE-{i:04}-abcdefghijklmnopqrstuvwxyz0123456789\\r\\n\")\n",
+        "    if i % 100 == 0:\n",
+        "        sys.stdout.write(f\"\\x1b]9;NOTE-{i // 100:02}\\x07\")\n",
+        "    sys.stdout.flush()\n",
+        "print(\"META_FLOOD_DONE\", flush=True)\n",
+        "'\r"
+    );
+    state
+        .pty
+        .write_input(&blk.id, bytes::Bytes::from(cmd.as_bytes().to_vec()))
+        .unwrap();
+
+    // Intentionally stall before draining in small batches to induce overflow resyncs.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut notes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut overflow_gaps = 0usize;
+    let mut batch_count = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut idle = 0usize;
+    while Instant::now() < deadline && notes.len() < 40 {
+        match tokio::time::timeout(Duration::from_millis(400), out_rx.recv()).await {
+            Err(_) => {
+                idle += 1;
+                if idle >= 3 {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Ok(Some(WsFrame::Binary(raw))) => {
+                idle = 0;
+                batch_count += 1;
+                if batch_count % 32 == 0 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                if let Some((FTYPE_TERM_EVENT, 4, _, pl)) = unpack_frame(&raw) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(pl) {
+                        if v["type"] == "seq_gap" && v["reason"] == "outbox_overflow" {
+                            overflow_gaps += 1;
+                        } else if v["type"] == "notification" {
+                            if let Some(body) = v["body"].as_str() {
+                                if body.starts_with("NOTE-") {
+                                    notes.insert(body.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Some(WsFrame::Text(_))) => {}
+        }
+    }
+    drop(in_tx);
+    let _ = sess_task.await;
+    eprintln!(
+        "rv3_metadata_notifications: notes={}/40 overflow_gaps={overflow_gaps}",
+        notes.len()
+    );
+    assert!(
+        overflow_gaps >= 1,
+        "expected at least 1 outbox_overflow resync during metadata flood test"
+    );
+    assert_eq!(
+        notes.len(),
+        40,
+        "all 40 OSC 9 desktop notifications must survive overflow resync (got {}/40, gaps={overflow_gaps})",
+        notes.len()
+    );
+}
