@@ -23,7 +23,10 @@ import KoreProtocol
 /// colours changed or the source changed. `resetForGap()` takes a new
 /// `sourceID`, so a renderer rebuilds everything instead of trusting rows
 /// from the discarded screen. A grid equal to the previous one from the same
-/// source is not published.
+/// source is not published. Nothing is published while waiting for a
+/// snapshot (before the first one and after a gap), so a pane never shows a
+/// blank screen the daemon did not send; the previous grid stays up until
+/// the new snapshot replaces it.
 ///
 /// Scrollback: the pane can be scrolled into a document made of the
 /// daemon's paged history (`updateServerHistory(_:)`, the lines the engine
@@ -81,6 +84,9 @@ public final class KoreTerminalPaneRenderState {
         let seededLines = snapshot.scrollbackANSI.isEmpty
             ? 0 : snapshot.scrollbackANSI.split(separator: "\n", omittingEmptySubsequences: false).count
         historyCutoff = max(0, Int(clamping: snapshot.scrollbackLines) - seededLines)
+        // Line numbers of earlier pages belong to the old history; the caller
+        // must load pages again for this snapshot.
+        serverHistory.removeAll()
         serverCells.removeAll()
         recomputeServerLines()
         lastHistoryCount = engineHistoryRows
@@ -107,6 +113,7 @@ public final class KoreTerminalPaneRenderState {
         scrollOffset = 0
         clearSelection()
         historyCutoff = 0
+        serverHistory.removeAll()
         serverCells.removeAll()
         recomputeServerLines()
         lastHistoryCount = 0
@@ -118,7 +125,11 @@ public final class KoreTerminalPaneRenderState {
         let colsChanged = cols != engine.cols
         engine.resize(cols: cols, rows: rows, cellPixelWidth: nil, cellPixelHeight: nil)
         if colsChanged {
+            // The daemon reflows its history at the new width, so loaded
+            // pages no longer line up with its line numbers.
+            serverHistory.removeAll()
             serverCells.removeAll()
+            recomputeServerLines()
             clearSelection()
         }
         markChanged()
@@ -127,8 +138,19 @@ public final class KoreTerminalPaneRenderState {
     /// Replaces the daemon history pages (`KoreScrollbackState.linesByIndex`).
     /// Only the contiguous run of lines ending just before `historyCutoff`
     /// is shown; later lines duplicate the engine's own scrollback.
-    public func updateServerHistory(_ lines: [Int: String]) {
-        serverHistory = lines
+    ///
+    /// `lineOffset` is added to every page index first. The daemon numbers
+    /// history lines from the start of its current ring, which moves when
+    /// it trims old lines; once the protocol reports a monotonic base line,
+    /// pass `snapshotBase - pageBase` here to keep pages aligned. Until then
+    /// it is 0 and pages are reloaded after every snapshot, gap or width
+    /// change, which is when the numbering is known to shift.
+    public func updateServerHistory(_ lines: [Int: String], lineOffset: Int = 0) {
+        if lineOffset == 0 {
+            serverHistory = lines
+        } else {
+            serverHistory = Dictionary(uniqueKeysWithValues: lines.map { ($0.key + lineOffset, $0.value) })
+        }
         recomputeServerLines()
     }
 
@@ -138,6 +160,9 @@ public final class KoreTerminalPaneRenderState {
     /// down). Returns true when the offset changed.
     @discardableResult
     public func scroll(by lines: Int) -> Bool {
+        // Output fed since the last publish moved the history under the
+        // view; anchor first so the scroll is relative to what is shown.
+        anchorToHistory()
         let next = min(max(0, scrollOffset + lines), maxScrollOffset)
         guard next != scrollOffset else { return false }
         scrollOffset = next
@@ -172,16 +197,12 @@ public final class KoreTerminalPaneRenderState {
     public func publish() -> KoreTerminalGrid? {
         guard hasPendingChanges else { return nil }
         hasPendingChanges = false
+        guard !isAwaitingSnapshot else { return nil }
 
         let screen = engine.snapshotGrid()
         let engineDirty = screen.dirtyRows
         let history = engineHistoryRows
-        // Keep a scrolled-back view on the same text while output arrives.
-        if scrollOffset > 0, history > lastHistoryCount {
-            scrollOffset += history - lastHistoryCount
-        }
-        lastHistoryCount = history
-        scrollOffset = min(scrollOffset, maxScrollOffset)
+        anchorToHistory()
         let top = maxScrollOffset - scrollOffset
         let scrolled = scrollOffset > 0
 
@@ -294,6 +315,17 @@ public final class KoreTerminalPaneRenderState {
         hasPendingChanges = true
     }
 
+    /// Keeps a scrolled-back view on the same text while output adds
+    /// history rows under it.
+    private func anchorToHistory() {
+        let history = engineHistoryRows
+        if scrollOffset > 0, history > lastHistoryCount {
+            scrollOffset += history - lastHistoryCount
+        }
+        lastHistoryCount = history
+        scrollOffset = min(scrollOffset, maxScrollOffset)
+    }
+
     private var engineHistoryRows: Int {
         engine.isAlternateScreen ? 0 : engine.scrollbackRowCount
     }
@@ -370,7 +402,10 @@ public final class KoreTerminalPaneRenderState {
             lineParser = parser
         }
         let text = serverLines[index].replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
-        parser.feed("\u{1B}[0m\u{1B}[H\u{1B}[2K")
+        // A full reset per line: an unterminated sequence at the end of one
+        // line must not swallow the next.
+        parser.reset()
+        parser.feed("\u{1B}[?7l")
         parser.feed(text)
         var cells = Array(parser.snapshotGrid().row(0).prefix(cols))
         // A wide character cut in half by the margin is dropped.

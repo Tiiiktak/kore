@@ -5,7 +5,7 @@ import KoreProtocol
 struct KoreApp: App {
     @StateObject private var model = WorkspaceModel()
     /// Hidden debug switch: launch with `-KoreMetalDemo YES`. For
-    /// connecting at launch see `WorkspaceModel.autoConnectFromDefaults`.
+    /// connecting at launch see `KoreAutoConnect`.
     private let showMetalDemo = UserDefaults.standard.bool(forKey: "KoreMetalDemo")
 
     var body: some Scene {
@@ -15,7 +15,7 @@ struct KoreApp: App {
             } else {
                 WorkspaceView()
                     .environmentObject(model)
-                    .task { await model.autoConnectFromDefaults() }
+                    .task { await model.autoConnectFromLaunchArguments() }
             }
         }
     }

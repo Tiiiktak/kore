@@ -48,6 +48,11 @@ struct TerminalMetalPaneView: View {
             )
         }
         .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
+        // SwiftUI may reuse this view (and its Metal view) for another
+        // block; that block needs the size too.
+        .onChange(of: id) { _, _ in
+            if let layout { reportSize(layout) }
+        }
         .overlay(alignment: .bottomTrailing) {
             if let offset = pane?.scrollOffset, offset > 0 {
                 Button { model.scrollTerminalToBottom(blockID: id) } label: {
@@ -74,7 +79,8 @@ struct TerminalMetalPaneView: View {
             onSelectionBegin: { model.beginTerminalSelection(blockID: id, at: $0, rectangular: $1) },
             onSelectionExtend: { model.extendTerminalSelection(blockID: id, to: $0) },
             onSelectionClear: { model.clearTerminalSelection(blockID: id) },
-            selectedText: { model.terminalSelectedText(blockID: id) }
+            selectedText: { model.terminalSelectedText(blockID: id) },
+            canScroll: { model.terminalCanScroll(blockID: id) }
         )
     }
 

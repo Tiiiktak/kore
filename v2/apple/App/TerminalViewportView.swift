@@ -1,5 +1,6 @@
 import SwiftUI
 import KoreProtocol
+import KoreTerminalCore
 
 struct TerminalViewportView: View {
     let pane: KoreTerminalPaneState?
@@ -120,13 +121,15 @@ struct TerminalPointerConfig {
     var onSelectionExtend: (KoreGridPoint) -> Void
     var onSelectionClear: () -> Void
     var selectedText: () -> String?
+    /// Whether the pane has history to scroll into right now.
+    var canScroll: () -> Bool = { true }
 
     /// Metrics of the ANSI fallback renderer (`TerminalGridMetrics`), with
     /// no pointer actions.
     static let legacy = TerminalPointerConfig(
         cellSize: CGSize(width: TerminalGridMetrics.standard.cellWidth, height: TerminalGridMetrics.standard.lineHeight),
         contentInset: 0, onActivate: {}, onScroll: { _ in }, onSelectionBegin: { _, _ in },
-        onSelectionExtend: { _ in }, onSelectionClear: {}, selectedText: { nil }
+        onSelectionExtend: { _ in }, onSelectionClear: {}, selectedText: { nil }, canScroll: { false }
     )
 
     /// The cell under `point`, a top-left-origin location in the view.
@@ -212,11 +215,16 @@ struct TerminalInputBridge: NSViewRepresentable {
     func updateNSView(_ nsView: TerminalInputNSView, context: Context) {
         nsView.onInput = onInput
         nsView.pointer = pointer
+        let activated = isActive && !nsView.isActive
         nsView.isActive = isActive
         nsView.modeBits = modeBits
+        // Only when the pane becomes active: views update on every published
+        // frame, and taking focus each time would steal it from sheets and
+        // text fields. Clicks take focus themselves.
+        guard activated else { return }
         DispatchQueue.main.async {
-            guard isActive, nsView.window != nil else { return }
-            nsView.window?.makeFirstResponder(nsView)
+            guard nsView.isActive, let window = nsView.window, window.firstResponder !== nsView else { return }
+            window.makeFirstResponder(nsView)
         }
     }
 }
@@ -493,11 +501,13 @@ struct TerminalInputBridge: UIViewRepresentable {
     func updateUIView(_ uiView: TerminalInputUIView, context: Context) {
         uiView.onInput = onInput
         uiView.pointer = pointer
+        let deactivated = !isActive && uiView.isActive
         uiView.isActive = isActive
         uiView.modeBits = modeBits
-        if isActive {
-            DispatchQueue.main.async { uiView.becomeFirstResponder() }
-        } else {
+        // The keyboard comes up on an explicit tap on the terminal only;
+        // selecting a pane some other way does not raise it, and later view
+        // updates never bring back a keyboard the user dismissed.
+        if deactivated, uiView.isFirstResponder {
             DispatchQueue.main.async { uiView.resignFirstResponder() }
         }
     }
@@ -612,9 +622,11 @@ final class TerminalInputUIView: UIView, UIKeyInput {
         (modeBits & KoreTerminalMode.bracketedPaste) != 0
     }
 
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if isActive, window != nil { becomeFirstResponder() }
+    override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        // Leave vertical drags to an enclosing scroll view when the pane has
+        // no history to scroll.
+        if gesture is UIPanGestureRecognizer, pointer?.canScroll() == false { return false }
+        return super.gestureRecognizerShouldBegin(gesture)
     }
 
     func insertText(_ text: String) {

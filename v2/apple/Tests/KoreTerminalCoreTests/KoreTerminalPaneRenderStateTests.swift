@@ -169,6 +169,8 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
 
         state.resetForGap()
         XCTAssertNotEqual(state.sourceID, source)
+        XCTAssertNil(state.publish(), "nothing is published until the next snapshot")
+        state.apply(try snapshot(["viewport_ansi": "after gap", "seq": 90]))
         let afterGap = try XCTUnwrap(publishChecked(state))
         XCTAssertEqual(afterGap.sourceID, state.sourceID)
         XCTAssertEqual(afterGap.generation, third.generation + 1, "generations keep increasing across sources")
@@ -181,6 +183,7 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
         state.apply(try snapshot())
         let blank = try XCTUnwrap(publishChecked(state))
         state.resetForGap()
+        state.apply(try snapshot(["seq": 9]))
         let reset = try XCTUnwrap(state.publish(), "a new source is always published")
         XCTAssertEqual(reset.cells, blank.cells)
         XCTAssertNotEqual(reset.sourceID, blank.sourceID)
@@ -195,9 +198,7 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
         state.resetForGap()
         XCTAssertTrue(state.isAwaitingSnapshot)
         XCTAssertFalse(state.feed(Data("lost bytes".utf8)))
-        let blank = try XCTUnwrap(publishChecked(state))
-        XCTAssertEqual(screenText(blank), ["", "", "", ""])
-        XCTAssertEqual(blank.generation, 2)
+        XCTAssertNil(state.publish(), "the old screen stays up instead of a blank grid")
 
         state.apply(try snapshot(["viewport_ansi": "after gap", "seq": 99,
                                   "cursor": ["x": 9, "y": 0, "visible": true, "style": 0]]))
@@ -205,7 +206,7 @@ final class KoreTerminalPaneRenderStateTests: XCTestCase {
         state.feed(Data("!".utf8))
         let restored = try XCTUnwrap(publishChecked(state))
         XCTAssertEqual(rowText(restored, 0), "after gap!")
-        XCTAssertEqual(restored.generation, 3)
+        XCTAssertEqual(restored.generation, 2)
     }
 
     func testResizePublishesAFullGrid() throws {

@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import SwiftUI
 import KoreProtocol
+import KoreTerminalCore
 #if canImport(AppKit)
 import AppKit
 #elseif canImport(UIKit)
@@ -28,7 +29,7 @@ final class WorkspaceModel: ObservableObject {
     @Published var busy = false
     @Published var connected = false
     @Published var localZoom = false
-    @Published private(set) var terminalState: TerminalStreamModel.State = .idle
+    @Published private(set) var terminalState: KoreTerminalStreamController.State = .idle
     @Published private(set) var terminalLayoutTree: KoreLayoutTree?
     @Published private(set) var terminalPanes: [String: KoreTerminalPaneState] = [:]
     @Published private(set) var terminalRTTms: Int?
@@ -39,8 +40,23 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var lastOpenURL: URL?
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
     private var resources: KoreResources?
-    private var terminalStream: TerminalStreamModel?
-    private let clientIdentity = KoreClientIdentity.loadOrCreate(kind: "macos")
+    private var terminalStream: KoreTerminalStreamController?
+    /// One identity per process, reused across reconnects. The daemon's
+    /// input dedup cache is keyed by (client_id, block, client_seq); a
+    /// persisted identity with a counter restarting at 1 would have new
+    /// keystrokes swallowed as duplicates of the previous run's.
+    private let clientIdentity = KoreClientIdentity.generate(kind: WorkspaceModel.clientKind)
+    #if os(macOS)
+    static let clientKind = "macos"
+    #else
+    static let clientKind = "ios"
+    #endif
+    /// Set by a manual disconnect so launch-time auto-connect does not
+    /// reconnect behind the user's back.
+    private static var autoConnectUsed = false
+    /// Last size each pane's view reported, kept for blocks that are not
+    /// tracked yet; pruned to the blocks that exist.
+    private var terminalSizes: [String: (cols: Int, rows: Int)] = [:]
     private var terminalObservers: [AnyCancellable] = []
     private var generation = 0
 
@@ -98,22 +114,22 @@ final class WorkspaceModel: ObservableObject {
     /// /path/to/token`. The token is read from the file named by
     /// `KoreAutoConnectTokenFile` so it never appears in arguments or
     /// defaults; it is kept only for this run, like a typed token.
-    func autoConnectFromDefaults(_ defaults: UserDefaults = .standard) async {
-        guard !connected, !busy,
-              let url = defaults.string(forKey: "KoreAutoConnectURL")?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !url.isEmpty else { return }
-        var token = ""
-        if let path = defaults.string(forKey: "KoreAutoConnectTokenFile"), !path.isEmpty {
-            let expanded = (path as NSString).expandingTildeInPath
-            guard let contents = try? String(contentsOfFile: expanded, encoding: .utf8) else {
-                error = "无法读取 Token 文件。"
-                return
-            }
-            token = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Connects at launch, for development and end-to-end checks:
+    /// `-KoreAutoConnectURL http://127.0.0.1:18298 -KoreAutoConnectTokenFile
+    /// /path/to/token`. See `KoreAutoConnect` for what is accepted. Runs at
+    /// most once per process and never after a manual disconnect.
+    func autoConnectFromLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) async {
+        guard !Self.autoConnectUsed, !connected, !busy,
+              let request = KoreAutoConnect.parse(arguments: arguments) else { return }
+        Self.autoConnectUsed = true
+        do {
+            let token = try await KoreAutoConnect.readToken(at: request.tokenFile)
+            address = request.url.absoluteString
+            self.token = token
+            await connect()
+        } catch {
+            self.error = "自动连接失败：\(error.localizedDescription)"
         }
-        address = url
-        self.token = token
-        await connect()
     }
 
     func refresh() async {
@@ -170,6 +186,7 @@ final class WorkspaceModel: ObservableObject {
         terminalState = .idle
         terminalLayoutTree = nil
         terminalPanes = [:]
+        terminalSizes = [:]
         terminalRTTms = nil
         terminalShouldRetry = false
         serverZoomedBlock = nil
@@ -179,12 +196,14 @@ final class WorkspaceModel: ObservableObject {
         terminalNotifications = []
         selectedSession = nil; selectedBlock = nil; connected = false; busy = false
         token = ""; error = nil; localZoom = false
+        Self.autoConnectUsed = true
     }
     func select(session: String) {
         selectedSession = session; selectedBlock = sessionBlocks.first?.id; localZoom = false
         synchronizeTerminalStream()
     }
     func select(block: String) {
+        guard selectedBlock != block else { return }
         selectedBlock = block
         synchronizeTerminalStream()
     }
@@ -194,6 +213,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func reportTerminalSize(blockID: String, cols: Int, rows: Int) {
+        terminalSizes[blockID] = (cols, rows)
         terminalStream?.reportViewportSize(blockID: blockID, cols: cols, rows: rows)
     }
 
@@ -219,6 +239,10 @@ final class WorkspaceModel: ObservableObject {
 
     func clearTerminalSelection(blockID: String) {
         terminalStream?.clearSelection(blockID: blockID)
+    }
+
+    func terminalCanScroll(blockID: String) -> Bool {
+        (terminalStream?.renderState(for: blockID)?.maxScrollOffset ?? 0) > 0
     }
 
     func terminalSelectedText(blockID: String) -> String? {
@@ -319,7 +343,12 @@ final class WorkspaceModel: ObservableObject {
     private func startTerminalStream(endpoint: KoreEndpoint) {
         terminalStream?.stop()
         terminalObservers.removeAll()
-        let stream = TerminalStreamModel(endpoint: endpoint, identity: clientIdentity)
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
+        let stream = KoreTerminalStreamController(endpoint: endpoint, identity: clientIdentity,
+                                                  clientKind: Self.clientKind, session: session,
+                                                  frameScheduler: DisplayFrameClock())
         terminalStream = stream
         terminalObservers = [
             stream.$state.sink { [weak self, weak stream] state in
@@ -356,29 +385,41 @@ final class WorkspaceModel: ObservableObject {
         stream.start()
     }
 
+    /// Tracks every pane the current view shows, so split panes stay live
+    /// and keep their engines while focus moves between them; panes of
+    /// closed blocks or other sessions are dropped. The selected pane gets
+    /// the daemon's priority tier.
     private func synchronizeTerminalStream() {
         guard connected, let terminalStream else { return }
-        let visibleIDs = Set(sessionBlocks.map(\.id))
-        var tracked: [String] = []
-        if let selectedBlock, visibleIDs.contains(selectedBlock) {
-            tracked.append(selectedBlock)
-        }
-        if let zoomed = effectiveZoomedBlock,
-           !zoomed.isEmpty,
-           visibleIDs.contains(zoomed),
-           !tracked.contains(zoomed) {
-            tracked.append(zoomed)
-        }
-        let fallback = sessionBlocks.map(\.id).first ?? selectedBlock
-        if tracked.isEmpty, let fallback {
-            tracked.append(fallback)
-        }
+        let known = Set(blocks.map(\.id))
+        terminalSizes = terminalSizes.filter { known.contains($0.key) }
+        let tracked = visibleTerminalBlocks()
         terminalStream.setTrackedBlocks(tracked)
-        for id in visibleIDs where id != selectedBlock {
-            terminalStream.pause(blockID: id)
+        for id in tracked {
+            if let size = terminalSizes[id] { terminalStream.reportViewportSize(blockID: id, cols: size.cols, rows: size.rows) }
         }
-        if let selectedBlock, visibleIDs.contains(selectedBlock) {
-            terminalStream.resume(blockID: selectedBlock)
+        terminalStream.select(block: selectedBlock)
+    }
+
+    /// Blocks drawn by `WorkspaceContent` for the current state, in layout order.
+    private func visibleTerminalBlocks() -> [String] {
+        // Zooming (server or local) only hides the other panes; they stay
+        // tracked so unzooming shows them without a fresh snapshot.
+        let sessionIDs = Set(sessionBlocks.map(\.id))
+        var blocks: [String] = []
+        if let root = effectiveLayoutTree?.root {
+            blocks = Self.leaves(of: root).filter { sessionIDs.contains($0) }
+        }
+        if blocks.isEmpty { blocks = sessionBlocks.map(\.id) }
+        if let zoomed = effectiveZoomedBlock, sessionIDs.contains(zoomed), !blocks.contains(zoomed) { blocks.append(zoomed) }
+        return blocks
+    }
+
+    private static func leaves(of node: KoreLayoutNode) -> [String] {
+        switch node {
+        case let .leaf(id): return [id]
+        case let .split(_, _, _, a, b): return leaves(of: a) + leaves(of: b)
+        case .unknown: return []
         }
     }
 

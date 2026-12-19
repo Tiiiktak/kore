@@ -1,5 +1,6 @@
 import SwiftUI
 import KoreProtocol
+import KoreTerminalCore
 
 struct WorkspaceView: View {
     @EnvironmentObject private var model: WorkspaceModel
@@ -208,7 +209,7 @@ struct PaneView: View {
                     TerminalMetadataBar(pane: pane)
                 }
                 Group {
-                    if TerminalStreamModel.usesEngine {
+                    if KoreTerminalStreamController.usesEngine {
                         TerminalMetalPaneView(id: id)
                     } else {
                         // No libghostty-vt slice (x86_64 iOS simulator).

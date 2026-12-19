@@ -1,0 +1,814 @@
+import Foundation
+import Combine
+import KoreProtocol
+
+public struct KoreTerminalViewport: Equatable, Sendable {
+    public var cols: Int = 0
+    public var rows: Int = 0
+    public var cursorX: Int = 0
+    public var cursorY: Int = 0
+    public var cursorVisible: Bool = true
+    public var cursorStyle: UInt8 = 0
+    public var modeBits: UInt32 = 0
+    public var title: String = ""
+    public var cwd: String = ""
+    /// Snapshot plus appended output as one ANSI string. Only filled when
+    /// the VT engine is unavailable (`KoreTerminalStreamController.usesEngine`).
+    public var ansi: String = ""
+
+    public init() {}
+}
+
+public struct KoreTerminalPaneState: Equatable, Sendable {
+    public var blockID: String
+    public var subID: UInt16
+    public var viewport = KoreTerminalViewport()
+    public var scrollback = KoreScrollbackState()
+    /// The screen to draw, from the pane's VT engine; nil until the first
+    /// snapshot. Published at most once per display frame.
+    public var grid: KoreTerminalGrid?
+    /// Selection in `grid` coordinates.
+    public var selection: KoreGridSelection?
+    /// Rows scrolled back into history; 0 follows output.
+    public var scrollOffset = 0
+    public var input = KoreInputTrackingState()
+    public var programStatus = KoreProgramStatusState()
+    public var progress = KoreTerminalProgressState()
+    public var lastSemanticPrompt: KoreSemanticPromptEvent?
+    public var notifications: [KoreTerminalNotification] = []
+    /// A subscription for this pane was sent on the current connection.
+    public var started = false
+    public var paused = false
+    public var lastError: String?
+
+    public init(blockID: String, subID: UInt16, input: KoreInputTrackingState = KoreInputTrackingState()) {
+        self.blockID = blockID
+        self.subID = subID
+        self.input = input
+    }
+}
+
+/// Owns the v2 WebSocket lifecycle for one workspace connection: binds the
+/// client identity, keeps the server's layout tree, subscribes the tracked
+/// terminal blocks, replays their output into per-pane VT engines, and
+/// sends input with an at-most-once retry queue keyed by `client_seq`.
+///
+/// Connection rules (each one a fix for a bug seen on the app path):
+/// - The identity is requested before the socket starts, so it is the first
+///   thing the daemon receives. The daemon's first, unbound `ws_*` hello is
+///   ignored; subscriptions start once the bound hello arrives, once per
+///   connection.
+/// - A block is subscribed once per connection. Tracking the same set again,
+///   an unchanged layout tree, or resuming a pane that is not paused sends
+///   nothing.
+/// - `client_seq` keeps counting per block for the life of the controller,
+///   across pane rebuilds and reconnects, so the daemon's dedup cache never
+///   swallows new input. Give each process its own client identity.
+/// - Positions survive reconnects (resume by `since_seq`) but not a daemon
+///   restart (new `boot_id`), a gap, or `session_woken`, which resubscribe
+///   for a full snapshot.
+///
+/// Grids are published into `panes[id].grid` at most once per frame of the
+/// `KoreFrameScheduler`.
+@MainActor
+public final class KoreTerminalStreamController: ObservableObject {
+    public enum State: Equatable, Sendable {
+        case idle
+        case connecting
+        case open
+        case reconnecting
+        case failed(String)
+    }
+
+    /// Whether panes are rendered from the VT engine's grid.
+    public static let usesEngine = KoreVTEngine.isSupported
+
+    @Published public private(set) var state: State = .idle
+    @Published public private(set) var layoutTree: KoreLayoutTree?
+    @Published public private(set) var panes: [String: KoreTerminalPaneState] = [:]
+    @Published public private(set) var lastBootID: String?
+    @Published public private(set) var lastRTTms: Int?
+    @Published public private(set) var selectedBlock: String?
+
+    public let identity: KoreClientIdentity
+    public let clientKind: String
+    private let makeSocket: () throws -> KoreTerminalSocket
+    private let frames: KoreFrameScheduler
+    private let reconnectDelay: (Int) -> TimeInterval
+    private let heartbeatInterval: TimeInterval
+    private let layoutRefreshInterval: TimeInterval
+    private lazy var coalescer = KoreFrameCoalescer<String> { [weak self] in self?.frames.requestFrame() }
+
+    // Connection
+    private var socket: KoreTerminalSocket?
+    private var readerTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var layoutRefreshTask: Task<Void, Never>?
+    private var commandTail: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
+    private var isBound = false
+    private var hasBoundOnce = false
+    private var intentionalClose = false
+    private var attempt = 0
+    private var lastPingSentAt: Date?
+
+    // Blocks
+    private var trackedOrder: [String] = []
+    private var subIDs: [String: UInt16] = [:]
+    private var blockForSubID: [UInt16: String] = [:]
+    private var streams: [String: KoreTerminalPaneStream] = [:]
+    private var desiredSizes: [String: (cols: Int, rows: Int)] = [:]
+    /// Next `client_seq` per block; outlives the pane.
+    private var nextClientSeqs: [String: UInt64] = [:]
+    /// Blocks subscribed on the current connection.
+    private var subscribed: Set<String> = []
+    /// Blocks with a history page request in flight.
+    private var historyLoading: Set<String> = []
+    private var layoutSubID: UInt16 = 0
+    private var lastLayoutRevision: UInt64 = 0
+    private var nextSubID: UInt16 = 1
+
+    // Test hooks.
+    /// Acks for these `client_seq`s are ignored, as if they were lost.
+    var ignoredInputAcks: Set<UInt64> = []
+    /// Connections opened so far.
+    private(set) var connectionsOpened = 0
+    /// Sees every event of the current connection before it is handled.
+    var onEvent: ((KoreWebSocketEvent) -> Void)?
+    /// Sees every pane frame with the stream's verdict on it.
+    var onUpdate: ((String, BinaryFrame, KoreTerminalPaneStream.Update) -> Void)?
+
+    public init(identity: KoreClientIdentity,
+                clientKind: String,
+                frameScheduler: KoreFrameScheduler? = nil,
+                reconnectDelay: @escaping (Int) -> TimeInterval = KoreTerminalStreamController.defaultReconnectDelay,
+                heartbeatInterval: TimeInterval = 15,
+                layoutRefreshInterval: TimeInterval = 15,
+                makeSocket: @escaping () throws -> KoreTerminalSocket) {
+        self.identity = identity
+        self.clientKind = clientKind
+        let frameScheduler = frameScheduler ?? KoreMainQueueFrameScheduler()
+        self.frames = frameScheduler
+        self.reconnectDelay = reconnectDelay
+        self.heartbeatInterval = heartbeatInterval
+        self.layoutRefreshInterval = layoutRefreshInterval
+        self.makeSocket = makeSocket
+        frameScheduler.onFrame = { [weak self] in self?.publishFrame() }
+    }
+
+    /// Connects with `KoreWebSocket` over `session`.
+    public convenience init(endpoint: KoreEndpoint, identity: KoreClientIdentity, clientKind: String,
+                            session: URLSession, frameScheduler: KoreFrameScheduler? = nil) {
+        self.init(identity: identity, clientKind: clientKind, frameScheduler: frameScheduler) {
+            try KoreWebSocket(endpoint: endpoint, session: session)
+        }
+    }
+
+    nonisolated public static func defaultReconnectDelay(_ attempt: Int) -> TimeInterval {
+        min(10.0, 0.5 * pow(2.0, Double(min(attempt, 5)))) * (0.85 + Double.random(in: 0...0.3))
+    }
+
+    deinit {
+        readerTask?.cancel()
+        reconnectTask?.cancel()
+        pingTask?.cancel()
+        layoutRefreshTask?.cancel()
+    }
+
+    // MARK: - Lifecycle
+
+    public func start() {
+        guard case .idle = state else { return }
+        intentionalClose = false
+        Task { await openSocket() }
+    }
+
+    public func stop() {
+        intentionalClose = true
+        connectionGeneration &+= 1
+        tearDownConnection()
+        frames.invalidate()
+        coalescer.removeAll()
+        hasBoundOnce = false
+        state = .idle
+    }
+
+    /// Reconnects from scratch: every tracked pane takes a full snapshot.
+    /// Tracking, sizes, pending input and `client_seq` counters are kept.
+    public func restart() {
+        stop()
+        intentionalClose = false
+        attempt = 0
+        lastBootID = nil
+        lastRTTms = nil
+        layoutTree = nil
+        lastLayoutRevision = 0
+        for id in trackedOrder {
+            streams[id]?.restart()
+            panes[id]?.scrollback.reset()
+            panes[id]?.selection = nil
+        }
+        Task { await openSocket() }
+    }
+
+    // MARK: - Tracking
+
+    /// Sets the terminal blocks mirrored on this connection. Blocks added are
+    /// subscribed; blocks removed are unsubscribed and their state dropped
+    /// (except the `client_seq` counter). The same set again does nothing.
+    public func setTrackedBlocks(_ blockIDs: [String]) {
+        var seen = Set<String>()
+        let next = blockIDs.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard next != trackedOrder else { return }
+        let nextSet = Set(next)
+        for id in trackedOrder where !nextSet.contains(id) {
+            if subscribed.contains(id) {
+                enqueue { try await $0.unsubscribeTerminal(id: id) }
+            }
+            if let subID = subIDs.removeValue(forKey: id) { blockForSubID.removeValue(forKey: subID) }
+            subscribed.remove(id)
+            historyLoading.remove(id)
+            streams.removeValue(forKey: id)
+            desiredSizes.removeValue(forKey: id)
+            panes.removeValue(forKey: id)
+            coalescer.remove(id)
+            if selectedBlock == id { selectedBlock = nil }
+        }
+        let added = next.filter { subIDs[$0] == nil }
+        trackedOrder = next
+        for id in added {
+            let subID = allocateSubID()
+            subIDs[id] = subID
+            blockForSubID[subID] = id
+            panes[id] = KoreTerminalPaneState(blockID: id, subID: subID,
+                                              input: KoreInputTrackingState(nextClientSeq: nextClientSeqs[id] ?? 1))
+            streams[id] = KoreTerminalPaneStream(render: Self.usesEngine ? KoreTerminalPaneRenderState() : nil)
+            if isBound { subscribe(id) }
+        }
+    }
+
+    public var trackedBlocks: [String] { trackedOrder }
+
+    /// Selects a pane and moves it to the daemon's priority tier.
+    public func select(block id: String?) {
+        guard id != selectedBlock else { return }
+        selectedBlock = id
+        guard let id, subscribed.contains(id) else { return }
+        enqueue { try await $0.focusTerminal(id: id) }
+    }
+
+    // MARK: - Input and geometry
+
+    /// Sends terminal input. `sequenced: true` uses the at-most-once retry
+    /// queue (replayed after a reconnect until acknowledged); `false` is
+    /// fire-and-forget (`client_seq` 0).
+    @discardableResult
+    public func sendInput(blockID: String, bytes: Data, sequenced: Bool = true) -> Bool {
+        guard var pane = panes[blockID], isBound, subscribed.contains(blockID) else { return false }
+        // Typing returns a scrolled-back view to the live screen.
+        if let render = streams[blockID]?.render, render.scrollToBottom() {
+            coalescer.markDirty(blockID)
+        }
+        let item = pane.input.enqueue(bytes, sequenced: sequenced)
+        nextClientSeqs[blockID] = pane.input.nextClientSeq
+        panes[blockID] = pane
+        let subID = pane.subID
+        let seq = item?.clientSeq ?? 0
+        let payload = item?.bytes ?? bytes
+        enqueue { try await $0.sendTerminalInput(subID: subID, clientSeq: seq, bytes: payload) }
+        return true
+    }
+
+    public func sendText(_ text: String, blockID: String) {
+        sendInput(blockID: blockID, bytes: Data(text.utf8))
+    }
+
+    /// The size a pane's view fits. Sent with the resize lease now and again
+    /// whenever the block is subscribed.
+    public func reportViewportSize(blockID: String, cols: Int, rows: Int) {
+        guard cols > 0, rows > 0, panes[blockID] != nil else { return }
+        if let current = desiredSizes[blockID], current == (cols, rows) { return }
+        desiredSizes[blockID] = (cols, rows)
+        guard subscribed.contains(blockID) else { return }
+        enqueue { try await $0.takeLease(name: blockID, cols: UInt16(clamping: cols), rows: UInt16(clamping: rows)) }
+    }
+
+    // MARK: - History
+
+    /// Requests the next older page of daemon history for a pane. One request
+    /// per pane is in flight at a time.
+    public func loadScrollback(blockID: String, count: Int = 200) {
+        guard panes[blockID] != nil, let subID = subIDs[blockID], subscribed.contains(blockID),
+              !historyLoading.contains(blockID) else { return }
+        let beforeLine: Int?
+        if let render = streams[blockID]?.render {
+            // Pages end where the engine's own scrollback begins.
+            guard let line = render.nextHistoryRequestLine else { return }
+            beforeLine = line
+        } else {
+            guard let line = panes[blockID]?.scrollback.beginLoadPage(count: count) else { return }
+            beforeLine = line
+        }
+        historyLoading.insert(blockID)
+        enqueue { try await $0.requestHistory(subID: subID, beforeLine: beforeLine, count: count) }
+    }
+
+    // MARK: - Pause
+
+    public func pause(blockID: String) {
+        guard panes[blockID]?.paused == false else { return }
+        panes[blockID]?.paused = true
+        guard subscribed.contains(blockID) else { return }
+        enqueue { try await $0.pauseTerminal(id: blockID) }
+    }
+
+    /// Resumes a paused pane; does nothing for one that is not paused.
+    public func resume(blockID: String) {
+        guard panes[blockID]?.paused == true, let stream = streams[blockID] else { return }
+        panes[blockID]?.paused = false
+        guard subscribed.contains(blockID) else { return }
+        if stream.needsFullSnapshot {
+            // A resume continues a screen; with none, subscribe for a snapshot.
+            subscribe(blockID, resync: true)
+        } else {
+            // The daemon answers a resume like a subscribe: ack or snapshot.
+            stream.beginAttach()
+            let since = stream.resumeSinceSeq
+            enqueue { try await $0.resumeTerminal(id: blockID, sinceSeq: since) }
+        }
+    }
+
+    // MARK: - Scrolling and selection (engine panes)
+
+    public func scroll(blockID: String, lines: Int) {
+        guard let render = streams[blockID]?.render else { return }
+        if render.scroll(by: lines) { coalescer.markDirty(blockID) }
+        if lines > 0, render.needsOlderHistory { loadScrollback(blockID: blockID) }
+    }
+
+    public func scrollToBottom(blockID: String) {
+        guard let render = streams[blockID]?.render, render.scrollToBottom() else { return }
+        coalescer.markDirty(blockID)
+    }
+
+    public func beginSelection(blockID: String, at point: KoreGridPoint, rectangular: Bool) {
+        guard let render = streams[blockID]?.render else { return }
+        render.beginSelection(at: point, rectangular: rectangular)
+        setSelection(render.selection, for: blockID)
+    }
+
+    public func extendSelection(blockID: String, to point: KoreGridPoint) {
+        guard let render = streams[blockID]?.render else { return }
+        render.extendSelection(to: point)
+        setSelection(render.selection, for: blockID)
+    }
+
+    public func clearSelection(blockID: String) {
+        guard let render = streams[blockID]?.render else { return }
+        render.clearSelection()
+        setSelection(nil, for: blockID)
+    }
+
+    public func selectedText(blockID: String) -> String? {
+        streams[blockID]?.render?.selectedText()
+    }
+
+    /// The pane's engine state, for tests and diagnostics.
+    public func renderState(for blockID: String) -> KoreTerminalPaneRenderState? {
+        streams[blockID]?.render
+    }
+
+    public func paneStream(for blockID: String) -> KoreTerminalPaneStream? {
+        streams[blockID]
+    }
+
+    private func setSelection(_ selection: KoreGridSelection?, for blockID: String) {
+        if panes[blockID]?.selection != selection { panes[blockID]?.selection = selection }
+    }
+
+    // MARK: - Publishing
+
+    /// Publishes the grids of panes that changed since the last frame.
+    /// Called by the frame scheduler; tests may call it directly.
+    public func publishFrame() {
+        let ids = coalescer.takeFrame()
+        guard !ids.isEmpty else { return }
+        var updated = panes
+        var changed = false
+        for id in ids {
+            guard let render = streams[id]?.render, updated[id] != nil else { continue }
+            if let grid = render.publish() {
+                updated[id]?.grid = grid
+                updated[id]?.viewport.title = grid.title
+                updated[id]?.viewport.cwd = grid.cwd
+                // The engine's modes drive input encoding (cursor keys,
+                // bracketed paste, mouse reporting).
+                updated[id]?.viewport.modeBits = grid.modeBits
+                updated[id]?.viewport.cursorX = grid.cursor.col
+                updated[id]?.viewport.cursorY = grid.cursor.row
+                updated[id]?.viewport.cursorVisible = grid.cursor.visible
+                changed = true
+            }
+            if updated[id]?.selection != render.selection || updated[id]?.scrollOffset != render.scrollOffset {
+                updated[id]?.selection = render.selection
+                updated[id]?.scrollOffset = render.scrollOffset
+                changed = true
+            }
+        }
+        if changed { panes = updated }
+    }
+
+    // MARK: - Connection
+
+    private func openSocket() async {
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
+        tearDownConnection()
+        state = hasBoundOnce ? .reconnecting : .connecting
+        do {
+            let socket = try makeSocket()
+            self.socket = socket
+            connectionsOpened += 1
+            // Before the socket starts, so the binding precedes anything
+            // else the daemon could see from this connection.
+            try await socket.bind(clientID: identity.clientID, kind: clientKind)
+            let events = try await socket.openEvents()
+            guard generation == connectionGeneration else { await socket.closeConnection(); return }
+            readerTask = Task { [weak self] in
+                await self?.consume(events, generation: generation)
+            }
+        } catch {
+            guard generation == connectionGeneration else { return }
+            state = .failed(error.localizedDescription)
+            scheduleReconnect()
+        }
+    }
+
+    private func consume(_ events: AsyncThrowingStream<KoreWebSocketEvent, Error>, generation: UInt64) async {
+        var failure: String?
+        do {
+            for try await event in events {
+                guard generation == connectionGeneration else { return }
+                onEvent?(event)
+                switch event {
+                case let .hello(hello): handleHello(hello)
+                case let .text(text): handleText(text)
+                case let .binary(data): handleBinary(data)
+                }
+            }
+        } catch {
+            failure = error.localizedDescription
+        }
+        guard generation == connectionGeneration, !Task.isCancelled else { return }
+        handleDisconnect(message: failure ?? "connection closed")
+    }
+
+    private func handleHello(_ hello: KoreWebSocketHello) {
+        let bound = hello.dedupClientID ?? hello.clientID
+        // The daemon greets every connection with a temporary `ws_*`
+        // identity before it reads ours; only the echo of our binding counts.
+        // Daemons without boot_id predate binding and never echo it.
+        guard bound == identity.clientID || hello.bootID == nil else { return }
+        guard !isBound else { return }
+        isBound = true
+        hasBoundOnce = true
+        attempt = 0
+        state = .open
+
+        let restarted = lastBootID != nil && hello.bootID != nil && hello.bootID != lastBootID
+        lastBootID = hello.bootID
+        if restarted {
+            // The daemon's streams and dedup cache are gone with its boot.
+            for id in trackedOrder {
+                streams[id]?.restart()
+                if streams[id]?.needsPublish == true { coalescer.markDirty(id) }
+                panes[id]?.input.discardPending(reason: "daemon_restarted")
+                panes[id]?.selection = nil
+                panes[id]?.viewport = KoreTerminalViewport()
+                panes[id]?.scrollback.reset()
+                panes[id]?.programStatus.clear()
+                panes[id]?.progress.clear()
+                panes[id]?.lastSemanticPrompt = nil
+                panes[id]?.notifications.removeAll()
+            }
+        }
+
+        startHeartbeat()
+        if layoutSubID == 0 { layoutSubID = allocateSubID() }
+        let layoutSub = layoutSubID
+        enqueue { try await $0.subscribeLayoutTree(subID: layoutSub) }
+        scheduleLayoutRefresh(subID: layoutSub)
+        for id in trackedOrder where !subscribed.contains(id) {
+            subscribe(id)
+        }
+    }
+
+    /// Sends `sub` for a block on the current connection, then its size,
+    /// pending input and focus.
+    private func subscribe(_ id: String, resync: Bool = false) {
+        guard isBound, let subID = subIDs[id], let stream = streams[id] else { return }
+        if resync { stream.beginResync() }
+        stream.beginAttach()
+        let since = stream.resumeSinceSeq
+        subscribed.insert(id)
+        panes[id]?.started = true
+        panes[id]?.paused = false
+        let size = desiredSizes[id]
+        let pending = panes[id]?.input.pending ?? []
+        let focus = selectedBlock == id
+        enqueue { socket in
+            try await socket.subscribeTerminal(id: id, subID: subID, sinceSeq: since)
+            try await socket.takeLease(name: id, cols: size.map { UInt16(clamping: $0.cols) },
+                                       rows: size.map { UInt16(clamping: $0.rows) })
+            for item in pending {
+                try await socket.sendTerminalInput(subID: subID, clientSeq: item.clientSeq, bytes: item.bytes)
+            }
+            if focus { try await socket.focusTerminal(id: id) }
+        }
+    }
+
+    /// Runs socket commands one after another in call order.
+    private func enqueue(_ command: @escaping (KoreTerminalSocket) async throws -> Void) {
+        guard let socket else { return }
+        let generation = connectionGeneration
+        let previous = commandTail
+        commandTail = Task { [weak self] in
+            await previous?.value
+            guard let self, generation == self.connectionGeneration else { return }
+            do {
+                try await command(socket)
+            } catch {
+                guard generation == self.connectionGeneration else { return }
+                self.handleDisconnect(message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func handleText(_ text: String) {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let type = object["t"] as? String else { return }
+        switch type {
+        case "layout_tree":
+            guard let treeData = try? JSONSerialization.data(withJSONObject: object["tree"] ?? [:]),
+                  let tree = try? JSONDecoder().decode(KoreLayoutTree.self, from: treeData),
+                  tree.revision >= lastLayoutRevision else { return }
+            lastLayoutRevision = tree.revision
+            // Publish only a change: every publish re-synchronizes tracking.
+            if tree != layoutTree { layoutTree = tree }
+        case "term_input_ack":
+            guard let id = object["id"] as? String, var pane = panes[id],
+                  let seq = (object["client_seq"] as? NSNumber)?.uint64Value,
+                  !ignoredInputAcks.contains(seq) else { return }
+            if object["ok"] as? Bool ?? true {
+                _ = pane.input.acknowledge(seq)
+            } else {
+                let message = object["error"] as? String ?? "input rejected"
+                _ = pane.input.reject(seq, error: message)
+                pane.lastError = message
+            }
+            panes[id] = pane
+        case "geom":
+            guard let id = object["id"] as? String,
+                  let cols = (object["cols"] as? NSNumber)?.intValue,
+                  let rows = (object["rows"] as? NSNumber)?.intValue else { return }
+            panes[id]?.viewport.cols = cols
+            panes[id]?.viewport.rows = rows
+            resize(id, cols: cols, rows: rows)
+        case "err":
+            let message = object["error"] as? String ?? "server error"
+            if let id = object["id"] as? String, panes[id] != nil {
+                panes[id]?.lastError = message
+                if historyLoading.remove(id) != nil { panes[id]?.scrollback.cancelLoadPage() }
+            } else {
+                state = .failed(message)
+            }
+        case "pong":
+            recordPong()
+        default:
+            break
+        }
+    }
+
+    private func handleBinary(_ raw: Data) {
+        guard let frame = try? BinaryFrame.decode(raw) else { return }
+        if frame.type == .pingPong {
+            if frame.subID == 0 { recordPong() }
+            return
+        }
+        guard let id = blockForSubID[frame.subID], let stream = streams[id] else { return }
+        let colsBefore = stream.render?.cols
+        let update = stream.receive(frame)
+        onUpdate?(id, frame, update)
+        switch update {
+        case let .snapshot(snapshot):
+            resetHistory(id)
+            panes[id]?.selection = nil
+            if stream.render != nil {
+                panes[id]?.viewport.cols = Int(snapshot.size.cols)
+                panes[id]?.viewport.rows = Int(snapshot.size.rows)
+                panes[id]?.viewport.cursorStyle = snapshot.cursor.style
+            } else {
+                var viewport = KoreTerminalViewport()
+                viewport.cols = Int(snapshot.size.cols)
+                viewport.rows = Int(snapshot.size.rows)
+                viewport.cursorX = Int(snapshot.cursor.x)
+                viewport.cursorY = Int(snapshot.cursor.y)
+                viewport.cursorVisible = snapshot.cursor.visible
+                viewport.cursorStyle = snapshot.cursor.style
+                viewport.modeBits = snapshot.modeBits
+                viewport.title = snapshot.title
+                viewport.cwd = snapshot.cwd
+                viewport.ansi = snapshot.viewportANSI
+                panes[id]?.viewport = viewport
+            }
+        case let .data(payload):
+            if stream.render == nil, let text = String(data: payload, encoding: .utf8) {
+                panes[id]?.viewport.ansi += text
+            }
+        case let .resumed(ack):
+            if let cols = ack?.cols, let rows = ack?.rows {
+                panes[id]?.viewport.cols = cols
+                panes[id]?.viewport.rows = rows
+            }
+        case let .resized(cols, rows):
+            panes[id]?.viewport.cols = cols
+            panes[id]?.viewport.rows = rows
+        case .gap, .woken:
+            resetHistory(id)
+            panes[id]?.selection = nil
+            panes[id]?.viewport.ansi.removeAll()
+            panes[id]?.programStatus.clear()
+            panes[id]?.progress.clear()
+            panes[id]?.lastSemanticPrompt = nil
+            panes[id]?.notifications.removeAll()
+        case let .event(event):
+            switch event {
+            case let .metadata(metadata):
+                applyMetadata(metadata, to: id)
+            case let .lifecycle(type, _, _):
+                if type == "child_exited" {
+                    panes[id]?.programStatus.clear()
+                    panes[id]?.progress.clear()
+                    panes[id]?.lastSemanticPrompt = nil
+                }
+            }
+        case let .unhandled(frame):
+            guard frame.type == .termScrollback,
+                  let chunk = try? JSONDecoder().decode(KoreScrollbackChunk.self, from: frame.payload) else { return }
+            historyLoading.remove(id)
+            panes[id]?.scrollback.merge(chunk)
+            if let render = stream.render, let lines = panes[id]?.scrollback.linesByIndex {
+                render.updateServerHistory(lines)
+            }
+        case .duplicateData, .held, .ignoredResume, .redundantGap, .lost, .malformed:
+            break
+        }
+        if let before = colsBefore, let after = stream.render?.cols, before != after {
+            // The daemon reflows history at the new width.
+            resetHistory(id)
+        }
+        if stream.needsResync, subscribed.contains(id) {
+            subscribe(id, resync: true)
+        }
+        if stream.needsPublish { coalescer.markDirty(id) }
+    }
+
+    private func resize(_ id: String, cols: Int, rows: Int) {
+        guard let stream = streams[id] else { return }
+        let before = stream.render?.cols
+        stream.resize(cols: cols, rows: rows)
+        if let before, before != stream.render?.cols { resetHistory(id) }
+        if stream.needsPublish { coalescer.markDirty(id) }
+    }
+
+    private func resetHistory(_ id: String) {
+        historyLoading.remove(id)
+        panes[id]?.scrollback.reset()
+    }
+
+    private func applyMetadata(_ event: KoreTerminalMetadataEvent, to id: String) {
+        switch event {
+        case let .programStatus(record):
+            panes[id]?.programStatus.apply(record)
+        case let .semanticPrompt(prompt):
+            panes[id]?.lastSemanticPrompt = prompt
+            if prompt.kind == .promptStart { panes[id]?.programStatus.clearWorkingOnPrompt() }
+        case let .notification(notification):
+            panes[id]?.notifications.append(KoreTerminalNotification(source: notification.source,
+                                                                     title: notification.title,
+                                                                     body: notification.body))
+            if let count = panes[id]?.notifications.count, count > 32 {
+                panes[id]?.notifications.removeFirst(count - 32)
+            }
+        case let .progress(progress):
+            panes[id]?.progress.apply(progress)
+        }
+    }
+
+    /// Callers only report failures of the current connection (they check
+    /// the generation), so each failure schedules exactly one reconnect,
+    /// including a drop before the bound hello.
+    private func handleDisconnect(message: String) {
+        guard !intentionalClose else { return }
+        connectionGeneration &+= 1
+        tearDownConnection()
+        state = .reconnecting
+        scheduleReconnect()
+    }
+
+    /// Forgets the current connection. Pane positions are kept for resume.
+    private func tearDownConnection() {
+        readerTask?.cancel()
+        readerTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        layoutRefreshTask?.cancel()
+        layoutRefreshTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        commandTail = nil
+        if let socket {
+            Task { await socket.closeConnection() }
+        }
+        socket = nil
+        isBound = false
+        lastPingSentAt = nil
+        subscribed.removeAll()
+        for id in historyLoading { panes[id]?.scrollback.cancelLoadPage() }
+        historyLoading.removeAll()
+        for id in trackedOrder where panes[id]?.started == true {
+            panes[id]?.started = false
+        }
+    }
+
+    private func scheduleReconnect() {
+        guard !intentionalClose else { return }
+        let delay = reconnectDelay(attempt)
+        attempt += 1
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.openSocket()
+        }
+    }
+
+    private func startHeartbeat() {
+        pingTask?.cancel()
+        let interval = heartbeatInterval
+        ping()
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.ping()
+            }
+        }
+    }
+
+    private func ping() {
+        guard isBound else { return }
+        lastPingSentAt = Date()
+        enqueue { try await $0.sendPing() }
+    }
+
+    private func recordPong() {
+        guard let sent = lastPingSentAt else { return }
+        lastRTTms = Int(Date().timeIntervalSince(sent) * 1000)
+        lastPingSentAt = nil
+    }
+
+    /// Re-requests the layout tree now and then, in case a broadcast was
+    /// missed. An unchanged tree publishes nothing.
+    private func scheduleLayoutRefresh(subID: UInt16) {
+        layoutRefreshTask?.cancel()
+        let interval = layoutRefreshInterval
+        layoutRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.isBound else { return }
+                self.enqueue { try await $0.subscribeLayoutTree(subID: subID) }
+            }
+        }
+    }
+
+    private func allocateSubID() -> UInt16 {
+        var used = Set(subIDs.values)
+        if layoutSubID != 0 { used.insert(layoutSubID) }
+        for _ in 0..<65534 {
+            let candidate = nextSubID
+            nextSubID = nextSubID == 65534 ? 1 : nextSubID + 1
+            if !used.contains(candidate) { return candidate }
+        }
+        return 0
+    }
+
+    // MARK: - Test hooks
+
+    /// Drops the connection as a network failure would: the controller
+    /// reconnects and resumes on its own.
+    func dropConnectionForTesting() {
+        guard let socket else { return }
+        Task { await socket.closeConnection() }
+    }
+}

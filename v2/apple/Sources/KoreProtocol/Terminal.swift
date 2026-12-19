@@ -73,7 +73,12 @@ public struct KoreInputTrackingState: Equatable, Sendable {
     public private(set) var nextClientSeq: UInt64 = 1
     public private(set) var pending: [KorePendingInput] = []
 
-    public init() {}
+    /// `nextClientSeq` continues a counter kept elsewhere, so a rebuilt pane
+    /// never reuses a `client_seq` the daemon's dedup cache still holds for
+    /// the same client identity.
+    public init(nextClientSeq: UInt64 = 1) {
+        self.nextClientSeq = max(1, nextClientSeq)
+    }
 
     /// Allocate the next sequence and queue the payload. `clientSeq == 0` is
     /// reserved for fire-and-forget writes and therefore returns nil.
@@ -177,17 +182,44 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
         pendingResumeSeq = nil
     }
 
-    /// Records a `TERM_DATA` frame whose header `seq` is the stream offset
-    /// after its payload. Returns `false` for a frame already covered by
-    /// `lastAppliedSeq` (a snapshot or earlier data); the caller must not
-    /// apply it. `seq == 0` is untracked and always applied.
+    /// What to do with one `TERM_DATA` frame.
+    public enum DataDisposition: Equatable, Sendable {
+        /// Apply the payload after dropping its first `dropPrefix` bytes,
+        /// which overlap output already applied.
+        case apply(dropPrefix: Int)
+        /// Entirely covered by output already applied.
+        case duplicate
+        /// Starts after `lastAppliedSeq`: bytes are missing in between.
+        case gap
+        /// No screen to apply it to until a full snapshot arrives.
+        case awaitingSnapshot
+    }
+
+    /// Classifies a `TERM_DATA` frame without changing the watermark. Its
+    /// header `seq` is the stream offset after the payload, so the payload
+    /// starts at `seq - length`. `seq == 0` is untracked and always applied
+    /// (once a snapshot exists).
+    public func classifyData(seq: UInt64, length: Int) -> DataDisposition {
+        guard !needsFullSnapshot else { return .awaitingSnapshot }
+        guard seq != 0 else { return .apply(dropPrefix: 0) }
+        guard seq > lastAppliedSeq else { return .duplicate }
+        let length = UInt64(max(0, length))
+        let start = seq >= length ? seq - length : 0
+        guard start <= lastAppliedSeq else { return .gap }
+        return .apply(dropPrefix: Int(lastAppliedSeq - start))
+    }
+
+    /// Classifies a `TERM_DATA` frame and, when it is to be applied, moves
+    /// the watermark to its end. The caller must apply exactly the payload
+    /// suffix the result names, or nothing for any other result.
     @discardableResult
-    public mutating func observeData(seq: UInt64) -> Bool {
-        guard seq != 0 else { return true }
-        guard seq > lastAppliedSeq else { return false }
-        lastAppliedSeq = seq
-        if let pending = pendingResumeSeq, seq >= pending { pendingResumeSeq = nil }
-        return true
+    public mutating func observeData(seq: UInt64, length: Int) -> DataDisposition {
+        let disposition = classifyData(seq: seq, length: length)
+        if case .apply = disposition, seq != 0 {
+            lastAppliedSeq = seq
+            if let pending = pendingResumeSeq, seq >= pending { pendingResumeSeq = nil }
+        }
+        return disposition
     }
 
     /// Records a `TERM_RESUME_ACK` (header `seq` = resume watermark).
@@ -197,30 +229,51 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
     /// `seq` follows, carrying the missed bytes; the watermark only advances
     /// when `observeData` sees it. An ack without `delta_bytes` (older
     /// daemons) is treated as "data may follow".
-    public mutating func observeResumeAck(seq: UInt64, deltaBytes: Int?) {
-        needsFullSnapshot = false
+    ///
+    /// Returns `false` and changes nothing while a full snapshot is needed:
+    /// a resume continues a screen, and there is none to continue.
+    @discardableResult
+    public mutating func observeResumeAck(seq: UInt64, deltaBytes: Int?) -> Bool {
+        guard !needsFullSnapshot else { return false }
         sawGap = false
         if deltaBytes == 0 {
             if seq > lastAppliedSeq { lastAppliedSeq = seq }
             pendingResumeSeq = nil
         } else if seq > lastAppliedSeq {
             pendingResumeSeq = seq
+        } else {
+            pendingResumeSeq = nil
         }
+        return true
     }
 
-    /// Returns `true` when the caller must discard its screen. A gap that is
-    /// already covered by a snapshot at or after `seq` (the daemon may report
-    /// the gap again right after the snapshot) changes nothing.
+    /// Returns `true` when the caller must discard its screen. Only a repeat
+    /// of the gap the last snapshot was taken for (same `seq`) changes
+    /// nothing; any other gap, including one at a lower `seq` after the
+    /// daemon's stream restarted, needs a fresh snapshot.
     @discardableResult
     public mutating func observeGap(seq: UInt64) -> Bool {
-        if !needsFullSnapshot && lastAppliedSeq >= seq && snapshotSeq.map({ $0 >= seq }) == true {
+        if !needsFullSnapshot, snapshotSeq == seq {
             return false
         }
         sawGap = true
-        needsFullSnapshot = true
-        lastAppliedSeq = seq
-        pendingResumeSeq = nil
+        requireFullSnapshot()
         return true
+    }
+
+    /// `session_woken`: the daemon restarted the block's byte stream at 0,
+    /// so earlier positions mean nothing. A full snapshot is needed.
+    public mutating func observeWoken() {
+        sawGap = true
+        requireFullSnapshot()
+    }
+
+    /// Drops the position; the next subscribe must ask for a full snapshot.
+    public mutating func requireFullSnapshot() {
+        needsFullSnapshot = true
+        lastAppliedSeq = 0
+        snapshotSeq = nil
+        pendingResumeSeq = nil
     }
 
     /// Resume request watermark. A gap or an unconfirmed daemon boot must force
@@ -280,6 +333,13 @@ public struct KoreScrollbackState: Equatable, Sendable {
     /// Merge one server page. Returns false when the page carried no new lines.
     @discardableResult
     public mutating func merge(_ chunk: KoreScrollbackChunk) -> Bool {
+        // The daemon answers with an empty page and total 0 while the
+        // alternate screen is active. That says nothing about the primary
+        // screen's history, so it must not end paging for good.
+        if chunk.totalLines == 0 && chunk.lines.isEmpty {
+            isLoadingPage = false
+            return false
+        }
         totalLines = max(totalLines, chunk.totalLines)
         var inserted = false
         for (offset, line) in chunk.lines.enumerated() {

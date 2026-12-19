@@ -11,7 +11,7 @@ The app connects to a Kore v2 daemon over REST and the terminal WebSocket. It gr
 
 A Metal renderer (`Sources/KoreProtocol/Render`, wrapped by `App/KoreMetalTerminalView.swift`) draws each pane's `KoreTerminalGrid`, produced by the pane's libghostty-vt engine (`TerminalMetalPaneView`). Launch the app with `-KoreMetalDemo YES`, or open the `Metal terminal` SwiftUI preview, to see it on a sample grid without a server.
 
-To connect at launch, pass `-KoreAutoConnectURL http://host:port -KoreAutoConnectTokenFile /path/to/token`; the token is read from the file, never from arguments.
+To connect at launch, pass `-KoreAutoConnectURL http://127.0.0.1:port -KoreAutoConnectTokenFile /path/to/token`. Only launch arguments are read, the host must be loopback, and the token file must be a regular owner-only file of one line (at most 4 KiB); the token itself never appears in arguments.
 
 Layout mutations (split, server zoom, close/restore, focus) are explicit server operations and update the shared layout. Undo-close entries can be restored from the workspace footer. `ui_prompt`, `open_url` and client-action messages are surfaced in the workspace UI where the daemon sends them.
 

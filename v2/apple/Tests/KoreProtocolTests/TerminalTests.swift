@@ -41,6 +41,13 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(state.resumeSinceSeq, 0)
     }
 
+    func testGapAtALowerSeqIsNotTakenAsCovered() {
+        var state = KoreTerminalSyncState()
+        state.observeViewport(seq: 500)
+        XCTAssertTrue(state.observeGap(seq: 20), "the stream restarted below the snapshot")
+        XCTAssertTrue(state.needsFullSnapshot)
+    }
+
     func testGapRequiresFullSnapshotAndBootChangeResetsWatermark() {
         var state = KoreTerminalSyncState()
         XCTAssertEqual(state.resumeSinceSeq, 0)
@@ -51,7 +58,7 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(state.resumeSinceSeq, 0)
         state.observeViewport(seq: 100)
         XCTAssertFalse(state.needsFullSnapshot)
-        state.observeData(seq: 120)
+        state.observeData(seq: 120, length: 20)
         XCTAssertEqual(state.lastAppliedSeq, 120)
         XCTAssertTrue(state.observeHello(bootID: "boot_1"))
         XCTAssertEqual(state.lastAppliedSeq, 0)
@@ -64,19 +71,55 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(state.needsFullSnapshot)
     }
 
+    func testDataBeforeTheFirstSnapshotIsNotCounted() {
+        var state = KoreTerminalSyncState()
+        XCTAssertEqual(state.observeData(seq: 30, length: 30), .awaitingSnapshot)
+        XCTAssertEqual(state.lastAppliedSeq, 0, "dropped bytes must not move the watermark")
+        state.observeViewport(seq: 50)
+        XCTAssertEqual(state.observeData(seq: 60, length: 10), .apply(dropPrefix: 0))
+        state.observeGap(seq: 70)
+        XCTAssertEqual(state.observeData(seq: 80, length: 10), .awaitingSnapshot)
+        XCTAssertEqual(state.resumeSinceSeq, 0)
+    }
+
+    func testDataContinuity() {
+        var state = KoreTerminalSyncState()
+        state.observeViewport(seq: 50)
+        XCTAssertEqual(state.observeData(seq: 40, length: 10), .duplicate, "inside the snapshot")
+        XCTAssertEqual(state.observeData(seq: 50, length: 5), .duplicate)
+        XCTAssertEqual(state.observeData(seq: 60, length: 10), .apply(dropPrefix: 0))
+        XCTAssertEqual(state.observeData(seq: 60, length: 10), .duplicate, "a repeated frame")
+        XCTAssertEqual(state.observeData(seq: 66, length: 10), .apply(dropPrefix: 4), "overlap is trimmed")
+        XCTAssertEqual(state.lastAppliedSeq, 66)
+        XCTAssertEqual(state.observeData(seq: 90, length: 10), .gap, "bytes 66..<80 are missing")
+        XCTAssertEqual(state.lastAppliedSeq, 66, "a gap does not move the watermark")
+        XCTAssertEqual(state.observeData(seq: 0, length: 3), .apply(dropPrefix: 0), "untracked data is applied")
+        XCTAssertEqual(state.lastAppliedSeq, 66)
+    }
+
+    func testWokenSessionNeedsAFullSnapshot() {
+        var state = KoreTerminalSyncState()
+        state.observeViewport(seq: 5_000)
+        state.observeWoken()
+        XCTAssertTrue(state.needsFullSnapshot)
+        XCTAssertEqual(state.resumeSinceSeq, 0)
+        // The woken shell counts from 0 again; after the new snapshot its
+        // output must be applied, not dropped as covered by 5000.
+        state.observeViewport(seq: 12)
+        XCTAssertEqual(state.observeData(seq: 48, length: 36), .apply(dropPrefix: 0))
+    }
+
     func testResumeAckWithDeltaWaitsForTheDeltaData() {
         var state = KoreTerminalSyncState()
         state.observeViewport(seq: 100)
-        state.observeResumeAck(seq: 160, deltaBytes: 60)
+        XCTAssertTrue(state.observeResumeAck(seq: 160, deltaBytes: 60))
         XCTAssertEqual(state.lastAppliedSeq, 100, "the watermark must not pass the unapplied delta")
         XCTAssertEqual(state.pendingResumeSeq, 160)
         XCTAssertEqual(state.resumeSinceSeq, 100, "a reconnect now resumes from before the delta")
-
-        // The delta arrives with the ack's seq and is applied, not dropped.
-        XCTAssertTrue(state.observeData(seq: 160))
+        XCTAssertEqual(state.observeData(seq: 160, length: 60), .apply(dropPrefix: 0))
         XCTAssertEqual(state.lastAppliedSeq, 160)
         XCTAssertNil(state.pendingResumeSeq)
-        XCTAssertTrue(state.observeData(seq: 170))
+        XCTAssertEqual(state.observeData(seq: 170, length: 10), .apply(dropPrefix: 0))
         XCTAssertEqual(state.resumeSinceSeq, 170)
     }
 
@@ -86,29 +129,40 @@ final class TerminalTests: XCTestCase {
         state.observeResumeAck(seq: 160, deltaBytes: 0)
         XCTAssertEqual(state.lastAppliedSeq, 160)
         XCTAssertNil(state.pendingResumeSeq)
-        XCTAssertFalse(state.observeData(seq: 160), "nothing at the watermark is still to come")
-        XCTAssertTrue(state.observeData(seq: 161))
-
+        XCTAssertEqual(state.observeData(seq: 160, length: 60), .duplicate, "nothing at the watermark is still to come")
+        XCTAssertEqual(state.observeData(seq: 161, length: 1), .apply(dropPrefix: 0))
         // Older daemons omit delta_bytes: keep waiting for data.
         state.observeResumeAck(seq: 200, deltaBytes: nil)
         XCTAssertEqual(state.lastAppliedSeq, 161)
         XCTAssertEqual(state.pendingResumeSeq, 200)
         // A stale ack behind the watermark changes nothing.
-        state.observeData(seq: 200)
+        state.observeData(seq: 200, length: 39)
         state.observeResumeAck(seq: 150, deltaBytes: 5)
         XCTAssertEqual(state.lastAppliedSeq, 200)
         XCTAssertNil(state.pendingResumeSeq)
     }
 
-    func testDataAlreadyCoveredIsDropped() {
+    func testResumeAckIsIgnoredWhileASnapshotIsNeeded() {
         var state = KoreTerminalSyncState()
-        state.observeViewport(seq: 50)
-        XCTAssertFalse(state.observeData(seq: 40), "bytes inside the snapshot")
-        XCTAssertFalse(state.observeData(seq: 50))
-        XCTAssertTrue(state.observeData(seq: 60))
-        XCTAssertFalse(state.observeData(seq: 60), "a repeated frame")
-        XCTAssertTrue(state.observeData(seq: 0), "untracked data is always applied")
-        XCTAssertEqual(state.lastAppliedSeq, 60)
+        XCTAssertFalse(state.observeResumeAck(seq: 300, deltaBytes: 0))
+        XCTAssertTrue(state.needsFullSnapshot, "an ack must not unlock a pane that has no screen")
+        XCTAssertEqual(state.lastAppliedSeq, 0)
+    }
+
+    func testInputCounterCanContinue() {
+        var input = KoreInputTrackingState(nextClientSeq: 41)
+        XCTAssertEqual(input.enqueue(Data("x".utf8))?.clientSeq, 41)
+        XCTAssertEqual(input.nextClientSeq, 42)
+        XCTAssertEqual(KoreInputTrackingState(nextClientSeq: 0).nextClientSeq, 1)
+    }
+
+    func testEmptyAltScreenPageKeepsPaging() throws {
+        var state = KoreScrollbackState()
+        _ = state.beginLoadPage()
+        let empty = try JSONDecoder().decode(KoreScrollbackChunk.self, from: Data(#"{"start_line":0,"total_lines":0,"lines":[]}"#.utf8))
+        XCTAssertFalse(state.merge(empty))
+        XCTAssertTrue(state.hasMore)
+        XCTAssertFalse(state.isLoadingPage)
     }
 
     func testResumeAckPayloadDecoding() throws {
