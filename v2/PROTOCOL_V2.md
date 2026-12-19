@@ -587,13 +587,25 @@ If the winning step matches several things, the result is `ambiguous`. So a wind
 
 `target.complete` lists labels (sorted ignoring case), window positions, and short IDs starting with a prefix, grouped by kind in `kinds` order (rex-api/target.complete.txt).
 
-CLI mapping: the `kore` CLI resolves every `-s`, `-w`, `-b`, and `-C` argument through `target.resolve` with `context.block_id = $KORE_BLOCK`. `not_found` exits 3. `ambiguous` exits 2 and prints the candidates with their `where` (Rex 1.0.1 exits 3; open question 16).
+CLI mapping: the `kore` CLI resolves every `-s`, `-w`, `-b`, and `-C` argument through `target.resolve` with `context.block_id = $KORE_BLOCK`. `not_found` exits 3. `ambiguous` exits 3 too, writes nothing to stdout, and prints the candidates on stderr, one per line, as Rex 1.0.1 does (rex-probe `ambiguous_kill`, `ambiguous_wait`, `ambiguous_session_inspect`).
 
 ### Errors and CLI exit codes
 
-Errors are `{"code","message","status"}` (study, rex-cli-study/03 §2.1). `ErrorCode::http_status` and `ErrorCode::cli_exit_code` encode this table. The exit codes use the CLI's existing five levels (`kore-cli/src/exit.rs`, matching Rex's, rex-cli-study/02 §5.3): 0 success, 1 runtime, 2 usage, 3 not found, 4 unreachable/auth/timeout.
+Errors are `{"code","message","status"}` (study, rex-cli-study/03 §2.1). `ErrorCode::http_status` and `ErrorCode::cli_exit_code` encode this table.
 
-The CLI classifies a failed call by `error.code`, never by HTTP status alone: several codes share a status but not a level (404 is `not_found`, 3, and `method_not_found`, 2; 409 is `conflict`, 1, and `client_unavailable`, 4). Over REST it reads the `{"error":{"code","message","status"}}` body and calls `cli_exit_code_for_rest`, which falls back to the status (`cli_exit_code_for_status`, today's `exit.rs` table plus 502, 503 and 413) only when the body has no code, such as a proxy's error page or a v2.0 string error. Over `/ws` it uses the response's `error.code`. An unknown code exits 1. Today's `exit.rs` maps by status only, so it changes with v2.1: `HttpStatusError` must keep the body's code. Every error Kore v2.1 itself returns has a code, so the status fallback only sees code-less bodies, such as a proxy's page or a v2.0 auth failure; that is why it keeps mapping 403 to 4 while Kore's own `refused` exits 1.
+CLI exit codes follow Rex 1.0.1 exactly where it was measured (rex-probe `b_exit_codes.json` and `d_limits.json`; the CLI spec's §1.5, `docs/CLI_PARITY.md`, gives the same table). The rule: an error the CLI finds in its own command line exits 2; a target that resolves to nothing or to several things, and an error code that names nothing (`not_found`, `session_not_found`, `method_not_found`), exit 3; no reachable server exits 4; every other error the server returns, `bad_request` and `conflict` included, exits 1. So a server error never exits 2. `cli_exit` holds the levels that don't come from an error code:
+
+| Exit | When | Basis |
+|---|---|---|
+| 0 | success; also `help <unknown topic>` and `send-key G` | measured |
+| 1 | a server error other than the 3s below: `bad_request` (`swap A A`, `api call session.new_window` without `layout`), `conflict` (every limit), and the rest of the codes in the table below | measured for `bad_request` and `conflict`; Rex's rule for the others |
+| 2 | the CLI rejects its own command line before sending anything: an unknown flag or shorthand, `split --ratio 0`, a 129-character label, an unknown key name for `send-key` | measured |
+| 3 | a target that is not found or ambiguous; `not_found`, `session_not_found`, `method_not_found` (`api call does.not.exist`) | measured for targets and `method_not_found`; Rex's rule for the two codes returned by a method |
+| 4 | no server at the address and autostart off; Kore's `unauthorized` and `host_unreachable`; a code-less 401, 403, 408, 502, 503, or 504 | measured for no server; Kore choice for the rest |
+| 130 | `kore events` stopped by an interrupt, with `Error: interrupted` on stderr | measured |
+| the program's | `kore run --wait`, `kore split --wait`, `kore wait`: the program's exit status, with `Error: exit status <n>` on stderr when it isn't 0 | measured |
+
+The CLI classifies a failed call by `error.code`, not by HTTP status alone. Over REST it reads the `{"error":{"code","message","status"}}` body and calls `cli_exit_code_for_rest`; over `/ws` it uses the response's `error.code`. An unknown code exits 1. Only a body with no code, such as a proxy's error page or a v2.0 string error, falls back to the status (`cli_exit_code_for_status`): 401, 403, 408, 502, 503, and 504 are transport failures (4), 404 and 410 name nothing (3), and any other status is a server error (1). That is why a code-less 403 or 504 exits 4 while Kore's own `refused` and `timeout` exit 1. Today's `exit.rs` maps by status only and maps 400 to 2, so it changes with v2.1 (agy, PR #9): `HttpStatusError` must keep the body's code.
 
 Order of checks, the same over `/ws` and REST:
 1. An unknown method or block method fails with `method_not_found`.
@@ -603,28 +615,28 @@ Order of checks, the same over `/ws` and REST:
 5. A missing attachment fails per `MethodSpec::attach` (`conflict`, or `bad_request` for `own_block` and `disown_block`).
 6. Then the method's own checks, as its row lists.
 
-Every method that takes a `session_id` can fail with `session_not_found` (3) and, per `MethodSpec::attach`, `conflict` (1) or `bad_request` (2), and every method can fail with `bad_request` (2) for a payload that doesn't parse. The Errors columns below list only the method's own errors on top of these.
+Every method that takes a `session_id` can fail with `session_not_found` (3) and, per `MethodSpec::attach`, `conflict` (1) or `bad_request` (1), and every method can fail with `bad_request` (1) for a payload that doesn't parse. The Errors columns below list only the method's own errors on top of these.
 
 | Code | HTTP | Exit | Typical cause |
 |---|---|---|---|
-| `bad_request` | 400 | 2 | malformed layout, bad ratio or bounds, both or neither of two exclusive fields, `keep_last` refusal |
-| `not_supported` | 400 | 2 | client declined an action it doesn't offer |
-| `revision_too_low` | 400 | 2 | API revision mismatch |
-| `unauthorized` (Kore) | 401 | 4 | missing or wrong token |
+| `bad_request` | 400 | 1 | malformed layout, bad ratio or bounds, both or neither of two exclusive fields, `keep_last` refusal (measured: exit 1) |
+| `not_supported` | 400 | 1 | client declined an action it doesn't offer |
+| `revision_too_low` | 400 | 1 | API revision mismatch |
+| `unauthorized` (Kore) | 401 | 4 | missing or wrong token: the CLI can't reach a server that will talk to it |
 | `refused` | 403 | 1 | another client deliberately declined an action; or the caller's principal may not call the method (`MethodSpec::access`: a share principal outside its allowlist, `server.config_reload` off the local socket), which Rex also answers with 403. Both exit 1: a deliberate refusal, not a failed login |
 | `not_found` | 404 | 3 | window, layer, block, client, or flavor unknown |
-| `method_not_found` | 404 | 2 | unknown method or block method |
+| `method_not_found` | 404 | 3 | unknown method or block method (measured: exit 3) |
 | `session_not_found` | 404 | 3 | unknown session |
-| `conflict` | 409 | 1 | not attached; limits ("Limits"); session has no windows; wrong creator for a full-name block method |
-| `client_unavailable` | 409 | 4 | target client reconnecting, queue full, or gone |
-| `too_large` | 413 | 2 | message over the limit |
+| `conflict` | 409 | 1 | not attached; limits ("Limits", measured: exit 1); session has no windows; wrong creator for a full-name block method |
+| `client_unavailable` | 409 | 1 | target client reconnecting, queue full, or gone |
+| `too_large` | 413 | 1 | message over the limit |
 | `host_unreachable` (Kore) | 502 | 4 | a federated block's node is down |
-| `timeout` | 504 | 4 | `client.perform` or Lua action timed out |
+| `timeout` | 504 | 1 | `client.perform` or Lua action timed out |
 | `internal` (and unknown codes) | 500 | 1 | server bug |
 
 Limits. Kore enforces Rex 1.0.1's defaults, measured on a live instance (rex-probe; `rex server --help` lists them as `--max-sessions`, `--max-windows`, `--max-panes`, `--max-blocks`): 64 sessions per daemon, 64 windows per session, 64 panes (placed blocks, tiled and floating) per window, and 1024 blocks per daemon, counting every block in its store and its undo holds wherever it runs. Each is configurable, 0 for no limit (`ServerLimits`). A create that would exceed one fails with `conflict` (409, exit 1) and Rex's message, such as `server already has its maximum of 64 sessions; destroy one before creating another` or `limit reached: window window:<uuid> would have 65 panes, more than its maximum of 64; close a pane or use another window`. The check runs before anything is created, so a layout that doesn't fit creates nothing.
 
-Commands that wait for a program (`kore run --wait`, `kore wait`) exit with the program's exit code instead, as Rex's `rex wait` does (study, rex-cli-study/03 §4.3).
+Commands that wait for a program (`kore run --wait`, `kore split --wait`, `kore wait`) exit with the program's exit code instead, as Rex's do (rex-probe `run_wait_exit7_json`, `run_wait_exit300_human`, `wait_json`).
 
 ### Kore surface
 
@@ -636,47 +648,47 @@ Session lifecycle and attachment
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.create` | REST | `{label?, initial_windows?: [{layout, window_label?}], idempotency_key?}` -> `{session_id, initial_windows?: [{window_id, block_ids, revision}]}` | `bad_request` (2) malformed layout or ambiguous `host`; `not_found` (3) flavor or `host`; `conflict` (1) session limit; `host_unreachable` (4) remote `host` | rex-api/session.create.txt |
+| `session.create` | REST | `{label?, initial_windows?: [{layout, window_label?}], idempotency_key?}` -> `{session_id, initial_windows?: [{window_id, block_ids, revision}]}` | `bad_request` (1) malformed layout or ambiguous `host`; `not_found` (3) flavor or `host`; `conflict` (1) session limit; `host_unreachable` (4) remote `host` | rex-api/session.create.txt |
 | `session.destroy` | REST | `{session_id, undoable?}` -> `{}` | `session_not_found` (3); `conflict` (1) not attached | rex-api/session.destroy.txt |
 | `session.list` | REST | `{}` -> `{sessions: [{session_id, label}]}` | none | rex-api/session.list.txt |
-| `session.move` | REST | `{session_id, before_session_id?}` -> `{}` | `bad_request` (2) before itself; `session_not_found` (3); `conflict` (1) | rex-api/session.move.txt |
-| `session.set_label` | REST | `{session_id, label?}` -> `{revision}` | `bad_request` (2) label rules | rex-api/session.set_label.txt |
+| `session.move` | REST | `{session_id, before_session_id?}` -> `{}` | `bad_request` (1) before itself; `session_not_found` (3); `conflict` (1) | rex-api/session.move.txt |
+| `session.set_label` | REST | `{session_id, label?}` -> `{revision}` | `bad_request` (1) label rules | rex-api/session.set_label.txt |
 | `session.view` | REST | `{session_id}` -> `SessionView` | `session_not_found` (3); `conflict` (1) | rex-api/session.view.txt |
 | `session.list_blocks` | REST | `{session_id}` -> `{blocks: [{block_id, label, creator_name, flavor, host_id, placement, window_id?, owner?, reachable?, node_id?}]}` sorted by `block_id` | `session_not_found` (3) | rex-api/session.list_blocks.txt |
 | `session.list_clients` | REST | `{session_id}` -> `{clients: [ClientInfo]}` in attach order | `session_not_found` (3) | rex-api/session.list_clients.txt |
 | `session.help` | REST | `{session_id}` -> `help.all` document with an `http` field, limited to the session | `session_not_found` (3) | rex-api/session.help.txt |
 | `session.attach` | WS | `{session_id}` -> `{client_id, view}` | `session_not_found` (3) | rex-api/session.attach.txt |
-| `session.attach_all` | WS | `{event_scope}` -> `{sessions}` | `bad_request` (2) scope | rex-api/session.attach_all.txt |
-| `session.bootstrap` | WS | `{event_scope, attach_session_ids?, preferred_session_id?, data_tickets?: [{creator_name, data_ref_id, subprotocol?}]}` -> `{client_id, server_status, attach_all, selected_session, attached_sessions?, data_tickets?}` | `bad_request` (2); `session_not_found` (3) selected session destroyed mid-call | rex-api/session.bootstrap.txt |
+| `session.attach_all` | WS | `{event_scope}` -> `{sessions}` | `bad_request` (1) scope | rex-api/session.attach_all.txt |
+| `session.bootstrap` | WS | `{event_scope, attach_session_ids?, preferred_session_id?, data_tickets?: [{creator_name, data_ref_id, subprotocol?}]}` -> `{client_id, server_status, attach_all, selected_session, attached_sessions?, data_tickets?}` | `bad_request` (1); `session_not_found` (3) selected session destroyed mid-call | rex-api/session.bootstrap.txt |
 | `session.detach` | WS | `{session_id}` -> `{}` | none | rex-api/session.detach.txt |
 
 Windows
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.new_window` O | REST | `{session_id, layout, window_label?, focus?, idempotency_key?}` -> `{window_id, block_ids, revision}` | `bad_request` (2) missing or malformed layout; `not_found` (3) flavor; `conflict` (1) limits; `host_unreachable` (4) remote `host` | rex-api/session.new_window.txt |
+| `session.new_window` O | REST | `{session_id, layout, window_label?, focus?, idempotency_key?}` -> `{window_id, block_ids, revision}` | `bad_request` (1) missing or malformed layout; `not_found` (3) flavor; `conflict` (1) limits; `host_unreachable` (4) remote `host` | rex-api/session.new_window.txt |
 | `session.close_window` O | REST | `{session_id, window_id?, undoable?}` -> `{revision}` | `not_found` (3); `conflict` (1) no windows | rex-api/session.close_window.txt |
 | `session.focus_window` O | REST | `{session_id, window_id}` -> `{revision}` | `not_found` (3) | rex-api/session.focus_window.txt |
 | `session.focus_next_window` O, `session.focus_previous_window` O | REST | `{session_id, wrap?}` -> `{revision}` | `conflict` (1) no windows | rex-api/session.focus_next_window.txt, rex-api/session.focus_previous_window.txt |
-| `session.move_window` O | REST | `{session_id, window_id, before_window_id?}` -> `{revision}` | `bad_request` (2) before itself; `not_found` (3) | rex-api/session.move_window.txt |
-| `session.set_window_label` | REST | `{session_id, window_id, label?}` -> `{revision}` | `bad_request` (2); `not_found` (3) | rex-api/session.set_window_label.txt |
-| `session.transfer_window` O | REST | `{session_id, window_id, to_session_id, before_window_id?, focus?}` -> `{revision, to_revision}` | `bad_request` (2) same session; `not_found` (3); `session_not_found` (3); `conflict` (1) limit or block busy | rex-api/session.transfer_window.txt |
+| `session.move_window` O | REST | `{session_id, window_id, before_window_id?}` -> `{revision}` | `bad_request` (1) before itself; `not_found` (3) | rex-api/session.move_window.txt |
+| `session.set_window_label` | REST | `{session_id, window_id, label?}` -> `{revision}` | `bad_request` (1); `not_found` (3) | rex-api/session.set_window_label.txt |
+| `session.transfer_window` O | REST | `{session_id, window_id, to_session_id, before_window_id?, focus?}` -> `{revision, to_revision}` | `bad_request` (1) same session; `not_found` (3); `session_not_found` (3); `conflict` (1) limit or block busy | rex-api/session.transfer_window.txt |
 
 Splits, blocks, and panes
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.new_split` O | REST | `{session_id, direction, side, layout, anchor_id?, window_id?, ratio?, focus?, idempotency_key?}` -> `{anchor_id, block_ids, split_ids, revision}` | `bad_request` (2) both anchors, ratio, layout; `not_found` (3) anchor or flavor; `conflict` (1) no windows or limits; `host_unreachable` (4) remote `host` | rex-api/session.new_split.txt |
-| `session.new_block` | REST | `{session_id, flavor, label?, options?, idempotency_key?, host?}` -> `{block_id, revision}` | `bad_request` (2); `not_found` (3) flavor; `conflict` (1) limit; `host_unreachable` (4) | rex-api/session.new_block.txt |
+| `session.new_split` O | REST | `{session_id, direction, side, layout, anchor_id?, window_id?, ratio?, focus?, idempotency_key?}` -> `{anchor_id, block_ids, split_ids, revision}` | `bad_request` (1) both anchors, ratio, layout; `not_found` (3) anchor or flavor; `conflict` (1) no windows or limits; `host_unreachable` (4) remote `host` | rex-api/session.new_split.txt |
+| `session.new_block` | REST | `{session_id, flavor, label?, options?, idempotency_key?, host?}` -> `{block_id, revision}` | `bad_request` (1); `not_found` (3) flavor; `conflict` (1) limit; `host_unreachable` (4) | rex-api/session.new_block.txt |
 | `session.describe_block` | REST | `{session_id, block_id}` -> `{block: BlockListing, api?: {methods, events}}` | `not_found` (3) | rex-api/session.describe_block.txt |
 | `session.detach_block` O | REST | `{session_id, block_id}` -> `{revision}` | `not_found` (3) | rex-api/session.detach_block.txt |
-| `session.move_block` O | REST | `{session_id, block_id, anchor_block_id, direction?, side?, ratio?}` -> `{created_split_id, removed_split_id?, revision}` | `bad_request` (2) same block or ratio; `not_found` (3); `conflict` (1) limit | rex-api/session.move_block.txt |
-| `session.swap_blocks` O | REST | `{session_id, block_id, other_block_id}` -> `{revision}` | `bad_request` (2) same block; `not_found` (3) detached | rex-api/session.swap_blocks.txt |
-| `session.resize_pane` O | REST | `{session_id, direction, before_block_id, after_block_id, ratio}` -> `{revision}` | `bad_request` (2) same block, ratio, no matching split; `not_found` (3) | rex-api/session.resize_pane.txt |
-| `session.zoom_block` O | REST | `{session_id, block_id?, window_id?, zoom?}` -> `{block_id, zoomed, revision}` | `bad_request` (2) both; `not_found` (3); `conflict` (1) no windows | rex-api/session.zoom_block.txt |
-| `session.set_block_label` | REST | `{session_id, block_id, label?}` -> `{revision}` | `bad_request` (2) missing `block_id` or label rules; `not_found` (3) | rex-api/session.set_block_label.txt |
-| `session.own_block` O | WS | `{session_id, block_ids?, mode?: take\|request}` -> `{blocks: [{block_id, owner?}]}` | `bad_request` (2) mode, unknown block, not joined | rex-api/session.own_block.txt |
-| `session.disown_block` O | WS | `{session_id, block_ids?}` -> `{blocks: [{block_id, owner?}]}` | `bad_request` (2) | rex-api/session.disown_block.txt |
+| `session.move_block` O | REST | `{session_id, block_id, anchor_block_id, direction?, side?, ratio?}` -> `{created_split_id, removed_split_id?, revision}` | `bad_request` (1) same block or ratio; `not_found` (3); `conflict` (1) limit | rex-api/session.move_block.txt |
+| `session.swap_blocks` O | REST | `{session_id, block_id, other_block_id}` -> `{revision}` | `bad_request` (1) same block; `not_found` (3) detached | rex-api/session.swap_blocks.txt |
+| `session.resize_pane` O | REST | `{session_id, direction, before_block_id, after_block_id, ratio}` -> `{revision}` | `bad_request` (1) same block, ratio, no matching split; `not_found` (3) | rex-api/session.resize_pane.txt |
+| `session.zoom_block` O | REST | `{session_id, block_id?, window_id?, zoom?}` -> `{block_id, zoomed, revision}` | `bad_request` (1) both; `not_found` (3); `conflict` (1) no windows | rex-api/session.zoom_block.txt |
+| `session.set_block_label` | REST | `{session_id, block_id, label?}` -> `{revision}` | `bad_request` (1) missing `block_id` or label rules; `not_found` (3) | rex-api/session.set_block_label.txt |
+| `session.own_block` O | WS | `{session_id, block_ids?, mode?: take\|request}` -> `{blocks: [{block_id, owner?}]}` | `bad_request` (1) mode, unknown block, not joined | rex-api/session.own_block.txt |
+| `session.disown_block` O | WS | `{session_id, block_ids?}` -> `{blocks: [{block_id, owner?}]}` | `bad_request` (1) | rex-api/session.disown_block.txt |
 
 Focus
 
@@ -691,48 +703,48 @@ Floating layers
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `session.new_layer` O | REST | `{session_id, bounds, layout, window_id?, focus?, idempotency_key?}` -> `{layer_id, block_ids, revision}` | `bad_request` (2) bounds or layout; `not_found` (3); `conflict` (1); `host_unreachable` (4) remote `host` | rex-api/session.new_layer.txt |
-| `session.float_block` O | REST | `{session_id, block_id, bounds}` -> `{layer_id, revision}` | `bad_request` (2) already floating or bounds; `not_found` (3) | rex-api/session.float_block.txt |
-| `session.close_layer` O | REST | `{session_id, layer_id}` -> `{revision}` | `bad_request` (2) tiled layer; `not_found` (3) | rex-api/session.close_layer.txt |
-| `session.raise_layer` O, `session.lower_layer` O | REST | `{session_id, layer_id, relative_layer_id?}` -> `{revision}` | `bad_request` (2) tiled, same, other window; `not_found` (3) | rex-api/session.raise_layer.txt, rex-api/session.lower_layer.txt |
-| `session.resize_layer` O | REST | `{session_id, layer_id, bounds}` -> `{revision}` | `bad_request` (2); `not_found` (3) | rex-api/session.resize_layer.txt |
-| `session.set_layer_state` O | REST | `{session_id, layer_id, state: normal\|minimized, focus?}` -> `{revision}` | `bad_request` (2) tiled minimize, last visible, bad combination; `not_found` (3) | rex-api/session.set_layer_state.txt |
+| `session.new_layer` O | REST | `{session_id, bounds, layout, window_id?, focus?, idempotency_key?}` -> `{layer_id, block_ids, revision}` | `bad_request` (1) bounds or layout; `not_found` (3); `conflict` (1); `host_unreachable` (4) remote `host` | rex-api/session.new_layer.txt |
+| `session.float_block` O | REST | `{session_id, block_id, bounds}` -> `{layer_id, revision}` | `bad_request` (1) already floating or bounds; `not_found` (3) | rex-api/session.float_block.txt |
+| `session.close_layer` O | REST | `{session_id, layer_id}` -> `{revision}` | `bad_request` (1) tiled layer; `not_found` (3) | rex-api/session.close_layer.txt |
+| `session.raise_layer` O, `session.lower_layer` O | REST | `{session_id, layer_id, relative_layer_id?}` -> `{revision}` | `bad_request` (1) tiled, same, other window; `not_found` (3) | rex-api/session.raise_layer.txt, rex-api/session.lower_layer.txt |
+| `session.resize_layer` O | REST | `{session_id, layer_id, bounds}` -> `{revision}` | `bad_request` (1); `not_found` (3) | rex-api/session.resize_layer.txt |
+| `session.set_layer_state` O | REST | `{session_id, layer_id, state: normal\|minimized, focus?}` -> `{revision}` | `bad_request` (1) tiled minimize, last visible, bad combination; `not_found` (3) | rex-api/session.set_layer_state.txt |
 
 Blocks, data, and creators
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `block.close` O | REST | `{session_id, block_id? \| window_id?, keep_last?, undoable?}` -> `{block_id, revision}` | `bad_request` (2) both or neither, keep_last; `not_found` (3) | rex-api/block.close.txt |
-| `block.event` O | REST | `{session_id, block_id, event: {type: key\|paste\|mouse\|wheel\|focus, payload?}, client_seq?}` -> `{}` | `bad_request` (2) type or payload; `not_found` (3) | rex-api/block.event.txt |
-| `block.method` | REST | `{session_id, block_id, method, args?}` -> the block method's result | `method_not_found` (2); `bad_request` (2) args; `not_found` (3); `host_unreachable` (4) | rex-api/block.method.txt |
+| `block.close` O | REST | `{session_id, block_id? \| window_id?, keep_last?, undoable?}` -> `{block_id, revision}` | `bad_request` (1) both or neither, keep_last; `not_found` (3) | rex-api/block.close.txt |
+| `block.event` O | REST | `{session_id, block_id, event: {type: key\|paste\|mouse\|wheel\|focus, payload?}, client_seq?}` -> `{}` | `bad_request` (1) type or payload; `not_found` (3) | rex-api/block.event.txt |
+| `block.method` | REST | `{session_id, block_id, method, args?}` -> the block method's result | `method_not_found` (3); `bad_request` (1) args; `not_found` (3); `host_unreachable` (4) | rex-api/block.method.txt |
 | `<creator>.<method>` | REST | `{session_id, block_id, args?}` -> result | as `block.method`, plus `conflict` (1) wrong creator | rex-api/block.method.txt |
 | `block_creator.list` | REST | `{}` -> `{creators: [{name, title, description, flavors, api, host_id?, features?}]}` | none | rex-api/block_creator.list.txt |
-| `data.connect` | WS | `{session_id, block_id, data_ref_id, subprotocol?}` -> `{ticket, expires_in_ms}` | `conflict` (1) not joined; `bad_request` (2); `not_found` (3) | rex-api/data.connect.txt |
+| `data.connect` | WS | `{session_id, block_id, data_ref_id, subprotocol?}` -> `{ticket, expires_in_ms}` | `conflict` (1) not joined; `bad_request` (1); `not_found` (3) | rex-api/data.connect.txt |
 
 Clients
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
 | `client.list` | REST | `{kinds?, session_id?}` -> `{clients: [ClientInfo + session_ids]}` | none | rex-api/client.list.txt |
-| `client.inspect` | REST | `{client_id}` -> `{client, actions?}` | `bad_request` (2); `not_found` (3) | rex-api/client.inspect.txt |
-| `client.set_label` | WS | `{label}` -> `{}` | `bad_request` (2) over 64 bytes, control char, `client_id` sent | rex-api/client.set_label.txt |
-| `client.undo_close` O | WS | `{}` -> `{session_id?, window_id?, block_id?}` | `not_found` (3) nothing to undo; `bad_request` (2) `client_id` sent | rex-api/client.undo_close.txt |
-| `client.perform` | REST | `{client_id, action, args?, origin?, session_id?, block_id?, timeout_ms?}` -> `{performed_by, result?}`; `timeout_ms` defaults to 10000 and values over 30000 count as 30000, however large (`effective_timeout_ms`) | `bad_request` (2); `not_found` (3); `not_supported` (2); `refused` (1); `client_unavailable` (4); `timeout` (4) | rex-api/client.perform.txt |
-| `client.reply` | WS | `{call_id, result? \| error?: {code, message}}` -> `{}` | `bad_request` (2) both or neither; `not_found` (3) unknown call | rex-api/client.reply.txt |
-| `client.keymap`, `client.action` O, `client.key` O, `client.set_script` | WS | as Rex | `not_supported` (2) until the mlua runtime lands (open question 6, resolved) | rex-api/client.keymap.txt, rex-api/client.action.txt, rex-api/client.key.txt, rex-api/client.set_script.txt |
+| `client.inspect` | REST | `{client_id}` -> `{client, actions?}` | `bad_request` (1); `not_found` (3) | rex-api/client.inspect.txt |
+| `client.set_label` | WS | `{label}` -> `{}` | `bad_request` (1) over 64 bytes, control char, `client_id` sent | rex-api/client.set_label.txt |
+| `client.undo_close` O | WS | `{}` -> `{session_id?, window_id?, block_id?}` | `not_found` (3) nothing to undo; `bad_request` (1) `client_id` sent | rex-api/client.undo_close.txt |
+| `client.perform` | REST | `{client_id, action, args?, origin?, session_id?, block_id?, timeout_ms?}` -> `{performed_by, result?}`; `timeout_ms` defaults to 10000 and values over 30000 count as 30000, however large (`effective_timeout_ms`) | `bad_request` (1); `not_found` (3); `not_supported` (1); `refused` (1); `client_unavailable` (1); `timeout` (1) | rex-api/client.perform.txt |
+| `client.reply` | WS | `{call_id, result? \| error?: {code, message}}` -> `{}` | `bad_request` (1) both or neither; `not_found` (3) unknown call | rex-api/client.reply.txt |
+| `client.keymap`, `client.action` O, `client.key` O, `client.set_script` | WS | as Rex | `not_supported` (1) until the mlua runtime lands (open question 6, resolved) | rex-api/client.keymap.txt, rex-api/client.action.txt, rex-api/client.key.txt, rex-api/client.set_script.txt |
 
 Targets, server, and hosts
 
 | Method | Surface | Request -> Response | Errors (exit) | Source |
 |---|---|---|---|---|
-| `target.resolve` | REST | `{kinds, queries, context?, scope?}` -> `{results: [{query, status, target?, candidates?, reason?}]}` | `bad_request` (2) | rex-api/target.resolve.txt |
-| `target.complete` | REST | `{kinds, prefix, context?, scope?}` -> `{completions: [{value, form, target}]}` | `bad_request` (2) | rex-api/target.complete.txt |
+| `target.resolve` | REST | `{kinds, queries, context?, scope?}` -> `{results: [{query, status, target?, candidates?, reason?}]}` | `bad_request` (1) | rex-api/target.resolve.txt |
+| `target.complete` | REST | `{kinds, prefix, context?, scope?}` -> `{completions: [{value, form, target}]}` | `bad_request` (1) | rex-api/target.complete.txt |
 | `server.status` | REST | `{}` -> `{pid, instance_id, host_id?, started_at, exit_empty, session_count, config, api_revision?, api_min_revision?, listeners?, version?, boot_id?, node_id?}`. `host_id` is optional, as in Rex. Kore never sends Rex's `tailscale` and `pairing`; `version`, `boot_id`, and `node_id` are Kore-only | none | rex-api/server.status.txt |
 | `server.version`, `server.whoami` | REST | `{}` -> `{rex_version, platform, dirty, commit?, built_at?, api_revision?, api_min_revision?}` (`ServerVersion`) and `{}` -> `{principal, account?}` (`ServerWhoami`), as Rex. Kore puts its own version, as `kore version` prints it, in `rex_version`, and its own API revisions | none | rex-api/server.version.txt, rex-api/server.whoami.txt |
 | `server.config_reload` | REST, local only | `{}` -> `{generation, diagnostics}` (`diagnostics` required, empty when none); a file that fails to load doesn't fail the call. Sends `keymap_changed` to every client, and `hosts_changed` if the host list changed. Rex accepts it only over the local socket (`Local: true`); elsewhere, including Kore's TCP REST, it fails with `refused` (403) | `refused` (1) | rex-api/server.config_reload.txt |
 | `server.stop` | REST, owner only | `{if_idle?}` -> `{}` (`ServerStopRequest`) | `conflict` (1) busy with `if_idle`; `refused` (1) share principal | study |
 | `hosts.list` | REST | `{}` -> `{hosts: [HostEntry], hash, diagnostics?}` | `conflict` (1) broken store | rex-api/hosts.list.txt |
-| `hosts.put`, `hosts.remove` | REST, owner only | `{host}` -> `{host, hash}` and `{id?}` -> `{removed, hash}` as Rex (`HostsPutRequest`, `HostsRemoveRequest`); replace `POST /api/v2/peers` and `/api/v2/peers/register` ("Multi-node federation"). `online` and `node_id` in a put are dropped. A put or remove that changes the list sends `hosts_changed` to every client; removing an absent host is not an error | `bad_request` (2) a field fails a check or a malformed `id`; `conflict` (1) duplicate label ignoring case, or a broken host store; `not_supported` (2) no state directory; `too_large` (2) the store would exceed 1 MiB; `refused` (1) share principal | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
+| `hosts.put`, `hosts.remove` | REST, owner only | `{host}` -> `{host, hash}` and `{id?}` -> `{removed, hash}` as Rex (`HostsPutRequest`, `HostsRemoveRequest`); replace `POST /api/v2/peers` and `/api/v2/peers/register` ("Multi-node federation"). `online` and `node_id` in a put are dropped. A put or remove that changes the list sends `hosts_changed` to every client; removing an absent host is not an error | `bad_request` (1) a field fails a check or a malformed `id`; `conflict` (1) duplicate label ignoring case, or a broken host store; `not_supported` (1) no state directory; `too_large` (1) the store would exceed 1 MiB; `refused` (1) share principal | rex-api/hosts.put.txt, rex-api/hosts.remove.txt |
 | `help.all` | REST | `{}` -> `{methods, block_types}` generated from `METHODS` and creator schemas | none | rex-api/help.all.txt |
 
 Not provided by Kore. Calls fail with `method_not_found`; flavors of a missing creator aren't in `block_creator.list`, so creating one fails with `not_found`.
@@ -783,7 +795,7 @@ Object model and events
 Methods and errors
 - REST: `POST /api/v2/call/<method>` and the read-only aliases, with a REST call acting as a short-lived `attach_all` client ("Kore surface"). Rex's HTTP surface is its two WebSocket endpoints plus `/api/help` and `/llms.txt` (study).
 - Access: `server.stop`, `hosts.put`, and `hosts.remove` are owner-only, an added restriction; `server.config_reload` is local-only as in Rex. Share-link principals may call only the share allowlist, on the shared session and block, with read-only data streams and only that session's events ("Web client"). Peer daemons may call only `server.status`, `server.version`, and `server.whoami`. A CLI in a remote block is relayed by its node as a `peer` principal with transport `relay` ("Environment of a new shell").
-- Error codes `unauthorized` and `host_unreachable` are Kore-only. CLI exit levels follow `cli_exit_code`.
+- Error codes `unauthorized` and `host_unreachable` are Kore-only, and exit 4. Every other exit level is Rex's (`cli_exit_code`, "Errors and CLI exit codes").
 - Not provided: `server.pairing.*`, `server.tailscale.*`, `server.apple.*`, and the `com.superlogical.fs`, `com.superlogical.tunnel`, and `com.superlogical.onboarding` creators ("Not provided by Kore").
 - `client.keymap`, `client.action`, `client.key`, and `client.set_script` return `not_supported` until the mlua runtime lands (open question 6).
 - `program_resume_records` always returns no records (no OSC 7577 yet).
@@ -865,10 +877,10 @@ Numbers stay stable across revisions of this draft, and "open question N" elsewh
 - Q9. REST calls act as transient `attach_all` clients. Should `undoable` work over REST (with a server-side owner such as the CLI's `instance_id`), so `kore kill` can be undone?
 - Q12. `selection_copied` and `url_clicked`. Rex's schemas describe them as sent when the user finishes a mouse selection or clicks a link in the terminal (rex-probe `api.events`), which means Rex's server sees mouse selections and clicks. Kore's clients handle both themselves, so Kore doesn't send them. Should Kore report them to the server for scripts?
 - Q13. Program exit, narrowed. Rex's `exit` option values and its quick-failure threshold are still unknown; the draft uses `close` / `keep_open` and 5 seconds. (Input to a kept block is settled: accepted and discarded, as Rex does.)
-- Q16. CLI exit codes (new). Rex 1.0.1's CLI (rex-probe) exits 3 for an `ambiguous` target, where the draft says 2; exits 1 for a server `bad_request` (`swap` of a block with itself: `status=400 code=bad_request`), where `ErrorCode::cli_exit_code` says 2, keeping 2 for errors the CLI finds itself (an unknown flag, a ratio out of range, a label over 128 characters); and exits 3 for `method_not_found` (`api call does.not.exist`), where the draft says 2. Not found (3), unreachable (4), and `conflict` (1) match. Should Kore's CLI follow Rex's levels exactly? This touches `kore-cli/src/exit.rs` and the CLI spec, so this revision doesn't change the table.
 
 Resolved in this revision:
 
+- Q16. CLI exit codes. Follow Rex 1.0.1's measured levels exactly (decided on PR #5 after the probe): ambiguous targets and `method_not_found` exit 3, a server `bad_request` exits 1, and 2 is only for the CLI's own command-line errors ("Errors and CLI exit codes").
 - Q4. Session home. A session is pinned to the daemon that created it, its home; the home never moves (agy, server-side review of round 3). While the home is down, its sessions are unavailable: other daemons hold no copy. Their blocks on live nodes keep running as `foreign` PTYs, never reaped while the home is away (boot step 4), and the home's step 5 list reconciles them when it returns. A home that never returns is cleaned up with `kore daemon reap --home`.
 - Q6. Keymaps and Lua. The end state is a scripting runtime on mlua (agy). Until it lands, `client.keymap`, `client.action`, `client.key`, and `client.set_script` return `not_supported`.
 - Q7. Limits. Use Rex 1.0.1's measured defaults: 64 sessions per server, 64 windows per session, 64 panes per window, 1024 blocks per server, each failing with 409 `conflict` (CLI exit 1), configurable with 0 for no limit (rex-probe; agy; "Limits").

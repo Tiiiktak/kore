@@ -4920,35 +4920,64 @@ impl ErrorCode {
         }
     }
 
-    /// The `kore` CLI exit code for this error: 1 runtime, 2 usage,
-    /// 3 not found, 4 unreachable/auth/timeout (the levels of
-    /// kore-cli/src/exit.rs). The CLI classifies by this code, read from the
-    /// response's `error.code`, never by HTTP status alone, because several
-    /// codes share a status with a different level (404 is both
-    /// `not_found`, 3, and `method_not_found`, 2).
+    /// The `kore` CLI exit code for this error, at Rex 1.0.1's measured
+    /// levels (rex-probe `b_exit_codes.json`, `d_limits.json`): something
+    /// that names nothing (`not_found`, `session_not_found`, and
+    /// `method_not_found`, like a target that doesn't resolve or is
+    /// ambiguous) exits 3, and every other error the server returns,
+    /// `bad_request` and `conflict` included, exits 1. Exit 2 is only for
+    /// errors the CLI finds in its own command line, never for a server
+    /// error. Kore's own `unauthorized` and `host_unreachable` exit 4, as no
+    /// reachable server does. The CLI classifies by this code, read from
+    /// the response's `error.code`, not by HTTP status alone: a code-less
+    /// 403 or 504 from a proxy is a transport failure (4,
+    /// [`cli_exit_code_for_status`]), while `refused` and `timeout` are
+    /// server answers (1).
     pub fn cli_exit_code(self) -> i32 {
         match self {
+            ErrorCode::NotFound | ErrorCode::SessionNotFound | ErrorCode::MethodNotFound => 3,
+            ErrorCode::Unauthorized | ErrorCode::HostUnreachable => 4,
             ErrorCode::BadRequest
             | ErrorCode::NotSupported
             | ErrorCode::RevisionTooLow
-            | ErrorCode::MethodNotFound
-            | ErrorCode::TooLarge => 2,
-            ErrorCode::NotFound | ErrorCode::SessionNotFound => 3,
-            ErrorCode::Unauthorized | ErrorCode::ClientUnavailable | ErrorCode::HostUnreachable | ErrorCode::Timeout => 4,
-            // Another client deliberately declined: a runtime outcome, not a
-            // transport or auth failure.
-            ErrorCode::Refused | ErrorCode::Conflict | ErrorCode::Internal => 1,
+            | ErrorCode::Refused
+            | ErrorCode::Conflict
+            | ErrorCode::ClientUnavailable
+            | ErrorCode::TooLarge
+            | ErrorCode::Timeout
+            | ErrorCode::Internal => 1,
         }
     }
 }
 
-/// The exit level for an HTTP status with no readable error code: the
-/// status table kore-cli/src/exit.rs uses today.
+/// Exit codes the CLI produces without a server error ([`ErrorCode::cli_exit_code`]
+/// covers those), at Rex 1.0.1's measured levels (rex-probe).
+pub mod cli_exit {
+    /// Success.
+    pub const OK: i32 = 0;
+    /// A server error other than "names nothing".
+    pub const SERVER_ERROR: i32 = 1;
+    /// The CLI rejected its own command line: an unknown flag or
+    /// shorthand, a ratio out of range, a label over 128 characters, an
+    /// unknown key name. Nothing is sent to the server.
+    pub const USAGE: i32 = 2;
+    /// A target that resolves to nothing, or to more than one thing.
+    pub const NOT_FOUND_OR_AMBIGUOUS: i32 = 3;
+    /// No server is reachable (and autostart is off).
+    pub const UNREACHABLE: i32 = 4;
+    /// `kore events` stopped by an interrupt.
+    pub const INTERRUPTED: i32 = 130;
+}
+
+/// The exit level for an HTTP status with no readable error code, such as
+/// a proxy's error page or a v2.0 string error. Auth and gateway statuses
+/// are transport failures (4); 404 and 410 name nothing (3); any other
+/// answer is a server error (1), as in Rex, where only the CLI's own
+/// command-line errors exit 2.
 pub fn cli_exit_code_for_status(status: u16) -> i32 {
     match status {
         401 | 403 | 408 | 502 | 503 | 504 => 4,
         404 | 410 => 3,
-        400 | 413 | 422 => 2,
         _ => 1,
     }
 }
@@ -7135,9 +7164,16 @@ mod tests {
         }
         assert_eq!(ErrorCode::NotFound.cli_exit_code(), 3);
         assert_eq!(ErrorCode::SessionNotFound.cli_exit_code(), 3);
-        assert_eq!(ErrorCode::BadRequest.cli_exit_code(), 2);
-        assert_eq!(ErrorCode::Conflict.cli_exit_code(), 1);
-        assert_eq!(ErrorCode::Timeout.cli_exit_code(), 4);
+        assert_eq!(ErrorCode::BadRequest.cli_exit_code(), 1, "rex-probe bad_arg_swap_same");
+        assert_eq!(ErrorCode::MethodNotFound.cli_exit_code(), 3, "rex-probe bad_arg_api_bad_method");
+        assert_eq!(ErrorCode::Conflict.cli_exit_code(), 1, "rex-probe d_limits");
+        assert_eq!(ErrorCode::Timeout.cli_exit_code(), 1);
+        // No server error ever exits 2: that level is the CLI's own.
+        assert!(ErrorCode::ALL.iter().all(|c| c.cli_exit_code() != cli_exit::USAGE));
+        assert_eq!(
+            (cli_exit::OK, cli_exit::SERVER_ERROR, cli_exit::USAGE, cli_exit::NOT_FOUND_OR_AMBIGUOUS, cli_exit::UNREACHABLE, cli_exit::INTERRUPTED),
+            (0, 1, 2, 3, 4, 130)
+        );
         assert_eq!(ErrorCode::Conflict.http_status(), 409);
         let unknown: ErrorCode = serde_json::from_str(r#""quota_exceeded""#).unwrap();
         assert_eq!(unknown, ErrorCode::Internal);
@@ -7204,19 +7240,19 @@ mod tests {
     fn cli_exit_codes_come_from_the_rest_error_code() {
         // The table in PROTOCOL_V2.md "Errors and CLI exit codes".
         let table = [
-            ("bad_request", 400, 2),
-            ("not_supported", 400, 2),
-            ("revision_too_low", 400, 2),
+            ("bad_request", 400, 1),
+            ("not_supported", 400, 1),
+            ("revision_too_low", 400, 1),
             ("unauthorized", 401, 4),
             ("refused", 403, 1),
             ("not_found", 404, 3),
-            ("method_not_found", 404, 2),
+            ("method_not_found", 404, 3),
             ("session_not_found", 404, 3),
             ("conflict", 409, 1),
-            ("client_unavailable", 409, 4),
-            ("too_large", 413, 2),
+            ("client_unavailable", 409, 1),
+            ("too_large", 413, 1),
             ("host_unreachable", 502, 4),
-            ("timeout", 504, 4),
+            ("timeout", 504, 1),
             ("internal", 500, 1),
         ];
         assert_eq!(table.len(), ErrorCode::ALL.len());
@@ -7228,12 +7264,13 @@ mod tests {
             assert_eq!(cli_exit_code_for_rest(status, &body), exit, "{name} over REST");
         }
         // Codes whose status alone gives a different level: only the code is right.
-        for (name, status) in [("method_not_found", 404), ("client_unavailable", 409), ("refused", 403)] {
+        for (name, status) in [("refused", 403), ("timeout", 504)] {
             let body = serde_json::to_vec(&json!({"error": {"code": name, "message": "m", "status": status}})).unwrap();
             assert_ne!(cli_exit_code_for_rest(status, &body), cli_exit_code_for_status(status), "{name}");
         }
         // No code: fall back to the status.
         assert_eq!(cli_exit_code_for_rest(502, b"Bad Gateway"), 4);
+        assert_eq!(cli_exit_code_for_rest(400, b"Bad Request"), 1, "a server answered: not a usage error");
         assert_eq!(cli_exit_code_for_rest(404, br#"{"ok":false,"error":"no such block"}"#), 3, "v2.0 string errors");
         assert_eq!(cli_exit_code_for_rest(500, br#"{"error":{"code":"quota_exceeded"}}"#), 1, "unknown code");
     }
