@@ -2491,6 +2491,16 @@ pub struct CreatorChangedPayload {
 }
 
 impl Event {
+    /// The snapshot state this event changes, for [`SeqTracker`]. Events
+    /// without one are never suppressed by a snapshot.
+    pub fn snapshot_scope(&self) -> Option<SnapshotScope> {
+        match self {
+            Event::SessionEvent(e) => Some(SnapshotScope::Session(e.session_id.clone())),
+            Event::SessionCreated(_) | Event::SessionDestroyed(_) | Event::SessionMoved(_) => Some(SnapshotScope::SessionList),
+            _ => None,
+        }
+    }
+
     /// Whether a connection receives this event. `attached` lists the
     /// sessions it joined with `session.attach` or `session.bootstrap`;
     /// `scope` is its `session.attach_all` scope, if it called one
@@ -2628,8 +2638,9 @@ pub struct RequestFrame {
 pub struct ResponseFrame {
     pub id: String,
     /// The `seq` of the last event queued to this connection before the
-    /// server read the state the response describes. Apply the response,
-    /// then only events with a higher `seq`.
+    /// server read the state the response describes. The response is queued
+    /// behind every event at or below it. For a snapshot response, drop the
+    /// events of the covered state at or below it ([`SeqTracker`]).
     pub seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
@@ -2644,40 +2655,170 @@ pub struct EventFrame {
     pub payload: Event,
 }
 
-/// Tracks the gapless `seq` contract on the receiving side.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The state a snapshot response covers. Only snapshot responses suppress
+/// events, and only events about the state they cover
+/// (rex-api/session.attach.txt, rex-api/session.attach_all.txt,
+/// rex-api/session.bootstrap.txt).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SnapshotScope {
+    /// The session list and its order: `session.attach_all`, `session.list`,
+    /// and the `attach_all` part of `session.bootstrap`. Covers
+    /// `session_created`, `session_destroyed`, and `session_moved`.
+    SessionList,
+    /// One session: `session.attach`, `session.view`, and each session that
+    /// `session.bootstrap` attaches. Covers every `session_event` of it.
+    Session(SessionId),
+}
+
+impl SnapshotScope {
+    /// What a successful response of `method` covers, given its request and
+    /// result. Empty for methods that aren't snapshots. For
+    /// `session.bootstrap`, the covered sessions come from the result.
+    pub fn covered_by(method: &str, request: &Value, result: &Value) -> Vec<SnapshotScope> {
+        let session = |v: &Value| v.get("session_id").and_then(Value::as_str).map(|s| SnapshotScope::Session(SessionId::new(s)));
+        match method {
+            "session.attach" | "session.view" => session(request).into_iter().collect(),
+            "session.attach_all" | "session.list" => vec![SnapshotScope::SessionList],
+            "session.bootstrap" => {
+                let mut out = vec![SnapshotScope::SessionList];
+                if let Some(s) = result.get("selected_session").and_then(|s| s.get("session")) {
+                    out.extend(session(s));
+                }
+                if let Some(list) = result.get("attached_sessions").and_then(Value::as_array) {
+                    out.extend(list.iter().filter_map(|a| a.get("session").and_then(session)));
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A snapshot request in flight. Events of its scope that arrive before the
+/// response are held back (`SeqVerdict::Defer`) and settled once it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSnapshot {
+    Scope(SnapshotScope),
+    /// `session.bootstrap`, which may attach sessions the client can't name
+    /// before the result: every scoped event is held back.
+    Everything,
+}
+
+impl PendingSnapshot {
+    /// The pending snapshot a request starts, if it is a snapshot method.
+    pub fn for_request(method: &str, request: &Value) -> Option<PendingSnapshot> {
+        match method {
+            "session.bootstrap" => Some(PendingSnapshot::Everything),
+            "session.attach_all" | "session.list" => Some(PendingSnapshot::Scope(SnapshotScope::SessionList)),
+            "session.attach" | "session.view" => request
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(|s| PendingSnapshot::Scope(SnapshotScope::Session(SessionId::new(s)))),
+            _ => None,
+        }
+    }
+}
+
+/// Tracks the gapless `seq` contract and snapshot coverage on the receiving
+/// side of one control connection.
+///
+/// Events and responses share one FIFO lane, so a response always follows
+/// every event whose `seq` is at or below its own. Events with a higher `seq`
+/// can arrive before it. Use:
+/// 1. `begin_snapshot` when sending a snapshot request,
+/// 2. `observe` for each event in arrival order; keep `Defer`red events in
+///    arrival order,
+/// 3. `end_snapshot` when its response (or error) arrives, apply the
+///    snapshot, then `settle` each deferred event in order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeqTracker {
-    /// The highest `seq` applied.
-    pub applied: u64,
-    /// Events at or below this came before the latest snapshot.
-    pub snapshot_seq: u64,
+    applied: u64,
+    covered: BTreeMap<SnapshotScope, u64>,
+    pending: BTreeMap<SnapshotScope, u32>,
+    pending_everything: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeqVerdict {
     /// Apply the event.
     Apply,
-    /// Already covered by the snapshot or applied before. Drop it.
+    /// A snapshot of the event's scope is in flight. Hold the event and
+    /// `settle` it after the response.
+    Defer,
+    /// Already covered by a snapshot, or already seen. Drop it.
     Stale,
-    /// A gap: the contract was broken. Reconnect and bootstrap again.
+    /// A gap: the contract was broken. Close, reconnect, and bootstrap again.
     Gap { expected: u64, got: u64 },
 }
 
 impl SeqTracker {
-    /// Records a snapshot read at `seq` (a response's `seq`).
-    pub fn snapshot(&mut self, seq: u64) {
-        self.snapshot_seq = self.snapshot_seq.max(seq);
+    /// A tracker for a resumed connection whose events continue after `last_seq`.
+    pub fn resume_from(last_seq: u64) -> Self {
+        Self { applied: last_seq, ..Self::default() }
     }
 
-    pub fn observe(&mut self, seq: u64) -> SeqVerdict {
+    /// The highest `seq` seen.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// The `seq` of the newest snapshot of `scope`, 0 if none.
+    pub fn covered(&self, scope: &SnapshotScope) -> u64 {
+        self.covered.get(scope).copied().unwrap_or(0)
+    }
+
+    fn is_pending(&self, scope: &SnapshotScope) -> bool {
+        self.pending_everything > 0 || self.pending.get(scope).is_some_and(|n| *n > 0)
+    }
+
+    pub fn begin_snapshot(&mut self, p: &PendingSnapshot) {
+        match p {
+            PendingSnapshot::Everything => self.pending_everything += 1,
+            PendingSnapshot::Scope(s) => *self.pending.entry(s.clone()).or_default() += 1,
+        }
+    }
+
+    /// Ends a snapshot request. `seq` is the response's `seq`; `covers` is
+    /// what the result covers ([`SnapshotScope::covered_by`]), empty for an
+    /// error response, which covers nothing.
+    pub fn end_snapshot(&mut self, p: &PendingSnapshot, seq: u64, covers: &[SnapshotScope]) {
+        match p {
+            PendingSnapshot::Everything => self.pending_everything = self.pending_everything.saturating_sub(1),
+            PendingSnapshot::Scope(s) => {
+                if let Some(n) = self.pending.get_mut(s) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.pending.remove(s);
+                    }
+                }
+            }
+        }
+        for c in covers {
+            let e = self.covered.entry(c.clone()).or_default();
+            *e = (*e).max(seq);
+        }
+    }
+
+    /// Checks one event in arrival order. `scope` is
+    /// [`Event::snapshot_scope`] of its payload.
+    pub fn observe(&mut self, seq: u64, scope: Option<&SnapshotScope>) -> SeqVerdict {
         if seq <= self.applied {
             return SeqVerdict::Stale;
         }
-        if self.applied != 0 && seq != self.applied + 1 {
+        if seq != self.applied + 1 {
             return SeqVerdict::Gap { expected: self.applied + 1, got: seq };
         }
         self.applied = seq;
-        if seq <= self.snapshot_seq {
+        self.settle(seq, scope)
+    }
+
+    /// Decides an event already counted by `observe`, such as a deferred one
+    /// after its snapshot arrived.
+    pub fn settle(&self, seq: u64, scope: Option<&SnapshotScope>) -> SeqVerdict {
+        let Some(scope) = scope else { return SeqVerdict::Apply };
+        if self.is_pending(scope) {
+            SeqVerdict::Defer
+        } else if seq <= self.covered(scope) {
             SeqVerdict::Stale
         } else {
             SeqVerdict::Apply
@@ -2864,7 +3005,7 @@ pub const METHODS: &[MethodSpec] = &[
     m("session.detach_block", true, A, B, true),
     m("session.move_block", true, A, B, true),
     m("session.swap_blocks", true, A, B, true),
-    m("session.resize_pane", false, A, B, true),
+    m("session.resize_pane", true, A, B, true),
     m("session.zoom_block", true, A, B, true),
     m("session.set_block_label", false, A, B, true),
     m("session.own_block", true, J, W, true),
@@ -2879,9 +3020,9 @@ pub const METHODS: &[MethodSpec] = &[
     m("session.new_layer", true, A, B, true),
     m("session.float_block", true, A, B, true),
     m("session.close_layer", true, A, B, true),
-    m("session.raise_layer", false, A, B, true),
-    m("session.lower_layer", false, A, B, true),
-    m("session.resize_layer", false, A, B, true),
+    m("session.raise_layer", true, A, B, true),
+    m("session.lower_layer", true, A, B, true),
+    m("session.resize_layer", true, A, B, true),
     m("session.set_layer_state", true, A, B, true),
     // blocks
     m("block.close", true, A, B, true),
@@ -3755,17 +3896,87 @@ mod tests {
         assert_eq!(v["error"]["code"], "session_not_found");
     }
 
+    fn view_changed(session: &SessionId, revision: u64) -> Event {
+        Event::SessionEvent(SessionEventEnvelope {
+            session_id: session.clone(),
+            event: SessionEvent::SessionViewChanged(RevisionPayload { revision }),
+        })
+    }
+
     #[test]
-    fn seq_tracker_applies_snapshot_then_replay() {
+    fn seq_tracker_filters_stale_events_per_snapshot() {
+        let (a, b) = (SessionId::from_uuid(1), SessionId::from_uuid(2));
+        let (sa, sb) = (SnapshotScope::Session(a.clone()), SnapshotScope::Session(b.clone()));
         let mut t = SeqTracker::default();
-        assert_eq!(t.observe(1), SeqVerdict::Apply);
-        // Events 2 and 3 arrive before the response that read the view at seq 3.
-        assert_eq!(t.observe(2), SeqVerdict::Apply);
-        t.snapshot(3);
-        assert_eq!(t.observe(3), SeqVerdict::Stale);
-        assert_eq!(t.observe(4), SeqVerdict::Apply);
-        assert_eq!(t.observe(4), SeqVerdict::Stale);
-        assert_eq!(t.observe(6), SeqVerdict::Gap { expected: 5, got: 6 });
+        // Attached to A. A's block_closed is queued at seq 41 (seq 1 here).
+        assert_eq!(t.observe(1, view_changed(&a, 9).snapshot_scope().as_ref()), SeqVerdict::Apply);
+        // The client sends session.attach(B).
+        let req = json!({"session_id": b.as_str()});
+        let pending = PendingSnapshot::for_request("session.attach", &req).unwrap();
+        assert_eq!(pending, PendingSnapshot::Scope(sb.clone()));
+        t.begin_snapshot(&pending);
+        // Events of A keep applying while B's snapshot is in flight,
+        // including ones at or below the response's seq.
+        assert_eq!(t.observe(2, Some(&sa)), SeqVerdict::Apply);
+        // B's events before the read, and one after it that overtakes the response.
+        assert_eq!(t.observe(3, Some(&sb)), SeqVerdict::Defer);
+        assert_eq!(t.observe(4, Some(&sb)), SeqVerdict::Defer);
+        assert_eq!(t.observe(5, Some(&sa)), SeqVerdict::Apply);
+        // The response read B's view at seq 3.
+        let covers = SnapshotScope::covered_by("session.attach", &req, &json!({}));
+        assert_eq!(covers, [sb.clone()]);
+        t.end_snapshot(&pending, 3, &covers);
+        assert_eq!(t.settle(3, Some(&sb)), SeqVerdict::Stale, "covered by the view");
+        assert_eq!(t.settle(4, Some(&sb)), SeqVerdict::Apply, "newer than the view, even though it came first");
+        // The bug the global watermark had: A's state is not covered by B's snapshot.
+        assert_eq!(t.covered(&sa), 0);
+        assert_eq!(t.observe(6, Some(&sa)), SeqVerdict::Apply);
+        assert_eq!(t.observe(7, None), SeqVerdict::Apply, "unscoped events are never suppressed");
+        // A later session.view of A covers only A.
+        let view = PendingSnapshot::Scope(sa.clone());
+        t.begin_snapshot(&view);
+        assert_eq!(t.observe(8, Some(&sb)), SeqVerdict::Apply);
+        t.end_snapshot(&view, 8, &[sa.clone()]);
+        assert_eq!(t.covered(&sb), 3);
+        assert_eq!(t.covered(&sa), 8);
+        // A failed snapshot covers nothing; its deferred events then apply.
+        t.begin_snapshot(&view);
+        assert_eq!(t.observe(9, Some(&sa)), SeqVerdict::Defer);
+        t.end_snapshot(&view, 9, &[]);
+        assert_eq!(t.settle(9, Some(&sa)), SeqVerdict::Apply);
+    }
+
+    #[test]
+    fn seq_tracker_bootstrap_defers_everything_until_the_result() {
+        let s = SessionId::from_uuid(7);
+        let mut t = SeqTracker::default();
+        let p = PendingSnapshot::for_request("session.bootstrap", &json!({"event_scope": "session"})).unwrap();
+        t.begin_snapshot(&p);
+        let created = Event::SessionCreated(SessionSummary { session_id: s.clone(), label: "work".into() });
+        assert_eq!(t.observe(1, created.snapshot_scope().as_ref()), SeqVerdict::Defer);
+        assert_eq!(t.observe(2, view_changed(&s, 1).snapshot_scope().as_ref()), SeqVerdict::Defer);
+        assert_eq!(t.observe(3, view_changed(&s, 2).snapshot_scope().as_ref()), SeqVerdict::Defer);
+        let result = json!({"selected_session": {"session": {"session_id": s.as_str(), "label": "work"}}});
+        let covers = SnapshotScope::covered_by("session.bootstrap", &json!({}), &result);
+        assert_eq!(covers, [SnapshotScope::SessionList, SnapshotScope::Session(s.clone())]);
+        t.end_snapshot(&p, 2, &covers);
+        assert_eq!(t.settle(1, Some(&SnapshotScope::SessionList)), SeqVerdict::Stale);
+        assert_eq!(t.settle(2, Some(&SnapshotScope::Session(s.clone()))), SeqVerdict::Stale);
+        assert_eq!(t.settle(3, Some(&SnapshotScope::Session(s))), SeqVerdict::Apply);
+        assert!(PendingSnapshot::for_request("session.new_window", &json!({})).is_none());
+    }
+
+    #[test]
+    fn seq_tracker_detects_gaps_and_duplicates() {
+        let mut t = SeqTracker::default();
+        assert_eq!(t.observe(2, None), SeqVerdict::Gap { expected: 1, got: 2 }, "seq starts at 1");
+        assert_eq!(t.observe(1, None), SeqVerdict::Apply);
+        assert_eq!(t.observe(1, None), SeqVerdict::Stale);
+        assert_eq!(t.observe(3, None), SeqVerdict::Gap { expected: 2, got: 3 });
+        assert_eq!(t.applied(), 1, "a gap is not applied");
+        let mut resumed = SeqTracker::resume_from(41);
+        assert_eq!(resumed.observe(41, None), SeqVerdict::Stale);
+        assert_eq!(resumed.observe(42, None), SeqVerdict::Apply);
     }
 
     #[test]
@@ -3803,8 +4014,12 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        // Ground truth orders every method that changes the layout
+        // (rex-api/client.key.txt), which adds these four.
+        let layout_changes = ["session.resize_pane", "session.raise_layer", "session.lower_layer", "session.resize_layer"];
         let ordered: BTreeSet<&str> = METHODS.iter().filter(|m| m.ordered).map(|m| m.name).collect();
-        assert_eq!(ordered, rex_ordered);
+        let expected: BTreeSet<&str> = rex_ordered.iter().copied().chain(layout_changes).collect();
+        assert_eq!(ordered, expected);
         assert_eq!(rest_path("session.view").as_deref(), Some("/api/v2/call/session.view"));
         assert_eq!(rest_path("data.connect"), None);
         assert_eq!(method("session.own_block").unwrap().attach, Attach::Joined);
