@@ -1,13 +1,21 @@
-#if targetEnvironment(simulator) && arch(x86_64)
 import Foundation
 import KoreProtocol
 
+#if targetEnvironment(simulator) && arch(x86_64)
+/// libghostty-vt 1.1.0 ships no x86_64 iOS simulator slice, so on that slice
+/// `KoreVTEngine` is the stub below and `KoreVTEngine.isSupported` is false.
+public typealias KoreVTEngine = KoreVTUnavailableEngine
+#endif
+
 /// Stand-in for builds without a libghostty-vt slice (the x86_64 iOS
-/// simulator; the 1.1.0 xcframework ships arm64 simulator only). It keeps the
-/// public API so callers compile everywhere; check `isSupported` and fall
-/// back to the ANSI renderer. It tracks size, title and cwd from snapshots
-/// but does not parse the byte stream.
-public final class KoreVTEngine {
+/// simulator; the 1.1.0 xcframework ships arm64 simulator only), where it is
+/// `KoreVTEngine`. It is compiled on every platform so its API is checked
+/// against the real engine through `KoreVTEngineInterface`.
+///
+/// `isSupported` is false: the engine tracks size, title, cwd, mode bits and
+/// cursor from snapshots but does not parse the byte stream, so grids are
+/// blank. Fall back to the ANSI renderer when you see it.
+public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
     public static let isSupported = false
     public static var libraryVersion: String { "unavailable" }
 
@@ -82,4 +90,3 @@ public final class KoreVTEngine {
 
     public func viewportText() -> String { "" }
 }
-#endif

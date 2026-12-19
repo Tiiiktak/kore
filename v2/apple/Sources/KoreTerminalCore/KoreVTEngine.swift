@@ -1,5 +1,5 @@
-// libghostty-vt 1.1.0 ships no x86_64 iOS simulator slice; that slice
-// builds KoreVTEngine+Unavailable.swift instead.
+// libghostty-vt 1.1.0 ships no x86_64 iOS simulator slice; there
+// KoreVTEngine is KoreVTUnavailableEngine (see KoreVTUnavailableEngine.swift).
 #if !(targetEnvironment(simulator) && arch(x86_64))
 import Foundation
 import GhosttyVt
@@ -13,8 +13,12 @@ import KoreProtocol
 /// renderer needs a frame. Queries in the stream (DSR, DA, ...) are parsed
 /// but not answered; the daemon's own engine answers them on the PTY.
 ///
+/// Check `KoreVTEngine.isSupported` before relying on grid contents. It is
+/// false on the x86_64 iOS simulator, where libghostty-vt has no slice and
+/// `KoreVTEngine` is `KoreVTUnavailableEngine`: same API, blank grids.
+///
 /// Not thread-safe. Confine each engine to one actor or queue.
-public final class KoreVTEngine {
+public final class KoreVTEngine: KoreVTEngineInterface {
     /// Whether this build links libghostty-vt (false only on the x86_64
     /// iOS simulator).
     public static let isSupported = true

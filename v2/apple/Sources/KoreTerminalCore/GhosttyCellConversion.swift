@@ -1,5 +1,5 @@
-// libghostty-vt 1.1.0 ships no x86_64 iOS simulator slice; that slice
-// builds KoreVTEngine+Unavailable.swift instead.
+// libghostty-vt 1.1.0 ships no x86_64 iOS simulator slice; there
+// KoreVTEngine is KoreVTUnavailableEngine (see KoreVTUnavailableEngine.swift).
 #if !(targetEnvironment(simulator) && arch(x86_64))
 import Foundation
 import GhosttyVt
