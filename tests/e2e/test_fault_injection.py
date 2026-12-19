@@ -98,11 +98,21 @@ def test_killed_tap_is_reported_and_logged_with_a_reason():
         b.new_session("t1", cmd="cat")
         ws = WS(b)
         ws.send_json({"t": "sub", "id": "k1", "node_ip": NODE, "name": PREFIX + "t1"})
-        ws.collect(lambda fr: any(f.get("t") == "hello" for f in fr), 15)
-        out = subprocess.run(["pgrep", "-f", "koreops.py tap"], capture_output=True, text=True)
-        victims = [int(x) for x in out.stdout.split()
-                   if b.tmp in open(f"/proc/{x}/environ", "rb").read().decode("utf-8", "replace")]
-        assert victims, "no sandbox tap child"
+        # wait for THIS sub's hello: the connection-level mux hello (no id) arrives first
+        ws.collect(lambda fr: any(f.get("t") == "hello" and f.get("id") == "k1" for f in fr), 15)
+
+        def _taps():
+            out = subprocess.run(["pgrep", "-f", "koreops.py tap"], capture_output=True, text=True)
+            pids = []
+            for x in out.stdout.split():
+                try:
+                    with open(f"/proc/{x}/environ", "rb") as fh:
+                        if b.tmp in fh.read().decode("utf-8", "replace"):
+                            pids.append(int(x))
+                except OSError:
+                    pass
+            return pids
+        victims = b.wait_for(_taps, timeout=10, what="sandbox tap child")
         for p in victims:
             os.kill(p, signal.SIGKILL)
         got = ws.collect(lambda fr: any(f.get("t") in ("err", "end") for f in fr), 15)
@@ -126,7 +136,8 @@ def test_killing_the_tmux_session_ends_the_stream_cleanly():
 
 def test_many_subscriptions_are_capped_not_unbounded():
     """The board must refuse past tap_max_streams instead of spawning children forever."""
-    with board() as b:
+    # 497ed48 raised the default cap to 32; pin it below the 12 subs opened here.
+    with board(extra_env={"WB_MAX_STREAMS": "8"}) as b:
         for i in range(12):
             b.new_session(f"c{i}", cmd="cat")
         ws = WS(b)

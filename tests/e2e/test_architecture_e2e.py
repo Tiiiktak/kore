@@ -152,26 +152,9 @@ class TestArchitectureE2E(unittest.TestCase):
             },
         )
         self.assertIn(s, (200, 202), d)
-        # kore_start in tmux mode types the launch command without pressing Enter
-        self.b.wait_for(
-            lambda: "CUSTOM_E2E_FLAG=green42" in self.b.capture("acpcustom")
-            and "custom-acp-agent" in self.b.capture("acpcustom")
-            and "--mode stdio-test" in self.b.capture("acpcustom"),
-            timeout=15,
-            what="typed custom ACP binary with extra_args and env in tmux pane",
-        )
-        # Send Enter to execute it and verify the live process sees the env + args
-        si, di = self.b.post(
-            "/api/kore/input",
-            {
-                "node_ip": NODE,
-                "name": "acpcustom",
-                "hex": "0d",
-                "confirm": confirm("input", "acpcustom"),
-                "echo": False,
-            },
-        )
-        self.assertEqual(si, 200, di)
+        # Since 318c7f6 kore_start auto-enters launches that name a binary, and env travels
+        # with the tmux launch rather than being typed, so assert on what the live
+        # process prints: it must see both the env and the extra args.
         self.b.wait_for(
             lambda: "ACP_READY FLAG=green42 ARGS=--mode stdio-test"
             in self.b.capture("acpcustom"),
