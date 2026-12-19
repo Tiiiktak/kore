@@ -1441,8 +1441,11 @@ pub enum FlushAction {
     /// Write while still holding the store lock, before this change's
     /// response or events are queued. No other change applies and no read
     /// sees the change until it is on disk. Apply the change to a copy of
-    /// the store, and of the tracker (it is `Copy`), and swap both in only
-    /// once the write succeeded. If the write fails, the change never
+    /// the store, and of the tracker (it is `Copy`), call
+    /// [`FlushTracker::begin_write`] on the copy, write, and call
+    /// [`FlushTracker::finish_write`] on the copy; swap both in only once
+    /// the write succeeded. Skipping the ticket leaves the change counted
+    /// as unwritten forever. If the write fails, the change never
     /// happened: a call fails with `internal` and sends no events, and any
     /// PTY it started is hung up; a change no call made (a program exit, a
     /// node's reachability) makes the daemon stop serving, as a failed boot
@@ -1453,14 +1456,26 @@ pub enum FlushAction {
 /// Decides when the daemon writes `object_model.json`. Revisions are
 /// counted in total across every session, so no single session can get
 /// [`REVISION_RESTORE_JUMP`] revisions ahead of the disk.
+///
+/// Every write, background or synchronous, goes through three steps:
+/// capture ([`Self::begin_write`], under the store lock), write and fsync a
+/// temporary file, and rename it into place under the one writer lock all
+/// writes share, only if [`StoreFile::may_rename`] says its capture is
+/// newer than the file's. A background write writes its temporary file
+/// off the store lock; a synchronous one does everything under it, and
+/// waits for the writer lock at most one rename long. The lock order is
+/// store lock, then writer lock; a background write never takes the store
+/// lock while it holds the writer lock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlushTracker {
     /// Revisions raised since boot, all sessions together.
     raised: u64,
-    /// The value of `raised` the last completed write captured.
+    /// The value of `raised` the newest completed write captured.
     durable: u64,
-    /// The value of `raised` an unfinished write captured.
+    /// The generation of an unfinished write.
     in_flight: Option<u64>,
+    /// Captures made since boot. Each write's generation is one more.
+    generation: u64,
 }
 
 /// A write of the store that has captured its contents.
@@ -1468,6 +1483,30 @@ pub struct FlushTracker {
 #[must_use]
 pub struct WriteTicket {
     captured: u64,
+    generation: u64,
+}
+
+/// The capture generation of the `object_model.json` on disk. It lives
+/// beside the writer lock, which guards it, not under the store lock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreFile {
+    on_disk: u64,
+}
+
+impl StoreFile {
+    /// Asked under the writer lock, just before renaming `t`'s temporary
+    /// file into place. False means a newer capture is already on disk: a
+    /// slower background write lost the race to a synchronous one. Delete
+    /// the temporary file instead of renaming it, and call
+    /// [`FlushTracker::superseded`].
+    pub fn may_rename(&self, t: &WriteTicket) -> bool {
+        t.generation > self.on_disk
+    }
+
+    /// Records the rename of `t`, still under the writer lock.
+    pub fn renamed(&mut self, t: &WriteTicket) {
+        self.on_disk = self.on_disk.max(t.generation);
+    }
 }
 
 impl FlushTracker {
@@ -1498,21 +1537,30 @@ impl FlushTracker {
 
     /// Call when a write captures the store, under the same lock as the changes.
     pub fn begin_write(&mut self) -> WriteTicket {
-        self.in_flight = Some(self.raised);
-        WriteTicket { captured: self.raised }
+        self.generation += 1;
+        self.in_flight = Some(self.generation);
+        WriteTicket { captured: self.raised, generation: self.generation }
     }
 
     /// Call when the write is on disk (renamed into place).
     pub fn finish_write(&mut self, t: WriteTicket) {
         self.durable = self.durable.max(t.captured);
-        if self.in_flight.is_some_and(|c| c <= t.captured) {
+        if self.in_flight.is_some_and(|g| g <= t.generation) {
+            self.in_flight = None;
+        }
+    }
+
+    /// Call when [`StoreFile::may_rename`] refused `t`: a newer capture,
+    /// already counted by its own [`Self::finish_write`], is on disk.
+    pub fn superseded(&mut self, t: WriteTicket) {
+        if self.in_flight == Some(t.generation) {
             self.in_flight = None;
         }
     }
 
     /// Call when a write failed. The revisions stay unwritten.
     pub fn abandon_write(&mut self, t: WriteTicket) {
-        if self.in_flight == Some(t.captured) {
+        if self.in_flight == Some(t.generation) {
             self.in_flight = None;
         }
     }
@@ -7146,6 +7194,70 @@ mod tests {
         }
         assert_eq!(last, FlushAction::Sync);
         assert!(f.unwritten() < REVISION_RESTORE_JUMP);
+    }
+
+    #[test]
+    fn a_stale_background_write_never_renames_over_a_newer_sync_write() {
+        // Round 3 finding 4 and agy's second condition: a background write
+        // captured at 512 is still writing when a synchronous write (an
+        // undo hold) captures 513 and renames first. One writer lock and
+        // the capture generation drop the older rename.
+        let mut f = FlushTracker::default();
+        let mut disk = StoreFile::default();
+        let mut last = FlushAction::None;
+        for _ in 0..REVISION_FLUSH_EVERY {
+            last = f.record(StoreChange::Revision);
+        }
+        assert_eq!(last, FlushAction::Background);
+        let bg = f.begin_write();
+        let mut file_state = 0u64; // the revision count the file holds
+        // The sync change, on a copy, as FlushAction::Sync prescribes.
+        let mut copy = f;
+        assert_eq!(copy.record(StoreChange::SyncRevision), FlushAction::Sync);
+        let sync = copy.begin_write();
+        assert!(disk.may_rename(&sync));
+        disk.renamed(&sync);
+        file_state = file_state.max(513);
+        copy.finish_write(sync);
+        f = copy;
+        // The background write reaches the writer lock last: refused.
+        assert!(!disk.may_rename(&bg), "an older capture never replaces a newer file");
+        f.superseded(bg);
+        assert_eq!(file_state, 513);
+        assert_eq!(f.unwritten(), 0, "and the tracker agrees with the disk");
+        // In the other order both renames happen, oldest first.
+        let mut f = FlushTracker::default();
+        let mut disk = StoreFile::default();
+        let bg = f.begin_write();
+        let mut copy = f;
+        copy.record(StoreChange::SyncRevision);
+        let sync = copy.begin_write();
+        assert!(disk.may_rename(&bg));
+        disk.renamed(&bg);
+        copy.finish_write(bg);
+        assert!(disk.may_rename(&sync));
+        disk.renamed(&sync);
+        copy.finish_write(sync);
+        assert_eq!(copy.unwritten(), 0);
+        // Two unrevisioned sync writes still get distinct generations.
+        let mut f = FlushTracker::default();
+        let mut disk = StoreFile::default();
+        let a = f.begin_write();
+        let b2 = f.begin_write();
+        disk.renamed(&b2);
+        assert!(!disk.may_rename(&a));
+    }
+
+    #[test]
+    fn a_sync_change_is_written_only_through_a_ticket() {
+        // Round 3: the documented sequence drops the count; without it the
+        // change stays unwritten, so every later revision would be Sync.
+        let mut f = FlushTracker::default();
+        assert_eq!(f.record(StoreChange::SyncRevision), FlushAction::Sync);
+        assert_eq!(f.unwritten(), 1, "recorded, not yet written");
+        let t = f.begin_write();
+        f.finish_write(t);
+        assert_eq!(f.unwritten(), 0);
     }
 
     #[test]
