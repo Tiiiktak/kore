@@ -52,17 +52,19 @@ struct WindowBackdrop: View {
                     sidebarWidth: shell.sidebarWidth,
                     tintColor: tintColor
                 )
-                HStack(spacing: 0) {
-                    if shell.sidebarVisible {
-                        tuning.sidebarTone.opacity(tuning.sidebarVeil)
+                LuminousGlassBackdrop(intensity: 0.85, ignoresSafeArea: true)
+                    .opacity(tuning.canvasVeil)
+                if shell.sidebarVisible {
+                    HStack(spacing: 0) {
+                        tuning.sidebarTone.opacity(max(0, tuning.sidebarVeil - tuning.canvasVeil * 0.45))
                             .frame(width: shell.sidebarWidth)
+                        Color.clear
                     }
-                    tuning.canvasTone.opacity(tuning.canvasVeil)
                 }
             }
             .id(themes.darkThemeID + ":" + themes.lightThemeID)
         } else {
-            ShellColors.canvas(scheme)
+            LuminousGlassBackdrop(ignoresSafeArea: true)
         }
     }
 }

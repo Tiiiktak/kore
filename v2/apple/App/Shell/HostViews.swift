@@ -45,36 +45,36 @@ struct HostEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(isEditing ? "Edit Host" : "Add Remote Host").font(.system(size: 13, weight: .semibold))
-                Text("Changes are saved locally on this Mac.").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(isEditing ? "编辑主机" : "添加远端主机").font(.system(size: 13, weight: .semibold))
+                Text("更改将安全保存在本机。").font(.system(size: 11)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 6)
             Form {
-                Section("Host Details") {
-                    TextField("URL", text: $draft.address, prompt: Text("https://host:8198, ssh://me@host, relay://…, unix://…, kore://pair…"))
+                Section("主机详情") {
+                    TextField("地址", text: $draft.address, prompt: Text("https://host:8198, ssh://me@host, relay://…, unix://…, kore://pair…"))
                         .focused($focus, equals: .address)
-                        .accessibilityLabel("Host URL")
-                    TextField("Name", text: $draft.name, prompt: Text(namePlaceholder))
+                        .accessibilityLabel("主机地址")
+                    TextField("名称", text: $draft.name, prompt: Text(namePlaceholder))
                         .focused($focus, equals: .name)
-                        .accessibilityLabel("Host name")
+                        .accessibilityLabel("主机名称")
                 }
                 if !draft.isPairingLink {
                     credentialSection
                 }
                 if draft.showsFingerprint {
                     Section {
-                        TextField("Fingerprint", text: $draft.fingerprint, prompt: Text("sha256:…  (optional)"))
+                        TextField("证书指纹", text: $draft.fingerprint, prompt: Text("sha256:…（可选）"))
                             .font(.system(size: 12, design: .monospaced))
                             .focused($focus, equals: .fingerprint)
-                            .accessibilityLabel("TLS fingerprint")
+                            .accessibilityLabel("TLS 证书指纹")
                     } footer: {
-                        Text("The server's SHA-256 certificate fingerprint. Leave it empty to trust the certificate the first time you connect.")
+                        Text("服务器的 SHA-256 证书指纹。留空则在首次连接时提示信任该证书。")
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
                 if draft.isPairingLink {
                     Section {
-                        Text("Kore redeems the pairing link and saves the token it returns in the Keychain.")
+                        Text("Kore 将兑换该配对链接，并将返回的令牌安全保存至系统钥匙串。")
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
@@ -523,49 +523,47 @@ struct ConnectEmptyState: View {
                 HStack(spacing: 6) {
                     Image(systemName: "link")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(red: 215/255, green: 119/255, blue: 87/255))
+                        .foregroundStyle(Color.accentColor)
                     Text("快速配对 (kore://pair)")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                 }
 
-                KoreGlassContainer(spacing: 6) {
-                    HStack(spacing: 8) {
-                        TextField("粘贴 kore://pair?... 配对 URI", text: $pairURI)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12, design: .monospaced))
+                HStack(spacing: 8) {
+                    TextField("粘贴 kore://pair?... 配对 URI", text: $pairURI)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(fieldBorder(cornerRadius: 8))
+                        .onChange(of: pairURI) { _, val in
+                            autofillFromPairingURI(val)
+                        }
+                        .onSubmit {
+                            Task { await submitPair() }
+                        }
+
+                    Button {
+                        Task { await submitPair() }
+                    } label: {
+                        Text("配对")
+                            .font(.system(size: 12, weight: .medium))
                             .padding(.horizontal, 10)
                             .frame(height: 32)
-                            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(fieldBorder(cornerRadius: 9))
-                            .onChange(of: pairURI) { _, val in
-                                autofillFromPairingURI(val)
-                            }
-                            .onSubmit {
-                                Task { await submitPair() }
-                            }
-
-                        Button {
-                            Task { await submitPair() }
-                        } label: {
-                            Text("配对")
-                                .font(.system(size: 12, weight: .medium))
-                                .padding(.horizontal, 10)
-                                .frame(height: 32)
-                        }
-                        .koreGlassButton()
-                        .disabled(busy || pairURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                    .koreGlassButton()
+                    .disabled(busy || pairURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .padding(12)
             .background(
-                (scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                ShellColors.chromeControl(scheme),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(theme.divider, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
             )
 
             // Manual Connection Form
@@ -579,8 +577,8 @@ struct ConnectEmptyState: View {
                         .font(.system(size: 13, design: .monospaced))
                         .padding(.horizontal, 11)
                         .frame(height: 36)
-                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(fieldBorder(cornerRadius: 10))
+                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(fieldBorder(cornerRadius: 8))
                         .onSubmit { Task { await submitManual() } }
                 }
 
@@ -615,8 +613,8 @@ struct ConnectEmptyState: View {
                     .padding(.leading, 11)
                     .padding(.trailing, 6)
                     .frame(height: 36)
-                    .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(fieldBorder(cornerRadius: 10))
+                    .background(fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(fieldBorder(cornerRadius: 8))
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
@@ -633,8 +631,8 @@ struct ConnectEmptyState: View {
                         .font(.system(size: 13))
                         .padding(.horizontal, 11)
                         .frame(height: 36)
-                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(fieldBorder(cornerRadius: 10))
+                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(fieldBorder(cornerRadius: 8))
                         .onSubmit { Task { await submitManual() } }
                 }
 
@@ -660,9 +658,12 @@ struct ConnectEmptyState: View {
                 .padding(.top, 4)
             }
         }
-        .padding(24)
-        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.36 : 0.11), radius: 26, y: 10)
+        .padding(20)
+        .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
+        )
     }
 
     private var savedHostsCard: some View {
@@ -762,8 +763,11 @@ struct ConnectEmptyState: View {
             }
         }
         .padding(16)
-        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.08), radius: 18, y: 8)
+        .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
+        )
     }
 
     private var fieldBackground: Color {
@@ -861,7 +865,7 @@ struct HostsManagerSheet: View {
             HStack(spacing: 8) {
                 Image(systemName: "link")
                     .font(.system(size: 11))
-                    .foregroundStyle(Color(red: 215/255, green: 119/255, blue: 87/255))
+                    .foregroundStyle(Color.accentColor)
                 TextField("粘贴 kore://pair?... 快速配对新主机", text: $pairInput)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))

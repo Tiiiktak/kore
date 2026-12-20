@@ -125,7 +125,7 @@ struct IPadWorkspaceView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
-        .background(gutterColor.ignoresSafeArea())
+        .background(LuminousGlassBackdrop(ignoresSafeArea: true))
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
         } action: { newSize in
@@ -205,10 +205,27 @@ struct IPadWorkspaceView: View {
                             selectPane(id)
                         }
                     )
-                    .background(
-                        (colorScheme == .dark ? Color(koreHex: KorePalette.groupedCanvasDark) : Color(koreHex: KorePalette.groupedCanvasLight)),
-                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .background { LuminousGlassBackdrop(ignoresSafeArea: false) }
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                } else if shell.mainView == .files {
+                    RemoteFilesView(
+                        initialPath: shell.filesInitialPath,
+                        onOpenTerminalAtPath: { path in
+                            Task {
+                                if await model.launchTerminal(cwd: path) {
+                                    shell.mainView = .workspace
+                                }
+                            }
+                        },
+                        onClose: { shell.mainView = .workspace }
                     )
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                } else if shell.mainView == .browser {
+                    EmbeddedBrowserView(
+                        initialURL: shell.browserInitialURL,
+                        onClose: { shell.mainView = .workspace }
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 } else if let window, !window.blockIDs.isEmpty {
                     if usePager {
                         iPadCompactPager(paneIDs: window.blockIDs, detailWidth: detailSize.width)

@@ -22,7 +22,6 @@ struct NewTerminalPopoverView: View {
     @State private var customCommand: String = ""
     @State private var quickSwitchQuery: String = ""
     @State private var launching = false
-    @Namespace private var presetNS
 
     private var activePreset: KoreAgentPreset {
         KoreAgentPreset.all.first { $0.id == selectedPresetID } ?? KoreAgentPreset.all[0]
@@ -92,77 +91,78 @@ struct NewTerminalPopoverView: View {
                             .foregroundStyle(theme.secondaryText)
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        KoreGlassContainer(spacing: 6) {
-                            HStack(spacing: 6) {
-                                ForEach(KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)) { host in
-                                    let isSelected = selectedHostID == host.id
-                                    let isConnected = model.activeHostID == host.id || model.hostPool.state(for: host.id) == .connected
-                                    Button {
-                                        selectedHostID = host.id
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Circle()
-                                                .fill(isConnected ? Color.green : Color.secondary.opacity(0.5))
-                                                .frame(width: 6, height: 6)
-                                            Text(host.label)
-                                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
-                                                .lineLimit(1)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 25)
-                                        .contentShape(Capsule())
+                        HStack(spacing: 6) {
+                            ForEach(KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)) { host in
+                                let isSelected = selectedHostID == host.id
+                                let isConnected = model.activeHostID == host.id || model.hostPool.state(for: host.id) == .connected
+                                Button {
+                                    selectedHostID = host.id
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(isConnected ? Color.green : Color.secondary.opacity(0.5))
+                                            .frame(width: 6, height: 6)
+                                        Text(host.label)
+                                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                            .lineLimit(1)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 26)
                                     .foregroundStyle(isSelected ? Color.accentColor : theme.primaryText)
-                                    .koreGlassSurface(
-                                        isSelected ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
-                                        in: Capsule()
+                                    .background(
+                                        Capsule().fill(isSelected ? Color.accentColor.opacity(0.16) : fieldBg)
                                     )
+                                    .overlay(
+                                        Capsule().strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : theme.divider, lineWidth: 0.5)
+                                    )
+                                    .contentShape(Capsule())
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                 }
             }
 
-            // Agent Presets in GlassEffectContainer
+            // Agent Presets (calm flat selection tiles inside system glass popover)
             VStack(alignment: .leading, spacing: 6) {
                 Text("启动预设 (Agent / Shell)")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.secondaryText)
 
-                KoreGlassContainer(spacing: 6) {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 6)], alignment: .leading, spacing: 6) {
-                        ForEach(KoreAgentPreset.all) { preset in
-                            let isSelected = selectedPresetID == preset.id && customCommand.trimmingCharacters(in: .whitespaces).isEmpty
-                            Button {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                    selectedPresetID = preset.id
-                                    customCommand = ""
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    KoreAgentBrandIcon(
-                                        provider: preset.driver,
-                                        size: 13,
-                                        monochromeColor: isSelected ? .white : nil
-                                    )
-                                    Text(preset.label)
-                                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                                        .foregroundStyle(isSelected ? Color.white : theme.primaryText)
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 29)
-                                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(KoreAgentPreset.all) { preset in
+                        let isSelected = selectedPresetID == preset.id && customCommand.trimmingCharacters(in: .whitespaces).isEmpty
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                selectedPresetID = preset.id
+                                customCommand = ""
                             }
-                            .buttonStyle(.plain)
-                            .koreGlassSurface(
-                                isSelected ? .tinted(Color.accentColor.opacity(0.85), interactive: true) : .interactive(),
-                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        } label: {
+                            HStack(spacing: 5) {
+                                KoreAgentBrandIcon(
+                                    provider: preset.driver,
+                                    size: 13,
+                                    monochromeColor: nil
+                                )
+                                Text(preset.label)
+                                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.accentColor : theme.primaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.16) : fieldBg)
                             )
-                            .koreGlassID("preset-\(preset.id)", in: presetNS)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : theme.divider, lineWidth: isSelected ? 1.0 : 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -181,10 +181,10 @@ struct NewTerminalPopoverView: View {
                     }
                     .padding(.horizontal, 9)
                     .frame(height: 32)
-                    .background(fieldBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(fieldBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(theme.divider, lineWidth: 0.7)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.divider, lineWidth: 0.5)
                     )
 
                     Button {
@@ -256,8 +256,51 @@ struct NewTerminalPopoverView: View {
                     .padding(.horizontal, 8)
                     .frame(height: 29)
                     .background(fieldBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.divider, lineWidth: 0.6))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.divider, lineWidth: 0.5))
                     .onSubmit { Task { await launch() } }
+            }
+
+            // Quick Utility Launchers (Files Explorer & Preview Browser)
+            HStack(spacing: 6) {
+                Button {
+                    shell.openFiles(path: cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "~" : cwd)
+                    onDismiss()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("打开文件浏览器")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(theme.primaryText)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 29)
+                    .background(fieldBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.divider, lineWidth: 0.5))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.connected)
+
+                Button {
+                    shell.openBrowser()
+                    onDismiss()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("打开预览浏览器")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(theme.primaryText)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 29)
+                    .background(fieldBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.divider, lineWidth: 0.5))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.connected)
             }
 
             // Quick switch to existing tabs

@@ -29,15 +29,37 @@ enum ShellMetrics {
 }
 
 /// Light-mode colours measured from the same capture; dark mode uses the
-/// theme's values.
+/// theme's values, plus Rex-calibrated quiet chrome and semantic status tokens.
 enum ShellColors {
+    /// Semantic working/running status blue (replaces scattered hardcoded RGB literals).
+    static let workingAccent = Color(red: 74 / 255, green: 123 / 255, blue: 255 / 255)
+
     static func canvas(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(white: 0.11) : Color(red: 249 / 255, green: 249 / 255, blue: 249 / 255)
+        scheme == .dark ? Color(koreHex: 0x0D0E12) : Color(koreHex: 0xF5F5F7)
     }
     static func cardBorder(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.09) : Color(red: 221 / 255, green: 221 / 255, blue: 223 / 255)
     }
+    static func cardSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(koreHex: 0x131418).opacity(0.92) : Color.white.opacity(0.94)
+    }
     static func selectedRow(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.065)
+    }
+    static func selectedRowBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
+    }
+    /// Rex quiet borderless chrome inside glass sidebars (`control` ~2-3%, `hover` ~5%, `pressed` ~8%).
+    static func chromeControl(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.035) : Color.black.opacity(0.025)
+    }
+    static func chromeHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.065) : Color.black.opacity(0.05)
+    }
+    static func chromePressed(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+    }
+    static func fieldSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.04)
     }
 }

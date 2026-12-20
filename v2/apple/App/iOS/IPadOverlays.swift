@@ -22,7 +22,7 @@ struct IPadCommandPaletteOverlay: View {
 
     private var entries: [CommandEntry] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let all = actions.catalog.actions.compactMap { info -> CommandEntry? in
+        var all = actions.catalog.actions.compactMap { info -> CommandEntry? in
             guard let title = info.title, !info.name.hasPrefix("client.setting."),
                   info.args?.required.isEmpty ?? true else { return nil }
             guard actions.canPerform(KoreActionInvocation(action: info.name), in: shell.windowScene) else {
@@ -31,10 +31,25 @@ struct IPadCommandPaletteOverlay: View {
             let category = info.category ?? "General"
             let shortcut = actions.shortcutLabel(info.name)
             if !q.isEmpty {
-                let hay = "\(title) \(info.name) \(category) \(info.keywords)".lowercased()
+                let hay = "\(title) \(info.name) \(category) \(info.keywords ?? "")".lowercased()
                 guard hay.contains(q) else { return nil }
             }
             return CommandEntry(id: info.name, title: title, category: category, shortcut: shortcut)
+        }
+        let workbenchExtras: [(id: String, title: String, keywords: String)] = [
+            ("kore.overview.toggle", "总览面板 · Overview Dashboard", "overview dashboard hosts telemetry 总览"),
+            ("kore.files.open", "远端文件浏览器 · Remote Files", "files explorer remote directory 远端 文件 浏览"),
+            ("kore.browser.open", "嵌入式预览浏览器 · Preview Browser", "browser web preview port localhost 浏览器 预览"),
+            ("kore.hosts.center", "主机与配对控制中心 · Host Command Center", "hosts pairing qr tunnel notifications 主机 配对 转发 通知"),
+            ("kore.session.share", "分享当前会话 · Share Session", "share link session readonly 分享 会话"),
+        ]
+        for extra in workbenchExtras {
+            if extra.id != "kore.hosts.center" && !model.connected { continue }
+            if !q.isEmpty {
+                let hay = "\(extra.title) \(extra.id) \(extra.keywords)".lowercased()
+                guard hay.contains(q) else { continue }
+            }
+            all.append(CommandEntry(id: extra.id, title: extra.title, category: "Kore Workbench", shortcut: nil))
         }
         return all.sorted { a, b in
             if a.category != b.category { return a.category < b.category }
@@ -136,7 +151,24 @@ struct IPadCommandPaletteOverlay: View {
 
     private func run(_ actionID: String) {
         dismiss()
-        actions.perform(actionID, nil, in: shell.windowScene)
+        switch actionID {
+        case "kore.overview.toggle":
+            shell.mainView = shell.mainView == .overview ? .workspace : .overview
+        case "kore.files.open":
+            let cwd = (shell.activeBlockID ?? model.selectedBlock).flatMap { IOSBlockPresentation.abbreviatedCwd(model.block($0)) }
+            shell.openFiles(path: cwd)
+        case "kore.browser.open":
+            shell.openBrowser()
+        case "kore.hosts.center":
+            shell.openHostsCenter()
+        case "kore.session.share":
+            let sid = model.selectedSession ?? model.sessions.first
+            let bid = shell.activeBlockID ?? model.selectedBlock
+            let title = bid.flatMap { IOSBlockPresentation.displayTitle(model.block($0), fallback: "") }
+            shell.openShare(sessionID: sid, blockID: bid, title: title?.isEmpty == false ? title : nil)
+        default:
+            actions.perform(actionID, nil, in: shell.windowScene)
+        }
     }
 
     private func dismiss() {

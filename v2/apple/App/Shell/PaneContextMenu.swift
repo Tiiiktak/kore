@@ -12,7 +12,7 @@ enum PaneCommand: CaseIterable {
     case copy, paste
     case splitRight, splitLeft, splitDown, splitUp
     case float, zoom, close
-    case resetTerminal, rename
+    case resetTerminal, rename, share
 
     /// The Rex action the command runs (`nil`: no action id).
     var action: String? {
@@ -28,23 +28,25 @@ enum PaneCommand: CaseIterable {
         case .close: return "pane.close"
         case .rename: return "pane.rename"
         case .resetTerminal: return "pane.reset"
+        case .share: return "kore.session.share"
         }
     }
 
-    /// Rex's titles (the header's help text and both context menus).
+    /// Unified Chinese titles for header help text and both context menus.
     func title(zoomed: Bool = false, floating: Bool = false) -> String {
         switch self {
-        case .copy: return "Copy"
-        case .paste: return "Paste"
-        case .splitRight: return "Split Right"
-        case .splitLeft: return "Split Left"
-        case .splitDown: return "Split Down"
-        case .splitUp: return "Split Up"
-        case .float: return floating ? "Dock Pane" : "Float Pane"
-        case .zoom: return zoomed ? "Restore Pane" : "Zoom Pane"
-        case .close: return "Close Pane"
-        case .resetTerminal: return "Reset Terminal"
-        case .rename: return "Rename Pane…"
+        case .copy: return "复制"
+        case .paste: return "粘贴"
+        case .splitRight: return "向右分屏"
+        case .splitLeft: return "向左分屏"
+        case .splitDown: return "向下分屏"
+        case .splitUp: return "向上分屏"
+        case .float: return floating ? "停靠面板" : "浮动面板"
+        case .zoom: return zoomed ? "还原面板" : "放大面板"
+        case .close: return "关闭面板"
+        case .resetTerminal: return "重置终端"
+        case .rename: return "重命名面板…"
+        case .share: return "分享会话链接…"
         }
     }
 
@@ -74,6 +76,7 @@ enum PaneCommand: CaseIterable {
         case .close: return panes >= 2
         case .resetTerminal: return true
         case .rename: return true
+        case .share: return true
         }
     }
 
@@ -85,6 +88,8 @@ enum PaneCommand: CaseIterable {
             WorkspaceActions.shared.presentRename(blockID: id)
         case .resetTerminal:
             WorkspaceActions.shared.perform("pane.reset")
+        case .share:
+            WorkspaceActions.shared.perform("kore.session.share")
         default:
             if let action { WorkspaceActions.shared.perform(action) }
         }
@@ -95,12 +100,12 @@ enum PaneCommand: CaseIterable {
 
     /// Rex's terminal context menu, top to bottom.
     static let terminalMenu: [PaneCommand?] = [
-        .copy, .paste, nil, .splitRight, .splitLeft, .splitDown, .splitUp, .float, .zoom, nil, .close, .resetTerminal,
+        .copy, .paste, nil, .splitRight, .splitLeft, .splitDown, .splitUp, .float, .zoom, nil, .share, .resetTerminal, nil, .close,
     ]
 
     /// Rex's pane header context menu, top to bottom.
     static let headerMenu: [PaneCommand?] = [
-        .rename, .resetTerminal, nil, .splitRight, .splitDown, nil, .float, .zoom, nil, .close,
+        .rename, .share, .resetTerminal, nil, .splitRight, .splitDown, nil, .float, .zoom, nil, .close,
     ]
 }
 

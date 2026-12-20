@@ -40,7 +40,7 @@ struct IOSWorkspaceRootView: View {
                 IPadWorkspaceView(
                     shell: shell,
                     onOpenSettings: { shell.openSettings() },
-                    onOpenConnect: { shell.openConnect() }
+                    onOpenConnect: { shell.openHostsCenter() }
                 )
             } else {
                 compactNavigationRoot
@@ -113,6 +113,25 @@ struct IOSWorkspaceRootView: View {
         }
         .sheet(isPresented: $shell.showConnectSheet) {
             IOSConnectHostSheet()
+                .environment(\.koreInsideGlassSurface, true)
+        }
+        .sheet(isPresented: $shell.showHostsCenterSheet) {
+            HostCommandCenterSheet(initialTab: shell.hostsCenterInitialTab) {
+                shell.showHostsCenterSheet = false
+            }
+            .environment(\.koreInsideGlassSurface, true)
+            .environmentObject(model)
+        }
+        .sheet(item: $shell.shareSheetTarget) { target in
+            ShareSessionSheet(
+                sessionID: target.sessionID,
+                blockID: target.blockID,
+                sessionTitle: target.title
+            ) {
+                shell.shareSheetTarget = nil
+            }
+            .environment(\.koreInsideGlassSurface, true)
+            .environmentObject(model)
         }
         .sheet(isPresented: $shell.showNewTerminalSheet) {
             IOSNewTerminalSheet(
@@ -124,6 +143,7 @@ struct IOSWorkspaceRootView: View {
                     shell.navigationPath = [blockID]
                 }
             }
+            .environment(\.koreInsideGlassSurface, true)
         }
         .sheet(item: $model.trustPrompt) { prompt in
             IOSTrustPromptSheet(prompt: prompt)
@@ -179,7 +199,7 @@ struct IOSWorkspaceRootView: View {
                         shell.navigationPath = [blockID]
                     },
                     onOpenSettings: { shell.openSettings() },
-                    onOpenConnect: { shell.openConnect() }
+                    onOpenConnect: { shell.openHostsCenter() }
                 )
                 .toolbar(.hidden, for: .navigationBar)
                 .overlay(alignment: .bottom) {

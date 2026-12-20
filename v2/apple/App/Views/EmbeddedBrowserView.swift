@@ -95,6 +95,14 @@ final class KoreEmbeddedBrowserController: NSObject, ObservableObject {
         observations.forEach { $0.invalidate() }
     }
 
+    func tearDown() {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        observations.forEach { $0.invalidate() }
+        observations.removeAll()
+    }
+
     func load(url: URL) {
         loadError = nil
         hasLoadedOnce = true
@@ -183,16 +191,14 @@ extension KoreEmbeddedBrowserController: WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    nonisolated func webView(
+    func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            Task { @MainActor in
-                webView.load(URLRequest(url: url))
-            }
+            webView.load(URLRequest(url: url))
         }
         return nil
     }
@@ -321,6 +327,9 @@ struct EmbeddedBrowserView: View {
                 addressText = initialURL
                 navigate(to: initialURL)
             }
+        }
+        .onDisappear {
+            controller.tearDown()
         }
         .onChange(of: controller.currentURLString) { _, newURL in
             guard !addressFocused, !newURL.isEmpty else { return }

@@ -36,7 +36,7 @@ struct PaneCardView: View {
     var body: some View {
         VStack(spacing: 0) {
             if headerVisibility == .always {
-                PaneHeaderView(id: id, isFocused: isFocused, leadingReserve: leadingReserve)
+                PaneHeaderView(id: id, isFocused: isFocused, hovering: hovering, leadingReserve: leadingReserve)
                     .frame(height: PaneHeaderMetrics.height(density))
                     // `ignoresSafeAreaEdges: []`: keep the header inside the card's
                     // coordinate space so buttons remain clickable in the top titlebar band.
@@ -50,7 +50,7 @@ struct PaneCardView: View {
         }
         .overlay(alignment: .top) {
             if headerVisibility == .onHover, hovering {
-                PaneHeaderView(id: id, isFocused: isFocused, floating: true, leadingReserve: leadingReserve)
+                PaneHeaderView(id: id, isFocused: isFocused, hovering: true, floating: true, leadingReserve: leadingReserve)
                     .frame(height: density.floatingHeaderHeight)
                     .koreGlassSurface(.regular, in: Capsule())
                     .padding(.horizontal, 8)
@@ -61,7 +61,7 @@ struct PaneCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(PaneTheme.border(scheme, focused: isFocused), lineWidth: isFocused ? 1.1 : 0.8)
+                .strokeBorder(PaneTheme.border(scheme, focused: isFocused), lineWidth: isFocused ? 1.0 : 0.5)
         )
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
@@ -92,12 +92,12 @@ struct PaneCardView: View {
                     Image(systemName: "wifi.exclamationmark")
                         .font(.system(size: 28, weight: .light))
                         .foregroundStyle(.orange)
-                    Text(model.remoteHostBadge(for: id).map { "\($0) Unreachable" } ?? "Host Unreachable")
+                    Text(model.remoteHostBadge(for: id).map { "\($0) 暂不可达" } ?? "主机暂不可达")
                         .font(.headline)
-                    Text("Waiting for this remote daemon to reconnect.")
+                    Text("正在等待远端守护进程恢复连接。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("Retry") {
+                    Button("重试") {
                         Task { await model.refresh() }
                     }
                     .controlSize(.small)
@@ -163,6 +163,7 @@ struct PaneHeaderView: View {
     @EnvironmentObject private var model: WorkspaceModel
     let id: String
     let isFocused: Bool
+    var hovering = false
     var floating = false
     var leadingReserve: CGFloat = 0
 
@@ -171,13 +172,14 @@ struct PaneHeaderView: View {
         switch state {
         case .blocked: return .orange
         case .error: return .red
-        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .working: return ShellColors.workingAccent
         case .done: return .green
         case .idle: return nil
         }
     }
 
     var body: some View {
+        let showButtons = isFocused || hovering
         HStack(spacing: 0) {
             if leadingReserve > 0 {
                 Color.clear.frame(width: leadingReserve, height: 1)
@@ -201,21 +203,24 @@ struct PaneHeaderView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Color.primary.opacity(0.08), in: Capsule())
+                .background(Color.primary.opacity(0.06), in: Capsule())
                 .padding(.leading, 6)
+                .layoutPriority(0.5)
             }
             PaneHeaderDragArea(blockID: id)
                 .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
+            if showButtons {
+                PaneHeaderButtons(id: id)
+                    .fixedSize()
+                    .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
+                    .transition(.opacity)
+            }
         }
         .padding(.leading, PaneHeaderMetrics.glyphLeading - 5)
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .overlay(alignment: .trailing) {
-            PaneHeaderButtons(id: id)
-                .fixedSize()
-                .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
-        }
         .padding(.bottom, floating ? 0 : PaneHeaderMetrics.contentLift)
         .opacity(isFocused ? 1 : 0.62)
+        .animation(.easeOut(duration: 0.12), value: showButtons)
         .clipped()
         .contentShape(Rectangle())
         .contextMenu { PaneHeaderMenu(id: id) }
@@ -238,6 +243,7 @@ struct PaneMoveHandle: View {
         let block = model.block(id)
         let isFloating = block?.layerKind == .floating
         let title = PaneTitle.headerTitle(block, fallback: id)
+        let parts = PaneTitle.splitTitleAndCwd(block, fallback: id)
         HStack(spacing: PaneHeaderMetrics.titleGap) {
             if hovering || dragging {
                 Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
@@ -248,12 +254,20 @@ struct PaneMoveHandle: View {
                 KoreAgentBrandIcon(block: block, size: 14)
                     .frame(width: 16, height: 16)
             }
-            Text(title)
-                .font(.system(size: 13))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(height: 18)
+            HStack(spacing: 5) {
+                Text(parts.primary)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let cwd = parts.secondary {
+                    Text(cwd)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .frame(height: 18)
         }
         .padding(.leading, 5)
         .padding(.trailing, 7)
@@ -535,50 +549,44 @@ struct PaneHeaderButtons: View {
         let zoomed = model.effectiveZoomedBlock == id
         let floating = model.block(id)?.layerKind == .floating
         let findOpen = shell.findBarBlockID == id
-        KoreGlassContainer(spacing: 4) {
-            HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
-                if !zoomed {
-                    if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
-                    if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
-                    if showFloat {
-                        button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
-                               floating: floating, selected: floating)
-                    }
-                    if floating && showMinimize {
-                        PaneHeaderButton(
-                            command: .float,
-                            symbol: "minus",
-                            title: "最小化浮动窗口",
-                            shortcut: WorkspaceActions.shared.shortcutLabel("pane.minimize_floating"),
-                            selected: false,
-                            enabled: model.connected
-                        ) {
-                            model.select(block: id)
-                            WorkspaceActions.shared.perform("pane.minimize_floating")
-                        }
-                    }
-                    if showZoom { button(.zoom, "arrow.up.left.and.arrow.down.right") }
-                } else {
-                    button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true, selected: true)
+        HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
+            if !zoomed {
+                if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
+                if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
+                if showFloat {
+                    button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
+                           floating: floating, selected: floating)
                 }
+                if floating && showMinimize {
+                    PaneHeaderButton(
+                        command: .float,
+                        symbol: "minus",
+                        title: "最小化浮动窗口",
+                        shortcut: WorkspaceActions.shared.shortcutLabel("pane.minimize_floating"),
+                        selected: false,
+                        enabled: model.connected
+                    ) {
+                        model.select(block: id)
+                        WorkspaceActions.shared.perform("pane.minimize_floating")
+                    }
+                }
+                if showZoom { button(.zoom, "arrow.up.left.and.arrow.down.right") }
+            } else {
+                button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true, selected: true)
+            }
+            if findOpen {
                 PaneHeaderButton(
                     command: .resetTerminal,
                     symbol: "magnifyingglass",
-                    title: "在终端中查找",
+                    title: "关闭查找",
                     shortcut: "⌘F",
-                    selected: findOpen,
+                    selected: true,
                     enabled: model.connected
                 ) {
-                    model.select(block: id)
-                    if findOpen {
-                        shell.closeFind()
-                    } else {
-                        shell.openFind(for: id, in: model)
-                    }
+                    shell.closeFind()
                 }
-                button(.resetTerminal, "arrow.counterclockwise")
-                if showClose { button(.close, "xmark") }
             }
+            if showClose { button(.close, "xmark") }
         }
     }
 
@@ -635,10 +643,23 @@ enum PaneTitle {
     /// The header's one string, as Rex shows it: "zsh ~/path", or the
     /// custom label alone when the pane was renamed.
     static func headerTitle(_ block: KorePaneInfo?, fallback: String) -> String {
-        if let block, block.isCustomLabel { return block.label }
-        let title = title(block, fallback: fallback)
-        guard let cwd = cwd(block), !title.contains(cwd) else { return title }
-        return "\(title) \(cwd)"
+        let parts = splitTitleAndCwd(block, fallback: fallback)
+        if let secondary = parts.secondary { return "\(parts.primary) \(secondary)" }
+        return parts.primary
+    }
+
+    /// Rex's two-tone inline typography split: program title in `.primary` + `~/cwd` in quiet `.tertiary`.
+    static func splitTitleAndCwd(_ block: KorePaneInfo?, fallback: String) -> (primary: String, secondary: String?) {
+        if let block, block.isCustomLabel { return (block.label, nil) }
+        let rawTitle = title(block, fallback: fallback)
+        guard let cwd = cwd(block), !cwd.isEmpty else { return (rawTitle, nil) }
+        if rawTitle == cwd { return (rawTitle, nil) }
+        if rawTitle.hasSuffix(" \(cwd)") {
+            let prefix = String(rawTitle.dropLast(cwd.count + 1)).trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty { return (prefix, cwd) }
+        }
+        if rawTitle.contains(cwd) { return (rawTitle, nil) }
+        return (rawTitle, cwd)
     }
 
     /// The cwd (OSC 7) with a home directory shortened to `~`, as Rex shows it.

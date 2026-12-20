@@ -4,15 +4,34 @@ import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
+/// Target passed to `ShareSessionSheet` when sharing a session or pane.
+struct ShareSheetTarget: Identifiable, Equatable {
+    let id: String
+    let sessionID: String?
+    let blockID: String?
+    let title: String?
+
+    init(sessionID: String? = nil, blockID: String? = nil, title: String? = nil) {
+        self.id = "\(sessionID ?? "-"):\(blockID ?? "-")"
+        self.sessionID = sessionID
+        self.blockID = blockID
+        self.title = title
+    }
+}
+
 /// Per-window shell state (Rex keeps it per `WorkspaceWindow`).
 @MainActor
 final class ShellState: ObservableObject {
-    enum MainView: Hashable { case workspace, overview }
+    enum MainView: Hashable { case workspace, overview, files, browser }
     enum SidebarMode: String, CaseIterable, Hashable { case workspace, activity, project }
 
     @Published var sidebarVisible = true
     @Published var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
     @Published var mainView: MainView = .workspace
+    @Published var filesInitialPath: String = "~"
+    @Published var browserInitialURL: String = ""
+    @Published var hostsCenterInitialTab: HostCommandCenterTab = .hosts
+    @Published var shareSheetTarget: ShareSheetTarget?
     @Published var sidebarMode: SidebarMode = .workspace {
         didSet {
             let act = (sidebarMode == .activity)
@@ -61,6 +80,25 @@ final class ShellState: ObservableObject {
     enum HostScope { case all, online }
 
     func toggleSidebar() { sidebarVisible.toggle() }
+
+    func openFiles(path: String? = nil) {
+        if let path, !path.isEmpty { filesInitialPath = path }
+        mainView = .files
+    }
+
+    func openBrowser(url: String? = nil) {
+        if let url, !url.isEmpty { browserInitialURL = url }
+        mainView = .browser
+    }
+
+    func openHostsCenter(tab: HostCommandCenterTab = .hosts) {
+        hostsCenterInitialTab = tab
+        showHostsManagerSheet = true
+    }
+
+    func openShare(sessionID: String? = nil, blockID: String? = nil, title: String? = nil) {
+        shareSheetTarget = ShareSheetTarget(sessionID: sessionID, blockID: blockID, title: title)
+    }
 
     /// Smooth pinch-to-zoom adjustment keeping effective font size within 8...32 pt.
     func adjustPinchFontSize(by deltaPoints: Double) {
@@ -172,19 +210,23 @@ struct WorkspaceShellView: View {
 
     var body: some View {
         Group {
-            if toolbarLayout == "above" {
+            if toolbarLayout == "above" || toolbarLayout == "below" {
                 VStack(spacing: 0) {
-                    if effectiveSidebarVisible {
+                    if toolbarLayout == "above", effectiveSidebarVisible {
                         HorizontalTabStrip()
                     }
                     content
                         .padding(ShellMetrics.cardInset)
-                        .environment(\.shellTitlebarReserve, effectiveSidebarVisible ? 0 : ShellTitlebarReserve.hiddenSidebar)
+                        .environment(\.shellTitlebarReserve, (toolbarLayout == "above" && effectiveSidebarVisible) ? 0 : ShellTitlebarReserve.hiddenSidebar)
+                    if toolbarLayout == "below", effectiveSidebarVisible {
+                        HorizontalTabStrip()
+                    }
                 }
             } else {
                 HStack(spacing: 0) {
                     if toolbarLayout != "right", effectiveSidebarVisible {
                         ShellSidebar()
+                            .environment(\.koreInsideGlassSurface, true)
                             .frame(width: shell.sidebarWidth)
                             .overlay(alignment: .trailing) { SidebarResizeHandle(width: $shell.sidebarWidth) }
                             .transition(.move(edge: .leading))
@@ -196,6 +238,7 @@ struct WorkspaceShellView: View {
                         .environment(\.shellTitlebarReserve, effectiveSidebarVisible && toolbarLayout != "right" ? 0 : ShellTitlebarReserve.hiddenSidebar)
                     if toolbarLayout == "right", effectiveSidebarVisible {
                         ShellSidebar()
+                            .environment(\.koreInsideGlassSurface, true)
                             .frame(width: shell.sidebarWidth)
                             .overlay(alignment: .leading) { SidebarResizeHandle(width: $shell.sidebarWidth) }
                             .transition(.move(edge: .trailing))
@@ -236,13 +279,28 @@ struct WorkspaceShellView: View {
         .modifier(ShellSettingsEnvironment(settings: settings, advanced: advanced, fontSizeOffset: shell.fontSizeOffset))
         .sheet(item: $shell.hostSheet) { request in
             HostEditorSheet(draft: request.draft)
+                .environment(\.koreInsideGlassSurface, true)
                 .environmentObject(model)
                 .environmentObject(shell)
         }
         .sheet(isPresented: $shell.showHostsManagerSheet) {
-            HostsManagerSheet()
-                .environmentObject(model)
-                .environmentObject(shell)
+            HostCommandCenterSheet(initialTab: shell.hostsCenterInitialTab) {
+                shell.showHostsManagerSheet = false
+            }
+            .environment(\.koreInsideGlassSurface, true)
+            .environmentObject(model)
+            .environmentObject(shell)
+        }
+        .sheet(item: $shell.shareSheetTarget) { target in
+            ShareSessionSheet(
+                sessionID: target.sessionID,
+                blockID: target.blockID,
+                sessionTitle: target.title
+            ) {
+                shell.shareSheetTarget = nil
+            }
+            .environment(\.koreInsideGlassSurface, true)
+            .environmentObject(model)
         }
         .background {
             // A second presenter: the trust prompt can follow the host sheet.
@@ -278,7 +336,7 @@ struct WorkspaceShellView: View {
                             .foregroundStyle(Color.accentColor)
                             .padding(.top, 2)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(note.title.isEmpty ? "Terminal Notification" : note.title)
+                            Text(note.title.isEmpty ? "终端通知" : note.title)
                                 .font(.system(size: 12, weight: .semibold))
                                 .lineLimit(1)
                             if !note.body.isEmpty {
@@ -295,7 +353,7 @@ struct WorkspaceShellView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss Notification")
+                        .accessibilityLabel("关闭通知")
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -314,6 +372,33 @@ struct WorkspaceShellView: View {
             ConnectEmptyState()
         } else if shell.mainView == .overview {
             OverviewDashboardView()
+        } else if shell.mainView == .files {
+            RemoteFilesView(
+                initialPath: shell.filesInitialPath,
+                onOpenTerminalAtPath: { path in
+                    Task {
+                        if await model.launchTerminal(cwd: path) {
+                            shell.mainView = .workspace
+                        }
+                    }
+                },
+                onClose: { shell.mainView = .workspace }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous)
+                    .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
+            )
+        } else if shell.mainView == .browser {
+            EmbeddedBrowserView(
+                initialURL: shell.browserInitialURL,
+                onClose: { shell.mainView = .workspace }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous)
+                    .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
+            )
         } else if let window = model.selectedWindow {
             // The selected session's active window: its tiled layer and its
             // floating layers, as `session.view` describes them.
@@ -355,13 +440,13 @@ struct WorkspaceShellView: View {
     @ViewBuilder private var banners: some View {
         VStack(spacing: 6) {
             if let error = model.error {
-                Notice(symbol: "exclamationmark.triangle", text: error, action: ("Dismiss", { model.error = nil }))
+                Notice(symbol: "exclamationmark.triangle", text: error, action: ("关闭", { model.error = nil }))
             }
             if model.connected, case .failed(let message) = model.terminalState, model.terminalShouldRetry {
-                Notice(symbol: "wifi.exclamationmark", text: "Disconnected: \(message)",
-                       action: ("Reconnect", { model.reconnectTerminal() }))
+                Notice(symbol: "wifi.exclamationmark", text: "连接已断开：\(message)",
+                       action: ("重新连接", { model.reconnectTerminal() }))
             } else if model.connected, case .reconnecting = model.terminalState {
-                Notice(symbol: "arrow.triangle.2.circlepath", text: "Reconnecting…", action: nil)
+                Notice(symbol: "arrow.triangle.2.circlepath", text: "正在重连…", action: nil)
             }
         }
         .padding(.top, 14)
@@ -477,6 +562,38 @@ private struct CollapsedSidebarFloatingCapsule: View {
                         in: Capsule()
                     )
                     .help("总览")
+
+                    Button {
+                        shell.mainView = (shell.mainView == .files) ? .workspace : .files
+                    } label: {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(shell.mainView == .files ? Color.accentColor : theme.primaryText)
+                    .koreGlassSurface(
+                        shell.mainView == .files ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
+                        in: Capsule()
+                    )
+                    .help("远端文件")
+
+                    Button {
+                        shell.mainView = (shell.mainView == .browser) ? .workspace : .browser
+                    } label: {
+                        Image(systemName: "globe")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(shell.mainView == .browser ? Color.accentColor : theme.primaryText)
+                    .koreGlassSurface(
+                        shell.mainView == .browser ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
+                        in: Capsule()
+                    )
+                    .help("预览浏览器")
 
                     Button {
                         shell.newTerminalDefaultCwd = nil

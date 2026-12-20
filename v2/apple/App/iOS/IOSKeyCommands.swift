@@ -16,17 +16,36 @@ typealias IOSActionArgs = KoreWorkbench.KoreJSONValue
 ///    composer, sidebar visibility, and font offset (Finding 9).
 /// 3. Focus tracking (`isComposerFocused`, `isSearchFocused`, `hasPresentedSheet`) ensures
 ///    the terminal never steals first responder from a text field (N2).
+struct IOSShareSheetTarget: Identifiable, Equatable {
+    let id: String
+    let sessionID: String?
+    let blockID: String?
+    let title: String?
+
+    init(sessionID: String? = nil, blockID: String? = nil, title: String? = nil) {
+        self.id = "\(sessionID ?? "-"):\(blockID ?? "-")"
+        self.sessionID = sessionID
+        self.blockID = blockID
+        self.title = title
+    }
+}
+
 @MainActor
 final class IOSSceneShellState: ObservableObject {
-    enum MainView: Hashable { case workspace, overview }
-    enum HomeTab: Hashable { case projects, overview }
+    enum MainView: Hashable { case workspace, overview, files, browser }
+    enum HomeTab: Hashable { case projects, overview, files, browser }
     enum SidebarMode: String, CaseIterable, Hashable { case workspace, activity, project }
 
     @Published var sidebarVisible = false
     @Published var mainView: MainView = .workspace
     @Published var mobileHomeTab: HomeTab = .projects
     @Published var sidebarMode: SidebarMode = .workspace
+    @Published var filesInitialPath: String = "~"
+    @Published var browserInitialURL: String = ""
     @Published var showConnectSheet = false
+    @Published var showHostsCenterSheet = false
+    @Published var hostsCenterInitialTab: HostCommandCenterTab = .hosts
+    @Published var shareSheetTarget: IOSShareSheetTarget?
     @Published var showSettingsSheet = false
     @Published var showCommandPalette = false
     @Published var showSessionSwitcher = false
@@ -65,7 +84,38 @@ final class IOSSceneShellState: ObservableObject {
     weak var windowScene: UIWindowScene?
 
     var hasPresentedSheet: Bool {
-        showConnectSheet || showSettingsSheet || showCommandPalette || showSessionSwitcher || showNewTerminalSheet || showMobileDrawer
+        showConnectSheet || showHostsCenterSheet || shareSheetTarget != nil || showSettingsSheet || showCommandPalette || showSessionSwitcher || showNewTerminalSheet || showMobileDrawer
+    }
+
+    func openFiles(path: String? = nil) {
+        if let path, !path.isEmpty { filesInitialPath = path }
+        if supportsSidebar {
+            mainView = .files
+        } else {
+            mobileHomeTab = .files
+            navigationPath.removeAll()
+            showMobileDrawer = false
+        }
+    }
+
+    func openBrowser(url: String? = nil) {
+        if let url, !url.isEmpty { browserInitialURL = url }
+        if supportsSidebar {
+            mainView = .browser
+        } else {
+            mobileHomeTab = .browser
+            navigationPath.removeAll()
+            showMobileDrawer = false
+        }
+    }
+
+    func openHostsCenter(tab: HostCommandCenterTab = .hosts) {
+        hostsCenterInitialTab = tab
+        showHostsCenterSheet = true
+    }
+
+    func openShare(sessionID: String? = nil, blockID: String? = nil, title: String? = nil) {
+        shareSheetTarget = IOSShareSheetTarget(sessionID: sessionID, blockID: blockID, title: title)
     }
 
     func attach(window: UIWindow?) {

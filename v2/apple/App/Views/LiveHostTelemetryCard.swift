@@ -55,7 +55,9 @@ struct KoreNodeSysinfo: Codable, Sendable, Equatable {
     let hostname: String?
 
     enum CodingKeys: String, CodingKey {
-        case load1, load5, load15, cpus, gpus, os, arch, hostname
+        case load1, load5, load15, cpus, gpus, hostname
+        case osName = "os"
+        case archName = "arch"
         case memTotalKB = "mem_total_kb"
         case memAvailKB = "mem_avail_kb"
         case memUsedKBExplicit = "mem_used_kb"
@@ -211,7 +213,13 @@ struct KoreNodeSysinfo: Codable, Sendable, Equatable {
 private struct KoreSysinfoEnvelope: Decodable {
     let ok: Bool?
     let at: UInt64?
+    let selfIP: String?
     let nodes: [String: KoreNodeSysinfo]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, at, nodes
+        case selfIP = "self_ip"
+    }
 }
 
 // MARK: - Live `/api/v2/sysinfo` Poller
@@ -251,8 +259,8 @@ final class KoreSysinfoPoller: ObservableObject {
 
         let clampedInterval = max(2.0, interval)
         pollTask = Task { [weak self] in
-            guard let self else { return }
             while !Task.isCancelled {
+                guard let self else { break }
                 await self.fetchOnce(endpoint: endpoint)
                 do {
                     try await Task.sleep(nanoseconds: UInt64(clampedInterval * 1_000_000_000))
@@ -288,11 +296,8 @@ final class KoreSysinfoPoller: ObservableObject {
         defer { isLoading = false }
 
         let session = endpoint.makeURLSession(configuration: .ephemeral)
-        let shouldInvalidate = endpoint.tlsPin != nil
         defer {
-            if shouldInvalidate {
-                session.finishTasksAndInvalidate()
-            }
+            session.finishTasksAndInvalidate()
         }
 
         let client = KoreHTTPClient(endpoint: endpoint, session: session)
@@ -305,8 +310,10 @@ final class KoreSysinfoPoller: ObservableObject {
             if let envelope = try? decoder.decode(KoreSysinfoEnvelope.self, from: data),
                let nodes = envelope.nodes, !nodes.isEmpty {
                 nodesByIP = nodes
-                // Prefer deterministic primary selection: loopback or lexicographically first key
-                let primaryKey = nodes.keys.first(where: { $0 == "127.0.0.1" }) ?? nodes.keys.sorted().first
+                // Prefer daemon-reported self_ip, then loopback, then deterministic sorted key
+                let primaryKey = envelope.selfIP.flatMap { nodes[$0] != nil ? $0 : nil }
+                    ?? nodes.keys.first(where: { $0 == "127.0.0.1" })
+                    ?? nodes.keys.sorted().first
                 primaryMetrics = primaryKey.flatMap { nodes[$0] }
             } else if let flat = try? decoder.decode(KoreNodeSysinfo.self, from: data) {
                 nodesByIP = ["local": flat]
@@ -387,15 +394,14 @@ struct LiveHostTelemetryCard: View {
         .onTapGesture {
             onSelect?()
         }
-        .background(cardFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(
-                    isSelected ? Color.accentColor.opacity(0.65) : cardBorderColor,
-                    lineWidth: isSelected ? 1.25 : 0.75
+                    isSelected ? Color.accentColor.opacity(0.60) : cardBorderColor,
+                    lineWidth: isSelected ? 1.0 : 0.5
                 )
         )
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, y: 3)
         .onAppear {
             guard online, !reduceMotion else { return }
             withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: true)) {
@@ -831,8 +837,8 @@ struct LiveWorkspaceTelemetryCard: View {
     var onNewTerminal: (() -> Void)? = nil
 
     private var hostLabel: String {
+        if let friendly = model.friendlyHostLabel(for: nil), !friendly.isEmpty { return friendly }
         if let active = model.activeHost { return active.label }
-        if let label = model.host?.label, !label.isEmpty { return label }
         if let host = model.host?.hostname, !host.isEmpty { return host }
         return "当前主机"
     }

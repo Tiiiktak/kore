@@ -82,6 +82,16 @@ struct WorkspaceCommands: Commands {
             item("session.switch")
             item("session.refresh")
             Divider()
+            Button("Overview Dashboard") { actions.perform("kore.overview.toggle") }
+                .disabled(!actions.canPerform(KoreActionInvocation(action: "kore.overview.toggle")))
+            Button("Remote Files Explorer") { actions.perform("kore.files.open") }
+                .disabled(!actions.canPerform(KoreActionInvocation(action: "kore.files.open")))
+            Button("Preview Browser") { actions.perform("kore.browser.open") }
+                .disabled(!actions.canPerform(KoreActionInvocation(action: "kore.browser.open")))
+            Button("Host Command Center…") { actions.perform("kore.hosts.center") }
+            Button("Share Current Session…") { actions.perform("kore.session.share") }
+                .disabled(!actions.canPerform(KoreActionInvocation(action: "kore.session.share")))
+            Divider()
             Menu("Pane") {
                 item("pane.split.left", title: "Split Left")
                 item("pane.split.right", title: "Split Right")
@@ -163,10 +173,7 @@ struct WorkspaceCommands: Commands {
                 choice("interface.appearance.scheme", [("light", "Light"), ("dark", "Dark")])
             }
             Menu("Toolbar Layout") {
-                choice("interface.toolbar.layout", [("above", "Above"), ("left", "Left"), ("right", "Right")])
-                // Rex 1.0.1 lists Below, but its setting's choices are
-                // above/left/right.
-                Button("Below") {}.disabled(true)
+                choice("interface.toolbar.layout", [("above", "Above"), ("below", "Below"), ("left", "Left"), ("right", "Right")])
                 Divider()
                 choice("interface.toolbar.auto_hide_toolbar",
                        [("always_show", "Always Show"), ("on_hover", "Show on Hover"), ("hidden", "Hidden")])

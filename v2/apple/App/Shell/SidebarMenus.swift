@@ -16,53 +16,68 @@ enum SidebarMenus {
     /// runs them on the clicked row, so the row is selected first.
     struct TabRow: View {
         @EnvironmentObject private var model: WorkspaceModel
+        @EnvironmentObject private var shell: ShellState
         let tab: KoreTabRef
 
         var body: some View {
             let select = { model.select(tab: tab) }
             let isMuted = model.mutedTabs.contains(tab)
             let isUnread = model.unreadTabs.contains(tab)
-            ActionItem("client.tab.rename", title: "Rename Tab…", before: select)
-            ActionItem("client.tab.mute", title: isMuted ? "Unmute Tab" : "Mute Tab", before: select)
-            ActionItem("client.tab.unread", title: isUnread ? "Mark as Read" : "Mark as Unread", before: select)
+            ActionItem("client.tab.rename", title: "重命名标签页…", before: select)
+            ActionItem("client.tab.mute", title: isMuted ? "取消静音" : "静音标签页", before: select)
+            ActionItem("client.tab.unread", title: isUnread ? "标为已读" : "标为未读", before: select)
+            Button("分享会话链接…") {
+                select()
+                let rep = model.representativeBlock(of: tab)
+                let title = model.window(tab).map { SidebarText.tabTitle($0, in: model) }
+                shell.openShare(sessionID: tab.sessionID, blockID: rep, title: title)
+            }
+            .disabled(!model.connected)
             Divider()
-            ActionItem("client.tab.move.backward", title: "Move Tab Up", before: select)
-            ActionItem("client.tab.move.forward", title: "Move Tab Down", before: select)
-            Menu("Move to Session") {
+            ActionItem("client.tab.move.backward", title: "上移标签页", before: select)
+            ActionItem("client.tab.move.forward", title: "下移标签页", before: select)
+            Menu("移动到会话") {
                 ForEach(model.sessions.filter { $0 != tab.sessionID }, id: \.self) { session in
                     Button(model.sessionLabel(session)) { model.moveTab(tab, to: session) }
                 }
             }
             .disabled(model.sessions.count < 2)
-            ActionItem("client.tab.move_to_new_window", title: "Move Tab to New Window", before: select)
+            ActionItem("client.tab.move_to_new_window", title: "移动到新窗口", before: select)
             Divider()
-            ActionItem("client.tab.close", title: "Close Tab", before: select)
-            ActionItem("client.tab.close_others", title: "Close Other Tabs", before: select)
+            ActionItem("client.tab.close", title: "关闭标签页", before: select)
+            ActionItem("client.tab.close_others", title: "关闭其他标签页", before: select)
         }
     }
 
-    /// Session header: New Tab in Session, —, Rename Session…, Copy Session
-    /// Link, —, Move Session Up, Move Session Down, —, Close Session.
+    /// Session header: New Tab in Session, —, Rename Session…, Share Session,
+    /// Copy Session Link, —, Move Session Up, Move Session Down, —, Close Session.
     struct SessionHeader: View {
         @EnvironmentObject private var model: WorkspaceModel
+        @EnvironmentObject private var shell: ShellState
         let session: String
 
         var body: some View {
             let select = { model.select(session: session) }
             let index = model.sessions.firstIndex(of: session) ?? 0
-            ActionItem("client.tab.new", title: "New Tab in Session", before: select, showsShortcut: false)
+            ActionItem("client.tab.new", title: "在此会话新建标签页", before: select, showsShortcut: false)
             Divider()
-            ActionItem("session.rename", title: "Rename Session…", before: select)
-            Button("Copy Session Link") {
+            ActionItem("session.rename", title: "重命名会话…", before: select)
+            Button("分享会话链接…") {
+                select()
+                let firstBlock = model.view(session)?.activeWindow?.blockIDs.first
+                shell.openShare(sessionID: session, blockID: firstBlock, title: model.sessionLabel(session))
+            }
+            .disabled(!model.connected)
+            Button("复制会话链接") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(model.sessionLink(for: session), forType: .string)
             }
             .disabled(!model.connected)
             Divider()
-            Button("Move Session Up") { model.moveSession(session, by: -1) }.disabled(index == 0)
-            Button("Move Session Down") { model.moveSession(session, by: 1) }.disabled(index >= model.sessions.count - 1)
+            Button("上移会话") { model.moveSession(session, by: -1) }.disabled(index == 0)
+            Button("下移会话") { model.moveSession(session, by: 1) }.disabled(index >= model.sessions.count - 1)
             Divider()
-            ActionItem("session.close", title: "Close Session", before: select)
+            ActionItem("session.close", title: "关闭会话", before: select)
         }
     }
 
@@ -74,15 +89,16 @@ enum SidebarMenus {
         let session: String?
 
         var body: some View {
-            ActionItem("client.tab.new", title: "New Tab")
+            ActionItem("client.tab.new", title: "新建标签页")
             Divider()
-            ActionItem("session.rename", title: "Rename Session…")
-            ActionItem("session.close", title: "Close Session")
+            ActionItem("session.rename", title: "重命名会话…")
+            ActionItem("session.close", title: "关闭会话")
             Divider()
-            Button("New Session") { Task { await shell.newSession(model) } }
+            Button("新建会话") { Task { await shell.newSession(model) } }
                 .keyboardShortcut(WorkspaceActions.shared.shortcut("session.new"))
                 .disabled(!WorkspaceActions.shared.canPerform(KoreActionInvocation(action: "session.new")))
-            ActionItem("client.host.add", title: "Add Remote Host…")
+            Button("主机与配对管理…") { shell.openHostsCenter() }
+            ActionItem("client.host.add", title: "添加远端主机…")
             Divider()
             CustomizeViewMenu()
         }
@@ -139,8 +155,7 @@ struct CustomizeViewMenu: View {
                 choice("interface.appearance.scheme", [("light", "Light"), ("dark", "Dark")])
             }
             Menu("Toolbar Layout") {
-                choice("interface.toolbar.layout", [("above", "Above"), ("left", "Left"), ("right", "Right")])
-                Button("Below") {}.disabled(true)
+                choice("interface.toolbar.layout", [("above", "Above"), ("below", "Below"), ("left", "Left"), ("right", "Right")])
                 Divider()
                 choice("interface.toolbar.auto_hide_toolbar",
                        [("always_show", "Always Show"), ("on_hover", "Show on Hover"), ("hidden", "Hidden")])

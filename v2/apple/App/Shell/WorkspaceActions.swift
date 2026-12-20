@@ -273,8 +273,11 @@ final class WorkspaceActions: ObservableObject {
         case "client.close":
             return !pane
         case "client.tab.new", "session.new", "session.refresh", "client.tab.next", "client.tab.previous",
-             "client.tab.goto", "client.host.disconnect", "session.switch":
+             "client.tab.goto", "client.host.disconnect", "session.switch",
+             "kore.overview.toggle", "kore.files.open", "kore.browser.open", "kore.session.share":
             return connected
+        case "kore.hosts.center":
+            return true
         case "session.close":
             return connected && model?.selectedSession != nil
         case "session.next", "session.previous":
@@ -452,6 +455,22 @@ final class WorkspaceActions: ObservableObject {
             shell?.fontSizeOffset = 0
         case "client.host.connect":
             shell?.addHost()
+        case "kore.overview.toggle":
+            if let shell {
+                shell.mainView = shell.mainView == .overview ? .workspace : .overview
+            }
+        case "kore.files.open":
+            let cwd = selected.flatMap { PaneTitle.cwd(model.block($0)) }
+            shell?.openFiles(path: cwd)
+        case "kore.browser.open":
+            shell?.openBrowser()
+        case "kore.hosts.center":
+            shell?.openHostsCenter(tab: .hosts)
+        case "kore.session.share":
+            let sid = model.selectedSession ?? model.sessions.first
+            let bid = selected
+            let label = bid.flatMap { PaneTitle.headerTitle(model.block($0), fallback: "") }
+            shell?.openShare(sessionID: sid, blockID: bid, title: label?.isEmpty == false ? label : nil)
         case "client.host.disconnect":
             model.disconnect()
         case "client.scroll.top":

@@ -16,7 +16,6 @@ struct ShellSidebar: View {
     @State private var showServerMenu = false
     @State private var showPinProjectPopover = false
     @State private var pinProjectPath = "~"
-    @Namespace private var modeNS
 
     private var needsYou: Bool {
         model.tabOrder.contains { tab in
@@ -45,25 +44,25 @@ struct ShellSidebar: View {
             WindowDragArea()
                 .frame(height: ShellMetrics.titlebarRowHeight)
 
-            // 1. Header Row: ServerProfileMenu capsule + Collapse Sidebar button
+            // 1. Header Row: ServerProfileMenu + Collapse Sidebar button
             headerRow
                 .padding(.horizontal, 10)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
 
             // 2. Search + Quick Launch Row
             searchAndLaunchRow
                 .padding(.horizontal, 10)
-                .padding(.bottom, 7)
+                .padding(.bottom, 6)
 
-            // 3. Overview (总览) Full-Width Liquid Glass Pill
-            overviewRow
+            // 3. Compact Top Navigation Strip: 总览 · 文件 · 浏览器
+            topNavigationStrip
                 .padding(.horizontal, 10)
-                .padding(.bottom, 7)
+                .padding(.bottom, 6)
 
             // 4. Filter & Grouping Bar (工作区 | 活动 | 项目 + Host filter + Pin Project)
             filterControlsRow
                 .padding(.horizontal, 10)
-                .padding(.bottom, 6)
+                .padding(.bottom, 4)
 
             // 5. Main Scrollable List
             ScrollView {
@@ -101,58 +100,57 @@ struct ShellSidebar: View {
     // MARK: - 1. Header Row (ServerProfileMenu + Collapse)
 
     private var headerRow: some View {
-        KoreGlassContainer(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    showServerMenu.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        KoreLogoMark(size: 16)
-                        Text("kore")
-                            .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.primaryText)
-                        if let activeName = activeHostLabel {
-                            Text(activeName)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(theme.secondaryText)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(scheme == .dark ? 0.10 : 0.06), in: Capsule())
-                        }
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
+        HStack(spacing: 6) {
+            Button {
+                showServerMenu.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    KoreLogoMark(size: 16)
+                    Text("kore")
+                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.primaryText)
+                    if let activeName = activeHostLabel {
+                        Text(activeName)
+                            .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ShellColors.chromeHover(scheme), in: Capsule())
                     }
-                    .padding(.horizontal, 9)
-                    .frame(height: 30)
-                    .contentShape(Capsule())
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.tertiaryText)
                 }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: Capsule())
-                .popover(isPresented: $showServerMenu, arrowEdge: .bottom) {
-                    ServerProfileMenuPopover(isPresented: $showServerMenu)
-                        .environmentObject(model)
-                        .environmentObject(shell)
-                }
-                .help("切换服务器配置")
-
-                Spacer(minLength: 4)
-
-                Button {
-                    WorkspaceActions.shared.perform("client.sidebar.toggle")
-                } label: {
-                    Image(systemName: "sidebar.leading")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(theme.secondaryText)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: Circle())
-                .help("收起工作区栏 (⌘B)")
-                .accessibilityLabel(Text("Hide Sidebar"))
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(ShellColors.chromeControl(scheme), in: Capsule())
+                .contentShape(Capsule())
             }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showServerMenu, arrowEdge: .bottom) {
+                ServerProfileMenuPopover(isPresented: $showServerMenu)
+                    .environment(\.koreInsideGlassSurface, true)
+                    .environmentObject(model)
+                    .environmentObject(shell)
+            }
+            .help("切换服务器配置")
+
+            Spacer(minLength: 4)
+
+            Button {
+                WorkspaceActions.shared.perform("client.sidebar.toggle")
+            } label: {
+                Image(systemName: "sidebar.leading")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(theme.secondaryText)
+                    .frame(width: 26, height: 26)
+                    .background(ShellColors.chromeControl(scheme), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("收起工作区栏 (⌘B)")
+            .accessibilityLabel(Text("收起侧边栏"))
         }
     }
 
@@ -163,128 +161,183 @@ struct ShellSidebar: View {
     // MARK: - 2. Search + Quick Launch Row
 
     private var searchAndLaunchRow: some View {
-        KoreGlassContainer(spacing: 6) {
+        HStack(spacing: 6) {
             HStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(theme.tertiaryText)
-                    TextField("搜索项目或工作区…", text: $shell.filterText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(theme.primaryText)
-                    if !shell.filterText.isEmpty {
-                        Button {
-                            shell.filterText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(theme.tertiaryText)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text("Clear Filter"))
-                    } else {
-                        Button {
-                            WorkspaceActions.shared.perform("client.palette.toggle")
-                        } label: {
-                            Text("⌘K")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(theme.secondaryText)
-                                .padding(.horizontal, 6)
-                                .frame(height: 18)
-                                .background(Color.primary.opacity(scheme == .dark ? 0.11 : 0.07), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help("命令面板 (⌘K)")
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.tertiaryText)
+                TextField("搜索项目或工作区…", text: $shell.filterText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.primaryText)
+                if !shell.filterText.isEmpty {
+                    Button {
+                        shell.filterText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.tertiaryText)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("清除搜索"))
+                } else {
+                    Button {
+                        WorkspaceActions.shared.perform("client.palette.toggle")
+                    } label: {
+                        Text("⌘K")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.secondaryText)
+                            .padding(.horizontal, 5.5)
+                            .frame(height: 17)
+                            .background(ShellColors.chromeHover(scheme), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("命令面板 (⌘K)")
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .koreGlassSurface(.regular, in: Capsule())
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(ShellColors.fieldSurface(scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(ShellColors.cardBorder(scheme).opacity(0.65), lineWidth: 0.5)
+            )
 
-                Button {
-                    shell.newTerminalDefaultCwd = nil
-                    shell.showNewTerminalPopover.toggle()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(theme.primaryText)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Circle())
+            Button {
+                shell.newTerminalDefaultCwd = nil
+                shell.showNewTerminalPopover.toggle()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+                    .frame(width: 28, height: 28)
+                    .background(ShellColors.chromeHover(scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.connected)
+            .help("新建终端 / 启动 Agent")
+            .accessibilityLabel(Text("新建终端"))
+            .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: .trailing) {
+                NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
+                    shell.showNewTerminalPopover = false
                 }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: Circle())
-                .disabled(!model.connected)
-                .help("新建终端 / 启动 Agent")
-                .accessibilityLabel(Text("New Terminal"))
-                .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: .trailing) {
-                    NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
-                        shell.showNewTerminalPopover = false
-                    }
-                    .environmentObject(model)
-                    .environmentObject(shell)
-                }
+                .environment(\.koreInsideGlassSurface, true)
+                .environmentObject(model)
+                .environmentObject(shell)
             }
         }
     }
 
-    // MARK: - 3. Overview (总览) Pill Row
+    // MARK: - 3. Compact Top Navigation Strip (总览 · 文件 · 浏览器)
 
-    private var overviewRow: some View {
-        let isOverview = shell.mainView == .overview
-        return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                shell.mainView = isOverview ? .workspace : .overview
+    private var topNavigationStrip: some View {
+        HStack(spacing: 4) {
+            navStripButton(
+                title: "总览",
+                symbol: "square.grid.2x2",
+                active: shell.mainView == .overview,
+                badgeCount: model.tabOrder.count,
+                alertDot: needsYou ? Color.orange : (doneSomewhere ? Color.green : nil),
+                help: "主机与会话总览"
+            ) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    shell.mainView = shell.mainView == .overview ? .workspace : .overview
+                }
             }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 12.5, weight: isOverview ? .semibold : .medium))
-                    .foregroundStyle(isOverview ? Color.accentColor : theme.secondaryText)
-                Text("总览")
-                    .font(.system(size: 12.5, weight: isOverview ? .semibold : .medium))
-                    .foregroundStyle(isOverview ? theme.primaryText : theme.secondaryText)
-                Spacer(minLength: 4)
-                HStack(spacing: 6) {
-                    if needsYou || doneSomewhere {
-                        Circle()
-                            .fill(needsYou ? Color.orange : Color.green)
-                            .frame(width: 6, height: 6)
+
+            navStripButton(
+                title: "文件",
+                symbol: "folder",
+                active: shell.mainView == .files,
+                badgeCount: nil,
+                alertDot: nil,
+                help: "远端文件浏览器"
+            ) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    if shell.mainView == .files {
+                        shell.mainView = .workspace
+                    } else {
+                        let cwd = model.selectedBlock.flatMap { PaneTitle.cwd(model.block($0)) }
+                        shell.openFiles(path: cwd)
                     }
-                    Text("\(model.tabOrder.count)")
-                        .font(.system(size: 11, design: .monospaced))
+                }
+            }
+            .disabled(!model.connected)
+
+            navStripButton(
+                title: "浏览器",
+                symbol: "globe",
+                active: shell.mainView == .browser,
+                badgeCount: nil,
+                alertDot: nil,
+                help: "嵌入式预览浏览器"
+            ) {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    shell.mainView = shell.mainView == .browser ? .workspace : .browser
+                }
+            }
+            .disabled(!model.connected)
+        }
+    }
+
+    private func navStripButton(
+        title: String,
+        symbol: String,
+        active: Bool,
+        badgeCount: Int?,
+        alertDot: Color?,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? Color.accentColor : theme.secondaryText)
+                Text(title)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                    .lineLimit(1)
+                if let alertDot {
+                    Circle().fill(alertDot).frame(width: 5, height: 5)
+                } else if let badgeCount, badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(theme.tertiaryText)
                         .monospacedDigit()
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(height: 31)
             .frame(maxWidth: .infinity)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(height: 27)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(active ? ShellColors.selectedRow(scheme) : ShellColors.chromeControl(scheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(active ? ShellColors.selectedRowBorder(scheme) : Color.clear, lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(
-            isOverview ? .tinted(Color.accentColor.opacity(0.20), interactive: true) : .interactive(clear: true),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
+        .help(help)
     }
 
     // MARK: - 4. Filter & Grouping Bar
 
     private var filterControlsRow: some View {
         HStack(spacing: 5) {
-            KoreGlassContainer(spacing: 2) {
-                HStack(spacing: 2) {
-                    modeSegment(.workspace, title: "工作区", badge: false)
-                    modeSegment(.activity, title: "活动", badge: activityAttentionCount > 0)
-                    modeSegment(.project, title: "项目", badge: false)
-                }
-                .padding(2)
-                .background(
-                    Color.primary.opacity(scheme == .dark ? 0.07 : 0.05),
-                    in: Capsule()
-                )
+            HStack(spacing: 2) {
+                modeSegment(.workspace, title: "工作区", badge: false)
+                modeSegment(.activity, title: "活动", badge: activityAttentionCount > 0)
+                modeSegment(.project, title: "项目", badge: false)
             }
+            .padding(2)
+            .background(
+                ShellColors.chromeControl(scheme),
+                in: Capsule()
+            )
 
             Spacer(minLength: 2)
 
@@ -366,7 +419,7 @@ struct ShellSidebar: View {
     private func modeSegment(_ mode: ShellState.SidebarMode, title: String, badge: Bool) -> some View {
         let active = shell.sidebarMode == mode
         return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            withAnimation(.easeOut(duration: 0.16)) {
                 shell.sidebarMode = mode
             }
         } label: {
@@ -382,14 +435,15 @@ struct ShellSidebar: View {
             .padding(.horizontal, 8)
             .frame(height: 22)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+            .background(
+                Capsule().fill(active ? ShellColors.selectedRow(scheme) : Color.clear)
+            )
+            .overlay(
+                Capsule().strokeBorder(active ? ShellColors.selectedRowBorder(scheme) : Color.clear, lineWidth: 0.5)
+            )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(
-            active ? .regular : .identity,
-            in: Capsule()
-        )
-        .koreGlassID("sidebar-mode-\(mode.rawValue)", in: modeNS)
     }
 
     private func submitPinProject() {
@@ -538,7 +592,7 @@ private struct ServerProfileMenuPopover: View {
                                         if isCurrent {
                                             Image(systemName: "checkmark")
                                                 .font(.system(size: 11, weight: .semibold))
-                                                .foregroundStyle(Color(red: 215/255, green: 119/255, blue: 87/255))
+                                                .foregroundStyle(Color.accentColor)
                                         }
                                     }
                                     .padding(.horizontal, 9)
@@ -653,6 +707,7 @@ private struct WebStyleSidebarFooter: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
 
     private var healthInfo: (color: Color, label: String) {
         if !model.connected {
@@ -674,62 +729,60 @@ private struct WebStyleSidebarFooter: View {
     }
 
     var body: some View {
-        KoreGlassContainer(spacing: 6) {
-            HStack(spacing: 6) {
-                Button {
-                    WorkspaceActions.shared.perform("client.settings")
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 12.5))
-                        Text("设置")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(theme.secondaryText)
-                    .padding(.horizontal, 9)
-                    .frame(height: 28)
-                    .contentShape(Capsule())
+        HStack(spacing: 6) {
+            Button {
+                WorkspaceActions.shared.perform("client.settings")
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12))
+                    Text("设置")
+                        .font(.system(size: 11.5, weight: .medium))
                 }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: Capsule())
-                .help("设置 (⌘,)")
-
-                Button {
-                    shell.showHostsManagerSheet = true
-                } label: {
-                    Image(systemName: "server.rack")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(theme.secondaryText)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: Circle())
-                .help("主机与配对管理")
-
-                Spacer(minLength: 2)
-
-                Button {
-                    KoreSettingsWindowController.shared.show(tab: .remoteHosts)
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(healthInfo.color)
-                            .frame(width: 6, height: 6)
-                        Text(healthInfo.label)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(theme.secondaryText)
-                            .lineLimit(1)
-                            .monospacedDigit()
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .koreGlassSurface(.interactive(), in: Capsule())
-                .help("连接状态与诊断")
+                .foregroundStyle(theme.secondaryText)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(ShellColors.chromeControl(scheme), in: Capsule())
+                .contentShape(Capsule())
             }
+            .buttonStyle(.plain)
+            .help("设置 (⌘,)")
+
+            Button {
+                shell.openHostsCenter(tab: .hosts)
+            } label: {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.secondaryText)
+                    .frame(width: 26, height: 26)
+                    .background(ShellColors.chromeControl(scheme), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("主机、配对、转发与通知中心")
+
+            Spacer(minLength: 2)
+
+            Button {
+                shell.openHostsCenter(tab: .hosts)
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(healthInfo.color)
+                        .frame(width: 6, height: 6)
+                    Text(healthInfo.label)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(theme.secondaryText)
+                        .lineLimit(1)
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(ShellColors.chromeControl(scheme), in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("主机状态与连接诊断")
         }
     }
 }
@@ -906,7 +959,7 @@ enum SidebarMetrics {
     static let activityRowHeight: CGFloat = 46
     static let headerHeight: CGFloat = 25
     static let firstHeaderTop: CGFloat = 6
-    static let headerGap: CGFloat = 5
+    static let headerGap: CGFloat = 12
 }
 
 /// What the sidebar and the window title call a tab, a session and a host.
@@ -1008,7 +1061,7 @@ private struct SessionHeaderRow: View {
     var body: some View {
         let collapsed = shell.collapsedSessions.contains(session)
         let label = model.sessionLabel(session)
-        let help = collapsed ? "Expand Session" : "Collapse Session"
+        let help = collapsed ? "展开会话" : "折叠会话"
         HStack(spacing: 2) {
             Text(label)
                 .font(.system(size: 11.5, weight: .semibold))
@@ -1016,7 +1069,7 @@ private struct SessionHeaderRow: View {
                 .lineLimit(1)
                 .padding(.leading, 6)
             Spacer(minLength: 0)
-            ToolbarIconButton(symbol: "plus", title: "New Tab", width: 22, height: 18, symbolSize: 11) {
+            ToolbarIconButton(symbol: "plus", title: "新建标签页", width: 22, height: 18, symbolSize: 11) {
                 Task { await model.newTab(in: session) }
             }
             .disabled(!model.connected)
@@ -1093,12 +1146,12 @@ struct TabRow: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 1.5) {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: (isUnread || selected) ? .semibold : .regular))
-                        .foregroundStyle(theme.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                     if twoLine {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: (isUnread || selected) ? .semibold : .regular))
+                            .foregroundStyle(theme.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         let cwd = PaneTitle.cwd(focused) ?? ""
                         let sub = [model.sessionLabel(tab.sessionID), state?.chineseTitle ?? "", cwd]
                             .filter { !$0.isEmpty }
@@ -1107,12 +1160,33 @@ struct TabRow: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(theme.secondaryText)
                             .lineLimit(1)
+                    } else if let window, WorkspaceModel.isDefaultWindowLabel(window) {
+                        let parts = PaneTitle.splitTitleAndCwd(focused, fallback: window.label)
+                        HStack(spacing: 4) {
+                            Text(parts.primary)
+                                .font(.system(size: 12.5, weight: (isUnread || selected) ? .semibold : .regular))
+                                .foregroundStyle(theme.primaryText)
+                                .lineLimit(1)
+                            if let cwd = parts.secondary {
+                                Text(cwd)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(theme.tertiaryText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    } else {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: (isUnread || selected) ? .semibold : .regular))
+                            .foregroundStyle(theme.primaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
                 Spacer(minLength: 2)
                 if hovering {
-                    ToolbarIconButton(symbol: "xmark", title: "Close Tab",
-                                      tooltip: "Close Tab", width: 16, height: 16, symbolSize: 9) {
+                    ToolbarIconButton(symbol: "xmark", title: "关闭标签页",
+                                      tooltip: "关闭标签页", width: 16, height: 16, symbolSize: 9) {
                         Task { await model.closeTab(tab) }
                     }
                 } else {
@@ -1183,7 +1257,7 @@ struct TabRow: View {
         switch state {
         case .blocked: return .orange
         case .error: return .red
-        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .working: return ShellColors.workingAccent
         case .done: return .green
         default: return nil
         }
@@ -1210,7 +1284,7 @@ private struct TabProgressIndicator: View {
     var body: some View {
         switch progress.state {
         case .indeterminate:
-            ProgressView().controlSize(.mini).help("In Progress")
+            ProgressView().controlSize(.mini).help("执行中")
         case .set, .pause, .error:
             let fraction = min(max(Double(progress.progress) / 100.0, 0), 1)
             let tint: Color = progress.state == .error ? .red : (progress.state == .pause ? .orange : .accentColor)
@@ -1222,7 +1296,7 @@ private struct TabProgressIndicator: View {
                     .rotationEffect(.degrees(-90))
             }
             .frame(width: 12, height: 12)
-            .help("Progress: \(max(0, progress.progress))%")
+            .help("进度：\(max(0, progress.progress))%")
         default:
             EmptyView()
         }
@@ -1253,7 +1327,7 @@ private struct TabExitCodePill: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 10))
                 .foregroundStyle(.green.opacity(0.8))
-                .help("Last command succeeded (exit 0)")
+                .help("上一条命令执行成功 (退出码 0)")
         } else {
             Text("\(code)")
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
@@ -1261,14 +1335,12 @@ private struct TabExitCodePill: View {
                 .padding(.vertical, 1)
                 .background(Color.red.opacity(0.18), in: Capsule())
                 .foregroundStyle(.red)
-                .help("Last command exited with \(code)")
+                .help("上一条命令退出码：\(code)")
         }
     }
 }
 
 private struct RowCapsule: View {
-    @Environment(\.koreAppearanceStyle) private var style
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var scheme
     let selected: Bool
     let hovering: Bool
@@ -1277,15 +1349,14 @@ private struct RowCapsule: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: SidebarMetrics.capsuleRadius, style: .continuous)
         if selected {
-            if style == .glass, !reduceTransparency, #available(macOS 26.0, *) {
-                Color.clear.glassEffect(.regular, in: shape)
-            } else {
-                shape.fill(ShellColors.selectedRow(scheme))
-            }
+            // Crisp non-glass Rex lift inside glass sidebar (no nested glass-on-glass).
+            shape
+                .fill(ShellColors.selectedRow(scheme))
+                .overlay(shape.strokeBorder(ShellColors.selectedRowBorder(scheme), lineWidth: 0.5))
         } else if cardStyle {
-            shape.fill(scheme == .dark ? Color.white.opacity(hovering ? 0.08 : 0.045) : Color.black.opacity(hovering ? 0.06 : 0.03))
+            shape.fill(hovering ? ShellColors.chromeHover(scheme) : ShellColors.chromeControl(scheme))
         } else if hovering {
-            shape.fill(scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.045))
+            shape.fill(ShellColors.chromeHover(scheme))
         }
     }
 }
@@ -1368,7 +1439,7 @@ private struct ActivityList: View {
         var tint: Color {
             switch self {
             case .attention: return .orange
-            case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+            case .working: return ShellColors.workingAccent
             case .done: return .green
             case .idle: return .secondary
             }

@@ -29,7 +29,6 @@ struct OverviewDashboardView: View {
     @State private var hostFilterID: String? = nil
     @State private var refreshing = false
     @State private var spawning = false
-    @Namespace private var filterNS
 
     private struct OverviewItem: Identifiable {
         let id: String
@@ -166,8 +165,17 @@ struct OverviewDashboardView: View {
                 // Header toolbar
                 headerBar
 
-                // Host Summary cards
-                if !hostSummaries.isEmpty {
+                // Live `/api/v2/sysinfo` Host Telemetry Card (calm non-glass content surface)
+                LiveWorkspaceTelemetryCard(
+                    layoutMode: .wide,
+                    onNewTerminal: {
+                        shell.newTerminalDefaultCwd = nil
+                        shell.showNewTerminalPopover = true
+                    }
+                )
+
+                // Multi-host Summary strip (when multiple hosts exist)
+                if hostSummaries.count > 1 {
                     hostSummaryStrip
                 }
 
@@ -228,42 +236,48 @@ struct OverviewDashboardView: View {
                     .foregroundStyle(theme.primaryText)
             }
 
-            // Status filter pills in GlassEffectContainer
+            // Calm neutral status filter capsules (zero clear-glass over text)
             ScrollView(.horizontal, showsIndicators: false) {
-                KoreGlassContainer(spacing: 4) {
-                    HStack(spacing: 4) {
-                        ForEach(StatusFilter.allCases) { filter in
-                            let active = statusFilter == filter
-                            let cnt = count(for: filter)
-                            Button {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                    statusFilter = active && filter != .all ? .all : filter
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if let dot = filterDotColor(filter), cnt > 0 {
-                                        Circle().fill(dot).frame(width: 6, height: 6)
-                                    }
-                                    Text(filter.rawValue)
-                                        .font(.system(size: 12, weight: active ? .semibold : .medium))
-                                    Text("\(cnt)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
-                                }
-                                .padding(.horizontal, 11)
-                                .frame(height: 28)
-                                .contentShape(Capsule())
+                HStack(spacing: 4) {
+                    ForEach(StatusFilter.allCases) { filter in
+                        let active = statusFilter == filter
+                        let cnt = count(for: filter)
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                statusFilter = active && filter != .all ? .all : filter
                             }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
-                            .koreGlassSurface(
-                                active ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(clear: true),
-                                in: Capsule()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if let dot = filterDotColor(filter), cnt > 0 {
+                                    Circle().fill(dot).frame(width: 6, height: 6)
+                                }
+                                Text(filter.rawValue)
+                                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                Text("\(cnt)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(active ? theme.primaryText : theme.tertiaryText)
+                                    .monospacedDigit()
+                            }
+                            .padding(.horizontal, 11)
+                            .frame(height: 27)
+                            .background(
+                                Capsule().fill(
+                                    active
+                                        ? Color.accentColor.opacity(scheme == .dark ? 0.20 : 0.14)
+                                        : ShellColors.chromeControl(scheme)
+                                )
                             )
-                            .koreGlassID("overview-st-\(filter.rawValue)", in: filterNS)
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    active ? Color.accentColor.opacity(0.35) : ShellColors.cardBorder(scheme).opacity(0.75),
+                                    lineWidth: 0.5
+                                )
+                            )
+                            .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
                     }
-                    .padding(3)
                 }
             }
 
@@ -332,96 +346,98 @@ struct OverviewDashboardView: View {
 
     private var hostSummaryStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            KoreGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    if hostSummaries.count > 1 {
-                        Button {
-                            hostFilterID = nil
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "square.stack.3d.up")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                    Text("全部机器")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                }
-                                Text("\(hostSummaries.count) 台主机 · \(allItems.count) 个标签")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(theme.secondaryText)
+            HStack(spacing: 10) {
+                if hostSummaries.count > 1 {
+                    let allSelected = hostFilterID == nil
+                    Button {
+                        hostFilterID = nil
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "square.stack.3d.up")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                Text("全部机器")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(theme.primaryText)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .frame(minWidth: 150, alignment: .leading)
-                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .koreGlassSurface(
-                            hostFilterID == nil ? .tinted(Color.accentColor.opacity(0.18), interactive: true) : .interactive(),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
-                    }
-
-                    ForEach(hostSummaries) { host in
-                        let selected = hostFilterID == host.id
-                        HStack(spacing: 10) {
-                            Button {
-                                if let pid = host.profileID, model.activeHostID != pid {
-                                    Task { await model.connect(toHost: pid) }
-                                } else {
-                                    hostFilterID = selected ? nil : host.id
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .fill(host.online ? Color.green : Color.secondary.opacity(0.5))
-                                            .frame(width: 7, height: 7)
-                                        Text(host.label)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(theme.primaryText)
-                                            .lineLimit(1)
-                                        Text(host.transport)
-                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(theme.secondaryText)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1.5)
-                                            .background(Color.primary.opacity(0.07), in: Capsule())
-                                    }
-                                    Text("\(host.sessionCount) 会话 · \(host.paneCount) 面板")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(theme.secondaryText)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                Task {
-                                    spawning = true
-                                    defer { spawning = false }
-                                    if await model.launchTerminal(hostID: host.profileID) {
-                                        shell.mainView = .workspace
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(theme.secondaryText)
-                                    .frame(width: 26, height: 26)
-                                    .background(Color.primary.opacity(0.06), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("在 \(host.label) 新建终端")
+                            Text("\(hostSummaries.count) 台主机 · \(allItems.count) 个标签")
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.secondaryText)
                         }
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .frame(minWidth: 210, alignment: .leading)
-                        .koreGlassSurface(
-                            selected ? .tinted(Color.accentColor.opacity(0.18), interactive: true) : .interactive(),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .padding(.vertical, 11)
+                        .frame(minWidth: 150, alignment: .leading)
+                        .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(allSelected ? Color.accentColor.opacity(0.55) : ShellColors.cardBorder(scheme), lineWidth: allSelected ? 1.0 : 0.5)
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
+                    .buttonStyle(.plain)
+                }
+
+                ForEach(hostSummaries) { host in
+                    let selected = hostFilterID == host.id
+                    HStack(spacing: 10) {
+                        Button {
+                            if let pid = host.profileID, model.activeHostID != pid {
+                                Task { await model.connect(toHost: pid) }
+                            } else {
+                                hostFilterID = selected ? nil : host.id
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(host.online ? Color.green : Color.secondary.opacity(0.5))
+                                        .frame(width: 7, height: 7)
+                                    Text(host.label)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(theme.primaryText)
+                                        .lineLimit(1)
+                                    Text(host.transport)
+                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(theme.secondaryText)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
+                                Text("\(host.sessionCount) 会话 · \(host.paneCount) 面板")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(theme.secondaryText)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Task {
+                                spawning = true
+                                defer { spawning = false }
+                                if await model.launchTerminal(hostID: host.profileID) {
+                                    shell.mainView = .workspace
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(theme.secondaryText)
+                                .frame(width: 26, height: 26)
+                                .background(ShellColors.chromeControl(scheme), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("在 \(host.label) 新建终端")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minWidth: 210, alignment: .leading)
+                    .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(selected ? Color.accentColor.opacity(0.55) : ShellColors.cardBorder(scheme), lineWidth: selected ? 1.0 : 0.5)
+                    )
                 }
             }
         }
@@ -498,14 +514,17 @@ struct OverviewDashboardView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor.opacity(0.55) : ShellColors.cardBorder(scheme),
+                        lineWidth: isSelected ? 1.0 : 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(
-            isSelected ? .tinted(Color.accentColor.opacity(0.14), interactive: true) : .interactive(),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.06), radius: 10, y: 3)
     }
 
     private var emptyStateCard: some View {
@@ -537,7 +556,11 @@ struct OverviewDashboardView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
-        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
+        )
     }
 
     // MARK: - Helpers
@@ -546,9 +569,9 @@ struct OverviewDashboardView: View {
         switch filter {
         case .all: return nil
         case .attention: return .orange
-        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .working: return ShellColors.workingAccent
         case .done: return .green
-        case .idle: return .secondary
+        case .idle: return nil
         }
     }
 
@@ -556,31 +579,40 @@ struct OverviewDashboardView: View {
         switch state {
         case .blocked: return .orange
         case .error: return .red
-        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .working: return ShellColors.workingAccent
         case .done: return .green
         case .idle: return nil
         }
     }
 
+    @ViewBuilder
     private func statusPill(_ state: ActivityState) -> some View {
-        let label: String
-        let color: Color
-        switch state {
-        case .blocked: label = "等待处理"; color = .orange
-        case .error: label = "异常"; color = .red
-        case .working: label = "运行中"; color = Color(red: 74/255, green: 123/255, blue: 255/255)
-        case .done: label = "已完成"; color = .green
-        case .idle: label = "空闲"; color = .secondary
+        // Reserve status pills strictly for active/blocked/error/done states; idle stays calm.
+        if state != .idle {
+            let label: String = switch state {
+            case .blocked: "等待处理"
+            case .error: "异常"
+            case .working: "运行中"
+            case .done: "已完成"
+            case .idle: ""
+            }
+            let color: Color = switch state {
+            case .blocked: .orange
+            case .error: .red
+            case .working: ShellColors.workingAccent
+            case .done: .green
+            case .idle: .secondary
+            }
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(color)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.14), in: Capsule())
         }
-        return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(state == .idle ? theme.secondaryText : color)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(color.opacity(state == .idle ? 0.08 : 0.15), in: Capsule())
     }
 
     private func transportBadge(for raw: String) -> String {

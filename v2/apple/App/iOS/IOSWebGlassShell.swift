@@ -34,14 +34,7 @@ struct IOSWebGlassConnectScreen: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [Color(koreHex: 0x0B0C10), Color(koreHex: 0x111520), Color(koreHex: 0x090A0D)]
-                    : [Color(koreHex: 0xEEF1F6), Color(koreHex: 0xF7F8FB), Color(koreHex: 0xEAEFF6)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            LuminousGlassBackdrop(ignoresSafeArea: true)
 
             ScrollView {
                 VStack(spacing: 16) {
@@ -112,7 +105,7 @@ struct IOSWebGlassConnectScreen: View {
                 HStack(spacing: 6) {
                     Image(systemName: "link")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color(red: 215/255, green: 119/255, blue: 87/255))
+                        .foregroundStyle(Color.accentColor)
                     Text("快速配对 (kore://pair)")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
@@ -248,7 +241,11 @@ struct IOSWebGlassConnectScreen: View {
             }
         }
         .padding(20)
-        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(ShellColors.cardSurface(colorScheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+        )
     }
 
     private var savedHostsCard: some View {
@@ -322,14 +319,18 @@ struct IOSWebGlassConnectScreen: View {
                     }
                     .padding(10)
                     .background(
-                        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.03),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        ShellColors.chromeControl(colorScheme),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
                 }
             }
         }
         .padding(16)
-        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(ShellColors.cardSurface(colorScheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+        )
     }
 
     private var fieldBackground: Color {
@@ -415,7 +416,6 @@ struct IOSNewTerminalSheet: View {
     @State private var customName: String = ""
     @State private var customCommand: String = ""
     @State private var launching = false
-    @Namespace private var presetNS
 
     private var activePreset: KoreAgentPreset {
         KoreAgentPreset.all.first { $0.id == selectedPresetID } ?? KoreAgentPreset.all[0]
@@ -443,71 +443,73 @@ struct IOSNewTerminalSheet: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(theme.secondaryText)
                             ScrollView(.horizontal, showsIndicators: false) {
-                                KoreGlassContainer(spacing: 8) {
-                                    HStack(spacing: 8) {
-                                        ForEach(hostStore.hosts) { host in
-                                            let selected = selectedHostID == host.id
-                                            Button {
-                                                selectedHostID = host.id
-                                            } label: {
-                                                HStack(spacing: 6) {
-                                                    Circle()
-                                                        .fill(hostStore.activeHostID == host.id ? Color.green : Color.secondary)
-                                                        .frame(width: 7, height: 7)
-                                                    Text(host.label)
-                                                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                                                }
-                                                .padding(.horizontal, 12)
-                                                .frame(height: 32)
+                                HStack(spacing: 8) {
+                                    ForEach(hostStore.hosts) { host in
+                                        let selected = selectedHostID == host.id
+                                        Button {
+                                            selectedHostID = host.id
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Circle()
+                                                    .fill(hostStore.activeHostID == host.id ? Color.green : Color.secondary)
+                                                    .frame(width: 7, height: 7)
+                                                Text(host.label)
+                                                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                                                    .foregroundStyle(selected ? Color.accentColor : theme.primaryText)
                                             }
-                                            .buttonStyle(.plain)
-                                            .koreGlassSurface(
-                                                selected ? .tinted(Color.accentColor.opacity(0.24), interactive: true) : .interactive(),
-                                                in: Capsule()
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 32)
+                                            .background(
+                                                Capsule().fill(selected ? Color.accentColor.opacity(0.16) : fieldBg)
+                                            )
+                                            .overlay(
+                                                Capsule().strokeBorder(selected ? Color.accentColor.opacity(0.45) : ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
                                             )
                                         }
+                                        .buttonStyle(.plain)
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Agent Presets
+                    // Agent Presets (calm flat selection tiles inside system sheet)
                     VStack(alignment: .leading, spacing: 8) {
                         Text("启动预设 (Agent / Shell)")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
-                        KoreGlassContainer(spacing: 8) {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), spacing: 8)], spacing: 8) {
-                                ForEach(KoreAgentPreset.all) { preset in
-                                    let isSelected = selectedPresetID == preset.id && customCommand.trimmingCharacters(in: .whitespaces).isEmpty
-                                    Button {
-                                        withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                            selectedPresetID = preset.id
-                                            customCommand = ""
-                                        }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            KoreAgentBrandIcon(
-                                                provider: preset.driver,
-                                                size: 14,
-                                                monochromeColor: isSelected ? .white : nil
-                                            )
-                                            Text(preset.label)
-                                                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                                .foregroundStyle(isSelected ? .white : theme.primaryText)
-                                                .lineLimit(1)
-                                        }
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 36)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), spacing: 8)], spacing: 8) {
+                            ForEach(KoreAgentPreset.all) { preset in
+                                let isSelected = selectedPresetID == preset.id && customCommand.trimmingCharacters(in: .whitespaces).isEmpty
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        selectedPresetID = preset.id
+                                        customCommand = ""
                                     }
-                                    .buttonStyle(.plain)
-                                    .koreGlassSurface(
-                                        isSelected ? .tinted(Color.accentColor.opacity(0.88), interactive: true) : .interactive(),
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        KoreAgentBrandIcon(
+                                            provider: preset.driver,
+                                            size: 14,
+                                            monochromeColor: nil
+                                        )
+                                        Text(preset.label)
+                                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                            .foregroundStyle(isSelected ? Color.accentColor : theme.primaryText)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(isSelected ? Color.accentColor.opacity(0.16) : fieldBg)
                                     )
-                                    .koreGlassID("ios-preset-\(preset.id)", in: presetNS)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : ShellColors.cardBorder(colorScheme), lineWidth: isSelected ? 1.0 : 0.5)
+                                    )
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
@@ -588,6 +590,48 @@ struct IOSNewTerminalSheet: View {
                     }
                     .koreGlassButton(tint: Color(koreHex: KorePalette.ctaFill), prominent: true)
                     .disabled(launching || !model.connected)
+
+                    // Quick Utility Launchers (Files Explorer & Preview Browser)
+                    HStack(spacing: 10) {
+                        Button {
+                            let targetPath = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+                            dismiss()
+                            shell.openFiles(path: targetPath.isEmpty ? "~" : targetPath)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("打开文件浏览器")
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                            .foregroundStyle(theme.primaryText)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(fieldBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.connected)
+
+                        Button {
+                            dismiss()
+                            shell.openBrowser()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("打开预览浏览器")
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                            .foregroundStyle(theme.primaryText)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(fieldBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.connected)
+                    }
                 }
                 .padding(18)
             }
@@ -683,7 +727,8 @@ struct IOSWebGlassHomeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if shell.mobileHomeTab == .overview {
+            switch shell.mobileHomeTab {
+            case .overview:
                 IOSOverviewDashboardView(
                     shell: shell,
                     compact: true,
@@ -694,11 +739,29 @@ struct IOSWebGlassHomeView: View {
                         }
                     }
                 )
-            } else {
+            case .files:
+                RemoteFilesView(
+                    initialPath: shell.filesInitialPath,
+                    onOpenTerminalAtPath: { path in
+                        Task {
+                            if await model.launchTerminal(cwd: path), let bid = model.selectedBlock {
+                                shell.mobileHomeTab = .projects
+                                onSelectBlock(bid)
+                            }
+                        }
+                    },
+                    onClose: { shell.mobileHomeTab = .projects }
+                )
+            case .browser:
+                EmbeddedBrowserView(
+                    initialURL: shell.browserInitialURL,
+                    onClose: { shell.mobileHomeTab = .projects }
+                )
+            case .projects:
                 projectsTabBody
             }
         }
-        .background(canvasBackground.ignoresSafeArea())
+        .background(LuminousGlassBackdrop(ignoresSafeArea: true))
         .alert("置顶项目目录", isPresented: $showPinAlert) {
             TextField("/path/to/project", text: $pinPathText)
             Button("取消", role: .cancel) {}
@@ -717,8 +780,10 @@ struct IOSWebGlassHomeView: View {
                     KoreLogoMark(size: 24)
 
                     HStack(spacing: 2) {
-                        homeSegment(.projects, title: "项目", icon: "folder", showDot: false)
+                        homeSegment(.projects, title: "项目", icon: "terminal", showDot: false)
                         homeSegment(.overview, title: "总览", icon: "square.grid.2x2", showDot: needsAttention || doneSomewhere)
+                        homeSegment(.files, title: "文件", icon: "folder", showDot: false)
+                        homeSegment(.browser, title: "浏览", icon: "globe", showDot: false)
                     }
                     .padding(3)
                     .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
@@ -1059,46 +1124,40 @@ struct IOSWebGlassSidebarView: View {
                 .padding(.bottom, 7)
             }
 
-            // Overview (总览) Pill Row
+            // Compact Top Navigation Strip: 总览 · 文件 · 浏览器 (calm non-glass controls)
             let isOverview = isDrawer ? (shell.mobileHomeTab == .overview && shell.navigationPath.isEmpty) : (shell.mainView == .overview)
-            Button {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                    if isDrawer {
-                        shell.mobileHomeTab = .overview
-                        shell.navigationPath.removeAll()
-                        shell.showMobileDrawer = false
+            let isFiles = isDrawer ? (shell.mobileHomeTab == .files && shell.navigationPath.isEmpty) : (shell.mainView == .files)
+            let isBrowser = isDrawer ? (shell.mobileHomeTab == .browser && shell.navigationPath.isEmpty) : (shell.mainView == .browser)
+            HStack(spacing: 4) {
+                sidebarNavButton(title: "总览", symbol: "square.grid.2x2", active: isOverview, alertDot: needsAttention ? .orange : (doneSomewhere ? .green : nil)) {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        if isDrawer {
+                            shell.mobileHomeTab = .overview
+                            shell.navigationPath.removeAll()
+                            shell.showMobileDrawer = false
+                        } else {
+                            shell.mainView = (shell.mainView == .overview) ? .workspace : .overview
+                        }
+                    }
+                }
+                sidebarNavButton(title: "文件", symbol: "folder", active: isFiles, alertDot: nil) {
+                    let cwd = selectedBlockID.flatMap { IOSBlockPresentation.abbreviatedCwd(model.block($0)) }
+                    if isFiles && !isDrawer {
+                        shell.mainView = .workspace
                     } else {
-                        shell.mainView = (shell.mainView == .overview) ? .workspace : .overview
+                        shell.openFiles(path: cwd)
                     }
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 13, weight: isOverview ? .semibold : .medium))
-                        .foregroundStyle(isOverview ? Color.accentColor : theme.secondaryText)
-                    Text("总览")
-                        .font(.system(size: 13, weight: isOverview ? .semibold : .medium))
-                        .foregroundStyle(isOverview ? theme.primaryText : theme.secondaryText)
-                    Spacer()
-                    if needsAttention || doneSomewhere {
-                        Circle()
-                            .fill(needsAttention ? Color.orange : Color.green)
-                            .frame(width: 6, height: 6)
+                .disabled(!model.connected)
+                sidebarNavButton(title: "浏览器", symbol: "globe", active: isBrowser, alertDot: nil) {
+                    if isBrowser && !isDrawer {
+                        shell.mainView = .workspace
+                    } else {
+                        shell.openBrowser()
                     }
-                    Text("\(model.tabOrder.count)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(theme.tertiaryText)
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 33)
-                .frame(maxWidth: .infinity)
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .disabled(!model.connected)
             }
-            .buttonStyle(.plain)
-            .koreGlassSurface(
-                isOverview ? .tinted(Color.accentColor.opacity(0.20), interactive: true) : .interactive(clear: true),
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
             .padding(.horizontal, 10)
             .padding(.bottom, 7)
 
@@ -1168,10 +1227,45 @@ struct IOSWebGlassSidebarView: View {
         }
     }
 
+    private func sidebarNavButton(
+        title: String,
+        symbol: String,
+        active: Bool,
+        alertDot: Color?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? Color.accentColor : theme.secondaryText)
+                Text(title)
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                    .lineLimit(1)
+                if let alertDot {
+                    Circle().fill(alertDot).frame(width: 5, height: 5)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(active ? ShellColors.selectedRow(colorScheme) : ShellColors.chromeControl(colorScheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(active ? ShellColors.selectedRowBorder(colorScheme) : Color.clear, lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func sidebarModePill(_ mode: IOSSceneShellState.SidebarMode, title: String, badge: Bool) -> some View {
         let active = shell.sidebarMode == mode
         return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            withAnimation(.easeOut(duration: 0.16)) {
                 shell.sidebarMode = mode
             }
         } label: {
@@ -1185,11 +1279,11 @@ struct IOSWebGlassSidebarView: View {
             .padding(.horizontal, 8)
             .frame(height: 24)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+            .background(Capsule().fill(active ? ShellColors.selectedRow(colorScheme) : Color.clear))
+            .overlay(Capsule().strokeBorder(active ? ShellColors.selectedRowBorder(colorScheme) : Color.clear, lineWidth: 0.5))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(active ? .regular : .identity, in: Capsule())
-        .koreGlassID("ipad-mode-\(mode.rawValue)", in: modeNS)
     }
 }
 
@@ -1494,16 +1588,31 @@ private struct IOSWebGlassListContent: View {
             }
             .padding(.horizontal, compactCards ? 12 : 9)
             .padding(.vertical, compactCards ? 10 : 7)
-            .contentShape(RoundedRectangle(cornerRadius: compactCards ? 16 : 11, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: compactCards ? 14 : 10, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? ShellColors.selectedRow(colorScheme)
+                            : (compactCards ? ShellColors.cardSurface(colorScheme) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: compactCards ? 14 : 10, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor.opacity(0.5) : (compactCards ? ShellColors.cardBorder(colorScheme) : Color.clear),
+                        lineWidth: isSelected ? 1.0 : 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: compactCards ? 14 : 10, style: .continuous))
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(
-            isSelected
-                ? .tinted(Color.accentColor.opacity(0.20), interactive: true)
-                : (compactCards ? .interactive() : .identity),
-            in: RoundedRectangle(cornerRadius: compactCards ? 16 : 11, style: .continuous)
-        )
         .contextMenu {
+            Button {
+                shell.openShare(sessionID: tab.sessionID, blockID: paneID, title: title)
+            } label: {
+                Label("分享会话链接…", systemImage: "square.and.arrow.up")
+            }
+            Divider()
             Button {
                 Task { await model.split(block: paneID, direction: "right") }
             } label: {
@@ -1562,7 +1671,6 @@ struct IOSOverviewDashboardView: View {
     @State private var statusFilter: StatusFilter = .all
     @State private var refreshing = false
     @Namespace private var homeNS
-    @Namespace private var stNS
 
     private struct CardItem: Identifiable {
         let id: String
@@ -1620,6 +1728,15 @@ struct IOSOverviewDashboardView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    // Live `/api/v2/sysinfo` Host Telemetry Card
+                    LiveWorkspaceTelemetryCard(
+                        layoutMode: compact ? .compact : .wide,
+                        onNewTerminal: {
+                            shell.newTerminalDefaultCwd = nil
+                            shell.showNewTerminalSheet = true
+                        }
+                    )
+
                     statusFilterStrip
 
                     if filteredItems.isEmpty {
@@ -1637,7 +1754,11 @@ struct IOSOverviewDashboardView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 44)
-                        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .background(ShellColors.cardSurface(colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+                        )
                     } else if compact {
                         LazyVStack(spacing: 10) {
                             ForEach(filteredItems) { item in
@@ -1784,33 +1905,34 @@ struct IOSOverviewDashboardView: View {
 
     private var statusFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    ForEach(StatusFilter.allCases) { f in
-                        let active = statusFilter == f
-                        let cnt = allItems.filter { matches($0, filter: f) }.count
-                        Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                statusFilter = active && f != .all ? .all : f
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(f.rawValue)
-                                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                                Text("\(cnt)")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(theme.secondaryText)
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(height: 30)
+            HStack(spacing: 6) {
+                ForEach(StatusFilter.allCases) { f in
+                    let active = statusFilter == f
+                    let cnt = allItems.filter { matches($0, filter: f) }.count
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            statusFilter = active && f != .all ? .all : f
                         }
-                        .buttonStyle(.plain)
-                        .koreGlassSurface(
-                            active ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
-                            in: Capsule()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(f.rawValue)
+                                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            Text("\(cnt)")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(active ? theme.primaryText : theme.tertiaryText)
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(
+                            Capsule().fill(active ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.14) : ShellColors.chromeControl(colorScheme))
                         )
-                        .koreGlassID("ios-ov-st-\(f.rawValue)", in: stNS)
+                        .overlay(
+                            Capsule().strokeBorder(active ? Color.accentColor.opacity(0.38) : ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -1846,7 +1968,9 @@ struct IOSOverviewDashboardView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    IOSActivityStatusBadge(state: item.state)
+                    if item.state != .idle {
+                        IOSActivityStatusBadge(state: item.state)
+                    }
                 }
 
                 HStack {
@@ -1866,10 +1990,14 @@ struct IOSOverviewDashboardView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(ShellColors.cardSurface(colorScheme), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(.interactive(), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 

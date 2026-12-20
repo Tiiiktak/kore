@@ -205,6 +205,18 @@ enum PaletteContent {
                   info.args?.required.isEmpty ?? true else { continue }
             ordered.append((info.name, title))
         }
+        let extraCommands: [(action: String, title: String, keywords: String)] = [
+            ("kore.overview.toggle", "总览面板 · Overview Dashboard", "overview dashboard telemetry hosts 总览"),
+            ("kore.files.open", "远端文件浏览器 · Remote Files Explorer", "files explorer remote directory 远端 文件 浏览"),
+            ("kore.browser.open", "嵌入式预览浏览器 · Preview Browser", "browser web preview localhost port 浏览器 预览"),
+            ("kore.hosts.center", "主机与配对控制中心 · Host Command Center", "hosts pairing qr tunnel relay notifications 主机 配对 转发 通知"),
+            ("kore.session.share", "分享当前会话 · Share Session Link", "share link readonly interactive token 分享 会话"),
+        ]
+        for extra in extraCommands where !seen.contains(extra.action) {
+            seen.insert(extra.action)
+            ordered.append((extra.action, extra.title))
+        }
+        let extraKeywordMap = Dictionary(uniqueKeysWithValues: extraCommands.map { ($0.action, $0.keywords) })
         let available = ordered.filter { actions.canPerform(KoreActionInvocation(action: $0.0)) }
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         let matched: [(String, String)]
@@ -213,7 +225,7 @@ enum PaletteContent {
         } else {
             matched = available.compactMap { action, title -> ((String, String), Int)? in
                 let info = actions.catalog[action]
-                let extra = "\(info?.category ?? "") \(info?.keywords ?? "") \(action)".lowercased()
+                let extra = "\(info?.category ?? "") \(info?.keywords ?? "") \(extraKeywordMap[action] ?? "") \(action)".lowercased()
                 return score(q, title: title.lowercased(), extra: extra).map { ((action, title), $0) }
             }
             .enumerated()
