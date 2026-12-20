@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kore_daemon::auth::AuthContext;
 use kore_daemon::server::DaemonState;
 use kore_daemon::ws::outbox::{PriorityOutbox, WsFrame};
 use kore_daemon::ws::session::run_ws_session;
@@ -155,9 +156,17 @@ open({done:?}, 'w').write(str(got))
 
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let sess_task = tokio::spawn(run_ws_session(state.clone(), in_rx, outbox.clone()));
+    let sess_task = tokio::spawn(run_ws_session(
+        state.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
 
-    let _hello = out_rx.recv().await.unwrap();
+    in_tx
+        .send(WsFrame::Text(json!({"t":"hello","api_revision":1}).to_string()))
+        .unwrap();
+    let _welcome = out_rx.recv().await.unwrap();
     in_tx
         .send(WsFrame::Text(
             json!({"t":"sub","id":"p1","sub_id":1,"name":blk.name,"since_seq":0}).to_string(),
@@ -421,7 +430,12 @@ time.sleep(30)
     let open_sess = |st: DaemonState, cid: &'static str| async move {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
         let (outbox, mut out_rx) = PriorityOutbox::new();
-        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
+        let task = tokio::spawn(run_ws_session(
+            st,
+            AuthContext::local_current_user(None),
+            in_rx,
+            outbox,
+        ));
         let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Value>();
         tokio::spawn(async move {
             while let Some(f) = out_rx.recv().await {
@@ -432,10 +446,13 @@ time.sleep(30)
                 }
             }
         });
-        let _ = ctl_rx.recv().await;
+        // v2.1 ControlHello: the same `instance_id` under the same principal
+        // keys input dedup across reconnects (PROTOCOL_V2.md, Input dedup identity).
         in_tx
             .send(WsFrame::Text(
-                json!({"t":"hello","client_id":cid,"client_kind":"macos"}).to_string(),
+                json!({"t":"hello","api_revision":1,
+                       "client":{"kind":"app","platform":"macos","instance_id":cid}})
+                .to_string(),
             ))
             .unwrap();
         loop {
@@ -443,7 +460,7 @@ time.sleep(30)
                 .await
                 .unwrap()
                 .unwrap();
-            if v["t"] == "hello" && v["dedup_client_id"] == cid {
+            if v["t"] == "welcome" {
                 break;
             }
         }
