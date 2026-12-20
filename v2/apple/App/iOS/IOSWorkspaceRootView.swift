@@ -57,6 +57,7 @@ struct IOSWorkspaceRootView: View {
                 .padding(.bottom, 58)
         }
         .environment(\.koreTheme, theme)
+        .environment(\.koreAppearanceStyle, preferences.appearanceStyle)
         .environment(\.koreTerminalFont, preferences.terminalFont(offset: shell.fontSizeOffset))
         .environment(\.koreIOSStickyModifiers, shell.stickyModifiers)
         .preferredColorScheme(preferences.appearance.colorScheme)
@@ -112,6 +113,9 @@ struct IOSWorkspaceRootView: View {
         }
         .sheet(isPresented: $shell.showConnectSheet) {
             IOSConnectHostSheet()
+        }
+        .sheet(item: $model.trustPrompt) { prompt in
+            IOSTrustPromptSheet(prompt: prompt)
         }
         .sheet(isPresented: $shell.showSettingsSheet, onDismiss: {
             if shell.pendingOpenConnect {
@@ -185,6 +189,22 @@ struct IOSWorkspaceRootView: View {
 
     private func handleOpenURL(_ url: URL) {
         guard url.scheme?.lowercased() == "kore" else { return }
+        if url.host?.lowercased() == "pair" {
+            let raw = url.absoluteString
+            Task {
+                do {
+                    let host = try await IOSHostStore.shared.pair(
+                        input: raw, address: nil, fingerprint: nil, label: nil
+                    )
+                    IOSAppLifecycleCoordinator.shared.markUserConnecting()
+                    await IOSHostStore.shared.connect(model, to: host)
+                } catch {
+                    model.error = "Couldn’t pair: \(error.localizedDescription)"
+                    shell.showConnectSheet = true
+                }
+            }
+            return
+        }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let queryItems = components.queryItems ?? []
         let blockParam = queryItems.first(where: { $0.name == "block" })?.value

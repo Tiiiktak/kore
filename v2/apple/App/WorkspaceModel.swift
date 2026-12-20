@@ -40,6 +40,8 @@ struct KorePaneInfo: Equatable {
     /// `program_status` activity, nil when the program reported none.
     let activity: String?
     let reachable: Bool
+    /// Owning daemon `host_id` when the block is federated from a specific host.
+    let hostID: String?
 }
 
 /// A tab row: one window of a session (Rex: Session → Tab).
@@ -55,6 +57,8 @@ final class WorkspaceModel: ObservableObject {
     /// The certificate or SPKI pin of an HTTPS host with a self-signed
     /// certificate (`KoreTLSPin`); nil trusts the system's CAs.
     var tlsPin: KoreTLSPin?
+    /// Target host ID when connecting via a `relay://` endpoint (`/api/relay/{host_id}/...`, `/ws/client/{host_id}`).
+    var relayHostID: String?
     @Published var host: KoreHost?
     /// `session.list`, in the server's order.
     @Published private(set) var sessionList: [KoreSessionSummary] = []
@@ -99,9 +103,14 @@ final class WorkspaceModel: ObservableObject {
     /// What the last `connect()` found about an untrusted certificate.
     var lastUntrustedCertificate: KoreTLSPin?
     let hostStore: KoreHostStore
+    /// Multi-host connection pool keeping concurrent host connections alive.
+    let hostPool = HostConnectionPool()
     #if os(macOS)
     var sshTunnel: KoreSSHTunnel?
+    var unixBridge: KoreUnixSocketBridge?
+    var moshTransport: KoreMoshTransport?
     #endif
+    private(set) var activeEndpoint: KoreEndpoint?
     private var api: KoreObjectAPI?
     private var resources: KoreResources?
     private var terminalStream: KoreTerminalStreamController?
@@ -224,7 +233,26 @@ final class WorkspaceModel: ObservableObject {
         return KorePaneInfo(id: block.blockID, sessionID: session, windowID: window, layerKind: layer,
                             label: block.label, isCustomLabel: !Self.isDefaultBlockLabel(block),
                             flavor: block.flavor, title: pane?.viewport.title ?? "", cwd: pane?.viewport.cwd ?? "",
-                            activity: activity, reachable: block.isReachable)
+                            activity: activity, reachable: block.isReachable,
+                            hostID: block.hostID.isEmpty ? nil : block.hostID)
+    }
+
+    /// Returns a display badge name when `blockID` is a federated remote pane hosted on a different daemon.
+    func remoteHostBadge(for blockID: String) -> String? {
+        guard let info = block(blockID), let remoteID = info.hostID, !remoteID.isEmpty else { return nil }
+        if let localHostID = host?.hostID, remoteID == localHostID { return nil }
+        return hostPool.displayName(forDaemonHostID: remoteID, profiles: hosts)
+    }
+
+    /// Whether `blockID`'s owning daemon is currently reachable.
+    func isBlockReachable(_ blockID: String) -> Bool {
+        guard let info = block(blockID) else { return true }
+        if !info.reachable { return false }
+        if let remoteID = info.hostID, let localID = host?.hostID, remoteID != localID,
+           let pooled = hostPool.session(forDaemonHostID: remoteID) {
+            if case .offline = pooled.state { return false }
+        }
+        return true
     }
 
     /// A block's label starts as its flavor's short name ("shell"), and an
@@ -245,8 +273,9 @@ final class WorkspaceModel: ObservableObject {
         guard !busy else { return }
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
               let endpoint = try? KoreEndpoint(baseURL: url, token: token,
-                                               tlsPin: url.scheme?.lowercased() == "https" ? tlsPin : nil) else {
-            error = "Enter a valid HTTP or HTTPS address."; return
+                                               tlsPin: url.scheme?.lowercased() == "https" ? tlsPin : nil,
+                                               relayHostID: relayHostID) else {
+            error = "Enter a valid HTTP, HTTPS, or relay address."; return
         }
         tearDownConnection()
         let current = generation
@@ -271,7 +300,19 @@ final class WorkspaceModel: ObservableObject {
             let newHost = try? await resources.host()
             guard generation == current else { return }
             host = newHost; sessionList = list; views = read
+            activeEndpoint = endpoint
             api = client; self.resources = resources; connected = true
+            if let activeID = activeHostID ?? connectingHostID, let profile = hostStore.host(id: activeID) {
+                hostPool.registerConnected(
+                    profile: profile,
+                    endpoint: endpoint,
+                    api: client,
+                    resources: resources,
+                    hostInfo: newHost,
+                    sessions: list,
+                    views: read
+                )
+            }
             reconcileSelection(synchronizeStream: false)
             startTerminalStream(endpoint: endpoint)
             startPolling()
@@ -331,9 +372,11 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func disconnect() {
+        let previousHostID = activeHostID
         tearDownConnection()
         closeTunnel()
-        activeHostID = nil; connectingHostID = nil; tlsPin = nil
+        if let previousHostID { hostPool.disconnect(profileID: previousHostID) }
+        activeHostID = nil; connectingHostID = nil; tlsPin = nil; relayHostID = nil
         token = ""; error = nil
         Self.autoConnectUsed = true
     }
@@ -341,7 +384,7 @@ final class WorkspaceModel: ObservableObject {
     /// Drops the current connection: its reads, event stream and terminal
     /// stream. The address, token and tunnel stay.
     func tearDownConnection() {
-        generation += 1; api = nil; resources = nil; host = nil; sessionList = []; views = [:]
+        generation += 1; activeEndpoint = nil; api = nil; resources = nil; host = nil; sessionList = []; views = [:]
         pollTask?.cancel(); pollTask = nil
         terminalStream?.stop()
         terminalStream = nil

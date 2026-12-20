@@ -3,6 +3,9 @@ import SwiftUI
 import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
+#if canImport(VisionKit)
+import VisionKit
+#endif
 
 /// "Connect to Remote Host" sheet (rex-ios-ui-spec §2.6 / S1): saved hosts
 /// from `KoreHostStore`, then Add Host and Pair. One sheet with pushed
@@ -154,6 +157,7 @@ struct IOSHostEditorForm: View {
     @State private var tokenEdited = false
     @State private var formError: String?
     @State private var working = false
+    @State private var showQRScanner = false
     @State private var loaded = false
 
     private var isEditing: Bool { hostID != nil }
@@ -164,8 +168,10 @@ struct IOSHostEditorForm: View {
         guard !raw.isEmpty else { return nil }
         do {
             let spec = try KoreEndpointSpec.parseOrHostPort(raw)
-            guard case .http = spec else { return IOSHostStore.HostError.unsupportedTransport(spec.transportKind.rawValue).localizedDescription }
-            return nil
+            switch spec {
+            case .http, .relay: return nil
+            default: return IOSHostStore.HostError.unsupportedTransport(spec.transportKind.rawValue).localizedDescription
+            }
         } catch {
             return error.localizedDescription
         }
@@ -188,7 +194,7 @@ struct IOSHostEditorForm: View {
             Section("Host") {
                 TextField("Name", text: $label)
                     .textContentType(.name)
-                TextField("https://host:8198", text: $endpoint)
+                TextField("https://host:8198 or relay://relay.host/id", text: $endpoint)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -307,6 +313,7 @@ struct IOSPairHostForm: View {
     @State private var label = ""
     @State private var formError: String?
     @State private var working = false
+    @State private var showQRScanner = false
 
     private var isLink: Bool { input.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("kore://") }
 
@@ -328,6 +335,11 @@ struct IOSPairHostForm: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .lineLimit(1...4)
+                Button {
+                    showQRScanner = true
+                } label: {
+                    Label("Scan QR Code", systemImage: "qrcode.viewfinder")
+                }
                 if let text = UIPasteboard.general.hasStrings ? "Paste" : nil {
                     Button(text) {
                         if let pasted = UIPasteboard.general.string { input = pasted }
@@ -336,7 +348,7 @@ struct IOSPairHostForm: View {
             } header: {
                 Text("Pairing Link or Code")
             } footer: {
-                Text("`kore pair` on the host prints both. The code is single use and expires.")
+                Text("Scan the QR code or paste the link from `kore pair`. The code is single use and expires.")
             }
             if let link = parsedLink {
                 Section("From the Link") {
@@ -385,6 +397,12 @@ struct IOSPairHostForm: View {
         }
         .navigationTitle("Pair with Host")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showQRScanner) {
+            IOSQRCodeScannerSheet { scanned in
+                input = scanned
+                showQRScanner = false
+            }
+        }
     }
 
     private func pair() async {
@@ -591,8 +609,15 @@ struct IOSSettingsSheet: View {
                     }
                     .pickerStyle(.inline)
                 }
+                Section("Surface Style") {
+                    Picker("Window & Control Style", selection: $preferences.appearanceStyle) {
+                        Text("Liquid Glass").tag(KoreAppearanceStyle.glass)
+                        Text("Classic").tag(KoreAppearanceStyle.classic)
+                    }
+                    .pickerStyle(.inline)
+                }
                 Section {
-                    Text("Terminal panes always keep a dark canvas while sidebars, lists, and sheets follow your chosen appearance.")
+                    Text("Terminal panes always keep a dark canvas while sidebars, lists, and sheets follow your chosen appearance and surface style.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -660,4 +685,200 @@ struct IOSSettingsSheet: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+
+/// Interactive sheet presented when an unpinned HTTPS host presents a self-signed or
+/// untrusted TLS certificate on iOS/iPadOS, wired to `model.trustPrompt`.
+struct IOSTrustPromptSheet: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.dismiss) private var dismiss
+    let prompt: KoreTrustPrompt
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(alignment: .top, spacing: 14) {
+                        Image(systemName: "lock.trianglebadge.exclamationmark")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Trust “\(prompt.hostName)”?")
+                                .font(.headline)
+                            Text(prompt.detailDescription)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section(prompt.algorithmLabel) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(prompt.displayLines, id: \.self) { line in
+                            Text(line)
+                                .font(.system(.footnote, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    Button {
+                        UIPasteboard.general.string = prompt.copyableFingerprint
+                        copied = true
+                    } label: {
+                        Label(copied ? "Fingerprint Copied" : "Copy Fingerprint", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                }
+
+                Section {
+                    Button {
+                        let accepted = prompt
+                        dismiss()
+                        Task { await model.trust(accepted) }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("Trust and Connect")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                    .tint(.accentColor)
+                }
+            }
+            .navigationTitle("Untrusted Certificate")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        model.trustPrompt = nil
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationCornerRadius(38)
+    }
+}
+
+/// Camera QR scanner using VisionKit `DataScannerViewController` with a graceful fallback
+/// on Simulator or devices without camera scanning capability.
+struct IOSQRCodeScannerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onScan: (String) -> Void
+
+    private var scannerAvailable: Bool {
+        #if canImport(VisionKit)
+        return DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+        #else
+        return false
+        #endif
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if scannerAvailable {
+                    #if canImport(VisionKit)
+                    IOSVisionKitQRScannerRepresentable(onScan: onScan)
+                        .ignoresSafeArea(edges: .bottom)
+                        .overlay(alignment: .bottom) {
+                            Text("Point the camera at the QR code from `kore pair`")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .koreGlassSurface(.regular, in: .capsule)
+                                .padding(.bottom, 28)
+                        }
+                    #endif
+                } else {
+                    ContentUnavailableView {
+                        Label("Camera Scanner Unavailable", systemImage: "qrcode.viewfinder")
+                    } description: {
+                        Text("Camera QR scanning isn't available on this device or simulator. Copy the `kore://pair` link from your server and paste it instead.")
+                    } actions: {
+                        if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                            Button("Paste from Clipboard") {
+                                onScan(pasted)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Scan Pairing QR Code")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+#if canImport(VisionKit)
+private struct IOSVisionKitQRScannerRepresentable: UIViewControllerRepresentable {
+    let onScan: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onScan: onScan)
+    }
+
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let controller = DataScannerViewController(
+            recognizedDataTypes: [.barcode(symbologies: [.qr])],
+            qualityLevel: .balanced,
+            recognizesMultipleItems: false,
+            isHighFrameRateTrackingEnabled: false,
+            isPinchToZoomEnabled: true,
+            isGuidanceEnabled: true,
+            isHighlightingEnabled: true
+        )
+        controller.delegate = context.coordinator
+        try? controller.startScanning()
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: DataScannerViewController, coordinator: Coordinator) {
+        uiViewController.stopScanning()
+    }
+
+    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+        let onScan: (String) -> Void
+        private var delivered = false
+
+        init(onScan: @escaping (String) -> Void) {
+            self.onScan = onScan
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+            deliverFirstPayload(from: addedItems, scanner: dataScanner)
+        }
+
+        func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
+            deliverFirstPayload(from: [item], scanner: dataScanner)
+        }
+
+        private func deliverFirstPayload(from items: [RecognizedItem], scanner: DataScannerViewController) {
+            guard !delivered else { return }
+            for item in items {
+                if case .barcode(let barcode) = item,
+                   let payload = barcode.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !payload.isEmpty {
+                    delivered = true
+                    scanner.stopScanning()
+                    DispatchQueue.main.async { self.onScan(payload) }
+                    return
+                }
+            }
+        }
+    }
+}
+#endif
 #endif

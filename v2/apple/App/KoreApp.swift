@@ -37,6 +37,9 @@ struct KoreApp: App {
                         actions.install(model: model)
                         actions.openWindow = { openWindow(id: "workspace") }
                     }
+                    .onOpenURL { url in
+                        Task { await model.handleIncomingURL(url) }
+                    }
                     #endif
                     #if DEBUG && os(macOS)
                     .onAppear {

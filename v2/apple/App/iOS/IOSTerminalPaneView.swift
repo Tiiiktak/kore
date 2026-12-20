@@ -204,6 +204,43 @@ private struct IOSTerminalMetalScreenView: View {
                 stickyModifiers: stickyModifiers
             )
         }
+        .overlay(alignment: .topLeading) {
+            if let badge = model.remoteHostBadge(for: id) {
+                HStack(spacing: 4) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(badge)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .koreGlassSurface(.regular, in: .capsule)
+                .padding(8)
+            }
+        }
+        .overlay {
+            if !model.isBlockReachable(id) {
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.orange)
+                    Text(model.remoteHostBadge(for: id).map { "\($0) Unreachable" } ?? "Host Unreachable")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text("Waiting for this remote daemon to reconnect.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.7))
+                    Button("Retry") {
+                        Task { await model.refresh() }
+                    }
+                    .koreGlassButton()
+                }
+                .padding(20)
+                .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
         .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
         .onAppear {
             if reportsSize, let layout {

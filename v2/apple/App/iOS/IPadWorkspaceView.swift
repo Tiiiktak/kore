@@ -114,6 +114,17 @@ struct IPadWorkspaceView: View {
             detailWorkspace
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .overlay {
+            if shell.showCommandPalette {
+                IPadCommandPaletteOverlay(shell: shell)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            } else if shell.showSessionSwitcher {
+                IPadQuickSessionSwitcherOverlay(shell: shell) { blockID in
+                    selectPane(blockID)
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
         .background(gutterColor.ignoresSafeArea())
         .onGeometryChange(for: CGSize.self) { proxy in
             proxy.size
@@ -239,6 +250,22 @@ struct IPadWorkspaceView: View {
                 .padding(.horizontal, 16)
                 .frame(maxWidth: 460)
                 .frame(maxWidth: .infinity, alignment: .trailing)
+
+                if let window, let sessionID = focusedBlock?.sessionID ?? model.selectedSession {
+                    let minimized = window.layers.filter { $0.kind == .floating && $0.state == .minimized }
+                    if !minimized.isEmpty {
+                        IPadMinimizedFloatingDock(sessionID: sessionID, layers: minimized) { layer in
+                            Task {
+                                await model.setLayerState(session: sessionID, layer: layer.layerID, state: .normal)
+                                await model.raiseLayer(session: sessionID, layer: layer.layerID)
+                                if let first = layer.blocks.first?.blockID {
+                                    selectPane(first)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: layoutWouldUsePager) { _, wouldUsePager in
@@ -450,6 +477,43 @@ struct IPadWorkspaceView: View {
                                 zoomed ? "Unzoom Pane" : "Zoom Pane",
                                 systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
                             )
+                        }
+                        let isFloating = block?.layerKind == .floating
+                        Button {
+                            Task { await model.toggleFloat(block: activeID) }
+                        } label: {
+                            Label(
+                                isFloating ? "Dock Pane" : "Float Pane",
+                                systemImage: isFloating ? "rectangle.inset.filled" : "macwindow.on.rectangle"
+                            )
+                        }
+                        .disabled(!isFloating && (shownWindow?.blockIDs.count ?? 0) < 2)
+                        Button {
+                            Task { await model.newFloatingLayer() }
+                        } label: {
+                            Label("New Floating Pane", systemImage: "plus.rectangle.on.rectangle")
+                        }
+                        if isFloating {
+                            Button {
+                                Task { await model.toggleMinimizeFloating(block: activeID) }
+                            } label: {
+                                Label("Minimize Floating Pane", systemImage: "minus.rectangle")
+                            }
+                        }
+                        Divider()
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                                shell.showCommandPalette = true
+                            }
+                        } label: {
+                            Label("Command Palette…", systemImage: "command")
+                        }
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                                shell.showSessionSwitcher = true
+                            }
+                        } label: {
+                            Label("Switch Session or Tab…", systemImage: "rectangle.stack")
                         }
                         Button {
                             Task {

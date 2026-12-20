@@ -21,6 +21,8 @@ final class IOSSceneShellState: ObservableObject {
     @Published var sidebarVisible = false
     @Published var showConnectSheet = false
     @Published var showSettingsSheet = false
+    @Published var showCommandPalette = false
+    @Published var showSessionSwitcher = false
     @Published var pendingOpenConnect = false
     @Published var navigationPath: [String] = []
     @Published var activeBlockID: String?
@@ -47,7 +49,7 @@ final class IOSSceneShellState: ObservableObject {
     weak var windowScene: UIWindowScene?
 
     var hasPresentedSheet: Bool {
-        showConnectSheet || showSettingsSheet
+        showConnectSheet || showSettingsSheet || showCommandPalette || showSessionSwitcher
     }
 
     func attach(window: UIWindow?) {
@@ -775,6 +777,8 @@ final class IOSWorkspaceActions: ObservableObject {
             return connected && model?.canNavigateForward == true
         case "client.sidebar.toggle":
             return targetShell?.supportsSidebar == true
+        case "client.palette.toggle", "client.palette.open", "client.switcher.toggle", "session.switch":
+            return targetShell != nil
         case "client.settings", "client.host.connect":
             return targetShell != nil
         case "client.font.increase", "client.font.decrease", "client.font.reset",
@@ -795,6 +799,18 @@ final class IOSWorkspaceActions: ObservableObject {
         switch resolved.action {
         case "client.sidebar.toggle":
             targetShell?.toggleSidebar()
+            return
+        case "client.palette.toggle", "client.palette.open":
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                targetShell?.showSessionSwitcher = false
+                targetShell?.showCommandPalette.toggle()
+            }
+            return
+        case "client.switcher.toggle", "session.switch":
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                targetShell?.showCommandPalette = false
+                targetShell?.showSessionSwitcher.toggle()
+            }
             return
         case "client.settings":
             targetShell?.openSettings()
@@ -1037,6 +1053,15 @@ struct IOSWorkspaceCommands: Commands {
         CommandGroup(replacing: .sidebar) {
             item("client.sidebar.toggle")
             Divider()
+            Button("Command Palette…") {
+                actions.perform("client.palette.toggle")
+            }
+            .keyboardShortcut("p", modifiers: [.command, .shift])
+            Button("Quick Session Switcher…") {
+                actions.perform("client.switcher.toggle")
+            }
+            .keyboardShortcut("k", modifiers: [.command])
+            Divider()
             Menu("Text Size") {
                 item("client.font.increase")
                 item("client.font.decrease")
@@ -1079,6 +1104,10 @@ struct IOSWorkspaceCommands: Commands {
             item("pane.move.right")
             item("pane.move.up")
             item("pane.move.down")
+            Divider()
+            item("pane.float")
+            item("pane.new_floating")
+            item("pane.minimize_floating")
             Divider()
             item("pane.zoom")
             item("pane.close")

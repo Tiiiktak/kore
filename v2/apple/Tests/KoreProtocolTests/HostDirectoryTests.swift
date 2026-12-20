@@ -44,11 +44,30 @@ final class HostDirectoryTests: XCTestCase {
         XCTAssertNil(KoreHostAddress.pairing(uri).endpointString)
     }
 
-    func testClassifyRefusesEmptySocketsAndMosh() {
+    func testClassifyHandlesRelayUnixMoshAndRejectsInvalid() {
         XCTAssertEqual(KoreHostAddress.classify("   "), .failure(.empty))
+        guard case .success(.relay(let r)) = KoreHostAddress.classify("relay://relay.example.com:8443/host-abc?fp=sha256:\(hexA)") else {
+            return XCTFail("relay://")
+        }
+        XCTAssertEqual(r.host, "relay.example.com")
+        XCTAssertEqual(r.port, 8443)
+        XCTAssertEqual(r.hostID, "host-abc")
+        XCTAssertTrue(r.tls)
+        XCTAssertEqual(r.tlsPin?.canonical, "sha256:\(hexA)")
+
+        #if os(macOS)
+        guard case .success(.unix(let path1)) = KoreHostAddress.classify("/tmp/kore.sock") else { return XCTFail("socket path") }
+        XCTAssertEqual(path1, "/tmp/kore.sock")
+        guard case .success(.unix(let path2)) = KoreHostAddress.classify("unix:///tmp/kore.sock") else { return XCTFail("unix://") }
+        XCTAssertEqual(path2, "/tmp/kore.sock")
+        guard case .success(.mosh(let mosh)) = KoreHostAddress.classify("mosh://me@host?udp_port=60000:60010") else { return XCTFail("mosh://") }
+        XCTAssertEqual(mosh.host, "host")
+        XCTAssertEqual(mosh.udpPort, "60000:60010")
+        #else
         if case .success = KoreHostAddress.classify("/tmp/kore.sock") { XCTFail("socket path") }
         if case .success = KoreHostAddress.classify("unix:///tmp/kore.sock") { XCTFail("unix://") }
         if case .success = KoreHostAddress.classify("mosh://me@host") { XCTFail("mosh") }
+        #endif
         if case .success = KoreHostAddress.classify("ftp://host") { XCTFail("ftp") }
         if case .success = KoreHostAddress.classify("kore://pair?code=x") { XCTFail("bad pair link") }
     }
@@ -181,9 +200,87 @@ final class HostDirectoryTests: XCTestCase {
         XCTAssertNil(none, "an http:// host never pins")
         guard case .sshTunnel(let ssh, _) = KoreHostRoute.resolve(profile("C", "ssh://me@box")) else { return XCTFail() }
         XCTAssertEqual(ssh.host, "box")
+        #if os(macOS)
+        guard case .unixSocket(let path) = KoreHostRoute.resolve(profile("D", "unix:///tmp/k.sock")) else { return XCTFail() }
+        XCTAssertEqual(path, "/tmp/k.sock")
+        guard case .mosh(let mosh, _) = KoreHostRoute.resolve(profile("M", "mosh://me@box")) else { return XCTFail() }
+        XCTAssertEqual(mosh.host, "box")
+        #else
         guard case .unsupported = KoreHostRoute.resolve(profile("D", "unix:///tmp/k.sock")) else { return XCTFail() }
+        #endif
+        guard case .relay(let relay, let rpin) = KoreHostRoute.resolve(profile("R", "relay://r.example.com/host-1", fp: "sha256:\(hexA)")) else {
+            return XCTFail("relay route")
+        }
+        XCTAssertEqual(relay.hostID, "host-1")
+        XCTAssertEqual(rpin?.canonical, "sha256:\(hexA)")
         guard case .unsupported = KoreHostRoute.resolve(KoreHostProfile(label: "E", endpoints: [])) else { return XCTFail() }
     }
+
+    func testRelayEndpointRoutesRestAndWebSocket() throws {
+        let spec = try KoreEndpointSpec(parsing: "relay://relay.example.com:8443/host-42?fp=sha256:\(hexA)")
+        let endpoint = try KoreEndpoint(spec: spec, token: "tok")
+        let rest = try endpoint.request(path: "/api/sessions")
+        XCTAssertEqual(rest.url?.absoluteString, "https://relay.example.com:8443/api/relay/host-42/sessions")
+        XCTAssertEqual(rest.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        let ws = try endpoint.webSocketRequest()
+        XCTAssertEqual(ws.url?.absoluteString, "wss://relay.example.com:8443/ws/client/host-42")
+        XCTAssertEqual(endpoint.tlsPin?.canonical, "sha256:\(hexA)")
+    }
+
+    func testMultiEndpointFailoverPriorityOrder() {
+        let multi = KoreHostProfile(
+            label: "Multi",
+            endpoints: [
+                "relay://relay.example.com/host-1",
+                "ssh://me@box.example.com",
+                "https://box.example.com:8443",
+                "http://box.local:8198",
+            ]
+        )
+        let routes = KoreHostRoute.prioritizedRoutes(for: multi)
+        XCTAssertEqual(routes.count, 4)
+        guard case .direct(let firstURL, _) = routes[0], firstURL.host == "box.local" else {
+            return XCTFail("Expected LAN HTTP first, got \(routes)")
+        }
+        guard case .direct(let secondURL, _) = routes[1], secondURL.scheme == "https" else {
+            return XCTFail("Expected HTTPS second, got \(routes)")
+        }
+        guard case .sshTunnel = routes[2] else {
+            return XCTFail("Expected SSH third, got \(routes)")
+        }
+        guard case .relay = routes[3] else {
+            return XCTFail("Expected Relay last, got \(routes)")
+        }
+    }
+
+    #if os(macOS)
+    func testSSHUnknownHostKeyDetectionAndAccept() throws {
+        XCTAssertTrue(KoreSSHTunnel.isUnknownHostKeyError("Host key verification failed.\n"))
+        XCTAssertTrue(KoreSSHTunnel.isUnknownHostKeyError("The authenticity of host 'example.com' can't be established."))
+        XCTAssertFalse(KoreSSHTunnel.isUnknownHostKeyError("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed."))
+
+        let tmpFile = NSTemporaryDirectory() + "kore-known-hosts-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: tmpFile) }
+        let challenge = KoreSSHHostKeyChallenge(
+            host: "box.example.com",
+            port: 22,
+            keyType: "ssh-ed25519",
+            fingerprint: "SHA256:abcdef123456",
+            rawKnownHostsLine: "box.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"
+        )
+        try KoreSSHTunnel.acceptHostKey(challenge, knownHostsPath: tmpFile)
+        try KoreSSHTunnel.acceptHostKey(challenge, knownHostsPath: tmpFile)
+        let saved = try String(contentsOfFile: tmpFile, encoding: .utf8)
+        XCTAssertEqual(saved.split(separator: "\n").count, 1)
+        XCTAssertTrue(saved.contains("box.example.com ssh-ed25519"))
+    }
+
+    func testMoshBuildArguments() {
+        let spec = KoreEndpointSpec.MoshSpec(user: "alice", host: "dev.example.com", sshPort: 2222, udpPort: "60000:60010", identity: "/tmp/id", block: "blk_1")
+        let args = KoreMoshTransport.buildArguments(spec: spec)
+        XCTAssertEqual(args, ["--port=60000:60010", "--ssh=ssh -p 2222 -i /tmp/id", "alice@dev.example.com", "--", "kore", "attach", "blk_1"])
+    }
+    #endif
 
     // MARK: directory
 

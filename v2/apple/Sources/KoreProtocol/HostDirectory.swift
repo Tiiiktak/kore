@@ -16,6 +16,9 @@ import Security
 public enum KoreHostAddress: Equatable, Sendable {
     case http(KoreEndpointSpec.HttpSpec)
     case ssh(KoreEndpointSpec.SshSpec)
+    case relay(KoreEndpointSpec.RelaySpec)
+    case unix(path: String)
+    case mosh(KoreEndpointSpec.MoshSpec)
     case pairing(KorePairingURI)
 
     public enum Problem: Error, Equatable, LocalizedError, Sendable {
@@ -25,7 +28,7 @@ public enum KoreHostAddress: Equatable, Sendable {
 
         public var errorDescription: String? {
             switch self {
-            case .empty: return "Enter an HTTP or HTTPS URL, an ssh:// address, a hostname and port, or a kore://pair link."
+            case .empty: return "Enter an HTTP/HTTPS URL, ssh://, relay://, mosh://, unix:// socket path, hostname:port, or kore://pair link."
             case .unsupported(let reason): return reason
             case .invalid(let reason): return reason
             }
@@ -41,15 +44,13 @@ public enum KoreHostAddress: Equatable, Sendable {
                 return .failure(.invalid(error.localizedDescription))
             }
         }
-        if lower.hasPrefix("mosh://") {
-            return .failure(.unsupported("The Mac app connects over HTTP, HTTPS or ssh://. Use ssh:// for this host."))
-        }
-        if lower.hasPrefix("unix://") || text.hasPrefix("/") || text.hasPrefix("~") {
-            return .failure(.unsupported("The Mac app can't open a socket path. Use the daemon's HTTP address, or ssh:// with ?socket=."))
+        if text.hasPrefix("~") {
+            let expanded = (text as NSString).expandingTildeInPath
+            return classify("unix://\(expanded)")
         }
         // `me@host` with no scheme is an SSH login, as in Rex.
         var candidate = text
-        if !lower.contains("://"), text.contains("@") { candidate = "ssh://" + text }
+        if !lower.contains("://"), !text.hasPrefix("/"), text.contains("@") { candidate = "ssh://" + text }
         let spec: KoreEndpointSpec
         do {
             spec = try KoreEndpointSpec.parseOrHostPort(candidate)
@@ -59,7 +60,7 @@ public enum KoreHostAddress: Equatable, Sendable {
                let spec = try? KoreEndpointSpec.parseOrHostPort("\(candidate):\(KoreHostAddress.defaultPort)") {
                 return classify(spec)
             }
-            return .failure(.invalid("\(text) is not an HTTP, HTTPS or ssh:// address."))
+            return .failure(.invalid("\(text) is not a valid HTTP, HTTPS, relay://, ssh://, mosh://, or unix:// address."))
         } catch {
             return .failure(.invalid(error.localizedDescription))
         }
@@ -70,8 +71,21 @@ public enum KoreHostAddress: Equatable, Sendable {
         switch spec {
         case .http(let http): return .success(.http(http))
         case .ssh(let ssh): return .success(.ssh(ssh))
-        case .mosh: return .failure(.unsupported("The Mac app connects over HTTP, HTTPS or ssh://. Use ssh:// for this host."))
-        case .unix: return .failure(.unsupported("The Mac app can't open a socket path. Use the daemon's HTTP address, or ssh:// with ?socket=."))
+        case .relay(let relay): return .success(.relay(relay))
+        case .mosh(let mosh):
+            #if os(macOS)
+            return .success(.mosh(mosh))
+            #else
+            _ = mosh
+            return .failure(.unsupported("mosh:// hosts require the Mac app. On iOS, use https:// or relay://."))
+            #endif
+        case .unix(let path):
+            #if os(macOS)
+            return .success(.unix(path: path))
+            #else
+            _ = path
+            return .failure(.unsupported("unix:// socket paths require the Mac app. On iOS, use https:// or relay://."))
+            #endif
         }
     }
 
@@ -83,6 +97,9 @@ public enum KoreHostAddress: Equatable, Sendable {
         switch self {
         case .http(let h): return h.host
         case .ssh(let s): return s.host
+        case .relay(let r): return r.hostID
+        case .unix(let p): return URL(fileURLWithPath: p).deletingPathExtension().lastPathComponent
+        case .mosh(let m): return m.host
         case .pairing(let p): return p.name ?? p.host ?? "Kore Host"
         }
     }
@@ -92,13 +109,19 @@ public enum KoreHostAddress: Equatable, Sendable {
         switch self {
         case .http(let h): return h.uriString
         case .ssh(let s): return s.uriString
+        case .relay(let r): return r.uriString
+        case .unix(let p): return "unix://\(p)"
+        case .mosh(let m): return m.uriString
         case .pairing: return nil
         }
     }
 
     public var isTLS: Bool {
-        if case .http(let h) = self { return h.tls }
-        return false
+        switch self {
+        case .http(let h): return h.tls
+        case .relay(let r): return r.tls
+        default: return false
+        }
     }
 }
 
@@ -147,8 +170,9 @@ public struct KoreHostDraft: Equatable, Sendable {
         if case .success(let address) = classified {
             switch address {
             case .http(let h): return h.tls
-            case .ssh: return true
-            case .pairing: return false
+            case .relay(let r): return r.tls
+            case .ssh, .mosh: return true
+            case .unix, .pairing: return false
             }
         }
         return false
@@ -234,27 +258,92 @@ public struct KoreHostDraft: Equatable, Sendable {
 public enum KoreHostRoute: Equatable, Sendable {
     /// HTTP(S) straight to `url`, pinning `pin` when set.
     case direct(url: URL, pin: KoreTLSPin?)
+    /// Relay endpoint (`/api/relay/{host_id}/...` + `/ws/client/{host_id}`).
+    case relay(KoreEndpointSpec.RelaySpec, pin: KoreTLSPin?)
     /// An OpenSSH local forward first, then HTTP (or HTTPS when pinned) to it.
     case sshTunnel(KoreEndpointSpec.SshSpec, pin: KoreTLSPin?)
+    /// Local Unix domain socket bridged over loopback (macOS).
+    case unixSocket(path: String)
+    /// Mosh roaming transport with SSH control-plane tunnel (macOS).
+    case mosh(KoreEndpointSpec.MoshSpec, pin: KoreTLSPin?)
     case unsupported(String)
 
     public static func resolve(_ profile: KoreHostProfile) -> KoreHostRoute {
-        guard let raw = profile.primaryEndpoint, let spec = try? KoreEndpointSpec.parseOrHostPort(raw) else {
-            return .unsupported("This host has no address the Mac app can use.")
-        }
-        let pin = profile.tlsPin
+        prioritizedRoutes(for: profile).first ?? .unsupported("This host has no address the app can use.")
+    }
+
+    /// Resolves a single `KoreEndpointSpec` into a `KoreHostRoute`.
+    public static func resolve(spec: KoreEndpointSpec, profilePin: KoreTLSPin?) -> KoreHostRoute {
         switch spec {
         case .http(let http):
             let plain = KoreEndpointSpec.HttpSpec(tls: http.tls, host: http.host, port: http.port, basePath: http.basePath)
-            guard let url = plain.baseURL else { return .unsupported("Invalid address \(raw).") }
-            return .direct(url: url, pin: http.tls ? (pin ?? http.tlsPin) : nil)
+            guard let url = plain.baseURL else { return .unsupported("Invalid address \(http.uriString).") }
+            return .direct(url: url, pin: http.tls ? (profilePin ?? http.tlsPin) : nil)
+        case .relay(let relay):
+            guard relay.baseURL != nil else { return .unsupported("Invalid relay address \(relay.uriString).") }
+            return .relay(relay, pin: relay.tls ? (profilePin ?? relay.tlsPin) : nil)
         case .ssh(let ssh):
-            return .sshTunnel(ssh, pin: pin)
-        case .mosh:
-            return .unsupported("mosh:// hosts are not supported in the Mac app yet; use ssh://.")
-        case .unix:
-            return .unsupported("Socket paths are not supported in the Mac app.")
+            return .sshTunnel(ssh, pin: profilePin)
+        case .unix(let path):
+            #if os(macOS)
+            return .unixSocket(path: path)
+            #else
+            _ = path
+            return .unsupported("Socket paths require the Mac app.")
+            #endif
+        case .mosh(let mosh):
+            #if os(macOS)
+            return .mosh(mosh, pin: profilePin)
+            #else
+            _ = mosh
+            return .unsupported("mosh:// hosts require the Mac app.")
+            #endif
         }
+    }
+
+    /// Returns all saved endpoints sorted in multi-endpoint failover priority order:
+    /// 1. Explicit `profile.preferredTransport` (if set)
+    /// 2. LAN / direct `http://` & local `unix://`
+    /// 3. Direct `https://`
+    /// 4. `ssh://`
+    /// 5. `mosh://`
+    /// 6. `relay://`
+    public static func prioritizedRoutes(for profile: KoreHostProfile) -> [KoreHostRoute] {
+        let pin = profile.tlsPin
+        let parsed: [(index: Int, spec: KoreEndpointSpec)] = profile.endpoints.enumerated().compactMap { idx, raw in
+            guard let spec = try? KoreEndpointSpec.parseOrHostPort(raw) else { return nil }
+            return (idx, spec)
+        }
+        guard !parsed.isEmpty else {
+            return [.unsupported("This host has no valid address the app can use.")]
+        }
+        let sorted = parsed.sorted { lhs, rhs in
+            let pL = transportPriority(lhs.spec, preferred: profile.preferredTransport)
+            let pR = transportPriority(rhs.spec, preferred: profile.preferredTransport)
+            if pL != pR { return pL < pR }
+            return lhs.index < rhs.index
+        }
+        return sorted.map { resolve(spec: $0.spec, profilePin: pin) }
+    }
+
+    private static func transportPriority(_ spec: KoreEndpointSpec, preferred: KoreTransportKind?) -> Int {
+        if let preferred, spec.transportKind == preferred { return -1 }
+        switch spec {
+        case .unix: return 0
+        case .http(let h):
+            if !h.tls { return isLocalOrLANHost(h.host) ? 1 : 2 }
+            return isLocalOrLANHost(h.host) ? 2 : 3
+        case .ssh: return 4
+        case .mosh: return 5
+        case .relay: return 6
+        }
+    }
+
+    private static func isLocalOrLANHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        return h == "localhost" || h == "127.0.0.1" || h == "::1"
+            || h.hasSuffix(".local") || h.hasPrefix("10.") || h.hasPrefix("192.168.")
+            || h.hasPrefix("100.")
     }
 }
 
@@ -311,6 +400,8 @@ public enum KoreHostDirectory {
         switch spec {
         case .http(let h):
             return "\(h.tls ? "https" : "http")://\(h.host.lowercased()):\(h.port ?? (h.tls ? 443 : 80))\(h.basePath)"
+        case .relay(let r):
+            return "relay://\(r.host.lowercased()):\(r.port ?? (r.tls ? 443 : 80))\(r.basePath)/\(r.hostID.lowercased())"
         case .ssh(let s):
             return "ssh://\(s.user ?? "")@\(s.host.lowercased()):\(s.sshPort ?? 22)/\(s.remoteSocket ?? "")\(s.remotePort.map(String.init) ?? "")"
         case .mosh(let m): return "mosh://\(m.user ?? "")@\(m.host.lowercased())"

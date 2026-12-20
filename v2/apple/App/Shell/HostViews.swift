@@ -51,7 +51,7 @@ struct HostEditorSheet: View {
             .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 6)
             Form {
                 Section("Host Details") {
-                    TextField("URL", text: $draft.address, prompt: Text("https://host:8198, ssh://me@host, kore://pair…"))
+                    TextField("URL", text: $draft.address, prompt: Text("https://host:8198, ssh://me@host, relay://…, unix://…, kore://pair…"))
                         .focused($focus, equals: .address)
                         .accessibilityLabel("Host URL")
                     TextField("Name", text: $draft.name, prompt: Text(namePlaceholder))
@@ -194,14 +194,14 @@ struct TrustPromptSheet: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Trust This Host?").font(.system(size: 13, weight: .semibold))
-                    Text("\(prompt.hostName) presented a certificate this Mac doesn't trust. Compare its fingerprint with the server's before you connect.")
+                    Text(prompt.detailDescription)
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(prompt.pin.algorithmLabel).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                ForEach(prompt.pin.displayLines, id: \.self) { line in
+                Text(prompt.algorithmLabel).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                ForEach(prompt.displayLines, id: \.self) { line in
                     Text(line).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                 }
             }
@@ -213,7 +213,7 @@ struct TrustPromptSheet: View {
             HStack(spacing: 8) {
                 Button("Copy Fingerprint") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(prompt.pin.canonical, forType: .string)
+                    NSPasteboard.general.setString(prompt.copyableFingerprint, forType: .string)
                 }
                 Spacer()
                 Button("Cancel", role: .cancel) {
@@ -252,7 +252,10 @@ struct HostHeaderRow: View {
     @State private var showsWarning = false
 
     private var isActive: Bool { model.activeHostID == profile.id }
-    private var isConnecting: Bool { model.connectingHostID == profile.id }
+    private var isPoolConnected: Bool { model.hostPool.state(for: profile.id) == .connected }
+    private var isConnecting: Bool {
+        model.connectingHostID == profile.id || model.hostPool.state(for: profile.id) == .connecting
+    }
     private var failure: String? { model.hostErrors[profile.id] }
 
     var body: some View {
@@ -287,6 +290,10 @@ struct HostHeaderRow: View {
             } else if isActive {
                 Circle().fill(model.host?.online == false ? Color.secondary : Color.green).frame(width: 6, height: 6)
                     .accessibilityLabel(Text("Connected"))
+            } else if isPoolConnected {
+                Circle().fill(Color.green.opacity(0.65)).frame(width: 5, height: 5)
+                    .help("Connected in pool")
+                    .accessibilityLabel(Text("Connected in pool"))
             }
             Spacer(minLength: 0)
             Menu { HostMenuItems(profile: profile) } label: {
@@ -319,6 +326,9 @@ struct HostHeaderRow: View {
     private var symbol: String {
         switch KoreHostRoute.resolve(profile) {
         case .sshTunnel: return "terminal"
+        case .relay: return "network"
+        case .unixSocket: return "cable.connector"
+        case .mosh: return "antenna.radiowaves.left.and.right"
         case .direct(_, let pin): return pin == nil ? "globe" : "lock"
         case .unsupported: return "questionmark.circle"
         }
@@ -354,10 +364,16 @@ struct HostMenuItems: View {
     let profile: KoreHostProfile
 
     var body: some View {
+        let isPooled = model.hostPool.state(for: profile.id) == .connected
         if model.activeHostID == profile.id || model.connectingHostID == profile.id {
             Button("Disconnect") { model.disconnect(host: profile.id) }
         } else {
             Button("Connect") { Task { await model.connect(toHost: profile.id) } }
+            if isPooled {
+                Button("Disconnect Background Connection") { model.disconnect(host: profile.id) }
+            } else {
+                Button("Connect in Background") { Task { await model.connectHostInBackground(profile.id) } }
+            }
         }
         Divider()
         Button("Edit Host…") { shell.editHost(profile.id, in: model) }

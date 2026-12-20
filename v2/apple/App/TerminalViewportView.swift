@@ -923,6 +923,9 @@ final class TerminalInputUIView: UIView, UITextInput {
     private var repeatingTarget: RepeatTarget?
     private var repeatDelayTimer: Timer?
     private var repeatIntervalTimer: Timer?
+    private var autoscrollTimer: Timer?
+    private var isDraggingSelection = false
+    private var lastSelectionPoint: CGPoint?
     private var loadedAccessoryView: IOSTerminalInputAccessoryView?
     private lazy var glassAccessoryView: IOSTerminalInputAccessoryView = {
         let bar = IOSTerminalInputAccessoryView(pasteTarget: self, stickyModifiers: activeStickyModifiers)
@@ -998,6 +1001,7 @@ final class TerminalInputUIView: UIView, UITextInput {
         NotificationCenter.default.removeObserver(self)
         repeatDelayTimer?.invalidate()
         repeatIntervalTimer?.invalidate()
+        autoscrollTimer?.invalidate()
     }
 
     private func reportFocus(_ focused: Bool) {
@@ -1043,6 +1047,8 @@ final class TerminalInputUIView: UIView, UITextInput {
             }
         } else {
             stopKeyRepeat()
+            stopSelectionAutoscroll()
+            isDraggingSelection = false
             IOSTerminalFocusCoordinator.shared.unregister(self)
         }
     }
@@ -1070,7 +1076,23 @@ final class TerminalInputUIView: UIView, UITextInput {
         let menu = UIEditMenuInteraction(delegate: nil)
         addInteraction(menu)
         editMenu = menu
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
+
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+
+        let tripleTap = UITapGestureRecognizer(target: self, action: #selector(handleTripleTap(_:)))
+        tripleTap.numberOfTapsRequired = 3
+
+        doubleTap.require(toFail: tripleTap)
+        singleTap.require(toFail: doubleTap)
+
+        addGestureRecognizer(singleTap)
+        addGestureRecognizer(doubleTap)
+        addGestureRecognizer(tripleTap)
+
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.maximumNumberOfTouches = 1
         pan.delegate = scrollPanDelegate
@@ -1098,6 +1120,24 @@ final class TerminalInputUIView: UIView, UITextInput {
         }
         pointer?.onSelectionClear()
         becomeFirstResponder()
+    }
+
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        guard let pointer else { return }
+        pointer.onActivate()
+        let location = gesture.location(in: self)
+        let cell = pointer.cell(at: location)
+        pointer.onSelectionBegin(cell, false, .word)
+        editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
+    }
+
+    @objc private func handleTripleTap(_ gesture: UITapGestureRecognizer) {
+        guard let pointer else { return }
+        pointer.onActivate()
+        let location = gesture.location(in: self)
+        let cell = pointer.cell(at: location)
+        pointer.onSelectionBegin(cell, false, .line)
+        editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
@@ -1147,18 +1187,67 @@ final class TerminalInputUIView: UIView, UITextInput {
         case .began:
             // Selecting does not raise the keyboard; only a tap does.
             pointer.onActivate()
+            isDraggingSelection = true
+            lastSelectionPoint = location
             let link = pointer.hyperlinkAt(cell)
             pendingLongPressURL = link?.url
             pointer.onHoveredLinkChange(link)
             pointer.onSelectionBegin(cell, false, .word)
         case .changed:
+            lastSelectionPoint = location
             pointer.onSelectionExtend(cell)
+            if shouldAutoscroll(at: location, cell: cell, pointer: pointer) {
+                startSelectionAutoscroll()
+            } else {
+                stopSelectionAutoscroll()
+            }
         case .ended:
+            isDraggingSelection = false
+            stopSelectionAutoscroll()
             pointer.onSelectionExtend(cell)
             editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
         default:
+            isDraggingSelection = false
+            stopSelectionAutoscroll()
             break
         }
+    }
+
+    private func shouldAutoscroll(at location: CGPoint, cell: KoreGridPoint, pointer: TerminalPointerConfig) -> Bool {
+        let edgeBand: CGFloat = max(28, pointer.cellSize.height * 1.5)
+        if location.y < edgeBand {
+            let aboveCell = KoreGridPoint(row: -1, col: cell.col)
+            return pointer.onAutoscroll(aboveCell)
+        }
+        if location.y > bounds.height - edgeBand {
+            let belowRow = Int(ceil(bounds.height / max(1, pointer.cellSize.height))) + 1
+            let belowCell = KoreGridPoint(row: belowRow, col: cell.col)
+            return pointer.onAutoscroll(belowCell)
+        }
+        return pointer.onAutoscroll(cell)
+    }
+
+    private func startSelectionAutoscroll() {
+        guard autoscrollTimer == nil else { return }
+        autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                guard self.isDraggingSelection, self.window != nil,
+                      let pointer = self.pointer, let point = self.lastSelectionPoint else {
+                    self.stopSelectionAutoscroll()
+                    return
+                }
+                let cell = pointer.cell(at: point)
+                if !self.shouldAutoscroll(at: point, cell: cell, pointer: pointer) {
+                    self.stopSelectionAutoscroll()
+                }
+            }
+        }
+    }
+
+    private func stopSelectionAutoscroll() {
+        autoscrollTimer?.invalidate()
+        autoscrollTimer = nil
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {

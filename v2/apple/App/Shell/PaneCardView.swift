@@ -85,6 +85,27 @@ struct PaneCardView: View {
         .padding(.horizontal, density.terminalPaddingH)
         .padding(.vertical, density.terminalPaddingV)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            if !model.isBlockReachable(id) {
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.orange)
+                    Text(model.remoteHostBadge(for: id).map { "\($0) Unreachable" } ?? "Host Unreachable")
+                        .font(.headline)
+                    Text("Waiting for this remote daemon to reconnect.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Retry") {
+                        Task { await model.refresh() }
+                    }
+                    .controlSize(.small)
+                    .koreGlassButton()
+                }
+                .padding(20)
+                .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
         .simultaneousGesture(TapGesture().onEnded {
             model.select(block: id)
             if let found = model.floatingLayer(containing: id) {
@@ -124,6 +145,20 @@ struct PaneHeaderView: View {
         HStack(spacing: 0) {
             PaneMoveHandle(id: id)
                 .layoutPriority(1)
+            if let badge = model.remoteHostBadge(for: id) {
+                HStack(spacing: 3) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(badge)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .padding(.leading, 6)
+            }
             PaneHeaderDragArea(blockID: id)
                 .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
         }
