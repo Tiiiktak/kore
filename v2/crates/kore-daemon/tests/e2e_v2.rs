@@ -1449,6 +1449,10 @@ async fn e2e_ambiguous_target_swap_same_and_single_instance_uds_lock() {
         peers: Vec::new(),
         relay_url: None,
         relay_token: None,
+        tls_enabled: false,
+        tls_cert: None,
+        tls_key: None,
+        tls_sans: Vec::new(),
     })
     .await;
     assert!(dup_serve.is_err(), "second serve() on same runtime_dir must fail on flock");
