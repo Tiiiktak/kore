@@ -18,7 +18,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use kore_proto::model::PaneSize;
 use kore_proto::object_model::{
-    close_code, ClientId, ControlHello, ErrorCode, InputDedupKey, InputVerdict, RequestFrame,
+    close_code, ClientId, ControlHello, ErrorCode, InputDedupKey, RequestFrame,
     REMOVED_V2_0_CLIENT_MESSAGES,
 };
 use kore_proto::wire::ScrollbackRequest;
@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 use crate::api::rpc::{dispatch_ws_request, is_ordered_method};
 use crate::auth::AuthContext;
 use crate::server::DaemonState;
+use crate::ws::input_queue::AckTarget;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::pump::{emit_attach_payload, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
@@ -61,7 +62,11 @@ struct SubEntry {
 impl SubEntry {
     async fn shutdown(&mut self) {
         match &mut self.backend {
-            SubBackend::Local { task, .. } => task.abort(),
+            SubBackend::Local { task, .. } => {
+                // Only abort the output pump; the daemon-scoped `(client_id, block_id)`
+                // input queue keeps draining reserved items in strict FIFO order (F1/F2).
+                task.abort();
+            }
             SubBackend::Remote(bridge) => bridge.shutdown().await,
         }
     }
@@ -296,6 +301,9 @@ impl SessionCtx {
 
     /// Execute `TERM_INPUT` locally with `(InputDedupKey, block_id, client_seq)`
     /// reserve/commit/rollback deduplication (`PROTOCOL_V2.md` §2.1.1 & §Input dedup identity).
+    /// Writes go through the daemon-scoped FIFO input queue (PR #12): acked
+    /// bytes are never dropped, and queue-full or byte-budget saturation answers
+    /// retryable `in_flight`, which the daemon clears itself (section 2.1.1).
     fn write_local_input(
         &self,
         sub_key: &str,
@@ -334,50 +342,18 @@ impl SessionCtx {
             return;
         }
 
-        let verdict = self
-            .st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserve(&self.dedup_key, block_id, client_seq);
-        if let Some(ack) = verdict.ack() {
-            let mut msg = json!({
-                "t": "term_input_ack",
-                "id": sub_key,
-                "sub_id": sub_id,
-                "client_seq": client_seq,
-                "ok": ack.ok,
-                "deduped": ack.deduped,
-            });
-            if let Some(err) = ack.error {
-                msg["error"] = json!(err);
-            }
-            self.outbox.send_json(OutboxTier::Critical, &msg);
-            return;
-        }
-        debug_assert_eq!(verdict, InputVerdict::Write);
-
-        let res = self.st.pty.write_input(block_id, bytes);
-        {
-            let mut cache = self.st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
-            if res.is_ok() {
-                cache.commit(&self.dedup_key, block_id, client_seq);
-            } else {
-                cache.rollback(&self.dedup_key, block_id, client_seq);
-            }
-        }
-        let mut ack = json!({
-            "t": "term_input_ack",
-            "id": sub_key,
-            "sub_id": sub_id,
-            "client_seq": client_seq,
-            "ok": res.is_ok(),
-            "deduped": false,
-        });
-        if let Err(e) = res {
-            ack["error"] = json!(e.to_string());
-        }
-        self.outbox.send_json(OutboxTier::Critical, &ack);
+        self.st.input_queues.submit(
+            &self.st,
+            &self.dedup_key,
+            block_id,
+            AckTarget {
+                sub_key: sub_key.to_string(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
+            client_seq,
+            bytes,
+        );
     }
 
     fn handle_binary(&mut self, raw: &[u8]) {
@@ -758,6 +734,18 @@ impl SessionCtx {
             Arc::clone(&paused),
             Arc::clone(&last_sent_seq),
             self.outbox.clone(),
+        );
+        // Re-bind the daemon-scoped `(client_id, block_id)` input queue's ACK sink
+        // to this new subscription so any in-flight writes from a prior sub/reconnect
+        // deliver their `term_input_ack` here (F1/F2).
+        self.st.input_queues.bind_ack_target(
+            &self.dedup_key,
+            &block_id,
+            AckTarget {
+                sub_key: id.clone(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
         );
         self.num_to_id.insert(sub_id, id.clone());
         self.subs_by_id.insert(

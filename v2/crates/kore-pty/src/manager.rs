@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,23 +15,46 @@ use kore_proto::terminal_event::ProgramStatusState;
 use kore_proto::wire::ResizeLeaseAction;
 use kore_proto::APP_VERSION;
 use kore_vt::create_engine;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::binder::probe_live_process;
 use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
 use crate::ring::ByteRing;
 use crate::shim::{
-    ensure_shim_binary, hangup_shim_socket, probe_shim_meta, spawn_shim, update_shim_meta,
-    ShimStoredMeta,
+    encode_resize, ensure_shim_binary, hangup_shim_socket, probe_shim_meta, spawn_shim,
+    update_shim_meta, write_frame, ShimStoredMeta, C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::store::VtStore;
 pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
     default_shell_cmd, resolve_cwd, sock_path_for, unix_now, ManagedBlock, ResizeLease, ServerEnv,
-    ShimCmd, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
+    ShimCtrl, ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
+    SHIM_INPUT_QUEUE_CAP,
 };
+
+/// Send a geometry change to a block's shim. While input is backpressured on
+/// the attached socket, also deliver `C2S_RESIZE` out-of-band so the PTY's
+/// TIOCSWINSZ stays in step with the daemon VT (PR #12).
+fn send_shim_resize(blk: &ManagedBlock, clamped: PaneSize) {
+    if let Some(tx) = &blk.ctrl_tx {
+        let _ = tx.send(ShimCtrl::Resize(clamped));
+    }
+    let input_busy = blk.input_writing.load(Ordering::Relaxed)
+        || blk
+            .input_tx
+            .as_ref()
+            .is_some_and(|tx| tx.capacity() < SHIM_INPUT_QUEUE_CAP);
+    if input_busy && tokio::runtime::Handle::try_current().is_ok() {
+        let sock_path = blk.sock_path.clone();
+        tokio::spawn(async move {
+            if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                let _ = write_frame(&mut stream, C2S_RESIZE, &encode_resize(clamped)).await;
+            }
+        });
+    }
+}
 
 /// Typed error returned when resolving a user-supplied block target.
 #[derive(Debug, Clone)]
@@ -65,6 +89,23 @@ impl std::fmt::Display for ResolveBlockError {
 }
 
 impl std::error::Error for ResolveBlockError {}
+
+/// Handle representing an input write that has ALREADY been enqueued into the
+/// block's shim writer channel. Awaiting `wait()` completes once the shim socket
+/// accepts every chunk (or errors if the shim closes first).
+pub struct PendingShimWrite {
+    done_rx: Option<oneshot::Receiver<()>>,
+}
+
+impl PendingShimWrite {
+    pub async fn wait(self) -> Result<()> {
+        let Some(rx) = self.done_rx else {
+            return Ok(());
+        };
+        rx.await
+            .map_err(|_| anyhow!("shim closed before accepting input"))
+    }
+}
 
 pub struct PtyManager {
     pub(crate) host_id: String,
@@ -323,7 +364,9 @@ impl PtyManager {
 
         let (bin, _) = probe_shim_meta(&sock_path).await?;
         let (tx, _) = broadcast::channel(256);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
+        let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
+        let input_writing = Arc::new(AtomicBool::new(false));
         let vt = create_engine(size, DEFAULT_SCROLLBACK_LINES);
         let ring = ByteRing::new(DEFAULT_RING_BYTES);
 
@@ -356,7 +399,9 @@ impl PtyManager {
             vt,
             ring,
             tx,
-            cmd_tx: Some(cmd_tx),
+            input_tx: Some(input_tx),
+            ctrl_tx: Some(ctrl_tx),
+            input_writing: Arc::clone(&input_writing),
             lease: None,
             fg_pgid: bin.fg_pgid,
             shim_mode_bits: bin.mode_bits,
@@ -379,7 +424,7 @@ impl PtyManager {
         if let Some((cp_meta, cp_snap)) = initial_cp {
             self.save_checkpoint_pair(&cp_meta, &cp_snap);
         }
-        self.spawn_shim_pump(id, sock_path, 0, cmd_rx);
+        self.spawn_shim_pump(id, sock_path, 0, input_rx, ctrl_rx, input_writing);
         Ok(info)
     }
 
@@ -683,16 +728,60 @@ impl PtyManager {
         })
     }
 
+    /// Enqueue PTY input synchronously (non-blocking) without waiting for shim write
+    /// completion. Returns an error if the bounded input queue is full so callers never
+    /// experience silent drops.
     pub fn write_input(&self, block_id: &str, data: Bytes) -> Result<()> {
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let blk = map
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        let Some(tx) = &blk.cmd_tx else {
+        let Some(tx) = &blk.input_tx else {
             bail!("block {block_id} is dormant/exited; wake it first");
         };
-        tx.send(ShimCmd::Input(data))
-            .map_err(|_| anyhow!("shim input channel closed"))
+        tx.try_send(ShimInput { data, done: None }).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => anyhow!("shim input queue full"),
+            mpsc::error::TrySendError::Closed(_) => anyhow!("shim input channel closed"),
+        })
+    }
+
+    /// Cancel-safely acquire a slot in the bounded shim input channel and enqueue `data`.
+    /// If the future is dropped before returning `Ok`, zero bytes were enqueued so the
+    /// caller may safely roll back any dedup reservation. Once `Ok(pending)` is returned,
+    /// the bytes are owned by the shim writer; call `pending.wait().await` to observe
+    /// shim acceptance.
+    pub async fn enqueue_input(&self, block_id: &str, data: Bytes) -> Result<PendingShimWrite> {
+        if data.is_empty() {
+            return Ok(PendingShimWrite { done_rx: None });
+        }
+        let tx = {
+            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            let blk = map
+                .get(block_id)
+                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            blk.input_tx
+                .clone()
+                .ok_or_else(|| anyhow!("block {block_id} is dormant/exited; wake it first"))?
+        };
+        let permit = tx
+            .reserve_owned()
+            .await
+            .map_err(|_| anyhow!("shim input channel closed"))?;
+        let (done_tx, done_rx) = oneshot::channel();
+        permit.send(ShimInput {
+            data,
+            done: Some(done_tx),
+        });
+        Ok(PendingShimWrite {
+            done_rx: Some(done_rx),
+        })
+    }
+
+    /// Write PTY input with true end-to-end backpressure, returning `Ok(())` only after
+    /// the shim writer has handed every chunk to the shim Unix socket (which applies
+    /// EPOLLIN backpressure when `pty_out` reaches high-water and never discards input).
+    pub async fn write_input_acked(&self, block_id: &str, data: Bytes) -> Result<()> {
+        self.enqueue_input(block_id, data).await?.wait().await
     }
 
     /// Authoritative REX resize lease (`take` | `request` | `disown`).
@@ -739,9 +828,7 @@ impl PtyManager {
             if geom_changed {
                 blk.info.size = clamped;
                 blk.vt.resize(clamped);
-                if let Some(tx) = &blk.cmd_tx {
-                    let _ = tx.send(ShimCmd::Resize(clamped));
-                }
+                send_shim_resize(blk, clamped);
                 let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
             } else {
                 blk.info.size.pixel_w = clamped.pixel_w;
@@ -780,9 +867,7 @@ impl PtyManager {
         if geom_changed {
             blk.info.size = clamped;
             blk.vt.resize(clamped);
-            if let Some(tx) = &blk.cmd_tx {
-                let _ = tx.send(ShimCmd::Resize(clamped));
-            }
+            send_shim_resize(blk, clamped);
             let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
         } else {
             blk.info.size.pixel_w = clamped.pixel_w;
@@ -796,8 +881,18 @@ impl PtyManager {
         let blk = map
             .remove(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        if let Some(tx) = &blk.cmd_tx {
-            let _ = tx.send(ShimCmd::KillAndExit(350));
+        if let Some(tx) = &blk.ctrl_tx {
+            let _ = tx.send(ShimCtrl::KillAndExit(350));
+        }
+        // Out-of-band kill over a fresh non-attached UDS connection so killing a block
+        // whose attached connection is EPOLLIN-paused (wedged PTY reader) still succeeds.
+        let sock_path = blk.sock_path.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                    let _ = write_frame(&mut stream, C2S_KILL_AND_EXIT, &350u32.to_le_bytes()).await;
+                }
+            });
         }
         self.store.remove(block_id);
         self.store.remove_rekey_aliases_for(block_id);
@@ -952,7 +1047,8 @@ impl PtyManager {
             let mut blk = map
                 .remove(old_id)
                 .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
-            let old_tx = blk.cmd_tx.take();
+            let old_tx = blk.ctrl_tx.take();
+            blk.input_tx = None;
             let since_seq = blk.ring.head_seq();
             blk.info.id = new_id.to_string();
             let (cp_meta, snap) = Self::build_checkpoint(&blk);
@@ -964,16 +1060,27 @@ impl PtyManager {
             self.store.save(&cp_meta, &snap)?;
             self.store.remove(old_id);
             if let Some(tx) = old_cmd_tx {
-                let _ = tx.send(ShimCmd::Detach);
+                let _ = tx.send(ShimCtrl::Detach);
             }
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
+            let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
+            let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
+            let input_writing = Arc::new(AtomicBool::new(false));
             {
                 let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(blk) = map.get_mut(new_id) {
-                    blk.cmd_tx = Some(cmd_tx);
+                    blk.input_tx = Some(input_tx);
+                    blk.ctrl_tx = Some(ctrl_tx);
+                    blk.input_writing = Arc::clone(&input_writing);
                 }
             }
-            self.spawn_shim_pump(new_id.to_string(), sock_path, since_seq, cmd_rx);
+            self.spawn_shim_pump(
+                new_id.to_string(),
+                sock_path,
+                since_seq,
+                input_rx,
+                ctrl_rx,
+                input_writing,
+            );
         } else {
             self.store.rekey(old_id, &cp_meta)?;
         }
@@ -986,8 +1093,8 @@ impl PtyManager {
         let sock_opt = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(block_id).map(|blk| {
-                if let Some(tx) = &blk.cmd_tx {
-                    let _ = tx.send(ShimCmd::KillAndExit(350));
+                if let Some(tx) = &blk.ctrl_tx {
+                    let _ = tx.send(ShimCtrl::KillAndExit(350));
                 }
                 blk.sock_path
             })

@@ -60,7 +60,9 @@ impl InputDedupCache {
         let now = Instant::now();
         let cache_key = (key.clone(), block_id.to_string());
         if let Some(entry) = self.entries.get_mut(&cache_key) {
-            if now.duration_since(entry.last_used) > ENTRY_TTL {
+            // An entry holding a write still in flight is never expired: its
+            // reservation must outlive the write (PR #12, section 2.1.1).
+            if now.duration_since(entry.last_used) > ENTRY_TTL && !entry.window.has_in_flight() {
                 self.entries.remove(&cache_key);
             } else {
                 entry.last_used = now;
@@ -109,11 +111,14 @@ impl InputDedupCache {
 
     fn evict_stale(&mut self, now: Instant) {
         self.entries
-            .retain(|_, e| now.duration_since(e.last_used) <= ENTRY_TTL);
+            .retain(|_, e| e.window.has_in_flight() || now.duration_since(e.last_used) <= ENTRY_TTL);
         while self.entries.len() >= MAX_KEYS {
+            // LRU never drops a reservation still in flight, or a replay of
+            // it would be written twice.
             let Some(oldest_key) = self
                 .entries
                 .iter()
+                .filter(|(_, e)| !e.window.has_in_flight())
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone())
             else {
@@ -188,5 +193,33 @@ mod tests {
         assert_eq!(c.reserve(&k, "block:1", 600), InputVerdict::Duplicate);
         assert_eq!(c.reserve(&k, "block:1", 600 - 511), InputVerdict::Duplicate);
         assert_eq!(c.reserve(&k, "block:1", 1), InputVerdict::Write);
+    }
+
+    #[test]
+    fn rv2_lru_eviction_keeps_in_flight_reservation() {
+        let mut c = InputDedupCache::new();
+        let old = InputDedupKey::Client(ClientId::new("client:old"));
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::Write);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..MAX_KEYS {
+            let k = InputDedupKey::Client(ClientId::new(format!("client:{i}")));
+            let _ = c.reserve(&k, "block:x", 1);
+            c.commit(&k, "block:x", 1);
+        }
+        // seq 7 is still being written; a replay must not be written again.
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::InFlight);
+    }
+
+    #[test]
+    fn rv2_lru_eviction_with_all_in_flight_keys_preserves_oldest() {
+        let mut c = InputDedupCache::new();
+        let old = InputDedupKey::Client(ClientId::new("client:old"));
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::Write);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..MAX_KEYS {
+            let k = InputDedupKey::Client(ClientId::new(format!("client:{i}")));
+            let _ = c.reserve(&k, "block:x", 1);
+        }
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::InFlight);
     }
 }

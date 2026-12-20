@@ -544,9 +544,22 @@ async fn api_input_block(
     if body["enter"].as_bool().unwrap_or(false) {
         bytes.push(b'\r');
     }
-    match st.pty.write_input(&bid, Bytes::from(bytes)) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+    // Timeout wraps ONLY cancel-safe `enqueue_input` (F4): HTTP 200 means the bytes
+    // were accepted into the block's bounded input queue and will be written in order
+    // unless the block exits/is killed; HTTP 504 means nothing was queued and retrying
+    // will not duplicate input.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        st.pty.enqueue_input(&bid, Bytes::from(bytes)),
+    )
+    .await
+    {
+        Ok(Ok(_pending)) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() }))),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "ok": false, "error": "timed out waiting for PTY input queue" })),
+        ),
     }
 }
 

@@ -2301,6 +2301,12 @@ impl InputDedupWindow {
         }
     }
 
+    /// Whether any reserved `client_seq` is still being written. A cache
+    /// never expires or evicts such a window.
+    pub fn has_in_flight(&self) -> bool {
+        self.slots.values().any(|written| !*written)
+    }
+
     /// The write failed, or its outcome was lost: forget `client_seq` so a
     /// retry writes. (A bridged write whose ack was lost with the peer link
     /// is rolled back too; the node's own window catches the retry.)

@@ -1078,6 +1078,10 @@ impl PriorityOutbox {
         self.shared.resync_notify.notify_waiters();
     }
 
+    pub fn same_channel(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn is_closed(&self) -> bool {
         self.shared
             .inner
