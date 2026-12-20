@@ -6,6 +6,8 @@
 //! - `ws://` & `wss://` (normalized to HTTP/HTTPS transport spec)
 //! - `ssh://[user@]host[:port][?socket=...&port=...&identity=...]`
 //! - `mosh://[user@]host[:port][?udp_port=...&ssh_port=...&block=...]`
+//! - `relay://host[:port]/host_id` & `relay+tls://host[:port]/host_id[?fp=sha256:...]`
+//!   (also accepts `?host=<host_id>`)
 
 use std::fmt;
 
@@ -44,6 +46,7 @@ pub enum TransportKind {
     Https,
     Ssh,
     Mosh,
+    Relay,
 }
 
 impl TransportKind {
@@ -54,6 +57,7 @@ impl TransportKind {
             Self::Https => "https",
             Self::Ssh => "ssh",
             Self::Mosh => "mosh",
+            Self::Relay => "relay",
         }
     }
 
@@ -64,6 +68,7 @@ impl TransportKind {
             "https" | "wss" | "tls" => Some(Self::Https),
             "ssh" => Some(Self::Ssh),
             "mosh" => Some(Self::Mosh),
+            "relay" | "relay+tls" => Some(Self::Relay),
             _ => None,
         }
     }
@@ -448,6 +453,64 @@ impl MoshEndpoint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayEndpoint {
+    pub tls: bool,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+}
+
+impl RelayEndpoint {
+    /// Base HTTP(S) origin of the `kore-relay` edge server (without trailing slash).
+    pub fn relay_http_base_url(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        let host_fmt = format_host_for_url(&self.host);
+        match self.port {
+            Some(p) => format!("{scheme}://{host_fmt}:{p}"),
+            None => format!("{scheme}://{host_fmt}"),
+        }
+    }
+
+    /// Tunneled HTTP RPC base URL (`/api/relay/<host_id>`) so standard `/api/v2/...`
+    /// requests route through `kore-relay` to the target daemon.
+    pub fn rpc_base_url(&self) -> String {
+        format!(
+            "{}/api/relay/{}",
+            self.relay_http_base_url(),
+            percent_encode(&self.host_id)
+        )
+    }
+
+    /// Tunneled WebSocket client URL (`ws(s)://.../ws/client/<host_id>`).
+    pub fn ws_client_url(&self) -> String {
+        let scheme = if self.tls { "wss" } else { "ws" };
+        let host_fmt = format_host_for_url(&self.host);
+        let origin = match self.port {
+            Some(p) => format!("{scheme}://{host_fmt}:{p}"),
+            None => format!("{scheme}://{host_fmt}"),
+        };
+        format!("{origin}/ws/client/{}", percent_encode(&self.host_id))
+    }
+
+    pub fn to_uri(&self) -> String {
+        let scheme = if self.tls { "relay+tls" } else { "relay" };
+        let host_fmt = format_host_for_url(&self.host);
+        let mut out = match self.port {
+            Some(p) => format!("{scheme}://{host_fmt}:{p}/{}", percent_encode(&self.host_id)),
+            None => format!("{scheme}://{host_fmt}/{}", percent_encode(&self.host_id)),
+        };
+        if let Some(ref fp) = self.tls_fingerprint {
+            out.push_str("?fp=");
+            out.push_str(&percent_encode(fp));
+        }
+        out
+    }
+}
+
 /// Unified multi-transport endpoint model shared by Kore daemon, CLI, and Apple clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "lowercase")]
@@ -456,10 +519,11 @@ pub enum KoreEndpointSpec {
     Http(HttpEndpoint),
     Ssh(SshEndpoint),
     Mosh(MoshEndpoint),
+    Relay(RelayEndpoint),
 }
 
 impl KoreEndpointSpec {
-    /// Parse an explicit URI (`unix://`, `http://`, `https://`, `ws://`, `wss://`, `ssh://`, `mosh://`).
+    /// Parse an explicit URI (`unix://`, `http://`, `https://`, `ws://`, `wss://`, `ssh://`, `mosh://`, `relay://`, `relay+tls://`).
     pub fn parse(raw: &str) -> Result<Self, EndpointError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -478,6 +542,8 @@ impl KoreEndpointSpec {
             "https" | "wss" => parse_http(rest, true),
             "ssh" => parse_ssh(rest),
             "mosh" => parse_mosh(rest),
+            "relay" => parse_relay(rest, false),
+            "relay+tls" | "relays" => parse_relay(rest, true),
             _ => Err(EndpointError::UnsupportedScheme(scheme)),
         }
     }
@@ -518,12 +584,14 @@ impl KoreEndpointSpec {
             }
             Self::Ssh(_) => TransportKind::Ssh,
             Self::Mosh(_) => TransportKind::Mosh,
+            Self::Relay(_) => TransportKind::Relay,
         }
     }
 
     pub fn tls_fingerprint(&self) -> Option<&str> {
         match self {
             Self::Http(h) => h.tls_fingerprint.as_deref(),
+            Self::Relay(r) => r.tls_fingerprint.as_deref(),
             _ => None,
         }
     }
@@ -534,6 +602,7 @@ impl KoreEndpointSpec {
             Self::Http(h) => h.to_uri(),
             Self::Ssh(s) => s.to_uri(),
             Self::Mosh(m) => m.to_uri(),
+            Self::Relay(r) => r.to_uri(),
         }
     }
 }
@@ -750,6 +819,87 @@ fn parse_mosh(rest: &str) -> Result<KoreEndpointSpec, EndpointError> {
         udp_port,
         identity,
         block,
+    }))
+}
+
+fn parse_relay(rest: &str, tls: bool) -> Result<KoreEndpointSpec, EndpointError> {
+    if rest.contains('#') {
+        return Err(EndpointError::InvalidAuthority(
+            "fragments are not allowed".into(),
+        ));
+    }
+    let (before_query, query_opt) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path_host_opt) = match before_query.split_once('/') {
+        Some((a, p)) => {
+            let trimmed_p = p.trim_matches('/');
+            if trimmed_p.is_empty() {
+                (a, None)
+            } else if trimmed_p.contains('/') {
+                return Err(EndpointError::InvalidAuthority(format!(
+                    "relay:// path must be a single host_id segment, got '/{p}'"
+                )));
+            } else {
+                (a, Some(percent_decode(trimmed_p)?))
+            }
+        }
+        None => (before_query, None),
+    };
+    if authority.contains('@') {
+        return Err(EndpointError::EmbeddedCredentials);
+    }
+    let (host, port) = parse_host_and_optional_port(authority)?;
+
+    let mut host_id = path_host_opt;
+    let mut tls_fingerprint: Option<String> = None;
+    if let Some(q) = query_opt {
+        for (k, v) in parse_query_pairs(q) {
+            match k.as_str() {
+                "host" | "host_id" => {
+                    if v.trim().is_empty() {
+                        return Err(EndpointError::InvalidQueryParam(
+                            k,
+                            "host_id must not be empty".into(),
+                        ));
+                    }
+                    host_id = Some(v.trim().to_string());
+                }
+                "fp" | "tls_fingerprint" => {
+                    tls_fingerprint = Some(normalize_tls_fingerprint(&v)?);
+                }
+                other => {
+                    return Err(EndpointError::InvalidQueryParam(
+                        other.to_string(),
+                        "unexpected query parameter on relay endpoint (only host/host_id and fp/tls_fingerprint allowed)".into(),
+                    ));
+                }
+            }
+        }
+    }
+    if tls_fingerprint.is_some() && !tls {
+        return Err(EndpointError::InvalidQueryParam(
+            "fp".into(),
+            "TLS fingerprint pinning requires relay+tls://".into(),
+        ));
+    }
+    let Some(hid) = host_id else {
+        return Err(EndpointError::InvalidAuthority(
+            "relay:// endpoint requires a target host_id (relay://host:port/<host_id> or ?host=<host_id>)".into(),
+        ));
+    };
+    if hid == "." || hid == ".." || hid.contains("..") || !crate::auth::is_valid_id(&hid) {
+        return Err(EndpointError::InvalidAuthority(format!(
+            "invalid relay host_id '{hid}'"
+        )));
+    }
+    Ok(KoreEndpointSpec::Relay(RelayEndpoint {
+        tls,
+        host,
+        port,
+        host_id: hid,
+        tls_fingerprint,
     }))
 }
 
@@ -981,6 +1131,35 @@ mod tests {
         } else {
             panic!("expected Mosh");
         }
+
+        let r1 = KoreEndpointSpec::parse("relay://edge.example.test:8199/gpu-node-1").unwrap();
+        assert_eq!(r1.transport_kind(), TransportKind::Relay);
+        assert_eq!(r1.to_uri(), "relay://edge.example.test:8199/gpu-node-1");
+        if let KoreEndpointSpec::Relay(ref rel) = r1 {
+            assert!(!rel.tls);
+            assert_eq!(rel.host, "edge.example.test");
+            assert_eq!(rel.port, Some(8199));
+            assert_eq!(rel.host_id, "gpu-node-1");
+            assert_eq!(rel.rpc_base_url(), "http://edge.example.test:8199/api/relay/gpu-node-1");
+            assert_eq!(rel.ws_client_url(), "ws://edge.example.test:8199/ws/client/gpu-node-1");
+        } else {
+            panic!("expected Relay");
+        }
+
+        let r2 = KoreEndpointSpec::parse(&format!(
+            "relay+tls://edge.example.test:8443?host=mac-studio&fp=sha256:{fp}"
+        ))
+        .unwrap();
+        assert_eq!(r2.transport_kind(), TransportKind::Relay);
+        assert_eq!(r2.tls_fingerprint(), Some(format!("sha256:{fp}").as_str()));
+        if let KoreEndpointSpec::Relay(ref rel) = r2 {
+            assert!(rel.tls);
+            assert_eq!(rel.host_id, "mac-studio");
+            assert_eq!(rel.rpc_base_url(), "https://edge.example.test:8443/api/relay/mac-studio");
+            assert_eq!(rel.ws_client_url(), "wss://edge.example.test:8443/ws/client/mac-studio");
+        } else {
+            panic!("expected Relay");
+        }
     }
 
     #[test]
@@ -992,6 +1171,10 @@ mod tests {
         assert!(KoreEndpointSpec::parse("http://example.test?fp=sha256:0000000000000000000000000000000000000000000000000000000000000000").is_err());
         assert!(KoreEndpointSpec::parse("mosh://host?udp_port=60010:60000").is_err());
         assert!(KoreEndpointSpec::parse("ssh://host?socket=/tmp/a.sock&port=8198").is_err());
+        assert!(KoreEndpointSpec::parse("relay://edge.example.test:8199").is_err());
+        assert!(KoreEndpointSpec::parse("relay://edge.example.test:8199/host-a?fp=sha256:0000000000000000000000000000000000000000000000000000000000000000").is_err());
+        assert!(KoreEndpointSpec::parse("relay://edge.example.test:8199/a/b").is_err());
+        assert!(KoreEndpointSpec::parse("relay://edge.example.test:8199/..").is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Zero-subprocess native Linux `/proc` coding-agent, live `tpgid` foreground process,
-//! transcript FD, and CWD detector (runs outside global locks).
+//! Zero-subprocess native process inspection (`/proc` on Linux, `libproc` + `sysctl`
+//! on macOS) for coding-agent detection, live foreground process probing, transcript FDs,
+//! and CWD resolution (runs outside global locks).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -27,24 +28,28 @@ pub fn probe_live_process(
         return LiveProcProbe::default();
     }
 
-    // Read live kernel `tpgid` from `/proc/{pid}/stat` so foreground detection is NEVER stale!
+    // Read live kernel `tpgid` from `/proc/{pid}/stat` on Linux, or use `fallback_fg_pgid`
+    // (from `kore-pty-shim`'s live `tcgetpgrp`) on macOS.
     let live_tpgid = read_proc_tpgid(pid).unwrap_or(fallback_fg_pgid);
-    let root_pid = if live_tpgid > 1 && Path::new(&format!("/proc/{live_tpgid}")).exists() {
+    let root_pid = if live_tpgid > 1 && pid_exists(live_tpgid) {
         live_tpgid
     } else {
         pid
     };
 
-    // Collect candidate PIDs: live foreground group leader, shell pid, and descendants (depth <= 6)
+    // Collect candidate PIDs ordered from shallowest (shell pid) to deepest live
+    // foreground descendant so `.rev()` always prefers the live foreground process
+    // and its deepest non-shell child over the parent process.
     let mut candidates = Vec::with_capacity(24);
-    candidates.push(root_pid);
-    if pid != root_pid {
-        candidates.push(pid);
-    }
-    collect_descendants(root_pid, 6, &mut candidates);
+    candidates.push(pid);
     if pid != root_pid {
         collect_descendants(pid, 4, &mut candidates);
+        if let Some(pos) = candidates.iter().position(|&p| p == root_pid) {
+            candidates.remove(pos);
+        }
+        candidates.push(root_pid);
     }
+    collect_descendants(root_pid, 6, &mut candidates);
 
     let mut fg_pid = root_pid;
     let mut fg_comm = read_proc_comm(root_pid);
@@ -136,46 +141,91 @@ pub fn probe_agent_binding(pid: u32, fg_pgid: u32) -> (Option<String>, Option<Ag
     (p.cwd, p.agent)
 }
 
-/// Read live kernel `tpgid` (field 8 after comm `)`) from `/proc/{pid}/stat`.
+fn pid_exists(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_bsdinfo(pid).is_some()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Read live kernel `tpgid` (field 8 after comm `)`) from `/proc/{pid}/stat` on Linux.
 fn read_proc_tpgid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1;
-    // Fields after ')': 0:state, 1:ppid, 2:pgrp, 3:session, 4:tty_nr, 5:tpgid
-    let tpgid_str = after_comm.split_whitespace().nth(5)?;
-    let val: i32 = tpgid_str.parse().ok()?;
-    if val > 1 { Some(val as u32) } else { None }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rsplit_once(')')?.1;
+        // Fields after ')': 0:state, 1:ppid, 2:pgrp, 3:session, 4:tty_nr, 5:tpgid
+        let tpgid_str = after_comm.split_whitespace().nth(5)?;
+        let val: i32 = tpgid_str.parse().ok()?;
+        if val > 1 { Some(val as u32) } else { None }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 fn collect_descendants(pid: u32, depth: usize, out: &mut Vec<u32>) {
     if depth == 0 || out.len() >= 64 {
         return;
     }
-    let ch_path = format!("/proc/{pid}/task/{pid}/children");
-    let txt = fs::read_to_string(&ch_path).or_else(|_| {
-        // Fallback: scan first few tids if main tid file unavailable
-        let mut combined = String::new();
-        if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
-            for ent in entries.flatten().take(8) {
-                if let Ok(t) = fs::read_to_string(ent.path().join("children")) {
-                    combined.push(' ');
-                    combined.push_str(&t);
+    #[cfg(target_os = "linux")]
+    {
+        let ch_path = format!("/proc/{pid}/task/{pid}/children");
+        let txt = fs::read_to_string(&ch_path).or_else(|_| {
+            // Fallback: scan first few tids if main tid file unavailable
+            let mut combined = String::new();
+            if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
+                for ent in entries.flatten().take(8) {
+                    if let Ok(t) = fs::read_to_string(ent.path().join("children")) {
+                        combined.push(' ');
+                        combined.push_str(&t);
+                    }
+                }
+            }
+            Ok::<String, std::io::Error>(combined)
+        });
+        if let Ok(txt) = txt {
+            for tok in txt.split_whitespace() {
+                if out.len() >= 64 {
+                    break;
+                }
+                if let Ok(child) = tok.parse::<u32>() {
+                    if child > 1 && !out.contains(&child) {
+                        out.push(child);
+                        collect_descendants(child, depth - 1, out);
+                    }
                 }
             }
         }
-        Ok::<String, std::io::Error>(combined)
-    });
-    if let Ok(txt) = txt {
-        for tok in txt.split_whitespace() {
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for child in crate::macos_proc::list_child_pids(pid) {
             if out.len() >= 64 {
                 break;
             }
-            if let Ok(child) = tok.parse::<u32>() {
-                if child > 1 && !out.contains(&child) {
-                    out.push(child);
-                    collect_descendants(child, depth - 1, out);
-                }
+            if child > 1 && !out.contains(&child) {
+                out.push(child);
+                collect_descendants(child, depth - 1, out);
             }
         }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, depth, out);
     }
 }
 
@@ -267,26 +317,82 @@ fn extract_text_value(val: &serde_json::Value) -> Option<String> {
 }
 
 fn read_proc_cwd(pid: u32) -> Option<String> {
-    fs::read_link(format!("/proc/{pid}/cwd"))
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.to_string()))
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_cwd(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 fn read_proc_comm(pid: u32) -> String {
-    fs::read_to_string(format!("/proc/{pid}/comm"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_comm(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        String::new()
+    }
 }
 
 fn read_proc_cmdline(pid: u32) -> Vec<String> {
-    let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
-        return Vec::new();
-    };
-    bytes
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).to_string())
-        .collect()
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            return Vec::new();
+        };
+        bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_procargs2(pid)
+            .map(|(argv, _)| argv)
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+fn read_proc_exe(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| p.to_str().map(ToString::to_string))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_pidpath(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// Strictly match executable (`comm`, `argv[0]`, and `argv[1]` only when `argv[0]` is a runtime/interpreter)
@@ -341,28 +447,74 @@ fn extract_resume_id(argv: &[String]) -> String {
 }
 
 fn read_proc_uid(pid: u32) -> i64 {
-    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                if let Some(uid) = rest.split_whitespace().next().and_then(|s| s.parse::<i64>().ok()) {
-                    return uid;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    if let Some(uid) = rest.split_whitespace().next().and_then(|s| s.parse::<i64>().ok()) {
+                        return uid;
+                    }
                 }
             }
         }
+        0
     }
-    0
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_uid(pid).map(i64::from).unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+fn read_proc_user(uid: i64) -> Option<String> {
+    let uid_u32 = u32::try_from(uid).ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::username_for_uid(uid_u32)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid_u32 as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+            let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = uid_u32;
+        None
+    }
 }
 
 fn read_proc_ppid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1;
-    // Fields after ')': 0:state, 1:ppid
-    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+    crate::osc7577::read_process_ppid(pid)
 }
 
-/// Build a v2.1 `ProcessInfo` snapshot for `pid` from `/proc` (Linux).
+/// Build a v2.1 `ProcessInfo` snapshot for `pid` (Linux `/proc` or macOS `libproc` + `sysctl`).
 pub fn read_process_info(pid: u32) -> Option<kore_proto::object_model::ProcessInfo> {
-    if pid <= 1 || !Path::new(&format!("/proc/{pid}")).exists() {
+    if !pid_exists(pid) {
         return None;
     }
     let comm = read_proc_comm(pid);
@@ -371,16 +523,15 @@ pub fn read_process_info(pid: u32) -> Option<kore_proto::object_model::ProcessIn
     }
     let argv = read_proc_cmdline(pid);
     let argv0 = argv.first().cloned();
-    let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .and_then(|p| p.to_str().map(ToString::to_string));
+    let exe_path = read_proc_exe(pid);
     let cwd = read_proc_cwd(pid);
     let user_id = read_proc_uid(pid);
+    let user = read_proc_user(user_id);
     Some(kore_proto::object_model::ProcessInfo {
         pid: i64::from(pid),
         user_id,
         name: comm,
-        user: None,
+        user,
         path: exe_path,
         invoked_path: argv0.clone(),
         argv0,
@@ -421,4 +572,41 @@ pub fn probe_terminal_process(
         }
     }
     (foreground, child, ancestors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_process_info_and_descendant_probe_work_natively() {
+        let my_pid = std::process::id();
+        let info = read_process_info(my_pid).expect("read_process_info(self)");
+        assert_eq!(info.pid, i64::from(my_pid));
+        assert!(!info.name.is_empty(), "process name should be populated");
+        assert!(
+            info.path.as_deref().is_some_and(|p| !p.is_empty()),
+            "executable path should be populated"
+        );
+        assert!(
+            info.cwd.as_deref().is_some_and(|c| !c.is_empty()),
+            "cwd should be populated"
+        );
+        assert!(
+            info.user.as_deref().is_some_and(|u| !u.is_empty()),
+            "username should be resolved via getpwuid_r"
+        );
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let child_pid = child.id();
+        let (fg, ch, _anc) = probe_terminal_process(my_pid, child_pid);
+        assert_eq!(ch.as_ref().map(|p| p.pid), Some(i64::from(my_pid)));
+        assert_eq!(fg.as_ref().map(|p| p.pid), Some(i64::from(child_pid)));
+        assert_eq!(fg.as_ref().map(|p| p.name.as_str()), Some("sleep"));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

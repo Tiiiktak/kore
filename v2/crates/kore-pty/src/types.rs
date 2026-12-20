@@ -13,6 +13,7 @@ use kore_proto::terminal_event::{
     TerminalMetadataEvent,
 };
 use kore_vt::VtEngine;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -105,6 +106,13 @@ pub enum GlobalBlockEvent {
         block_id: String,
         exit_code: i32,
         error: Option<String>,
+    },
+    ClipboardWritten {
+        block_id: String,
+        id: u64,
+        selection: String,
+        data: String,
+        total: u64,
     },
 }
 
@@ -232,6 +240,365 @@ impl BellScanner {
     }
 }
 
+/// Bounded per-block OSC 52 clipboard copy entry.
+#[derive(Debug, Clone)]
+pub struct ClipboardEntry {
+    pub id: u64,
+    pub selection: String,
+    pub data: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Osc52Scanner {
+    in_esc: bool,
+    in_osc: bool,
+    osc_esc: bool,
+    buf: Vec<u8>,
+}
+
+const MAX_OSC52_RAW_BYTES: usize = 512 * 1024;
+
+impl Osc52Scanner {
+    /// Scan PTY output bytes for `ESC ] 52 ; <selection> ; <base64> (BEL | ST)` sequences.
+    /// Returns a list of `(selection, decoded_utf8)` copies emitted in this chunk.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
+        use base64::engine::general_purpose::STANDARD as B64;
+
+        let mut out = Vec::new();
+        for &b in bytes {
+            if self.in_osc {
+                if self.osc_esc {
+                    self.osc_esc = false;
+                    if b == b'\\' {
+                        self.in_osc = false;
+                        if let Some(parsed) = Self::parse_osc52(&self.buf, &B64) {
+                            out.push(parsed);
+                        }
+                        self.buf.clear();
+                        continue;
+                    }
+                    // Spurious ESC inside OSC resets scanner.
+                    self.in_osc = false;
+                    self.buf.clear();
+                    if b == b']' {
+                        self.in_osc = true;
+                    }
+                    continue;
+                }
+                if b == 0x07 {
+                    self.in_osc = false;
+                    if let Some(parsed) = Self::parse_osc52(&self.buf, &B64) {
+                        out.push(parsed);
+                    }
+                    self.buf.clear();
+                } else if b == 0x1b {
+                    self.osc_esc = true;
+                } else if self.buf.len() < MAX_OSC52_RAW_BYTES {
+                    self.buf.push(b);
+                }
+                continue;
+            }
+            if self.in_esc {
+                self.in_esc = false;
+                if b == b']' {
+                    self.in_osc = true;
+                    self.buf.clear();
+                } else if b == 0x1b {
+                    self.in_esc = true;
+                }
+                continue;
+            }
+            if b == 0x1b {
+                self.in_esc = true;
+            }
+        }
+        out
+    }
+
+    fn parse_osc52(raw: &[u8], b64: &impl base64::Engine) -> Option<(String, String)> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let rest = s.strip_prefix("52;")?;
+        let (sel, payload) = rest.split_once(';')?;
+        let trimmed = payload.trim();
+        // Query `?` is not a write.
+        if trimmed == "?" {
+            return None;
+        }
+        let cleaned: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let decoded = b64.decode(cleaned.as_bytes()).ok()?;
+        let text = String::from_utf8_lossy(&decoded).into_owned();
+        Some((sel.to_string(), text))
+    }
+}
+
+/// Bounded ring of recent OSC 52 clipboard copies for one terminal block.
+#[derive(Debug, Default)]
+pub(crate) struct ClipboardRing {
+    next_id: u64,
+    entries: std::collections::VecDeque<ClipboardEntry>,
+}
+
+impl ClipboardRing {
+    const MAX_ENTRIES: usize = 16;
+    const TTL: Duration = Duration::from_secs(120);
+
+    pub(crate) fn push(&mut self, selection: String, data: String) -> ClipboardEntry {
+        let now = Instant::now();
+        self.entries.retain(|e| now.duration_since(e.created_at) <= Self::TTL);
+        while self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        let entry = ClipboardEntry {
+            id: self.next_id,
+            selection,
+            data,
+            created_at: now,
+        };
+        self.entries.push_back(entry.clone());
+        entry
+    }
+
+    pub(crate) fn get(&mut self, id: Option<u64>) -> Option<ClipboardEntry> {
+        let now = Instant::now();
+        self.entries.retain(|e| now.duration_since(e.created_at) <= Self::TTL);
+        match id {
+            None | Some(0) => self.entries.back().cloned(),
+            Some(want) => self.entries.iter().find(|e| e.id == want).cloned(),
+        }
+    }
+}
+
+/// One completed command recorded via OSC 133 semantic prompt markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandHistoryEntry {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+}
+
+/// Snapshot of a block's OSC 133 command tracking state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandHistorySnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<CommandHistoryEntry>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Osc133ScanState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+/// Streaming OSC 133 (`A` prompt start, `B` input start, `C` output/exec start,
+/// `D[;exit]` command finished) command history tracker for one terminal block.
+#[derive(Debug, Default)]
+pub(crate) struct Osc133CommandTracker {
+    scan: Osc133ScanState,
+    osc_buf: Vec<u8>,
+    capturing_input: bool,
+    input_buf: Vec<u8>,
+    last_command: Option<String>,
+    last_exit_code: Option<i32>,
+    last_prompt_at: Option<u64>,
+    running_command: Option<String>,
+    running_started_at: Option<u64>,
+    history: std::collections::VecDeque<CommandHistoryEntry>,
+}
+
+impl Osc133CommandTracker {
+    const MAX_HISTORY: usize = 64;
+    const MAX_INPUT_BYTES: usize = 4096;
+    const MAX_OSC_BYTES: usize = 4096;
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.scan {
+                Osc133ScanState::Ground => {
+                    if b == 0x1b {
+                        self.scan = Osc133ScanState::Esc;
+                    } else if self.capturing_input {
+                        self.push_input_byte(b);
+                    }
+                }
+                Osc133ScanState::Esc => {
+                    if b == b']' {
+                        self.osc_buf.clear();
+                        self.scan = Osc133ScanState::Osc;
+                    } else if b == b'[' {
+                        self.scan = Osc133ScanState::Csi;
+                    } else if b == 0x1b {
+                        self.scan = Osc133ScanState::Esc;
+                    } else {
+                        self.scan = Osc133ScanState::Ground;
+                    }
+                }
+                Osc133ScanState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.scan = Osc133ScanState::Ground;
+                    }
+                }
+                Osc133ScanState::Osc => {
+                    if b == 0x07 {
+                        let raw = std::mem::take(&mut self.osc_buf);
+                        self.handle_osc(&raw);
+                        self.scan = Osc133ScanState::Ground;
+                    } else if b == 0x1b {
+                        self.scan = Osc133ScanState::OscEsc;
+                    } else if self.osc_buf.len() < Self::MAX_OSC_BYTES {
+                        self.osc_buf.push(b);
+                    }
+                }
+                Osc133ScanState::OscEsc => {
+                    if b == b'\\' {
+                        let raw = std::mem::take(&mut self.osc_buf);
+                        self.handle_osc(&raw);
+                        self.scan = Osc133ScanState::Ground;
+                    } else if b == b']' {
+                        self.osc_buf.clear();
+                        self.scan = Osc133ScanState::Osc;
+                    } else {
+                        self.osc_buf.clear();
+                        self.scan = Osc133ScanState::Ground;
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_input_byte(&mut self, b: u8) {
+        match b {
+            0x08 | 0x7f => {
+                // Backspace / DEL: pop last UTF-8 character.
+                while let Some(last) = self.input_buf.pop() {
+                    if (last & 0xc0) != 0x80 {
+                        break;
+                    }
+                }
+            }
+            b'\r' | b'\n' => {
+                if self.input_buf.last().copied() != Some(b' ') && !self.input_buf.is_empty() {
+                    self.input_buf.push(b' ');
+                }
+            }
+            0x00..=0x07 | 0x0b..=0x0c | 0x0e..=0x1f => {}
+            _ => {
+                if self.input_buf.len() < Self::MAX_INPUT_BYTES {
+                    self.input_buf.push(b);
+                }
+            }
+        }
+    }
+
+    fn handle_osc(&mut self, raw: &[u8]) {
+        let Ok(s) = std::str::from_utf8(raw) else {
+            return;
+        };
+        let Some(rest) = s.strip_prefix("133;") else {
+            return;
+        };
+        let mut parts = rest.split(';');
+        let Some(kind) = parts.next() else {
+            return;
+        };
+        let now = unix_now();
+        match kind {
+            "A" => {
+                self.capturing_input = false;
+                self.input_buf.clear();
+                self.last_prompt_at = Some(now);
+                // If a previous command never emitted `133;D`, finalize it cleanly.
+                if let Some(cmd) = self.running_command.take() {
+                    let started_at = self.running_started_at.take();
+                    self.last_command = Some(cmd.clone());
+                    self.push_history(CommandHistoryEntry {
+                        command: cmd,
+                        exit_code: None,
+                        started_at,
+                        finished_at: Some(now),
+                    });
+                }
+            }
+            "B" => {
+                self.capturing_input = true;
+                self.input_buf.clear();
+                if self.last_prompt_at.is_none() {
+                    self.last_prompt_at = Some(now);
+                }
+            }
+            "C" => {
+                self.capturing_input = false;
+                let explicit_cmd = parts.find_map(|p| {
+                    p.strip_prefix("cmdline=")
+                        .or_else(|| p.strip_prefix("cmdline_url="))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                });
+                let captured = String::from_utf8_lossy(&self.input_buf)
+                    .trim()
+                    .to_string();
+                self.input_buf.clear();
+                let cmd = explicit_cmd.or_else(|| (!captured.is_empty()).then_some(captured));
+                self.running_command = cmd;
+                self.running_started_at = Some(now);
+            }
+            "D" => {
+                self.capturing_input = false;
+                self.input_buf.clear();
+                let exit_code = parts.next().and_then(|s| s.trim().parse::<i32>().ok());
+                if exit_code.is_some() {
+                    self.last_exit_code = exit_code;
+                }
+                let started_at = self.running_started_at.take();
+                if let Some(cmd) = self.running_command.take() {
+                    self.last_command = Some(cmd.clone());
+                    self.push_history(CommandHistoryEntry {
+                        command: cmd,
+                        exit_code,
+                        started_at,
+                        finished_at: Some(now),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_history(&mut self, entry: CommandHistoryEntry) {
+        while self.history.len() >= Self::MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(entry);
+    }
+
+    pub(crate) fn snapshot(&self) -> CommandHistorySnapshot {
+        CommandHistorySnapshot {
+            last_command: self.last_command.clone(),
+            last_exit_code: self.last_exit_code,
+            last_prompt_at: self.last_prompt_at,
+            running_command: self.running_command.clone(),
+            history: self.history.iter().cloned().collect(),
+        }
+    }
+}
+
 pub(crate) struct ManagedBlock {
     pub(crate) info: BlockInfo,
     pub(crate) command: Vec<String>,
@@ -255,6 +622,9 @@ pub(crate) struct ManagedBlock {
     pub(crate) program_status: ProgramStatusState,
     pub(crate) osc7577: Osc7577Scanner,
     pub(crate) bell_scanner: BellScanner,
+    pub(crate) osc52: Osc52Scanner,
+    pub(crate) clipboard: ClipboardRing,
+    pub(crate) command_history: Osc133CommandTracker,
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -396,5 +766,33 @@ mod tests {
         let bounded_cmd = bound_meta_command(&cmd);
         let json_cmd = serde_json::to_string(&bounded_cmd).unwrap();
         assert!(json_cmd.len() <= 1500, "escaped command exceeded 1500: {}", json_cmd.len());
+    }
+
+    #[test]
+    fn osc133_tracker_records_running_and_completed_commands() {
+        let mut tracker = Osc133CommandTracker::default();
+        tracker.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo \x1b[32mhello\x1b[0m\r\n\x1b]133;C\x07");
+        let mid = tracker.snapshot();
+        assert_eq!(mid.running_command.as_deref(), Some("echo hello"));
+        assert!(mid.last_prompt_at.is_some());
+        assert!(mid.history.is_empty());
+
+        tracker.feed(b"hello\r\n\x1b]133;D;0\x07");
+        let after1 = tracker.snapshot();
+        assert_eq!(after1.running_command, None);
+        assert_eq!(after1.last_command.as_deref(), Some("echo hello"));
+        assert_eq!(after1.last_exit_code, Some(0));
+        assert_eq!(after1.history.len(), 1);
+        assert_eq!(after1.history[0].command, "echo hello");
+        assert_eq!(after1.history[0].exit_code, Some(0));
+
+        // Second command with ST terminator and non-zero exit code + backspace editing
+        tracker.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\falsx\x7fe\x1b]133;C\x1b\\\x1b]133;D;1\x1b\\");
+        let after2 = tracker.snapshot();
+        assert_eq!(after2.last_command.as_deref(), Some("false"));
+        assert_eq!(after2.last_exit_code, Some(1));
+        assert_eq!(after2.history.len(), 2);
+        assert_eq!(after2.history[1].command, "false");
+        assert_eq!(after2.history[1].exit_code, Some(1));
     }
 }

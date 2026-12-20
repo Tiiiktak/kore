@@ -18,14 +18,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifdef __APPLE__
+#include <poll.h>
+#include <util.h>
+#else
 #include <pty.h>
+#include <sys/epoll.h>
+#endif
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -35,6 +40,147 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#ifndef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 0
+#endif
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+#define EPOLLIN     0x001
+#define EPOLLOUT    0x004
+#define EPOLLERR    0x008
+#define EPOLLHUP    0x010
+#define EPOLLRDHUP  0x2000
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+#define EPOLL_CLOEXEC 0
+
+typedef union epoll_data {
+    void *ptr;
+    int fd;
+} epoll_data_t;
+
+struct epoll_event {
+    uint32_t events;
+    epoll_data_t data;
+};
+
+#define KORE_POLL_MAX 64
+typedef struct {
+    int fd;
+    uint32_t events;
+    void *ptr;
+} KorePollSlot;
+
+static KorePollSlot g_poll_slots[KORE_POLL_MAX];
+static int g_poll_count = 0;
+
+static int epoll_create1(int flags) {
+    (void)flags;
+    g_poll_count = 0;
+    return 0;
+}
+
+static int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev) {
+    (void)epfd;
+    int idx = -1;
+    for (int i = 0; i < g_poll_count; i++) {
+        if (g_poll_slots[i].fd == fd) { idx = i; break; }
+    }
+    if (op == EPOLL_CTL_DEL) {
+        if (idx < 0) { errno = ENOENT; return -1; }
+        g_poll_slots[idx] = g_poll_slots[g_poll_count - 1];
+        g_poll_count--;
+        return 0;
+    }
+    if (op == EPOLL_CTL_MOD) {
+        if (idx < 0) { errno = ENOENT; return -1; }
+        g_poll_slots[idx].events = ev->events;
+        g_poll_slots[idx].ptr = ev->data.ptr;
+        return 0;
+    }
+    if (op == EPOLL_CTL_ADD) {
+        if (idx >= 0) {
+            g_poll_slots[idx].events = ev->events;
+            g_poll_slots[idx].ptr = ev->data.ptr;
+            return 0;
+        }
+        if (g_poll_count >= KORE_POLL_MAX) { errno = ENOMEM; return -1; }
+        g_poll_slots[g_poll_count].fd = fd;
+        g_poll_slots[g_poll_count].events = ev->events;
+        g_poll_slots[g_poll_count].ptr = ev->data.ptr;
+        g_poll_count++;
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+static int epoll_wait(int epfd, struct epoll_event *out, int maxevents, int timeout_ms) {
+    (void)epfd;
+    struct pollfd pfds[KORE_POLL_MAX];
+    int n = g_poll_count;
+    for (int i = 0; i < n; i++) {
+        pfds[i].fd = g_poll_slots[i].fd;
+        short ev = 0;
+        if (g_poll_slots[i].events & (EPOLLIN | EPOLLRDHUP)) ev |= POLLIN;
+        if (g_poll_slots[i].events & EPOLLOUT) ev |= POLLOUT;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+    }
+    int rc = poll(pfds, (nfds_t)n, timeout_ms);
+    if (rc <= 0) return rc;
+    int produced = 0;
+    for (int i = 0; i < n && produced < maxevents; i++) {
+        if (pfds[i].revents == 0) continue;
+        uint32_t rev = 0;
+        if (pfds[i].revents & POLLIN) rev |= EPOLLIN;
+        if (pfds[i].revents & POLLOUT) rev |= EPOLLOUT;
+        if (pfds[i].revents & POLLHUP) rev |= EPOLLHUP;
+        if (pfds[i].revents & (POLLERR | POLLNVAL)) rev |= EPOLLERR;
+        out[produced].events = rev;
+        out[produced].data.ptr = g_poll_slots[i].ptr;
+        produced++;
+    }
+    return produced;
+}
+
+static int kore_set_fd_flags(int fd, bool nonblock, bool cloexec) {
+    if (cloexec) {
+        int f = fcntl(fd, F_GETFD, 0);
+        if (f >= 0) fcntl(fd, F_SETFD, f | FD_CLOEXEC);
+    }
+    if (nonblock) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    return fd;
+}
+
+static int kore_pipe2(int fds[2], int flags) {
+    if (pipe(fds) != 0) return -1;
+    bool nb = (flags & O_NONBLOCK) != 0;
+    bool ce = (flags & O_CLOEXEC) != 0;
+    kore_set_fd_flags(fds[0], nb, ce);
+    kore_set_fd_flags(fds[1], nb, ce);
+    return 0;
+}
+#define pipe2 kore_pipe2
+
+static int kore_accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags) {
+    (void)flags;
+    int cfd = accept(fd, addr, len);
+    if (cfd >= 0) kore_set_fd_flags(cfd, true, true);
+    return cfd;
+}
+#define accept4 kore_accept4
+#endif
 
 /* Frame types */
 #define C2S_ATTACH        0x01
@@ -1136,6 +1282,9 @@ int main(int argc, char **argv) {
         perror("socket");
         return 1;
     }
+#ifdef __APPLE__
+    kore_set_fd_flags(st.listen_fd, true, true);
+#endif
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -1342,7 +1491,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&st, &st.clients[i]);
     if (st.master_fd >= 0) close(st.master_fd);
     if (st.listen_fd >= 0) close(st.listen_fd);
+#ifndef __APPLE__
     if (st.ep_fd >= 0) close(st.ep_fd);
+#endif
     if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
     if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
     unlink_owned_socket(&st);

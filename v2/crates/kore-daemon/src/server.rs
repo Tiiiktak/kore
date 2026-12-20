@@ -19,11 +19,13 @@ use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, parse_bearer};
 use kore_proto::model::{BlockInfo, BlockStatus, HostInfo};
 use kore_proto::object_model::{
-    BellPayload, BlockEntity, BlockEventPayload, BlockId, DesktopNotificationPayload, Event,
-    LastExit, LocalPty, ProgramOwner, ProgramResumeChangedPayload, ProgramStatusChangedPayload,
+    BellPayload, BlockEntity, BlockEventPayload, BlockId, ClipboardWrittenPayload,
+    DesktopNotificationPayload, Event, LastExit, ListeningPort, LocalPty, ProcessChangedPayload,
+    ProcessInfo, ProgramOwner, ProgramResumeChangedPayload, ProgramStatusChangedPayload,
     ProgramStatusRecord as V2ProgramStatusRecord, ProgramStatusRemovedPayload,
     ProgressReportPayload, PwdChangedPayload, SessionEntity, SessionEvent, SessionEventEnvelope,
-    SessionId, StoreChange, TerminalTitleResult, TERMINAL_CREATOR, TERMINAL_SHELL_FLAVOR,
+    SessionId, StoreChange, TerminalPortsResult, TerminalTitleResult, TERMINAL_CREATOR,
+    TERMINAL_SHELL_FLAVOR,
 };
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
@@ -37,9 +39,11 @@ use crate::api::v2_routes;
 use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
 use crate::boot;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
+use crate::data_stream::DataTicketStore;
 use crate::event_bus::EventBus;
 use crate::hosts_store::HostsStore;
 use crate::identity::NodeIdentity;
+use crate::keymap::KeymapStore;
 use crate::layout_tree::LayoutTree;
 use crate::model_store::{object_model_path, ModelStore};
 use crate::notify::NotifyDispatcher;
@@ -59,10 +63,6 @@ use crate::ws::BroadcastEvent;
 
 pub const EMBEDDED_WORKBENCH_HTML: &str =
     include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
-const WEB_DEV_HTML: &str = include_str!("../../../web-dev/index.html");
-const VENDOR_XTERM_JS: &str = include_str!("../../../web-dev/vendor/xterm.js");
-const VENDOR_XTERM_CSS: &str = include_str!("../../../web-dev/vendor/xterm.css");
-const VENDOR_FIT_JS: &str = include_str!("../../../web-dev/vendor/addon-fit.js");
 const PWA_MANIFEST: &str = include_str!("../../../web/public/manifest.webmanifest");
 const PWA_ICON_SVG: &str = include_str!("../../../web/public/icon.svg");
 const PWA_SW_JS: &str = include_str!("../../../web/public/sw.js");
@@ -213,6 +213,7 @@ pub struct DaemonConfig {
     pub runtime_dir: PathBuf,
     pub relay_url: Option<String>,
     pub relay_token: Option<String>,
+    pub relay_tls_fp: Option<String>,
     pub peers: Vec<String>,
     pub join_url: Option<String>,
     /// Enable HTTPS + WSS on the TCP `--bind` listener (auto-generates self-signed ECDSA P-256 cert if no cert/key provided).
@@ -275,6 +276,10 @@ pub struct DaemonState {
     pub runtime: RuntimeState,
     /// Persistent v2.1 host list store (`hosts.json`).
     pub hosts_store: HostsStore,
+    /// Single-use `/ws/data` ticket store (`data.connect`, `download_begin`, `upload_begin`).
+    pub data_tickets: DataTicketStore,
+    /// `kore.toml` keymap, config action registry, and per-client declared actions/scripts.
+    pub keymap: KeymapStore,
     /// Configurable server limits (64 sessions / 64 windows / 64 panes / 1024 blocks).
     pub limits: kore_proto::object_model::ServerLimits,
     /// Shutdown signal triggered by `server.stop`.
@@ -363,6 +368,8 @@ impl DaemonState {
                     sessions: 0,
                     last_seen: unix_now(),
                     static_peer: true,
+                    host_id: None,
+                    node_id: None,
                 });
             }
         }
@@ -413,6 +420,8 @@ impl DaemonState {
             rpc_idempotency: RpcIdempotencyCache::new(),
             runtime: RuntimeState::new(),
             hosts_store: HostsStore::open(runtime_dir),
+            data_tickets: DataTicketStore::new(),
+            keymap: KeymapStore::open(runtime_dir),
             limits: kore_proto::object_model::ServerLimits::default(),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             pty,
@@ -757,11 +766,150 @@ impl DaemonState {
             }
         }
 
+        #[derive(Default)]
+        struct BlockMonitorState {
+            proc_generation: u64,
+            last_fg: Option<(i64, String)>,
+            last_ports: Vec<(u16, String, Option<i64>)>,
+            port_first_seen: HashMap<(u16, String), String>,
+        }
+
         let st = self.clone();
         let mut rx = self.pty.subscribe_global_events();
         tokio::spawn(async move {
+            let mut monitor_state: HashMap<String, BlockMonitorState> = HashMap::new();
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(1500));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate tick at t=0 so startup isn't slowed.
+            poll_tick.tick().await;
             loop {
-                match rx.recv().await {
+                tokio::select! {
+                    _ = poll_tick.tick() => {
+                        let running = st.pty.running_block_pids();
+                        let active_ids: HashSet<&str> =
+                            running.iter().map(|(id, _, _)| id.as_str()).collect();
+                        monitor_state.retain(|id, _| active_ids.contains(id.as_str()));
+                        if running.is_empty() {
+                            continue;
+                        }
+                        let probed = tokio::task::spawn_blocking(move || {
+                            let all_ports = crate::sysinfo::list_listening_ports();
+                            let mut per_block = Vec::with_capacity(running.len());
+                            for (block_id, child_pid, fg_pgid) in running {
+                                let (foreground, _child, ancestors) =
+                                    kore_pty::binder::probe_terminal_process(child_pid, fg_pgid);
+                                let mut blk_ports = Vec::new();
+                                for p in &all_ports {
+                                    if let Some(ppid) = p.pid {
+                                        if ppid == child_pid
+                                            || kore_pty::osc7577::is_pid_in_tree(ppid, child_pid)
+                                        {
+                                            blk_ports.push((
+                                                p.port,
+                                                p.bind.clone(),
+                                                Some(i64::from(ppid)),
+                                                p.process.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                blk_ports.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                                per_block.push((block_id, foreground, ancestors, blk_ports));
+                            }
+                            per_block
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let now_rfc3339 = kore_proto::terminal_event::format_rfc3339_utc(unix_now());
+                        for (block_id, foreground, ancestors, blk_ports) in probed {
+                            let entry = monitor_state.entry(block_id.clone()).or_default();
+                            let cur_fg = foreground.as_ref().map(|f| (f.pid, f.name.clone()));
+                            if cur_fg != entry.last_fg {
+                                let had_prev = entry.last_fg.is_some();
+                                entry.last_fg = cur_fg;
+                                if had_prev || foreground.is_some() {
+                                    entry.proc_generation = entry.proc_generation.saturating_add(1);
+                                    if let Ok(payload) = serde_json::to_value(ProcessChangedPayload {
+                                        generation: entry.proc_generation,
+                                        foreground,
+                                        ancestors,
+                                    }) {
+                                        st.publish_terminal_block_event(
+                                            &block_id,
+                                            "process_changed",
+                                            payload,
+                                        );
+                                    }
+                                }
+                            }
+
+                            let cur_port_keys: Vec<(u16, String, Option<i64>)> = blk_ports
+                                .iter()
+                                .map(|(port, addr, pid, _)| (*port, addr.clone(), *pid))
+                                .collect();
+                            if cur_port_keys != entry.last_ports {
+                                entry.last_ports = cur_port_keys;
+                                let live_keys: HashSet<(u16, String)> = blk_ports
+                                    .iter()
+                                    .map(|(port, addr, _, _)| (*port, addr.clone()))
+                                    .collect();
+                                entry.port_first_seen.retain(|k, _| live_keys.contains(k));
+                                let mut ports_out = Vec::with_capacity(blk_ports.len());
+                                let mut proc_map: BTreeMap<i64, String> = BTreeMap::new();
+                                for (port, addr, pid, proc_name) in blk_ports {
+                                    let seen = entry
+                                        .port_first_seen
+                                        .entry((port, addr.clone()))
+                                        .or_insert_with(|| now_rfc3339.clone())
+                                        .clone();
+                                    if let Some(p) = pid {
+                                        proc_map.insert(p, proc_name);
+                                    }
+                                    ports_out.push(ListeningPort {
+                                        port,
+                                        address: addr,
+                                        protocol: "tcp".into(),
+                                        first_seen_at: seen,
+                                        pid,
+                                    });
+                                }
+                                let processes: Vec<ProcessInfo> = proc_map
+                                    .into_iter()
+                                    .map(|(pid, name)| {
+                                        u32::try_from(pid)
+                                            .ok()
+                                            .and_then(kore_pty::binder::read_process_info)
+                                            .unwrap_or(ProcessInfo {
+                                                pid,
+                                                user_id: 0,
+                                                name,
+                                                user: None,
+                                                path: None,
+                                                invoked_path: None,
+                                                argv0: None,
+                                                cwd: None,
+                                                script: None,
+                                            })
+                                    })
+                                    .collect();
+                                if let Ok(payload) = serde_json::to_value(TerminalPortsResult {
+                                    status: "ok".into(),
+                                    ports: ports_out,
+                                    processes,
+                                    truncated: None,
+                                    id: None,
+                                }) {
+                                    st.publish_terminal_block_event(
+                                        &block_id,
+                                        "ports_changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ev = rx.recv() => match ev {
                     Ok(kore_pty::GlobalBlockEvent::ProgramStatusChanged {
                         block_id,
                         block_name,
@@ -1001,37 +1149,132 @@ impl DaemonState {
                             exit_code,
                             error: error.clone(),
                         };
+                        if let Some(mut ms) = monitor_state.remove(&block_id) {
+                            if ms.last_fg.is_some() {
+                                ms.proc_generation = ms.proc_generation.saturating_add(1);
+                                if let Ok(payload) = serde_json::to_value(ProcessChangedPayload {
+                                    generation: ms.proc_generation,
+                                    foreground: None,
+                                    ancestors: Vec::new(),
+                                }) {
+                                    st.publish_terminal_block_event(
+                                        &block_id,
+                                        "process_changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                            if !ms.last_ports.is_empty() {
+                                if let Ok(payload) = serde_json::to_value(TerminalPortsResult {
+                                    status: "ok".into(),
+                                    ports: Vec::new(),
+                                    processes: Vec::new(),
+                                    truncated: None,
+                                    id: None,
+                                }) {
+                                    st.publish_terminal_block_event(
+                                        &block_id,
+                                        "ports_changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                        }
                         if let Ok(payload) = serde_json::to_value(&last_exit) {
                             st.publish_terminal_block_event(&block_id, "child_exited", payload);
                         }
-                        // Persist `last_exit` on exited blocks in `object_model.json` when present.
                         let bid = BlockId::new(&block_id);
-                        let is_keep_open = st
-                            .model_store
-                            .snapshot()
-                            .block(&bid)
-                            .and_then(|b| b.options.as_ref())
-                            .and_then(|o| o.get("exit"))
-                            .and_then(|v| v.as_str())
-                            == Some("keep_open");
-                        if is_keep_open && st.model_store.path().exists() {
-                            let ms = Arc::clone(&st.model_store);
-                            let le = last_exit.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = ms.mutate_sync(StoreChange::Unrevisioned, |store| {
-                                    if let Some(b) =
-                                        store.blocks.iter_mut().find(|b| b.block_id == bid)
-                                    {
-                                        b.last_exit = Some(le);
+                        let blk_info = st.model_store.snapshot().block(&bid).cloned();
+                        if let Some(blk_entity) = blk_info {
+                            let exit_policy = blk_entity
+                                .options
+                                .as_ref()
+                                .and_then(|o| o.get("exit"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("close");
+                            if exit_policy == "keep_open" {
+                                if st.model_store.path().exists() {
+                                    let ms = Arc::clone(&st.model_store);
+                                    let le = last_exit.clone();
+                                    let bid_c = bid.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = ms.mutate_sync(StoreChange::Unrevisioned, |store| {
+                                            if let Some(b) =
+                                                store.blocks.iter_mut().find(|b| b.block_id == bid_c)
+                                            {
+                                                b.last_exit = Some(le);
+                                            }
+                                            Ok(())
+                                        });
+                                    })
+                                    .await;
+                                }
+                            } else {
+                                // Default (`"close"` or omitted): remove exited block from
+                                // `object_model.json` and emit layout + `block_closed` events.
+                                let req = kore_proto::object_model::BlockCloseRequest {
+                                    session_id: blk_entity.session_id.clone(),
+                                    block_id: Some(bid.clone()),
+                                    window_id: None,
+                                    keep_last: None,
+                                    undoable: None,
+                                };
+                                let st_c = st.clone();
+                                let bid_c = bid.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = st_c.model_store.mutate_and_commit(
+                                        StoreChange::SyncRevision,
+                                        |store| crate::object_ops::op_block_close(store, &req, false),
+                                        |_store, (op, _, _)| {
+                                            st_c.runtime.forget_blocks(&op.kill_blocks);
+                                            st_c.event_bus.publish_batch(op.events.clone());
+                                        },
+                                        |_| {},
+                                    );
+                                    st_c.model_store.set_local_pty(bid_c.clone(), None);
+                                    st_c.input_dedup
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .purge_block(bid_c.as_str());
+                                    let snap = {
+                                        let mut tree = st_c
+                                            .layout_tree
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        tree.remove_leaf(bid_c.as_str()).then(|| tree.clone())
+                                    };
+                                    if let Some(tree) = snap {
+                                        st_c.broadcast_layout_tree(&tree);
                                     }
-                                    Ok(())
-                                });
-                            })
-                            .await;
+                                })
+                                .await;
+                                st.notify_roster();
+                            }
+                        }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::ClipboardWritten {
+                        block_id,
+                        id,
+                        selection: _,
+                        data,
+                        total,
+                    }) => {
+                        let text = (!data.is_empty() && data.len() <= 64 * 1024).then_some(data);
+                        if let Ok(payload) = serde_json::to_value(ClipboardWrittenPayload {
+                            text,
+                            id: Some(id),
+                            bytes: Some(total),
+                        }) {
+                            st.publish_terminal_block_event(
+                                &block_id,
+                                "clipboard_written",
+                                payload,
+                            );
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }
         })
@@ -1085,13 +1328,10 @@ fn build_router_with_uds(state: DaemonState, is_uds: bool) -> Router {
         .route("/manifest.webmanifest", get(pwa_manifest_handler))
         .route("/icon.svg", get(pwa_icon_handler))
         .route("/sw.js", get(pwa_sw_handler))
-        .route("/dev", get(dev_index_handler))
-        .route("/vendor/xterm.js", get(vendor_xterm_js))
-        .route("/vendor/xterm.css", get(vendor_xterm_css))
-        .route("/vendor/addon-fit.js", get(vendor_fit_js))
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws/data", get(crate::data_stream::ws_data_handler))
         .merge(v2_routes())
         .layer(Extension(IsLocalUds(is_uds)))
         .with_state(state)
@@ -1246,11 +1486,9 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
 
     if let Some(relay_url) = cfg.relay_url.filter(|s| !s.trim().is_empty()) {
         let rtok = cfg.relay_token.unwrap_or_else(|| cfg.token.clone());
-        let _ = state
-            .relay
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .start(state.clone(), Some(relay_url), Some(rtok));
+        let mut r = state.relay.lock().unwrap_or_else(|e| e.into_inner());
+        r.set_tls_fp(cfg.relay_tls_fp);
+        let _ = r.start(state.clone(), Some(relay_url), Some(rtok));
     }
 
     let global_bridge = state.spawn_global_event_bridge();
@@ -1262,6 +1500,7 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             let expired = grace_state.event_bus.sweep_expired_clients();
             let mut kill_ids = Vec::new();
             for (cid, blocks) in expired {
+                grace_state.keymap.remove_client(&cid);
                 let fail_calls = grace_state.runtime.fail_performs_for_client(&cid);
                 for call_id in fail_calls {
                     grace_state.event_bus.mark_call_ended(&cid, &call_id);
@@ -1400,40 +1639,6 @@ async fn pwa_sw_handler() -> impl IntoResponse {
             (axum::http::header::CACHE_CONTROL, "no-cache"),
         ],
         PWA_SW_JS,
-    )
-}
-
-async fn dev_index_handler() -> impl IntoResponse {
-    Html(WEB_DEV_HTML)
-}
-
-async fn vendor_xterm_js() -> impl IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        VENDOR_XTERM_JS,
-    )
-}
-
-async fn vendor_xterm_css() -> impl IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        VENDOR_XTERM_CSS,
-    )
-}
-
-async fn vendor_fit_js() -> impl IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        VENDOR_FIT_JS,
     )
 }
 

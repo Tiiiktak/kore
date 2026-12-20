@@ -1,4 +1,4 @@
-//! Cluster & Host REST endpoints (`/api/v2/{host,roster,sysinfo,join,peers,labels,host/pause,ports,latest,capabilities}`).
+//! Cluster & Host REST endpoints (`/api/v2/{host,roster,sysinfo,join,peers,labels,ports,daemon/reap-foreign}`).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -8,7 +8,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kore_proto::APP_VERSION;
 use serde_json::{json, Value};
 
 pub use crate::api::roster::{
@@ -29,10 +28,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/peers", get(api_peers_list).post(api_peers_mutate))
         .route("/api/v2/peers/register", post(api_peers_register))
         .route("/api/v2/labels", post(api_set_label))
-        .route("/api/v2/host/pause", post(api_host_pause))
         .route("/api/v2/ports", get(api_ports))
-        .route("/api/v2/latest", get(api_latest))
-        .route("/api/v2/capabilities", get(api_capabilities))
         .route("/api/v2/daemon/reap-foreign", post(api_reap_foreign))
 }
 
@@ -268,6 +264,16 @@ async fn api_peers_register(
     let token = body["token"].as_str().filter(|s| !s.is_empty()).unwrap_or(&st.token).to_string();
     let version = body["version"].as_str().unwrap_or("").to_string();
     let sessions = body["sessions"].as_u64().unwrap_or(0) as usize;
+    let host_id = body["host_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let node_id = body["node_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     st.cluster.upsert_peer(PeerEntry {
         node_ip: node_ip.clone(),
@@ -279,6 +285,8 @@ async fn api_peers_register(
         sessions,
         last_seen: unix_now(),
         static_peer: false,
+        host_id,
+        node_id,
     });
     st.notify_roster();
     (StatusCode::OK, Json(json!({ "ok": true, "node_ip": node_ip })))
@@ -326,6 +334,8 @@ async fn api_peers_mutate(
                 sessions: 0,
                 last_seen: unix_now(),
                 static_peer: true,
+                host_id: body["host_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+                node_id: body["node_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
             });
             st.store.save_peer(cfg.clone());
             st.notify_roster();
@@ -353,24 +363,6 @@ async fn api_set_label(
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
-async fn api_host_pause(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let nip = body["node_ip"].as_str().unwrap_or(&st.self_ip);
-    let paused = body["paused"]
-        .as_bool()
-        .unwrap_or_else(|| body["action"].as_str() == Some("suspend"));
-    st.store.set_host_paused(nip, paused);
-    (StatusCode::OK, Json(json!({ "ok": true, "node_ip": nip, "paused": paused, "suspended": paused })))
-}
-
 async fn api_ports(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
@@ -387,65 +379,4 @@ async fn api_ports(
         .await
         .unwrap_or_default();
     (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "ports": ports })))
-}
-
-async fn api_latest(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "current": APP_VERSION,
-            "latest": APP_VERSION,
-            "outdated": false,
-            "source": "rust-v2",
-        })),
-    )
-}
-
-async fn api_capabilities(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let cfg = st.store.get_config();
-    let profiles = cfg.get("agent_profiles").cloned().unwrap_or_else(|| json!([]));
-    let mk = |id: &str, label: &str| {
-        json!({
-            "id": id,
-            "label": label,
-            "default_runtime": "native-pty",
-            "default_view": "terminal",
-            "supports_native_pty": true,
-            "supports_attachments": true,
-            "supports_cancel": true,
-        })
-    };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "runtime": "native-pty",
-            "proto": 2,
-            "providers": [
-                mk("shell", "Shell"),
-                mk("claude", "Claude Code"),
-                mk("codex", "Codex"),
-                mk("agy", "Antigravity"),
-                mk("acp", "ACP Agent"),
-            ],
-            "profiles": profiles,
-        })),
-    )
 }

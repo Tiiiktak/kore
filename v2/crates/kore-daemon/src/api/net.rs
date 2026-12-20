@@ -1,14 +1,13 @@
 //! Network, real TCP tunnels, real webhook notifications, dynamic remote relay,
-//! single-use pairing codes, and WS broadcast endpoints (`/api/v2/{tunnels,config,notify,remote,ui-prompt,open-url}`, `/pair`).
+//! and single-use pairing code endpoints (`/api/v2/{tunnels,config,notify,remote,pair*}`).
 
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kore_proto::endpoint::TransportKind;
 use kore_proto::pairing::{PairClaimRequest, PairSessionCreateRequest};
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{check_auth, remote_peer_for, TokenQ};
@@ -26,14 +25,10 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/remote/config", post(api_remote_config))
         .route("/api/v2/remote/start", post(api_remote_start))
         .route("/api/v2/remote/stop", post(api_remote_stop))
-        .route("/api/v2/remote/pair", post(api_remote_pair))
         .route("/api/v2/pair", post(api_pair_create))
         .route("/api/v2/pair/claim", post(api_pair_claim))
         .route("/api/v2/pair/devices", get(api_pair_devices))
         .route("/api/v2/pair/revoke", post(api_pair_revoke))
-        .route("/pair", get(api_pair_redeem))
-        .route("/api/v2/ui-prompt", post(api_ui_prompt))
-        .route("/api/v2/open-url", post(api_open_url))
 }
 
 async fn api_tunnels_list(
@@ -218,9 +213,16 @@ async fn api_remote_config(
     }
     let relay_url = body["relay_url"].as_str().map(String::from);
     let relay_token = body["relay_token"].as_str().map(String::from);
+    let relay_fp = body["tls_fingerprint"]
+        .as_str()
+        .or_else(|| body["fp"].as_str())
+        .map(String::from);
     {
         let mut r = st.relay.lock().unwrap_or_else(|e| e.into_inner());
         r.set_config(relay_url, relay_token);
+        if relay_fp.is_some() {
+            r.set_tls_fp(relay_fp);
+        }
     }
     let _ = st.store.patch_config(json!({ "remote_access": body.clone(), "remote": body }));
     (StatusCode::OK, Json(build_remote_status(&st)))
@@ -238,11 +240,18 @@ async fn api_remote_start(
     }
     let url_ov = body["relay_url"].as_str().map(String::from);
     let tok_ov = body["relay_token"].as_str().map(String::from);
+    let fp_ov = body["tls_fingerprint"]
+        .as_str()
+        .or_else(|| body["fp"].as_str())
+        .map(String::from);
     if body.as_object().is_some_and(|m| !m.is_empty()) {
         let _ = st.store.patch_config(json!({ "remote_access": body }));
     }
     let res = {
         let mut r = st.relay.lock().unwrap_or_else(|e| e.into_inner());
+        if fp_ov.is_some() {
+            r.set_tls_fp(fp_ov);
+        }
         r.start(st.clone(), url_ov, tok_ov)
     };
     match res {
@@ -267,54 +276,7 @@ async fn api_remote_stop(
     (StatusCode::OK, Json(build_remote_status(&st)))
 }
 
-async fn api_remote_pair(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let ttl_s = body["ttl_s"].as_u64().unwrap_or(900).clamp(60, 3600);
-    let (code, expires_at) = st.store.shares.create_pair_code(ttl_s);
-    let lan_base = format!("http://{}:{}", st.self_ip, st.bind_port);
-    let cfg = st.store.get_config();
-    let custom = cfg
-        .pointer("/remote_access/custom_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .trim_end_matches('/');
-    let effective_base = if !custom.is_empty() { custom } else { &lan_base };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "code": code,
-            "expires_at": expires_at,
-            "ttl_s": ttl_s,
-            "pair_url": format!("{effective_base}/pair?code={code}"),
-            "lan_pair_url": format!("{lan_base}/pair?code={code}"),
-            "base_url": effective_base,
-        })),
-    )
-}
-
-#[derive(Deserialize)]
-struct PairRedeemQ {
-    code: String,
-}
-
-async fn api_pair_redeem(State(st): State<DaemonState>, Query(q): Query<PairRedeemQ>) -> Response {
-    if !st.store.shares.redeem_pair_code(&q.code) {
-        return (StatusCode::UNAUTHORIZED, "Pairing code expired or already used").into_response();
-    }
-    Redirect::temporary(&format!("/?token={}", st.token)).into_response()
-}
-
-fn default_daemon_addrs(st: &DaemonState) -> Vec<String> {
+pub(crate) fn default_daemon_addrs(st: &DaemonState) -> Vec<String> {
     let scheme = if st.tls_enabled { "https" } else { "http" };
     let mut addrs = Vec::new();
     let cfg = st.store.get_config();
@@ -481,44 +443,4 @@ async fn api_pair_revoke(
             Json(json!({ "ok": false, "error": format!("device not found: {token_id}") })),
         )
     }
-}
-
-async fn api_ui_prompt(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(_body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "ok": false,
-            "code": "not_supported",
-            "error": "/api/v2/ui-prompt is not supported in v2.1 M2; use v2.1 client.prompt control RPC (M3/M4)"
-        })),
-    )
-}
-
-async fn api_open_url(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(_body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "ok": false,
-            "code": "not_supported",
-            "error": "/api/v2/open-url is not supported in v2.1 M2; use v2.1 client.perform/open control RPC (M3/M4)"
-        })),
-    )
 }

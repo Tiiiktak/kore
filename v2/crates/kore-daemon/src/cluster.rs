@@ -25,6 +25,10 @@ pub struct PeerEntry {
     pub sessions: usize,
     pub last_seen: u64,
     pub static_peer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 impl PeerEntry {
@@ -98,6 +102,8 @@ impl ClusterRegistry {
                     sessions: 0,
                     last_seen: now,
                     static_peer: true,
+                    host_id: None,
+                    node_id: None,
                 },
             );
         }

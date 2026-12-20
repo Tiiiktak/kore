@@ -2870,6 +2870,8 @@ pub struct DescribeBlockResponse {
     pub block: BlockListing,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<BlockApi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_history: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5659,6 +5661,11 @@ pub const METHODS: &[MethodSpec] = &[
     restricted(m("server.whoami", false, N, B, true), Access::Federated),
     restricted(m("server.config_reload", false, N, B, true), Access::Local),
     restricted(m("server.stop", false, N, B, true), Access::Owner),
+    restricted(m("server.pairing.open", false, N, B, true), Access::Owner),
+    restricted(m("server.pairing.confirm", false, N, B, true), Access::Owner),
+    restricted(m("server.pairing.reject", false, N, B, true), Access::Owner),
+    restricted(m("server.pairing.close", false, N, B, true), Access::Owner),
+    restricted(m("server.pairing.remove", false, N, B, true), Access::Owner),
     m("hosts.list", false, N, B, true),
     restricted(m("hosts.put", false, N, B, true), Access::Owner),
     restricted(m("hosts.remove", false, N, B, true), Access::Owner),
@@ -5671,6 +5678,7 @@ pub const TERMINAL_METHODS: &[&str] = &[
     "blob_read",
     "clear",
     "clipboard_read",
+    "command_history",
     "download_begin",
     "format",
     "input_mode",
@@ -7865,7 +7873,19 @@ mod tests {
         assert_eq!(method("server.config_reload").unwrap().access, Access::Local, "Rex: Local: true");
         let by = |a: Access| -> Vec<&str> { METHODS.iter().filter(|m| m.access == a).map(|m| m.name).collect() };
         assert_eq!(by(Access::Local), ["server.config_reload"]);
-        assert_eq!(by(Access::Owner), ["server.stop", "hosts.put", "hosts.remove"]);
+        assert_eq!(
+            by(Access::Owner),
+            [
+                "server.stop",
+                "server.pairing.open",
+                "server.pairing.confirm",
+                "server.pairing.reject",
+                "server.pairing.close",
+                "server.pairing.remove",
+                "hosts.put",
+                "hosts.remove",
+            ]
+        );
         // The share allowlist: join the shared session, read its view and
         // blocks, and stream and read the shared block.
         assert_eq!(

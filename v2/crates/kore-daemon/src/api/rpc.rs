@@ -25,21 +25,21 @@ use axum::{Json, Router};
 use kore_proto::model::{mode_bits, BlockStatus, PaneSize};
 use kore_proto::object_model::{
     canonical_terminal_name, is_terminal_creator, method as lookup_method, parse_payload,
-    resolve_block_host, Attach, AttachAllRequest, AttachedSession, BlockApi, BlockCloseRequest,
-    BlockCreator, BlockCreatorListResponse, BlockEntity, BlockEventRequest, BlockId, BlockListing,
-    BlockMethodRequest, BlockMethodSpec, BlockOwnersResponse, BlockRequest, BlockView,
-    BootstrapRequest, BootstrapResponse, CallerKind, ClientId, ClientInspectRequest,
-    ClientInspectResponse, ClientListRequest, ClientPerformRequest, ClientPerformResponse,
-    ClientPerformRequestedPayload, ClientPerformedPayload, ClientReplyRequest,
-    ClientSetLabelRequest, CloseWindowRequest, ConfigReloadResponse, ConfigStatus,
-    DataConnectRequest, DescribeBlockResponse, DisownBlockRequest, Empty, ErrorCode, Event, Flavor,
-    FloatBlockRequest, FocusDirectionRequest, FocusHistoryReverseRequest,
-    FocusHistoryReverseResponse, FocusPlace, FocusWindowRequest, HostCandidate, HostId,
-    HostsChangedPayload, HostsPutRequest, HostsRemoveRequest, InputDedupKey, InputEvent,
-    InputVerdict, KeymapChangedPayload, LayerRequest, ListBlocksResponse, ListClientsResponse,
-    Listener, LocalPty, MethodSpec, MoveBlockRequest, MoveWindowRequest, NamedBlockMethodRequest,
-    NewBlockRequest, NewLayerRequest, NewSplitRequest, NewWindowRequest, ObjectModelStore,
-    OwnBlockRequest, OwnMode, Placement, PrincipalIdentity, ResizeLayerRequest, ResizePaneRequest,
+    resolve_block_host, ClientActionInfo, Attach, AttachAllRequest, AttachedSession, BlockCloseRequest,
+    BlockCreatorListResponse, BlockEntity, BlockEventRequest, BlockId, BlockListing,
+    BlockMethodRequest, BlockOwnersResponse, BlockRequest, BlockView, BootstrapRequest,
+    BootstrapResponse, CallerKind, ClientId, ClientInspectRequest, ClientInspectResponse,
+    ClientListRequest, ClientPerformRequest, ClientPerformResponse, ClientPerformRequestedPayload,
+    ClientPerformedPayload, ClientReplyRequest, ClientSetLabelRequest, CloseWindowRequest,
+    ConfigReloadResponse, ConfigStatus, DataConnectRequest, DataConnectResponse, DataTicket,
+    DescribeBlockResponse, DisownBlockRequest, Empty, ErrorCode, Event, FloatBlockRequest,
+    FocusDirectionRequest, FocusHistoryReverseRequest, FocusHistoryReverseResponse, FocusPlace,
+    FocusWindowRequest, HostCandidate, HostId, HostsChangedPayload, HostsPutRequest,
+    HostsRemoveRequest, InputDedupKey, InputEvent, InputVerdict, KeymapChangedPayload,
+    LayerRequest, ListBlocksResponse, ListClientsResponse, Listener, LocalPty, MethodSpec,
+    MoveBlockRequest, MoveWindowRequest, NamedBlockMethodRequest, NewBlockRequest,
+    NewLayerRequest, NewSplitRequest, NewWindowRequest, NodeId, ObjectModelStore, OwnBlockRequest,
+    OwnMode, Placement, PrincipalIdentity, ResizeLayerRequest, ResizePaneRequest,
     RestackLayerRequest, RpcError, ServerStatus, ServerStopRequest, ServerVersion, ServerWhoami,
     SessionAttachResponse, SessionCreateRequest, SessionDestroyRequest, SessionId,
     SessionListResponse, SessionMoveRequest, SessionRequest, SessionSetLabelRequest,
@@ -52,17 +52,24 @@ use kore_proto::object_model::{
     TransferWindowRequest, UndoCloseResponse, WrapRequest, ZoomBlockRequest,
     BOOTSTRAP_DATA_TICKET_KINDS_MAX, CLIENT_LABEL_MAX_BYTES, FORMAT_MAX_BYTES,
     IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_TTL_SECS, KORE_API_MIN_REVISION, KORE_API_REVISION,
-    MAX_MESSAGE_BYTES, METHODS, SHARE_TERMINAL_METHODS, TERMINAL_CREATOR, TERMINAL_EVENTS,
-    TERMINAL_METHODS, TERMINAL_SHELL_FLAVOR,
+    MAX_MESSAGE_BYTES, SHARE_TERMINAL_METHODS, TERMINAL_CREATOR, TERMINAL_METHODS,
 };
-use kore_proto::APP_VERSION;
+use kore_proto::{
+    platform_string, rfc3339_from_unix, APP_VERSION, BUILD_COMMIT, BUILD_DIRTY, BUILD_TIME,
+};
 use kore_pty::CreateBlockOpts;
 use serde_json::{json, Value};
 
+use crate::api::net::default_daemon_addrs;
+use crate::api::schema::{
+    all_block_creators, build_help_all, server_block_action_infos, terminal_block_api,
+};
 use crate::api::TokenQ;
 use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
-use crate::event_bus::unix_secs_to_rfc3339;
+use crate::data_stream::{DataTicketKind, DATA_SUBPROTOCOL_BYTES_V1};
+use crate::event_bus::{rfc3339_now, unix_secs_to_rfc3339};
 use crate::identity::mint_uuid_v7_string;
+use crate::keymap::KeyLayer;
 use crate::object_ops::{
     mint_block_id, mint_session_id, mint_window_id, now_ms, op_block_close, op_close_layer,
     op_close_window, op_detach_block, op_float_block, op_focus_block, op_focus_direction,
@@ -74,7 +81,7 @@ use crate::object_ops::{
     op_undo_restore_window, op_zoom_block, prepare_layout_blocks, validate_entity_label,
     validate_flavor, validate_new_layer_target, validate_new_split_anchor, PreparedBlock,
 };
-use crate::runtime_state::UndoItem;
+use crate::runtime_state::{RemoteBlockRoute, UndoItem};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::target::{complete_targets, resolve_targets};
 
@@ -512,18 +519,63 @@ fn is_ws_attached_to_session(
     has_scope || is_joined
 }
 
+#[derive(Debug, Clone)]
+struct RemotePeerTarget {
+    base_url: String,
+    token: String,
+    node_ip: String,
+    host_id: Option<HostId>,
+    node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedTargetHost {
+    Local,
+    Remote(RemotePeerTarget),
+}
+
+fn strip_scheme_and_path(endpoint: &str) -> &str {
+    let s = endpoint
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| endpoint.trim().strip_prefix("http://"))
+        .unwrap_or(endpoint.trim());
+    s.split('/').next().unwrap_or(s)
+}
+
 fn host_candidates(st: &DaemonState) -> Vec<HostCandidate> {
+    let mut local_eps = Vec::new();
+    if !st.self_ip.is_empty() {
+        local_eps.push(st.self_ip.clone());
+        if st.bind_port > 0 {
+            local_eps.push(format!("{}:{}", st.self_ip, st.bind_port));
+        }
+    }
     let mut out = vec![HostCandidate {
         node_id: st.identity.node_id.clone(),
         label: Some(st.label.clone()),
-        endpoints: if st.bind_port > 0 {
-            vec![format!("{}:{}", st.self_ip, st.bind_port)]
-        } else {
-            Vec::new()
-        },
+        endpoints: local_eps,
         host_id: Some(st.identity.host_id.clone()),
         legacy_alias: Some(st.identity.legacy_host_name.clone()),
     }];
+    for p in st.cluster.list_peers() {
+        let mut eps = vec![p.node_ip.clone(), p.base_url.clone()];
+        let hp = strip_scheme_and_path(&p.base_url);
+        if !hp.is_empty() && !eps.iter().any(|e| e == hp) {
+            eps.push(hp.to_string());
+        }
+        out.push(HostCandidate {
+            node_id: p
+                .node_id
+                .clone()
+                .map(NodeId)
+                .unwrap_or_else(|| NodeId(p.node_ip.clone())),
+            label: Some(p.label.clone()),
+            endpoints: eps,
+            host_id: p.host_id.clone().map(HostId),
+            legacy_alias: Some(p.hostname.clone()),
+        });
+    }
     if let Ok(list) = st.hosts_store.list() {
         for h in list.hosts {
             out.push(HostCandidate {
@@ -538,19 +590,308 @@ fn host_candidates(st: &DaemonState) -> Vec<HostCandidate> {
     out
 }
 
-fn resolve_target_host_for_create(st: &DaemonState, host: Option<&str>) -> Result<(), RpcError> {
-    let Some(q) = host else {
-        return Ok(());
-    };
-    let candidates = host_candidates(st);
-    let resolved = resolve_block_host(q, &candidates)?;
-    if resolved != st.identity.node_id {
-        return Err(RpcError::new(
-            ErrorCode::HostUnreachable,
-            format!("remote node {} is not reachable", resolved.0),
-        ));
+fn find_remote_peer_by_query(st: &DaemonState, raw: &str) -> Option<RemotePeerTarget> {
+    let q = raw.trim();
+    if q.is_empty() {
+        return None;
     }
-    Ok(())
+    let q_lower = q.to_ascii_lowercase();
+    let q_hp = strip_scheme_and_path(q).to_ascii_lowercase();
+
+    for p in st.cluster.list_peers() {
+        let peer_hp = strip_scheme_and_path(&p.base_url).to_ascii_lowercase();
+        let matched = p.node_ip.eq_ignore_ascii_case(q)
+            || p.label.eq_ignore_ascii_case(q)
+            || p.hostname.eq_ignore_ascii_case(q)
+            || peer_hp == q_hp
+            || p.base_url.trim_end_matches('/').eq_ignore_ascii_case(q.trim_end_matches('/'))
+            || p.host_id.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(q))
+            || p.node_id.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q));
+        if matched {
+            return Some(RemotePeerTarget {
+                base_url: p.base_url.trim_end_matches('/').to_string(),
+                token: p.token,
+                node_ip: p.node_ip,
+                host_id: p.host_id.map(HostId),
+                node_id: p.node_id.map(NodeId),
+            });
+        }
+    }
+    if let Ok(list) = st.hosts_store.list() {
+        for h in list.hosts {
+            let matched = h.label.eq_ignore_ascii_case(q)
+                || h.host_id.as_ref().is_some_and(|id| id.0.eq_ignore_ascii_case(q))
+                || h.node_id.as_ref().is_some_and(|id| id.0.eq_ignore_ascii_case(q))
+                || h.endpoints.iter().any(|ep| {
+                    ep.to_ascii_lowercase() == q_lower
+                        || strip_scheme_and_path(ep).to_ascii_lowercase() == q_hp
+                });
+            if matched {
+                if let Some(ep) = h.endpoints.iter().find(|e| {
+                    e.starts_with("http://") || e.starts_with("https://") || e.contains(':')
+                }) {
+                    let base = if ep.starts_with("http://") || ep.starts_with("https://") {
+                        ep.trim_end_matches('/').to_string()
+                    } else {
+                        format!("http://{}", ep.trim_end_matches('/'))
+                    };
+                    let hp = strip_scheme_and_path(&base);
+                    let nip = hp.split(':').next().unwrap_or(hp).to_string();
+                    let tok = h
+                        .extra
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| st.token.clone());
+                    return Some(RemotePeerTarget {
+                        base_url: base,
+                        token: tok,
+                        node_ip: nip,
+                        host_id: h.host_id,
+                        node_id: h.node_id,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_target_host_for_create(
+    st: &DaemonState,
+    host: Option<&str>,
+) -> Result<ResolvedTargetHost, RpcError> {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ResolvedTargetHost::Local);
+    };
+    let lower = raw.to_ascii_lowercase();
+    let self_hp = if st.bind_port > 0 {
+        format!("{}:{}", st.self_ip, st.bind_port)
+    } else {
+        String::new()
+    };
+    if lower == "local"
+        || lower == "localhost"
+        || raw.eq_ignore_ascii_case(&st.identity.host_id.0)
+        || raw.eq_ignore_ascii_case(&st.identity.node_id.0)
+        || raw.eq_ignore_ascii_case(&st.identity.legacy_host_name)
+        || raw.eq_ignore_ascii_case(&st.label)
+        || (!st.self_ip.is_empty() && raw.eq_ignore_ascii_case(&st.self_ip))
+        || (!self_hp.is_empty() && raw.eq_ignore_ascii_case(&self_hp))
+    {
+        return Ok(ResolvedTargetHost::Local);
+    }
+    if let Some(peer) = find_remote_peer_by_query(st, raw) {
+        return Ok(ResolvedTargetHost::Remote(peer));
+    }
+    let candidates = host_candidates(st);
+    let resolved = resolve_block_host(raw, &candidates)?;
+    if resolved == st.identity.node_id {
+        return Ok(ResolvedTargetHost::Local);
+    }
+    if let Some(peer) = find_remote_peer_by_query(st, &resolved.0) {
+        return Ok(ResolvedTargetHost::Remote(peer));
+    }
+    Err(RpcError::new(
+        ErrorCode::HostUnreachable,
+        format!("remote node {} is not reachable", resolved.0),
+    ))
+}
+
+async fn forward_rpc_to_peer(
+    st: &DaemonState,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    payload: &Value,
+) -> Result<Value, RpcError> {
+    let url = format!("{}/api/v2/call/{method}", base_url.trim_end_matches('/'));
+    let mut rb = st.cluster.http().post(&url).json(payload);
+    if !token.is_empty() {
+        rb = rb.bearer_auth(token);
+    }
+    let resp = rb.send().await.map_err(|e| {
+        RpcError::new(
+            ErrorCode::HostUnreachable,
+            format!("peer {base_url} unreachable: {e}"),
+        )
+    })?;
+    let status = resp.status();
+    let val: Value = resp.json().await.map_err(|e| {
+        RpcError::new(
+            ErrorCode::HostUnreachable,
+            format!("peer {base_url} invalid JSON response: {e}"),
+        )
+    })?;
+    if status.is_success() {
+        return Ok(val);
+    }
+    if let Some(err_obj) = val.get("error") {
+        let code_str = err_obj.get("code").and_then(Value::as_str).unwrap_or("internal");
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("remote peer error")
+            .to_string();
+        return Err(RpcError::new(parse_reply_error_code(code_str), msg));
+    }
+    Err(RpcError::new(
+        ErrorCode::HostUnreachable,
+        format!("peer {base_url} returned HTTP {}", status.as_u16()),
+    ))
+}
+
+async fn spawn_remote_block_on_peer(
+    st: &DaemonState,
+    peer: &RemotePeerTarget,
+    pb: &mut PreparedBlock,
+) -> Result<RemoteBlockRoute, RpcError> {
+    // 1. Query peer status to learn authoritative `host_id` & `node_id`.
+    let status_val = forward_rpc_to_peer(st, &peer.base_url, &peer.token, "server.status", &json!({})).await?;
+    let peer_host_id = status_val
+        .get("host_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| HostId(s.to_string()))
+        .or_else(|| peer.host_id.clone())
+        .unwrap_or_else(|| HostId(format!("host:{}", peer.node_ip)));
+    let peer_node_id = status_val
+        .get("node_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| NodeId(s.to_string()))
+        .or_else(|| peer.node_id.clone())
+        .unwrap_or_else(|| NodeId(peer.node_ip.clone()));
+
+    // 2. Find or create a session on the peer to host the remote block.
+    let list_val = forward_rpc_to_peer(st, &peer.base_url, &peer.token, "session.list", &json!({})).await?;
+    let peer_session_id = if let Some(sid) = list_val
+        .get("sessions")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.get("session_id"))
+        .and_then(Value::as_str)
+    {
+        SessionId::new(sid)
+    } else {
+        let created = forward_rpc_to_peer(
+            st,
+            &peer.base_url,
+            &peer.token,
+            "session.create",
+            &json!({ "label": "federation" }),
+        )
+        .await?;
+        let sid = created
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::new(ErrorCode::HostUnreachable, "peer session.create missing session_id"))?;
+        SessionId::new(sid)
+    };
+
+    // 3. Create the detached block on the peer.
+    let mut create_req = json!({
+        "session_id": peer_session_id,
+        "flavor": pb.flavor,
+        "label": pb.label,
+    });
+    if let Some(ref opts) = pb.options {
+        create_req["options"] = opts.clone();
+    }
+    let created_blk = forward_rpc_to_peer(
+        st,
+        &peer.base_url,
+        &peer.token,
+        "session.new_block",
+        &create_req,
+    )
+    .await?;
+    let peer_block_id = created_blk
+        .get("block_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(ErrorCode::HostUnreachable, "peer session.new_block missing block_id"))?;
+    let peer_block_id = BlockId::new(peer_block_id);
+
+    pb.host_id = peer_host_id;
+    pb.node_id = peer_node_id;
+
+    let route = RemoteBlockRoute {
+        peer_base_url: peer.base_url.clone(),
+        peer_token: peer.token.clone(),
+        peer_node_ip: peer.node_ip.clone(),
+        peer_session_id,
+        peer_block_id,
+    };
+    Ok(route)
+}
+
+async fn spawn_prepared_blocks(
+    st: &DaemonState,
+    session_id: &SessionId,
+    prepared: &mut [PreparedBlock],
+    targets: &[ResolvedTargetHost],
+) -> Result<(Vec<BlockId>, Vec<(BlockId, RemoteBlockRoute)>), RpcError> {
+    let mut local_spawned: Vec<BlockId> = Vec::new();
+    let mut remote_spawned: Vec<(BlockId, RemoteBlockRoute)> = Vec::new();
+    for (pb, target) in prepared.iter_mut().zip(targets.iter()) {
+        match target {
+            ResolvedTargetHost::Local => {
+                let opts = parse_pty_opts_from_prepared(st, session_id, pb);
+                if let Err(e) = st.pty.create_block(opts).await {
+                    for bid in local_spawned {
+                        let _ = st.pty.kill_block(bid.as_str());
+                        st.model_store.set_local_pty(bid, None);
+                    }
+                    return Err(RpcError::new(
+                        ErrorCode::Internal,
+                        format!("spawn terminal block failed: {e}"),
+                    ));
+                }
+                local_spawned.push(pb.block_id.clone());
+            }
+            ResolvedTargetHost::Remote(peer) => {
+                match spawn_remote_block_on_peer(st, peer, pb).await {
+                    Ok(route) => {
+                        remote_spawned.push((pb.block_id.clone(), route));
+                    }
+                    Err(e) => {
+                        for bid in local_spawned {
+                            let _ = st.pty.kill_block(bid.as_str());
+                            st.model_store.set_local_pty(bid, None);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    Ok((local_spawned, remote_spawned))
+}
+
+fn register_remote_routes(st: &DaemonState, routes: &[(BlockId, RemoteBlockRoute)]) {
+    for (bid, route) in routes {
+        st.runtime.register_remote_block(bid.clone(), route.clone());
+    }
+}
+
+fn resolve_remote_route_for_block(st: &DaemonState, blk: &BlockEntity) -> Option<RemoteBlockRoute> {
+    if let Some(route) = st.runtime.remote_block_route(&blk.block_id) {
+        return Some(route);
+    }
+    let query = blk
+        .node_id
+        .as_ref()
+        .map(|n| n.0.as_str())
+        .or(blk.legacy_node_ip.as_deref())
+        .unwrap_or(blk.host_id.0.as_str());
+    let peer = find_remote_peer_by_query(st, query)?;
+    Some(RemoteBlockRoute {
+        peer_base_url: peer.base_url,
+        peer_token: peer.token,
+        peer_node_ip: peer.node_ip,
+        peer_session_id: blk.session_id.clone(),
+        peer_block_id: blk.block_id.clone(),
+    })
 }
 
 fn parse_pty_opts_from_prepared(
@@ -625,31 +966,24 @@ fn parse_pty_opts_from_prepared(
     }
 }
 
-async fn spawn_local_ptys(
-    st: &DaemonState,
-    session_id: &SessionId,
-    prepared: &[PreparedBlock],
-) -> Result<Vec<BlockId>, RpcError> {
-    let mut spawned: Vec<BlockId> = Vec::with_capacity(prepared.len());
-    for pb in prepared {
-        let opts = parse_pty_opts_from_prepared(st, session_id, pb);
-        if let Err(e) = st.pty.create_block(opts).await {
-            for bid in spawned {
-                let _ = st.pty.kill_block(bid.as_str());
-                st.model_store.set_local_pty(bid, None);
-            }
-            return Err(RpcError::new(
-                ErrorCode::Internal,
-                format!("spawn terminal block failed: {e}"),
-            ));
-        }
-        spawned.push(pb.block_id.clone());
-    }
-    Ok(spawned)
-}
-
 fn cleanup_killed_ptys(st: &DaemonState, block_ids: &[BlockId]) {
     for bid in block_ids {
+        if let Some(route) = st.runtime.remove_remote_block(bid) {
+            let st_c = st.clone();
+            tokio::spawn(async move {
+                let _ = forward_rpc_to_peer(
+                    &st_c,
+                    &route.peer_base_url,
+                    &route.peer_token,
+                    "block.close",
+                    &json!({
+                        "session_id": route.peer_session_id,
+                        "block_id": route.peer_block_id,
+                    }),
+                )
+                .await;
+            });
+        }
         let _ = st.pty.kill_block(bid.as_str());
         st.model_store.set_local_pty(bid.clone(), None);
         st.input_dedup
@@ -710,7 +1044,7 @@ fn build_server_status(
         api_min_revision: Some(KORE_API_MIN_REVISION),
         listeners,
         tailscale: None,
-        pairing: None,
+        pairing: Some(st.pairing.status_json()),
         version: Some(APP_VERSION.to_string()),
         boot_id: Some(st.boot_id.clone()),
         node_id: Some(st.identity.node_id.clone()),
@@ -790,83 +1124,177 @@ fn block_entity_to_listing(
     }
 }
 
-fn terminal_block_api() -> BlockApi {
-    let mut methods = BTreeMap::new();
-    for &m in TERMINAL_METHODS {
-        methods.insert(m.to_string(), BlockMethodSpec::default());
-    }
-    let mut events = BTreeMap::new();
-    for e in TERMINAL_EVENTS {
-        if e.supported {
-            events.insert(e.name.to_string(), json!({}));
-        }
-    }
-    BlockApi { methods, events }
-}
-
-fn kore_terminal_creator(host_id: HostId) -> BlockCreator {
-    BlockCreator {
-        name: TERMINAL_CREATOR.to_string(),
-        title: "Terminal".to_string(),
-        description: "Interactive PTY terminal powered by libghostty-vt".to_string(),
-        flavors: vec![Flavor {
-            name: "shell".to_string(),
-            flavor: TERMINAL_SHELL_FLAVOR.to_string(),
-            title: "Shell".to_string(),
-            description: "Interactive login shell or command PTY".to_string(),
-            options_schema: Some(json!({
-                "type": "object",
-                "properties": {
-                    "cwd": { "type": "string" },
-                    "command": { "type": "array", "items": { "type": "string" } },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "exit": { "type": "string", "enum": ["close", "keep_open"] }
-                }
-            })),
-        }],
-        api: terminal_block_api(),
-        host_id,
-        features: vec!["pty".into(), "scrollback".into(), "osc7501".into(), "osc7577".into()],
-    }
-}
-
-fn build_help_all() -> Value {
-    let methods: serde_json::Map<String, Value> = METHODS
-        .iter()
-        .map(|m| {
-            (
-                m.name.to_string(),
-                json!({
-                    "ordered": m.ordered,
-                    "surface": match m.surface {
-                        Surface::Both => "both",
-                        Surface::WsOnly => "ws_only",
-                    },
-                }),
-            )
-        })
-        .collect();
-    let term_methods: serde_json::Map<String, Value> = TERMINAL_METHODS
-        .iter()
-        .map(|&name| (name.to_string(), json!({})))
-        .collect();
-    let term_events: serde_json::Map<String, Value> = TERMINAL_EVENTS
-        .iter()
-        .filter(|e| e.supported)
-        .map(|e| (e.name.to_string(), json!({})))
-        .collect();
-    json!({
-        "methods": methods,
-        "block_types": {
-            TERMINAL_CREATOR: {
-                "methods": term_methods,
-                "events": term_events,
+fn parse_mod_flags(p: &serde_json::Map<String, Value>) -> (bool, bool, bool, bool) {
+    let mut shift = p.get("shift").and_then(Value::as_bool).unwrap_or(false);
+    let mut alt = p.get("alt").and_then(Value::as_bool).unwrap_or(false);
+    let mut ctrl = p.get("ctrl").and_then(Value::as_bool).unwrap_or(false);
+    let mut meta = p
+        .get("meta")
+        .or_else(|| p.get("super"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(mods) = p.get("mods").and_then(Value::as_str) {
+        for part in mods.split('+').map(str::trim) {
+            match part.to_ascii_lowercase().as_str() {
+                "shift" => shift = true,
+                "alt" | "opt" | "option" => alt = true,
+                "ctrl" | "control" => ctrl = true,
+                "super" | "meta" | "cmd" | "command" => meta = true,
+                _ => {}
             }
         }
-    })
+    }
+    (shift, alt, ctrl, meta)
 }
 
-fn encode_block_input_event(ev: &InputEvent) -> Result<Vec<u8>, RpcError> {
+fn encode_key_with_mods(p: &serde_json::Map<String, Value>) -> Result<Vec<u8>, RpcError> {
+    if let Some(data) = p.get("data").and_then(Value::as_str) {
+        return Ok(data.as_bytes().to_vec());
+    }
+    let (shift, alt, ctrl, meta) = parse_mod_flags(p);
+    let has_mod = shift || alt || ctrl || meta;
+    let xterm_mod = 1u8
+        + u8::from(shift)
+        + if alt { 2 } else { 0 }
+        + if ctrl { 4 } else { 0 }
+        + if meta { 8 } else { 0 };
+
+    // If no non-shift modifiers and literal text is provided, prefer text directly.
+    if !ctrl && !alt && !meta {
+        if let Some(text) = p.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return Ok(text.as_bytes().to_vec());
+        }
+    }
+
+    let raw_key = p.get("key").and_then(Value::as_str).unwrap_or("");
+    let text_fallback = p.get("text").and_then(Value::as_str).unwrap_or("");
+    if raw_key.is_empty() && text_fallback.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::BadRequest,
+            "key event requires key, text, or data",
+        ));
+    }
+
+    let norm = raw_key.to_ascii_lowercase();
+    let csi_letter = |ch: char| -> Vec<u8> {
+        if has_mod {
+            format!("\x1b[1;{xterm_mod}{ch}").into_bytes()
+        } else {
+            format!("\x1b[{ch}").into_bytes()
+        }
+    };
+    let csi_tilde = |num: u8| -> Vec<u8> {
+        if has_mod {
+            format!("\x1b[{num};{xterm_mod}~").into_bytes()
+        } else {
+            format!("\x1b[{num}~").into_bytes()
+        }
+    };
+
+    let bytes = match norm.as_str() {
+        "enter" | "return" | "numpad_enter" => {
+            if alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }
+        }
+        "tab" => {
+            if shift { b"\x1b[Z".to_vec() } else if alt { b"\x1b\t".to_vec() } else { b"\t".to_vec() }
+        }
+        "escape" | "esc" => b"\x1b".to_vec(),
+        "backspace" | "numpad_backspace" => {
+            if alt { b"\x1b\x7f".to_vec() } else if ctrl { b"\x08".to_vec() } else { b"\x7f".to_vec() }
+        }
+        "space" => {
+            if ctrl { vec![0x00] } else if alt { b"\x1b ".to_vec() } else { b" ".to_vec() }
+        }
+        "up" | "arrowup" | "arrow_up" => csi_letter('A'),
+        "down" | "arrowdown" | "arrow_down" => csi_letter('B'),
+        "right" | "arrowright" | "arrow_right" => csi_letter('C'),
+        "left" | "arrowleft" | "arrow_left" => csi_letter('D'),
+        "home" => csi_letter('H'),
+        "end" => csi_letter('F'),
+        "insert" => csi_tilde(2),
+        "delete" => csi_tilde(3),
+        "pageup" | "page_up" => csi_tilde(5),
+        "pagedown" | "page_down" => csi_tilde(6),
+        "f1" => if has_mod { format!("\x1b[1;{xterm_mod}P").into_bytes() } else { b"\x1bOP".to_vec() },
+        "f2" => if has_mod { format!("\x1b[1;{xterm_mod}Q").into_bytes() } else { b"\x1bOQ".to_vec() },
+        "f3" => if has_mod { format!("\x1b[1;{xterm_mod}R").into_bytes() } else { b"\x1bOR".to_vec() },
+        "f4" => if has_mod { format!("\x1b[1;{xterm_mod}S").into_bytes() } else { b"\x1bOS".to_vec() },
+        "f5" => csi_tilde(15),
+        "f6" => csi_tilde(17),
+        "f7" => csi_tilde(18),
+        "f8" => csi_tilde(19),
+        "f9" => csi_tilde(20),
+        "f10" => csi_tilde(21),
+        "f11" => csi_tilde(23),
+        "f12" => csi_tilde(24),
+        _ => {
+            // Map W3C `key_a`..`key_z` / `digit_0`..`digit_9` / single char
+            let ch_opt: Option<char> = if let Some(rest) = norm.strip_prefix("key_") {
+                rest.chars().next().filter(|_| rest.len() == 1)
+            } else if let Some(rest) = norm.strip_prefix("digit_") {
+                rest.chars().next().filter(|_| rest.len() == 1)
+            } else if !text_fallback.is_empty() && text_fallback.chars().count() == 1 {
+                text_fallback.chars().next()
+            } else if raw_key.chars().count() == 1 {
+                raw_key.chars().next()
+            } else {
+                None
+            };
+            if let Some(ch) = ch_opt {
+                if ctrl {
+                    let c_byte = match ch {
+                        'a'..='z' => (ch as u8) - b'a' + 1,
+                        'A'..='Z' => (ch as u8) - b'A' + 1,
+                        '@' | ' ' | '2' => 0x00,
+                        '[' | '3' => 0x1b,
+                        '\\' | '4' => 0x1c,
+                        ']' | '5' => 0x1d,
+                        '^' | '6' => 0x1e,
+                        '_' | '7' | '/' => 0x1f,
+                        '?' | '8' => 0x7f,
+                        other => other as u8,
+                    };
+                    if alt { vec![0x1b, c_byte] } else { vec![c_byte] }
+                } else {
+                    let effective = if shift && ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    let mut out = Vec::new();
+                    if alt {
+                        out.push(0x1b);
+                    }
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(effective.encode_utf8(&mut buf).as_bytes());
+                    out
+                }
+            } else if !text_fallback.is_empty() {
+                text_fallback.as_bytes().to_vec()
+            } else {
+                raw_key.as_bytes().to_vec()
+            }
+        }
+    };
+    Ok(bytes)
+}
+
+fn encode_mouse_bytes(cb: u8, col_1based: u32, row_1based: u32, release: bool, use_sgr: bool) -> Vec<u8> {
+    let cx = col_1based.max(1);
+    let cy = row_1based.max(1);
+    if use_sgr {
+        let suffix = if release { 'm' } else { 'M' };
+        format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes()
+    } else if cx <= 223 && cy <= 223 {
+        let b = if release { (cb & !0x03) | 3 } else { cb };
+        vec![0x1b, b'[', b'M', b.saturating_add(32), (cx as u8).saturating_add(32), (cy as u8).saturating_add(32)]
+    } else {
+        let suffix = if release { 'm' } else { 'M' };
+        format!("\x1b[<{cb};{cx};{cy}{suffix}").into_bytes()
+    }
+}
+
+fn encode_block_input_event(ev: &InputEvent, vt_mode_bits: u32) -> Result<Vec<u8>, RpcError> {
     if !InputEvent::CLIENT_TYPES.contains(&ev.kind.as_str()) {
         return Err(RpcError::new(
             ErrorCode::BadRequest,
@@ -883,7 +1311,15 @@ fn encode_block_input_event(ev: &InputEvent) -> Result<Vec<u8>, RpcError> {
                 .ok_or_else(|| {
                     RpcError::new(ErrorCode::BadRequest, "paste event requires payload.text")
                 })?;
-            Ok(text.as_bytes().to_vec())
+            if (vt_mode_bits & mode_bits::BRACKETED_PASTE) != 0 {
+                let mut out = Vec::with_capacity(text.len() + 12);
+                out.extend_from_slice(b"\x1b[200~");
+                out.extend_from_slice(text.as_bytes());
+                out.extend_from_slice(b"\x1b[201~");
+                Ok(out)
+            } else {
+                Ok(text.as_bytes().to_vec())
+            }
         }
         "key" => {
             let Some(p) = ev.payload.as_ref().and_then(Value::as_object) else {
@@ -892,27 +1328,10 @@ fn encode_block_input_event(ev: &InputEvent) -> Result<Vec<u8>, RpcError> {
                     "key event requires payload object",
                 ));
             };
-            if let Some(data) = p.get("data").and_then(Value::as_str) {
-                return Ok(data.as_bytes().to_vec());
+            if p.get("action").and_then(Value::as_str) == Some("release") {
+                return Ok(Vec::new());
             }
-            if let Some(text) = p.get("text").and_then(Value::as_str) {
-                return Ok(text.as_bytes().to_vec());
-            }
-            let key = p.get("key").and_then(Value::as_str).ok_or_else(|| {
-                RpcError::new(ErrorCode::BadRequest, "key event requires key, text, or data")
-            })?;
-            let bytes = match key {
-                "Enter" | "Return" => b"\r".to_vec(),
-                "Tab" => b"\t".to_vec(),
-                "Escape" | "Esc" => b"\x1b".to_vec(),
-                "Backspace" => b"\x7f".to_vec(),
-                "Up" | "ArrowUp" => b"\x1b[A".to_vec(),
-                "Down" | "ArrowDown" => b"\x1b[B".to_vec(),
-                "Right" | "ArrowRight" => b"\x1b[C".to_vec(),
-                "Left" | "ArrowLeft" => b"\x1b[D".to_vec(),
-                other => other.as_bytes().to_vec(),
-            };
-            Ok(bytes)
+            encode_key_with_mods(p)
         }
         "focus" => {
             let action = ev
@@ -932,16 +1351,95 @@ fn encode_block_input_event(ev: &InputEvent) -> Result<Vec<u8>, RpcError> {
                 )),
             }
         }
-        "mouse" | "wheel" => {
-            if let Some(p) = ev.payload.as_ref() {
-                if !p.is_object() {
-                    return Err(RpcError::new(
-                        ErrorCode::BadRequest,
-                        format!("{} event payload must be an object", ev.kind),
-                    ));
-                }
+        "mouse" => {
+            let Some(p) = ev.payload.as_ref().and_then(Value::as_object) else {
+                return Ok(Vec::new());
+            };
+            let action = p
+                .get("action")
+                .or_else(|| p.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("press");
+            let col = p
+                .get("col")
+                .or_else(|| p.get("column"))
+                .or_else(|| p.get("x"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u32;
+            let row = p
+                .get("row")
+                .or_else(|| p.get("y"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u32;
+            let btn_code: u8 = match p.get("button") {
+                Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u8,
+                Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                    "left" | "primary" => 0,
+                    "middle" | "auxiliary" => 1,
+                    "right" | "secondary" => 2,
+                    "none" => 3,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            let (shift, alt, ctrl, meta) = parse_mod_flags(p);
+            let mut cb = btn_code & 0x03;
+            if shift { cb |= 4; }
+            if alt || meta { cb |= 8; }
+            if ctrl { cb |= 16; }
+            if matches!(action, "move" | "drag" | "motion") {
+                cb |= 32;
             }
-            Ok(Vec::new())
+            let release = matches!(action, "release" | "up");
+            let use_sgr = (vt_mode_bits & mode_bits::MOUSE_SGR) != 0
+                || (vt_mode_bits & mode_bits::MOUSE_ANY) == 0;
+            Ok(encode_mouse_bytes(cb, col, row, release, use_sgr))
+        }
+        "wheel" => {
+            let Some(p) = ev.payload.as_ref().and_then(Value::as_object) else {
+                return Ok(Vec::new());
+            };
+            let col = p
+                .get("col")
+                .or_else(|| p.get("column"))
+                .or_else(|| p.get("x"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u32;
+            let row = p
+                .get("row")
+                .or_else(|| p.get("y"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u32;
+            let dy = p
+                .get("delta_y")
+                .or_else(|| p.get("dy"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let dx = p
+                .get("delta_x")
+                .or_else(|| p.get("dx"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let dir = p.get("direction").and_then(Value::as_str).unwrap_or("");
+            let base: u8 = if dir.eq_ignore_ascii_case("up") || dy < 0.0 {
+                64
+            } else if dir.eq_ignore_ascii_case("down") || dy > 0.0 {
+                65
+            } else if dir.eq_ignore_ascii_case("left") || dx < 0.0 {
+                66
+            } else if dir.eq_ignore_ascii_case("right") || dx > 0.0 {
+                67
+            } else {
+                64
+            };
+            let (shift, alt, ctrl, meta) = parse_mod_flags(p);
+            let mut cb = base;
+            if shift { cb |= 4; }
+            if alt || meta { cb |= 8; }
+            if ctrl { cb |= 16; }
+            let use_sgr = (vt_mode_bits & mode_bits::MOUSE_SGR) != 0
+                || (vt_mode_bits & mode_bits::MOUSE_ANY) == 0;
+            Ok(encode_mouse_bytes(cb, col, row, false, use_sgr))
         }
         _ => unreachable!(),
     }
@@ -1317,10 +1815,10 @@ async fn handle_terminal_method(
                 format!("block {block_id} is not a terminal block"),
             ));
         }
-        Ok((store.is_local(blk), blk.last_exit.clone()))
+        Ok((store.is_local(blk), blk.clone()))
     });
 
-    let (is_local, last_exit) = match pre {
+    let (is_local, blk_entity) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -1328,12 +1826,31 @@ async fn handle_terminal_method(
             return Err(e);
         }
     };
+    let last_exit = blk_entity.last_exit.clone();
 
     if !is_local {
-        let err = RpcError::new(ErrorCode::HostUnreachable, "remote block host unreachable");
+        let outcome = if let Some(route) = resolve_remote_route_for_block(st, &blk_entity) {
+            let mut fwd = json!({
+                "session_id": route.peer_session_id,
+                "block_id": route.peer_block_id,
+            });
+            if let Some(a) = args {
+                fwd["args"] = a;
+            }
+            if let Some(cs) = client_seq {
+                fwd["client_seq"] = json!(cs);
+            }
+            let target_method = format!("{TERMINAL_CREATOR}.{method_name}");
+            forward_rpc_to_peer(st, &route.peer_base_url, &route.peer_token, &target_method, &fwd).await
+        } else {
+            Err(RpcError::new(
+                ErrorCode::HostUnreachable,
+                "remote block host unreachable",
+            ))
+        };
         st.model_store
-            .read_locked(|_| origin.send_ws_response(st, Err(err.clone())));
-        return Err(err);
+            .read_locked(|_| origin.send_ws_response(st, outcome.clone()));
+        return outcome;
     }
 
     // Store-mutating terminal methods (`set_ephemeral`, `rename`) emit their WS
@@ -1507,6 +2024,13 @@ async fn handle_terminal_method(
 
             let current_owner = st.runtime.block_owner(&block_id);
             let caller_cid = origin.ws_client_id().cloned();
+            let desired = st.runtime.record_desired_size(
+                &block_id,
+                caller_cid.clone(),
+                u32::from(cols),
+                u32::from(rows),
+                rfc3339_now(),
+            );
             let may_apply = current_owner.is_none() || current_owner == caller_cid;
 
             let effective = if may_apply {
@@ -1554,7 +2078,7 @@ async fn handle_terminal_method(
                 cell_width_px: eff_cw,
                 cell_height_px: eff_ch,
                 owner: current_owner,
-                desired: Vec::new(),
+                desired,
             })
         })(),
         "size" => (|| {
@@ -1571,7 +2095,7 @@ async fn handle_terminal_method(
                 cell_width_px: eff_cw,
                 cell_height_px: eff_ch,
                 owner: st.runtime.block_owner(&block_id),
-                desired: Vec::new(),
+                desired: st.runtime.desired_sizes(&block_id),
             })
         })(),
         "format" => (|| {
@@ -1746,19 +2270,426 @@ async fn handle_terminal_method(
                 .pty
                 .terminal_modes(block_id.as_str())
                 .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+            let alt_screen = (bits & mode_bits::ALT_SCREEN) != 0;
+            let mk_mode = |name: &str, number: u16, set: bool, default_on: bool| -> Value {
+                let mut m = serde_json::Map::new();
+                m.insert("name".into(), json!(name));
+                m.insert("number".into(), json!(number));
+                m.insert("set".into(), json!(set));
+                m.insert("enabled".into(), json!(set));
+                if default_on {
+                    m.insert("default".into(), json!(true));
+                }
+                Value::Object(m)
+            };
+            let modes = vec![
+                mk_mode("cursor_keys", 1, (bits & mode_bits::APP_CURSOR_KEYS) != 0, false),
+                mk_mode("wraparound", 7, (bits & mode_bits::AUTO_WRAP) != 0, true),
+                mk_mode("cursor_visible", 25, (bits & mode_bits::CURSOR_VISIBLE) != 0, true),
+                mk_mode("mouse_event_any", 1003, (bits & mode_bits::MOUSE_ANY) != 0, false),
+                mk_mode("focus_event", 1004, (bits & mode_bits::FOCUS_EVENTS) != 0, false),
+                mk_mode("mouse_format_sgr", 1006, (bits & mode_bits::MOUSE_SGR) != 0, false),
+                mk_mode("alt_screen_save_cursor_clear_enter", 1049, alt_screen, false),
+                mk_mode("bracketed_paste", 2004, (bits & mode_bits::BRACKETED_PASTE) != 0, false),
+                mk_mode("synchronized_output", 2026, (bits & mode_bits::SYNC_OUTPUT) != 0, false),
+            ];
             Ok(json!({
-                "mode_bits": bits,
-                "alt_screen": (bits & mode_bits::ALT_SCREEN) != 0,
-                "cursor_visible": (bits & mode_bits::CURSOR_VISIBLE) != 0,
-                "mouse_any": (bits & mode_bits::MOUSE_ANY) != 0,
-                "bracketed_paste": (bits & mode_bits::BRACKETED_PASTE) != 0,
-                "app_cursor_keys": (bits & mode_bits::APP_CURSOR_KEYS) != 0,
-                "focus_events": (bits & mode_bits::FOCUS_EVENTS) != 0,
-                "sync_output": (bits & mode_bits::SYNC_OUTPUT) != 0,
-                "canonical_echo": (bits & mode_bits::CANONICAL_ECHO) != 0,
-                "mouse_sgr": (bits & mode_bits::MOUSE_SGR) != 0,
-                "auto_wrap": (bits & mode_bits::AUTO_WRAP) != 0,
-                "kitty_keyboard": (bits & mode_bits::KITTY_KEYBOARD) != 0,
+                "screen": if alt_screen { "alternate" } else { "primary" },
+                "modes": modes,
+            }))
+        })(),
+        "clipboard_read" => (|| {
+            let obj = match args.as_ref() {
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "clipboard_read args must be an object",
+                    ));
+                }
+            };
+            let id = obj.get("id").and_then(Value::as_u64);
+            let offset = obj.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let max_bytes = obj
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+                .unwrap_or(FORMAT_MAX_BYTES)
+                .min(FORMAT_MAX_BYTES) as usize;
+            let entry = st
+                .pty
+                .clipboard_read(block_id.as_str(), id)
+                .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+            let Some(entry) = entry else {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    "no clipboard entry available for block",
+                ));
+            };
+            let total = entry.data.len() as u64;
+            let mut start = offset.min(entry.data.len());
+            while start < entry.data.len() && !entry.data.is_char_boundary(start) {
+                start += 1;
+            }
+            let chunk = slice_utf8_prefix(&entry.data[start..], max_bytes);
+            let eof = start + chunk.len() >= entry.data.len();
+            Ok(json!({
+                "id": entry.id,
+                "data": chunk,
+                "total": total,
+                "eof": eof,
+            }))
+        })(),
+        "input_mode" => (|| {
+            let _: Empty = parse_payload(args.as_ref())?;
+            let (echo, canonical, signals) = st
+                .pty
+                .terminal_input_mode(block_id.as_str())
+                .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+            Ok(json!({
+                "echo": echo,
+                "canonical": canonical,
+                "signals": signals,
+            }))
+        })(),
+        "list_dir" => (|| {
+            let obj = match args.as_ref() {
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "list_dir args must be an object",
+                    ));
+                }
+            };
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+            let base_pwd = st
+                .pty
+                .terminal_pwd(block_id.as_str())
+                .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+            let base_dir = if base_pwd.trim().is_empty() {
+                home.clone()
+            } else {
+                base_pwd
+            };
+            let raw_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let target_path = if raw_path.is_empty() {
+                std::path::PathBuf::from(&base_dir)
+            } else if raw_path == "~" {
+                std::path::PathBuf::from(&home)
+            } else if let Some(rest) = raw_path.strip_prefix("~/") {
+                std::path::PathBuf::from(&home).join(rest)
+            } else {
+                let p = std::path::Path::new(raw_path);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::path::PathBuf::from(&base_dir).join(p)
+                }
+            };
+            let prefix = obj.get("prefix").and_then(Value::as_str).unwrap_or("");
+            let include_files = obj.get("files").and_then(Value::as_bool).unwrap_or(true);
+            let limit = obj
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(200)
+                .clamp(1, 1000) as usize;
+            let resolved_str = std::fs::canonicalize(&target_path)
+                .unwrap_or(target_path.clone())
+                .display()
+                .to_string();
+            let rd = match std::fs::read_dir(&target_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    let status = match e.kind() {
+                        std::io::ErrorKind::NotFound => "not_found",
+                        std::io::ErrorKind::PermissionDenied => "permission_denied",
+                        _ => "not_directory",
+                    };
+                    return Ok(json!({
+                        "path": resolved_str,
+                        "home": home,
+                        "status": status,
+                        "entries": [],
+                        "truncated": false,
+                    }));
+                }
+            };
+            let mut all_entries: Vec<(String, bool, bool)> = Vec::new();
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if !prefix.is_empty() && !name.starts_with(prefix) {
+                    continue;
+                }
+                let sym = ent.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+                let is_dir = std::fs::metadata(ent.path()).map(|m| m.is_dir()).unwrap_or(false);
+                let is_file = !is_dir;
+                if is_file && !include_files {
+                    continue;
+                }
+                all_entries.push((name, sym, is_file));
+            }
+            all_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let truncated = all_entries.len() > limit;
+            all_entries.truncate(limit);
+            let entries: Vec<Value> = all_entries
+                .into_iter()
+                .map(|(name, symlink, file)| {
+                    let mut e = serde_json::Map::new();
+                    e.insert("name".into(), json!(name));
+                    if symlink {
+                        e.insert("symlink".into(), json!(true));
+                    }
+                    if file {
+                        e.insert("file".into(), json!(true));
+                    }
+                    Value::Object(e)
+                })
+                .collect();
+            Ok(json!({
+                "path": resolved_str,
+                "home": home,
+                "status": "ok",
+                "entries": entries,
+                "truncated": truncated,
+            }))
+        })(),
+        "ports" => match parse_payload::<Empty>(args.as_ref()) {
+            Err(e) => Err(e),
+            Ok(_) => match st.pty.terminal_process_snapshot(block_id.as_str()) {
+                Err(e) => Err(RpcError::new(ErrorCode::NotFound, e.to_string())),
+                Ok((status, pid_opt, _)) => {
+                    let shell_pid = (status == BlockStatus::Running).then_some(pid_opt).flatten();
+                    let all_ports = tokio::task::spawn_blocking(crate::sysinfo::list_listening_ports)
+                        .await
+                        .unwrap_or_default();
+                    let now_str = rfc3339_now();
+                    let mut ports_out = Vec::new();
+                    let mut proc_map: BTreeMap<u32, String> = BTreeMap::new();
+                    for p in all_ports {
+                        let in_tree = match (shell_pid, p.pid) {
+                            (Some(spid), Some(ppid)) => {
+                                ppid == spid || kore_pty::osc7577::is_pid_in_tree(ppid, spid)
+                            }
+                            _ => false,
+                        };
+                        if in_tree {
+                            let pid_val = p.pid.unwrap_or(0);
+                            proc_map.insert(pid_val, p.process.clone());
+                            ports_out.push(json!({
+                                "port": p.port,
+                                "address": p.bind,
+                                "protocol": "tcp",
+                                "first_seen_at": now_str,
+                                "pid": pid_val,
+                            }));
+                        }
+                    }
+                    let processes: Vec<Value> = proc_map
+                        .into_iter()
+                        .map(|(pid, name)| json!({ "pid": pid, "user_id": 0, "name": name }))
+                        .collect();
+                    Ok(json!({
+                        "status": "ok",
+                        "ports": ports_out,
+                        "processes": processes,
+                    }))
+                }
+            },
+        },
+        "command_history" => match parse_payload::<Empty>(args.as_ref()) {
+            Err(e) => Err(e),
+            Ok(_) => match st.pty.command_history(block_id.as_str()) {
+                Some(snap) => to_json(snap),
+                None => Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("block not found: {block_id}"),
+                )),
+            },
+        },
+        "set_theme" => (|| {
+            let obj = match args.as_ref() {
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "set_theme args must be an object",
+                    ));
+                }
+            };
+            let valid_hex = |s: &str| -> bool {
+                if s.is_empty() {
+                    return true;
+                }
+                let h = s.strip_prefix('#').unwrap_or(s);
+                h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit())
+            };
+            for field in ["foreground", "background", "cursor"] {
+                if let Some(v) = obj.get(field).and_then(Value::as_str) {
+                    if !valid_hex(v) {
+                        return Err(RpcError::new(
+                            ErrorCode::BadRequest,
+                            format!("invalid hex color for {field}: {v:?}"),
+                        ));
+                    }
+                }
+            }
+            if let Some(scheme) = obj.get("scheme").and_then(Value::as_str) {
+                if !scheme.is_empty() && !matches!(scheme, "dark" | "light") {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        format!("invalid theme scheme {scheme:?}; expected dark or light"),
+                    ));
+                }
+            }
+            st.runtime.set_block_theme(&block_id, Value::Object(obj));
+            Ok(json!({}))
+        })(),
+        "download_begin" => (|| {
+            let Some(obj) = args.as_ref().and_then(Value::as_object) else {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "download_begin requires args object with ref and path",
+                ));
+            };
+            let data_ref = obj
+                .get("ref")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "download_begin requires ref"))?;
+            let raw_path = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "download_begin requires path"))?;
+            let cwd = st
+                .pty
+                .terminal_pwd(block_id.as_str())
+                .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+            let p = std::path::Path::new(raw_path);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::path::PathBuf::from(if cwd.is_empty() { "/" } else { &cwd }).join(p)
+            };
+            let meta = std::fs::metadata(&resolved).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    RpcError::new(ErrorCode::NotFound, format!("file not found: {raw_path}"))
+                } else {
+                    RpcError::new(ErrorCode::BadRequest, format!("stat {raw_path}: {e}"))
+                }
+            })?;
+            if !meta.is_file() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "only regular files can be downloaded",
+                ));
+            }
+            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+            let name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let size = meta.len();
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let modified_at = rfc3339_from_unix(mtime_secs);
+            let version = format!("\"{size:x}-{mtime_secs:x}\"");
+            if obj.get("if_none_match").and_then(Value::as_str) == Some(version.as_str()) {
+                return Ok(json!({
+                    "not_modified": true,
+                    "path": canon.display().to_string(),
+                    "name": name,
+                    "size": size,
+                    "modified_at": modified_at,
+                    "version": version,
+                }));
+            }
+            let (ticket, expires_in_ms) = st.data_tickets.mint(
+                DataTicketKind::DownloadFile {
+                    session_id: session_id.clone(),
+                    block_id: block_id.clone(),
+                    data_ref_id: data_ref.to_string(),
+                    path: canon.clone(),
+                    file_size: size,
+                },
+                Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()),
+            );
+            Ok(json!({
+                "ticket": ticket,
+                "expires_in_ms": expires_in_ms,
+                "path": canon.display().to_string(),
+                "name": name,
+                "size": size,
+                "modified_at": modified_at,
+                "version": version,
+            }))
+        })(),
+        "upload_begin" => (|| {
+            let Some(obj) = args.as_ref().and_then(Value::as_object) else {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "upload_begin requires args object with ref, name, and size",
+                ));
+            };
+            let data_ref = obj
+                .get("ref")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "upload_begin requires ref"))?;
+            let raw_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "upload_begin requires name"))?;
+            let size = obj.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let batch = obj.get("batch").and_then(Value::as_str).map(ToString::to_string);
+            let clean_name = std::path::Path::new(raw_name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+                .filter(|s| !s.is_empty() && s != "." && s != "..")
+                .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "invalid upload filename"))?;
+            let cwd = st
+                .pty
+                .terminal_pwd(block_id.as_str())
+                .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+            let dest_dir = if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
+                std::path::PathBuf::from(cwd)
+            } else {
+                std::env::temp_dir()
+            };
+            let dest_path = dest_dir.join(clean_name);
+            let (ticket, expires_in_ms) = st.data_tickets.mint(
+                DataTicketKind::UploadFile {
+                    session_id: session_id.clone(),
+                    block_id: block_id.clone(),
+                    data_ref_id: data_ref.to_string(),
+                    dest_path,
+                    expected_size: size,
+                    batch,
+                },
+                Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()),
+            );
+            Ok(json!({
+                "ticket": ticket,
+                "expires_in_ms": expires_in_ms,
             }))
         })(),
         "wake" => match parse_payload::<Empty>(args.as_ref()) {
@@ -1878,6 +2809,8 @@ async fn dispatch_control_method(
         "session.new_layer" => return handle_new_layer(st, auth, origin, spec, payload).await,
         "session.new_block" => return handle_new_block(st, auth, origin, spec, payload).await,
         "client.perform" => return handle_client_perform(st, auth, origin, payload).await,
+        "client.action" => return handle_client_action(st, auth, origin, spec, payload).await,
+        "client.key" => return handle_client_key(st, auth, origin, spec, payload).await,
         "block.event" => return handle_block_event(st, auth, origin, spec, payload).await,
         "block.method" => return handle_block_method_rpc(st, auth, origin, spec, payload).await,
         _ => {}
@@ -2485,7 +3418,13 @@ async fn handle_session_create(
     }
 
     // Validate label, hosts, layouts, and limits before spawning any PTY.
-    let pre = (|| -> Result<(SessionId, Vec<(Option<String>, Vec<PreparedBlock>)>), RpcError> {
+    let pre = (|| -> Result<
+        (
+            SessionId,
+            Vec<(Option<String>, Vec<PreparedBlock>, Vec<ResolvedTargetHost>)>,
+        ),
+        RpcError,
+    > {
         if let Some(ref l) = req.label {
             validate_entity_label(l)?;
         }
@@ -2495,8 +3434,9 @@ async fn handle_session_create(
             if let Some(ref wl) = w.window_label {
                 validate_entity_label(wl)?;
             }
+            let mut targets = Vec::new();
             for b in w.layout.blocks() {
-                resolve_target_host_for_create(st, b.host.as_deref())?;
+                targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
             }
             let mut pbs = prepare_layout_blocks(&w.layout, &st.identity.host_id, &st.identity.node_id)?;
             let pre_wid = mint_window_id();
@@ -2504,14 +3444,14 @@ async fn handle_session_create(
                 pb.window_id = Some(pre_wid.clone());
             }
             total_blocks += pbs.len();
-            prepared_windows.push((w.window_label.clone(), pbs));
+            prepared_windows.push((w.window_label.clone(), pbs, targets));
         }
         let held = st.runtime.held_block_count();
         st.model_store.read_locked(|store| {
             st.limits.check_sessions(store.sessions.len())?;
             st.limits.check_windows(0, req.initial_windows.len())?;
             st.limits.check_blocks(store.blocks.len() + held, total_blocks)?;
-            for (_, pbs) in &prepared_windows {
+            for (_, pbs, _) in &prepared_windows {
                 if st.limits.max_panes != 0 && pbs.len() > st.limits.max_panes as usize {
                     return Err(RpcError::new(
                         ErrorCode::Conflict,
@@ -2528,7 +3468,7 @@ async fn handle_session_create(
         Ok((mint_session_id(), prepared_windows))
     })();
 
-    let (session_id, prepared_windows) = match pre {
+    let (session_id, mut prepared_windows) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -2537,19 +3477,27 @@ async fn handle_session_create(
         }
     };
 
-    // Spawn all initial PTYs outside `store_lock`.
-    let all_prepared: Vec<PreparedBlock> = prepared_windows
-        .iter()
-        .flat_map(|(_, pbs)| pbs.iter().cloned())
-        .collect();
-    let spawned = match spawn_local_ptys(st, &session_id, &all_prepared).await {
-        Ok(s) => s,
-        Err(e) => {
-            st.model_store
-                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
-            return Err(e);
+    // Spawn all initial PTYs (local or federated remote) outside `store_lock`.
+    let mut local_spawned = Vec::new();
+    let mut remote_spawned = Vec::new();
+    for (_, pbs, targets) in &mut prepared_windows {
+        match spawn_prepared_blocks(st, &session_id, pbs, targets).await {
+            Ok((loc, rem)) => {
+                local_spawned.extend(loc);
+                remote_spawned.extend(rem);
+            }
+            Err(e) => {
+                cleanup_killed_ptys(st, &local_spawned);
+                st.model_store
+                    .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+                return Err(e);
+            }
         }
-    };
+    }
+    let prepared_for_store: Vec<(Option<String>, Vec<PreparedBlock>)> = prepared_windows
+        .into_iter()
+        .map(|(wl, pbs, _)| (wl, pbs))
+        .collect();
 
     let res = st.model_store.mutate_and_commit(
         StoreChange::Unrevisioned,
@@ -2561,7 +3509,7 @@ async fn handle_session_create(
                 held,
                 &req,
                 session_id.clone(),
-                prepared_windows,
+                prepared_for_store,
             )
         },
         |_store, op| {
@@ -2578,11 +3526,12 @@ async fn handle_session_create(
 
     match res {
         Ok(op) => {
-            mark_live_ptys(st, &spawned);
+            mark_live_ptys(st, &local_spawned);
+            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
-            cleanup_killed_ptys(st, &spawned);
+            cleanup_killed_ptys(st, &local_spawned);
             Err(e)
         }
     }
@@ -2595,7 +3544,7 @@ async fn handle_new_window(
     spec: &'static MethodSpec,
     payload: Option<&Value>,
 ) -> Result<Value, RpcError> {
-    let pre = (|| -> Result<(NewWindowRequest, Vec<PreparedBlock>), RpcError> {
+    let pre = (|| -> Result<(NewWindowRequest, Vec<PreparedBlock>, Vec<ResolvedTargetHost>), RpcError> {
         let req: NewWindowRequest = parse_payload(payload)?;
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
@@ -2606,8 +3555,9 @@ async fn handle_new_window(
         if let Some(ref wl) = req.window_label {
             validate_entity_label(wl)?;
         }
+        let mut targets = Vec::new();
         for b in layout.blocks() {
-            resolve_target_host_for_create(st, b.host.as_deref())?;
+            targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
         }
         let mut prepared = prepare_layout_blocks(layout, &st.identity.host_id, &st.identity.node_id)?;
         let pre_wid = mint_window_id();
@@ -2641,10 +3591,10 @@ async fn handle_new_window(
             }
             Ok(())
         })?;
-        Ok((req, prepared))
+        Ok((req, prepared, targets))
     })();
 
-    let (req, prepared) = match pre {
+    let (req, mut prepared, targets) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -2661,14 +3611,15 @@ async fn handle_new_window(
         }
     }
 
-    let spawned = match spawn_local_ptys(st, &req.session_id, &prepared).await {
-        Ok(s) => s,
-        Err(e) => {
-            st.model_store
-                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
-            return Err(e);
-        }
-    };
+    let (spawned, remote_spawned) =
+        match spawn_prepared_blocks(st, &req.session_id, &mut prepared, &targets).await {
+            Ok(s) => s,
+            Err(e) => {
+                st.model_store
+                    .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+                return Err(e);
+            }
+        };
 
     let res = st.model_store.mutate_and_commit(
         StoreChange::SyncRevision,
@@ -2695,6 +3646,7 @@ async fn handle_new_window(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
+            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -2711,13 +3663,14 @@ async fn handle_new_split(
     spec: &'static MethodSpec,
     payload: Option<&Value>,
 ) -> Result<Value, RpcError> {
-    let pre = (|| -> Result<(NewSplitRequest, Vec<PreparedBlock>), RpcError> {
+    let pre = (|| -> Result<(NewSplitRequest, Vec<PreparedBlock>, Vec<ResolvedTargetHost>), RpcError> {
         let req: NewSplitRequest = parse_payload(payload)?;
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
         }
+        let mut targets = Vec::new();
         for b in req.layout.blocks() {
-            resolve_target_host_for_create(st, b.host.as_deref())?;
+            targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
         }
         let mut prepared = prepare_layout_blocks(&req.layout, &st.identity.host_id, &st.identity.node_id)?;
         let held = st.runtime.held_block_count();
@@ -2737,10 +3690,10 @@ async fn handle_new_split(
                 pb.window_id = Some(twid.clone());
             }
         }
-        Ok((req, prepared))
+        Ok((req, prepared, targets))
     })();
 
-    let (req, prepared) = match pre {
+    let (req, mut prepared, targets) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -2757,14 +3710,15 @@ async fn handle_new_split(
         }
     }
 
-    let spawned = match spawn_local_ptys(st, &req.session_id, &prepared).await {
-        Ok(s) => s,
-        Err(e) => {
-            st.model_store
-                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
-            return Err(e);
-        }
-    };
+    let (spawned, remote_spawned) =
+        match spawn_prepared_blocks(st, &req.session_id, &mut prepared, &targets).await {
+            Ok(s) => s,
+            Err(e) => {
+                st.model_store
+                    .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+                return Err(e);
+            }
+        };
 
     let res = st.model_store.mutate_and_commit(
         StoreChange::SyncRevision,
@@ -2791,6 +3745,7 @@ async fn handle_new_split(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
+            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -2807,13 +3762,14 @@ async fn handle_new_layer(
     spec: &'static MethodSpec,
     payload: Option<&Value>,
 ) -> Result<Value, RpcError> {
-    let pre = (|| -> Result<(NewLayerRequest, Vec<PreparedBlock>), RpcError> {
+    let pre = (|| -> Result<(NewLayerRequest, Vec<PreparedBlock>, Vec<ResolvedTargetHost>), RpcError> {
         let req: NewLayerRequest = parse_payload(payload)?;
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
         }
+        let mut targets = Vec::new();
         for b in req.layout.blocks() {
-            resolve_target_host_for_create(st, b.host.as_deref())?;
+            targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
         }
         let mut prepared = prepare_layout_blocks(&req.layout, &st.identity.host_id, &st.identity.node_id)?;
         let held = st.runtime.held_block_count();
@@ -2839,10 +3795,10 @@ async fn handle_new_layer(
                 pb.window_id = Some(twid.clone());
             }
         }
-        Ok((req, prepared))
+        Ok((req, prepared, targets))
     })();
 
-    let (req, prepared) = match pre {
+    let (req, mut prepared, targets) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -2859,14 +3815,15 @@ async fn handle_new_layer(
         }
     }
 
-    let spawned = match spawn_local_ptys(st, &req.session_id, &prepared).await {
-        Ok(s) => s,
-        Err(e) => {
-            st.model_store
-                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
-            return Err(e);
-        }
-    };
+    let (spawned, remote_spawned) =
+        match spawn_prepared_blocks(st, &req.session_id, &mut prepared, &targets).await {
+            Ok(s) => s,
+            Err(e) => {
+                st.model_store
+                    .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+                return Err(e);
+            }
+        };
 
     let res = st.model_store.mutate_and_commit(
         StoreChange::SyncRevision,
@@ -2893,6 +3850,7 @@ async fn handle_new_layer(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
+            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -2909,12 +3867,12 @@ async fn handle_new_block(
     spec: &'static MethodSpec,
     payload: Option<&Value>,
 ) -> Result<Value, RpcError> {
-    let pre = (|| -> Result<(NewBlockRequest, PreparedBlock), RpcError> {
+    let pre = (|| -> Result<(NewBlockRequest, PreparedBlock, ResolvedTargetHost), RpcError> {
         let req: NewBlockRequest = parse_payload(payload)?;
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
         }
-        resolve_target_host_for_create(st, req.host.as_deref())?;
+        let target = resolve_target_host_for_create(st, req.host.as_deref())?;
         let (creator_name, flavor, default_short) = validate_flavor(&req.flavor)?;
         let label = match req.label.as_deref() {
             Some(l) => {
@@ -2949,10 +3907,10 @@ async fn handle_new_block(
             st.limits.check_blocks(store.blocks.len() + held, 1)?;
             Ok(())
         })?;
-        Ok((req, prepared))
+        Ok((req, prepared, target))
     })();
 
-    let (req, prepared) = match pre {
+    let (req, mut prepared, target) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -2969,7 +3927,14 @@ async fn handle_new_block(
         }
     }
 
-    let spawned = match spawn_local_ptys(st, &req.session_id, std::slice::from_ref(&prepared)).await {
+    let (spawned, remote_spawned) = match spawn_prepared_blocks(
+        st,
+        &req.session_id,
+        std::slice::from_mut(&mut prepared),
+        std::slice::from_ref(&target),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             st.model_store
@@ -2998,6 +3963,7 @@ async fn handle_new_block(
                         OwnMode::Take,
                         "create",
                     );
+                    st.event_bus.record_owned_block(cid, op.value.block_id.clone());
                     events.extend(owner_ev);
                 }
             }
@@ -3015,6 +3981,7 @@ async fn handle_new_block(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
+            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -3116,6 +4083,9 @@ fn handle_undo_close(
                 let (_, owner_ev) =
                     st.runtime
                         .own_blocks(sid, client_id, bids, OwnMode::Take, "undo");
+                for bid in bids {
+                    st.event_bus.record_owned_block(client_id, bid.clone());
+                }
                 all_events.extend(owner_ev);
             }
             if let Some(ref place) = focus_push {
@@ -3277,6 +4247,343 @@ async fn handle_client_perform(
     outcome
 }
 
+async fn handle_client_action(
+    st: &DaemonState,
+    auth: &AuthContext,
+    origin: &RpcOrigin,
+    _spec: &'static MethodSpec,
+    payload: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let parse_res = (|| -> Result<(String, Option<Value>, Option<SessionId>, Option<BlockId>), RpcError> {
+        let Some(obj) = payload.and_then(Value::as_object) else {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "client.action requires JSON object payload",
+            ));
+        };
+        if obj.get("origin").and_then(Value::as_str) == Some("script") {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "origin 'script' is not allowed on client.action",
+            ));
+        }
+        let action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "client.action requires action"))?
+            .to_string();
+        let args = match obj.get("args") {
+            None | Some(Value::Null) => None,
+            Some(v @ Value::Object(_)) => Some(v.clone()),
+            Some(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "client.action args must be a JSON object",
+                ));
+            }
+        };
+        let session_id = obj
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(SessionId::new);
+        let block_id = obj
+            .get("block_id")
+            .and_then(Value::as_str)
+            .map(BlockId::new);
+        if block_id.is_some() && session_id.is_none() {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "block_id requires session_id",
+            ));
+        }
+        Ok((action, args, session_id, block_id))
+    })();
+
+    let (action, args, session_id, block_id) = match parse_res {
+        Ok(v) => v,
+        Err(e) => {
+            st.model_store
+                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+            return Err(e);
+        }
+    };
+
+    // 1. Dotted `<creator>.<method>` block action/method.
+    if let Some((creator, short)) = action.rsplit_once('.') {
+        if is_terminal_creator(creator) {
+            if let Some(&method_name) = TERMINAL_METHODS.iter().find(|&&m| m == short) {
+                let target_res: Result<(SessionId, BlockId), RpcError> =
+                    st.model_store.read_locked(|store| {
+                    let sid = session_id.clone().ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::BadRequest,
+                            "block action requires session_id",
+                        )
+                    })?;
+                    check_session_and_attach(st, store, origin, "client.action", Attach::Any, Some(&sid))?;
+                    let bid = if let Some(b) = block_id.clone() {
+                        b
+                    } else {
+                        let sess = store
+                            .sessions
+                            .iter()
+                            .find(|s| s.session_id == sid)
+                            .ok_or_else(|| RpcError::new(ErrorCode::SessionNotFound, format!("no session {sid}")))?;
+                        let aid = sess.active_window_id.as_ref().ok_or_else(|| {
+                            RpcError::new(ErrorCode::Conflict, "session has no focused block")
+                        })?;
+                        let win = sess.windows.iter().find(|w| &w.window_id == aid).ok_or_else(|| {
+                            RpcError::new(ErrorCode::Conflict, "session has no focused block")
+                        })?;
+                        win.focused_block_id.clone().ok_or_else(|| {
+                            RpcError::new(ErrorCode::Conflict, "session has no focused block")
+                        })?
+                    };
+                    Ok((sid, bid))
+                });
+                let (sid, bid) = match target_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        st.model_store
+                            .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+                        return Err(e);
+                    }
+                };
+                // Execute via `RpcOrigin::Rest` internally so we wrap the response cleanly.
+                let inner_res = handle_terminal_method(
+                    st,
+                    auth,
+                    &RpcOrigin::Rest,
+                    &action,
+                    method_name,
+                    sid,
+                    bid,
+                    args,
+                    None,
+                )
+                .await;
+                let wrapped = inner_res.map(|result| {
+                    json!({
+                        "result": result,
+                        "client_actions": [],
+                    })
+                });
+                st.model_store
+                    .read_locked(|_| origin.send_ws_response(st, wrapped.clone()));
+                return wrapped;
+            }
+        }
+    }
+
+    // 2. Configured action from `kore.toml`.
+    if let Some(cfg_act) = st.keymap.get_configured_action(&action) {
+        if let Some(ref delegate) = cfg_act.delegate {
+            let mut next_payload = json!({
+                "action": delegate,
+                "args": args.or(cfg_act.args),
+            });
+            if let Some(sid) = session_id {
+                next_payload["session_id"] = json!(sid);
+            }
+            if let Some(bid) = block_id {
+                next_payload["block_id"] = json!(bid);
+            }
+            let inner = Box::pin(handle_client_action(
+                st,
+                auth,
+                &RpcOrigin::Rest,
+                _spec,
+                Some(&next_payload),
+            ))
+            .await;
+            let outcome = inner.map(|mut v| {
+                if let Some(arr) = v.get_mut("client_actions").and_then(Value::as_array_mut) {
+                    arr.extend(cfg_act.client_actions.clone());
+                }
+                v
+            });
+            st.model_store
+                .read_locked(|_| origin.send_ws_response(st, outcome.clone()));
+            return outcome;
+        }
+        let resp = Ok(json!({
+            "client_actions": cfg_act.client_actions,
+        }));
+        st.model_store
+            .read_locked(|_| origin.send_ws_response(st, resp.clone()));
+        return resp;
+    }
+
+    let err = RpcError::new(ErrorCode::NotFound, format!("unknown action {action:?}"));
+    st.model_store
+        .read_locked(|_| origin.send_ws_response(st, Err(err.clone())));
+    Err(err)
+}
+
+async fn handle_client_key(
+    st: &DaemonState,
+    auth: &AuthContext,
+    origin: &RpcOrigin,
+    spec: &'static MethodSpec,
+    payload: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let parsed = (|| -> Result<(SessionId, Option<BlockId>, serde_json::Map<String, Value>, Vec<String>), RpcError> {
+        let Some(obj) = payload.and_then(Value::as_object) else {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "client.key requires JSON object payload",
+            ));
+        };
+        let sid_str = obj
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "client.key requires session_id"))?;
+        let sid = SessionId::new(sid_str);
+        let bid = obj.get("block_id").and_then(Value::as_str).map(BlockId::new);
+        let key_obj = obj
+            .get("key")
+            .and_then(Value::as_object)
+            .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "client.key requires key object"))?
+            .clone();
+        let mut prefix = Vec::new();
+        if let Some(arr) = obj.get("prefix").and_then(Value::as_array) {
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "invalid key in prefix"))?;
+                prefix.push(s.to_string());
+            }
+        }
+        Ok((sid, bid, key_obj, prefix))
+    })();
+
+    let (session_id, opt_block_id, key_obj, prefix) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            st.model_store
+                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+            return Err(e);
+        }
+    };
+
+    let target_check = st.model_store.read_locked(|store| {
+        check_session_and_attach(st, store, origin, spec.name, spec.attach, Some(&session_id))?;
+        let target_blk: Option<(BlockEntity, bool)> = if let Some(ref bid) = opt_block_id {
+            let Some(b) = store.block(bid).filter(|b| b.session_id == session_id) else {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("no block {bid} in session {session_id}"),
+                ));
+            };
+            Some((b.clone(), store.is_local(b)))
+        } else {
+            let focused_id = store
+                .sessions
+                .iter()
+                .find(|s| s.session_id == session_id)
+                .and_then(|s| {
+                    let aid = s.active_window_id.as_ref()?;
+                    let w = s.windows.iter().find(|w| &w.window_id == aid)?;
+                    w.focused_block_id.clone()
+                });
+            focused_id
+                .and_then(|bid| store.block(&bid))
+                .map(|b| (b.clone(), store.is_local(b)))
+        };
+        Ok(target_blk)
+    });
+
+    let target_blk = match target_check {
+        Ok(v) => v,
+        Err(e) => {
+            st.model_store
+                .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+            return Err(e);
+        }
+    };
+
+    // Check script / `kore.toml` bindings first on press/repeat.
+    let key_action = key_obj
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("press");
+    if matches!(key_action, "press" | "repeat") {
+        let mut chord = String::new();
+        let mods = key_obj.get("mods").and_then(Value::as_str).unwrap_or("");
+        if !mods.is_empty() {
+            chord.push_str(mods);
+            chord.push('+');
+        }
+        let kname = key_obj
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let short_key = kname
+            .strip_prefix("key_")
+            .or_else(|| kname.strip_prefix("digit_"))
+            .unwrap_or(kname);
+        chord.push_str(short_key);
+        let mut seq = prefix;
+        seq.push(chord);
+        if let Some(binding) = st.keymap.find_key_binding(origin.ws_client_id(), &seq) {
+            let mut act_payload = json!({
+                "action": binding.action,
+                "origin": "key",
+                "session_id": session_id,
+            });
+            if let Some(ref a) = binding.args {
+                act_payload["args"] = a.clone();
+            }
+            if let Some((ref blk, _)) = target_blk {
+                act_payload["block_id"] = json!(blk.block_id);
+            }
+            let _ = handle_client_action(st, auth, &RpcOrigin::Rest, spec, Some(&act_payload)).await;
+            let ok = Ok(json!({ "handled": true }));
+            st.model_store
+                .read_locked(|_| origin.send_ws_response(st, ok.clone()));
+            return ok;
+        }
+    }
+
+    // Forward key to the target block if any.
+    if let Some((blk, is_local)) = target_blk {
+        if key_action != "release" {
+            if !is_local {
+                if let Some(route) = resolve_remote_route_for_block(st, &blk) {
+                    let _ = forward_rpc_to_peer(
+                        st,
+                        &route.peer_base_url,
+                        &route.peer_token,
+                        "block.event",
+                        &json!({
+                            "session_id": route.peer_session_id,
+                            "block_id": route.peer_block_id,
+                            "event": { "type": "key", "payload": Value::Object(key_obj) },
+                        }),
+                    )
+                    .await;
+                }
+            } else if blk.last_exit.is_none() {
+                if let Ok(bytes) = encode_key_with_mods(&key_obj) {
+                    if !bytes.is_empty() {
+                        let _ = st.pty.write_input(blk.block_id.as_str(), Bytes::from(bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    let ok = Ok(json!({ "handled": false }));
+    st.model_store
+        .read_locked(|_| origin.send_ws_response(st, ok.clone()));
+    ok
+}
+
 // ---------------------------------------------------------------------------
 // `block.event` with shared `InputDedupKey` & `keep_open` discard
 // ---------------------------------------------------------------------------
@@ -3301,12 +4608,16 @@ async fn handle_block_event(
             ));
         };
         let is_local = store.is_local(blk);
-        let is_exited = blk.last_exit.is_some();
-        let bytes = encode_block_input_event(&req.event)?;
-        Ok((req, is_local, is_exited, bytes))
+        let vt_modes = if is_local {
+            st.pty.terminal_modes(req.block_id.as_str()).unwrap_or(0)
+        } else {
+            0
+        };
+        let bytes = encode_block_input_event(&req.event, vt_modes)?;
+        Ok((req, blk.clone(), is_local, bytes))
     });
 
-    let (req, is_local, is_exited, bytes) = match pre {
+    let (req, blk_entity, is_local, bytes) = match pre {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -3314,12 +4625,28 @@ async fn handle_block_event(
             return Err(e);
         }
     };
+    let is_exited = blk_entity.last_exit.is_some();
 
     if !is_local {
-        let err = RpcError::new(ErrorCode::HostUnreachable, "remote block host unreachable");
+        let outcome = if let Some(route) = resolve_remote_route_for_block(st, &blk_entity) {
+            let mut fwd = json!({
+                "session_id": route.peer_session_id,
+                "block_id": route.peer_block_id,
+                "event": req.event,
+            });
+            if let Some(cs) = req.client_seq {
+                fwd["client_seq"] = json!(cs);
+            }
+            forward_rpc_to_peer(st, &route.peer_base_url, &route.peer_token, "block.event", &fwd).await
+        } else {
+            Err(RpcError::new(
+                ErrorCode::HostUnreachable,
+                "remote block host unreachable",
+            ))
+        };
         st.model_store
-            .read_locked(|_| origin.send_ws_response(st, Err(err.clone())));
-        return Err(err);
+            .read_locked(|_| origin.send_ws_response(st, outcome.clone()));
+        return outcome;
     }
 
     // Deduplicate on WS when `client_seq` is present; REST ignores `client_seq` per spec.
@@ -3398,13 +4725,14 @@ fn dispatch_readonly_or_runtime(
         }
         "server.version" => {
             let _: Empty = parse_payload(payload)?;
-            let platform = format!("{}_{}", std::env::consts::OS, std::env::consts::ARCH);
             to_json(ServerVersion {
                 rex_version: APP_VERSION.to_string(),
-                platform,
-                dirty: false,
-                commit: None,
-                built_at: None,
+                platform: platform_string(),
+                dirty: BUILD_DIRTY,
+                commit: (!BUILD_COMMIT.is_empty() && BUILD_COMMIT != "unknown")
+                    .then(|| BUILD_COMMIT.to_string()),
+                built_at: (!BUILD_TIME.is_empty() && BUILD_TIME != "unknown")
+                    .then(|| BUILD_TIME.to_string()),
                 api_revision: Some(KORE_API_REVISION),
                 api_min_revision: Some(KORE_API_MIN_REVISION),
             })
@@ -3419,19 +4747,132 @@ fn dispatch_readonly_or_runtime(
         "server.config_reload" => {
             let _: Empty = parse_payload(payload)?;
             let gen = st.runtime.bump_config_generation();
-            let (diagnostics, hash, hosts_changed) = st.hosts_store.reload_from_disk();
+            let (mut diagnostics, km_hash, _km_changed) = st.keymap.reload_from_disk();
+            let (host_diags, hosts_hash, hosts_changed) = st.hosts_store.reload_from_disk();
+            diagnostics.extend(host_diags);
+            let effective_hash = if !km_hash.is_empty() {
+                km_hash
+            } else {
+                hosts_hash.clone()
+            };
             let mut events = vec![Event::KeymapChanged(KeymapChangedPayload {
                 generation: gen,
-                hash: hash.clone(),
+                hash: effective_hash,
             })];
             if hosts_changed {
-                events.push(Event::HostsChanged(HostsChangedPayload { hash }));
+                events.push(Event::HostsChanged(HostsChangedPayload { hash: hosts_hash }));
             }
             st.event_bus.publish_batch(events);
             to_json(ConfigReloadResponse {
                 generation: gen,
                 diagnostics,
             })
+        }
+        "server.pairing.open" => {
+            let name_override = match payload {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(m)) => m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "server.pairing.open expects an object",
+                    ));
+                }
+            };
+            let label = name_override.unwrap_or_else(|| st.label.clone());
+            let mut addrs = default_daemon_addrs(st);
+            if addrs.is_empty() {
+                let sock = st
+                    .model_store
+                    .path()
+                    .parent()
+                    .map(|p| format!("unix://{}", p.join("daemon.sock").display()))
+                    .unwrap_or_else(|| "unix://daemon.sock".into());
+                addrs.push(sock);
+            }
+            let transport = Some(if st.tls_enabled {
+                kore_proto::endpoint::TransportKind::Https
+            } else {
+                kore_proto::endpoint::TransportKind::Http
+            });
+            let (pairing, link) = st.pairing.rpc_open(
+                &st.host_id,
+                &label,
+                addrs,
+                st.tls_fingerprint.clone(),
+                transport,
+            );
+            Ok(json!({ "pairing": pairing, "link": link }))
+        }
+        "server.pairing.confirm" => {
+            let device_id = payload
+                .and_then(|v| v.get("device_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::BadRequest,
+                        "server.pairing.confirm requires device_id",
+                    )
+                })?;
+            match st.pairing.rpc_confirm(device_id) {
+                Ok((pairing, _token)) => Ok(json!({ "pairing": pairing })),
+                Err(_) => Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("no pending pairing request for {device_id:?}"),
+                )),
+            }
+        }
+        "server.pairing.reject" => {
+            let device_id = payload
+                .and_then(|v| v.get("device_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::BadRequest,
+                        "server.pairing.reject requires device_id",
+                    )
+                })?;
+            match st.pairing.rpc_reject(device_id) {
+                Ok(pairing) => Ok(json!({ "pairing": pairing })),
+                Err(_) => Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("no pending pairing request for {device_id:?}"),
+                )),
+            }
+        }
+        "server.pairing.close" => {
+            let _: Empty = parse_payload(payload)?;
+            let pairing = st.pairing.rpc_close();
+            Ok(json!({ "pairing": pairing }))
+        }
+        "server.pairing.remove" => {
+            let device_id = payload
+                .and_then(|v| v.get("device_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::BadRequest,
+                        "server.pairing.remove requires device_id",
+                    )
+                })?;
+            match st.pairing.rpc_remove(device_id) {
+                Ok(pairing) => Ok(json!({ "pairing": pairing })),
+                Err(_) => Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("no paired device {device_id:?}"),
+                )),
+            }
         }
         "server.stop" => {
             let req: ServerStopRequest = parse_payload(payload)?;
@@ -3487,7 +4928,7 @@ fn dispatch_readonly_or_runtime(
         "block_creator.list" => {
             let _: Empty = parse_payload(payload)?;
             to_json(BlockCreatorListResponse {
-                creators: vec![kore_terminal_creator(st.identity.host_id.clone())],
+                creators: all_block_creators(st.identity.host_id.clone()),
             })
         }
 
@@ -3546,9 +4987,20 @@ fn dispatch_readonly_or_runtime(
                 ));
             };
             let api = is_terminal_creator(&b.creator_name).then(terminal_block_api);
+            let command_history = st
+                .pty
+                .command_history(b.block_id.as_str())
+                .filter(|h| {
+                    h.last_prompt_at.is_some()
+                        || h.last_command.is_some()
+                        || h.running_command.is_some()
+                        || !h.history.is_empty()
+                })
+                .and_then(|h| serde_json::to_value(h).ok());
             to_json(DescribeBlockResponse {
                 block: block_entity_to_listing(st, store, b),
                 api,
+                command_history,
             })
         }
         "session.list_clients" => {
@@ -3669,6 +5121,55 @@ fn dispatch_readonly_or_runtime(
                 }
             };
 
+            // Mint requested one-time data tickets for matching blocks in attached sessions.
+            let mut data_tickets = Vec::new();
+            if !req.data_tickets.is_empty() {
+                let mut attached_sids: Vec<SessionId> = Vec::new();
+                if let Some(ref sel) = selected_session {
+                    attached_sids.push(sel.session.session_id.clone());
+                }
+                if let Some(ref list) = attached_sessions {
+                    for a in list {
+                        if !attached_sids.contains(&a.session.session_id) {
+                            attached_sids.push(a.session.session_id.clone());
+                        }
+                    }
+                }
+                for dt_req in &req.data_tickets {
+                    let req_creator = canonical_terminal_name(&dt_req.creator_name);
+                    for blk in store.blocks.iter().filter(|b| {
+                        attached_sids.contains(&b.session_id)
+                            && (b.creator_name == req_creator.as_ref()
+                                || b.creator_name == dt_req.creator_name)
+                            && auth
+                                .share_scope
+                                .as_ref()
+                                .is_none_or(|sh| sh.block_id == b.block_id)
+                    }) {
+                        let subproto = dt_req
+                            .subprotocol
+                            .clone()
+                            .or_else(|| Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()));
+                        let (ticket, expires_in_ms) = st.data_tickets.mint(
+                            DataTicketKind::BlockBytes {
+                                session_id: blk.session_id.clone(),
+                                block_id: blk.block_id.clone(),
+                                data_ref_id: dt_req.data_ref_id.clone(),
+                            },
+                            subproto.clone(),
+                        );
+                        data_tickets.push(DataTicket {
+                            session_id: blk.session_id.clone(),
+                            block_id: blk.block_id.clone(),
+                            data_ref_id: dt_req.data_ref_id.clone(),
+                            ticket,
+                            expires_in_ms,
+                            subprotocol: subproto,
+                        });
+                    }
+                }
+            }
+
             to_json(BootstrapResponse {
                 client_id: client_id.clone(),
                 server_status: build_server_status(st, store, foreign_count),
@@ -3677,7 +5178,7 @@ fn dispatch_readonly_or_runtime(
                 },
                 selected_session,
                 attached_sessions,
-                data_tickets: Vec::new(),
+                data_tickets,
             })
         }
         "session.detach" => {
@@ -3701,6 +5202,9 @@ fn dispatch_readonly_or_runtime(
                     "disconnect",
                     |c| st.event_bus.is_client_connected(c),
                 );
+                for bid in &sess_blocks {
+                    st.event_bus.remove_owned_block(client_id, bid);
+                }
                 let (hold_kills, hold_events) = st
                     .runtime
                     .release_client_session_holds(client_id, &req.session_id);
@@ -3750,6 +5254,11 @@ fn dispatch_readonly_or_runtime(
             let (blocks, events) =
                 st.runtime
                     .own_blocks(&req.session_id, client_id, &target_ids, mode, reason);
+            for b in &blocks {
+                if b.owner.as_ref() == Some(client_id) {
+                    st.event_bus.record_owned_block(client_id, b.block_id.clone());
+                }
+            }
             if !events.is_empty() {
                 st.event_bus.publish_batch(events);
             }
@@ -3789,6 +5298,9 @@ fn dispatch_readonly_or_runtime(
                 "disown",
                 |c| st.event_bus.is_client_connected(c),
             );
+            for bid in &target_ids {
+                st.event_bus.remove_owned_block(client_id, bid);
+            }
             if !events.is_empty() {
                 st.event_bus.publish_batch(events);
             }
@@ -3813,7 +5325,7 @@ fn dispatch_readonly_or_runtime(
             };
             to_json(ClientInspectResponse {
                 client,
-                actions: Vec::new(),
+                actions: st.keymap.get_client_actions(&req.client_id),
             })
         }
         "client.set_label" => {
@@ -3852,18 +5364,97 @@ fn dispatch_readonly_or_runtime(
                 .complete_perform(&req.call_id, client_id, outcome)?;
             Ok(json!({}))
         }
-        "client.keymap" | "client.action" | "client.key" | "client.set_script" => {
-            if name == "client.key" {
-                let sid = payload
-                    .and_then(|v| v.get("session_id"))
-                    .and_then(Value::as_str)
-                    .map(SessionId::new);
-                check_session_and_attach(st, store, origin, name, spec.attach, sid.as_ref())?;
-            }
-            Err(RpcError::new(
-                ErrorCode::NotSupported,
-                format!("{name} is not supported yet (Lua scripting deferred)"),
+        "client.keymap" => {
+            let obj = match payload {
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "client.keymap requires JSON object payload",
+                    ));
+                }
+            };
+            let declared_actions: Option<Vec<ClientActionInfo>> = match obj.get("actions") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+                    RpcError::new(ErrorCode::BadRequest, format!("invalid actions: {e}"))
+                })?),
+            };
+            let server_actions_mode = obj
+                .get("server_actions")
+                .and_then(Value::as_str)
+                .unwrap_or("all");
+            let defaults: Vec<KeyLayer> = match obj.get("defaults") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    RpcError::new(ErrorCode::BadRequest, format!("invalid defaults: {e}"))
+                })?,
+            };
+            let overrides: Vec<KeyLayer> = match obj.get("overrides") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    RpcError::new(ErrorCode::BadRequest, format!("invalid overrides: {e}"))
+                })?,
+            };
+            Ok(st.keymap.resolve_keymap(
+                origin.ws_client_id(),
+                declared_actions,
+                server_actions_mode,
+                defaults,
+                overrides,
+                server_block_action_infos(),
             ))
+        }
+        "client.set_script" => {
+            let Some(client_id) = origin.ws_client_id() else {
+                return Err(RpcError::new(ErrorCode::BadRequest, "ws only"));
+            };
+            let Some(obj) = payload.and_then(Value::as_object) else {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "client.set_script requires JSON object with scripts",
+                ));
+            };
+            let scripts_val = obj.get("scripts").ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::BadRequest,
+                    "client.set_script requires scripts field",
+                )
+            })?;
+            let scripts: Vec<(String, String)> = match scripts_val {
+                Value::Null => Vec::new(),
+                Value::Array(arr) => {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let source = item
+                            .get("source")
+                            .or_else(|| item.get("code"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        list.push((name, source));
+                    }
+                    list
+                }
+                _ => {
+                    return Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "scripts must be an array or null",
+                    ));
+                }
+            };
+            let (bindings, diagnostics) = st.keymap.set_client_scripts(client_id, scripts);
+            Ok(json!({
+                "bindings": bindings,
+                "all_keys": false,
+                "diagnostics": diagnostics,
+            }))
         }
 
         // Target Resolution & Completion
@@ -3878,15 +5469,41 @@ fn dispatch_readonly_or_runtime(
             to_json(complete_targets(store, &clients, &req)?)
         }
 
-        // M5 stub (`data.connect` data tickets)
+        // Data stream ticket minting (`data.connect` -> `/ws/data?ticket=...`)
         "data.connect" => {
             let req: DataConnectRequest = parse_payload(payload)?;
             check_share_scope_fields(auth, Some(&req.session_id), Some(&req.block_id))?;
             check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
-            Err(RpcError::new(
-                ErrorCode::NotSupported,
-                "data.connect lands in v2.1 M5",
-            ))
+            if req.data_ref_id.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "data_ref_id must not be empty",
+                ));
+            }
+            if !store
+                .block(&req.block_id)
+                .is_some_and(|b| b.session_id == req.session_id)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("no block {} in session {}", req.block_id, req.session_id),
+                ));
+            }
+            let subproto = req
+                .subprotocol
+                .or_else(|| Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()));
+            let (ticket, expires_in_ms) = st.data_tickets.mint(
+                DataTicketKind::BlockBytes {
+                    session_id: req.session_id,
+                    block_id: req.block_id,
+                    data_ref_id: req.data_ref_id,
+                },
+                subproto,
+            );
+            to_json(DataConnectResponse {
+                ticket,
+                expires_in_ms,
+            })
         }
         other => Err(RpcError::new(
             ErrorCode::MethodNotFound,

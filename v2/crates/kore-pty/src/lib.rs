@@ -7,6 +7,8 @@
 pub mod agent_inject;
 pub mod binder;
 mod checkpoint;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_proc;
 pub mod manager;
 pub mod osc7577;
 mod pump;
@@ -26,7 +28,7 @@ pub use agent_inject::{
 pub use kore_vt::{CaptureFormat, CaptureOptions};
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager, ResolveBlockError};
 pub use osc7577::{ProgramResumeRecord, ProgramResumeSummary};
-pub use types::GlobalBlockEvent;
+pub use types::{CommandHistoryEntry, CommandHistorySnapshot, GlobalBlockEvent};
 
 /// Runtime version string of the statically linked `libghostty-vt` engine.
 pub fn vt_engine_version() -> &'static str {

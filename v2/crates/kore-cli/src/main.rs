@@ -189,6 +189,9 @@ enum Command {
         /// Outbound relay authentication token
         #[arg(long, env = "KORE_RELAY_TOKEN")]
         relay_token: Option<String>,
+        /// Optional SHA-256 certificate or SPKI fingerprint pin for `wss://` / `relay+tls://` relay
+        #[arg(long = "relay-fp", env = "KORE_RELAY_FP")]
+        relay_fp: Option<String>,
         /// Static federation peer URL (repeatable)
         #[arg(long = "peer")]
         peers: Vec<String>,
@@ -201,6 +204,21 @@ enum Command {
         /// TCP address to listen on
         #[arg(long, default_value = "0.0.0.0:8199")]
         bind: SocketAddr,
+        /// Enable HTTPS + WSS TLS using an auto-generated ECDSA P-256 cert (or --tls-cert/--tls-key)
+        #[arg(long, env = "KORE_RELAY_TLS")]
+        tls: bool,
+        /// Explicit PEM certificate path for TLS
+        #[arg(long, env = "KORE_RELAY_TLS_CERT")]
+        tls_cert: Option<PathBuf>,
+        /// Explicit PEM private key path for TLS
+        #[arg(long, env = "KORE_RELAY_TLS_KEY")]
+        tls_key: Option<PathBuf>,
+        /// Extra SAN hostnames/IPs for auto-generated TLS cert (repeatable)
+        #[arg(long = "tls-san")]
+        tls_sans: Vec<String>,
+        /// Override private runtime directory for relay token and TLS certs
+        #[arg(long, env = "KORE_RUNTIME_DIR")]
+        runtime_dir: Option<PathBuf>,
     },
     /// Manage sessions (`new`, `ls`, `inspect`, `rename`, `move`, `focus`, `kill`)
     Session {
@@ -1101,6 +1119,7 @@ async fn run_main(cli: Cli) -> Result<()> {
             runtime_dir,
             relay,
             relay_token,
+            relay_fp,
             peers,
             join,
         } => {
@@ -1158,6 +1177,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                     runtime_dir: rdir,
                     relay_url: relay,
                     relay_token,
+                    relay_tls_fp: relay_fp.or_else(|| fp.map(ToString::to_string)),
                     peers,
                     join_url: join,
                     tls_enabled: effective_tls,
@@ -1169,18 +1189,65 @@ async fn run_main(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Command::Relay { bind } => {
+        Command::Relay {
+            bind,
+            tls,
+            tls_cert,
+            tls_key,
+            tls_sans,
+            runtime_dir,
+        } => {
+            let effective_tls = tls || tls_cert.is_some() || tls_key.is_some();
+            if tls_cert.is_some() != tls_key.is_some() {
+                return Err(CliExitError::usage(
+                    "both --tls-cert and --tls-key must be provided together",
+                )
+                .into());
+            }
+            let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
             let relay_tok = match tok.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(t) => t.to_string(),
                 None => {
-                    let rdir = default_runtime_dir();
                     let t = load_or_create_token(None, &rdir)?;
                     eprintln!("relay token saved at {}/token", rdir.display());
                     t
                 }
             };
-            eprintln!("kore-relay v{APP_VERSION} listening on http://{bind}");
-            serve_relay(bind, relay_tok).await
+            if effective_tls {
+                let mut sans = tls_sans;
+                let ip_str = bind.ip().to_string();
+                if ip_str != "0.0.0.0" && ip_str != "::" {
+                    sans.push(ip_str);
+                }
+                sans.push("127.0.0.1".into());
+                sans.push("localhost".into());
+                let relay_tls_dir = rdir.join("relay");
+                let tls_id = kore_daemon::tls::DaemonTlsIdentity::load_or_create(
+                    &relay_tls_dir,
+                    tls_cert.as_deref(),
+                    tls_key.as_deref(),
+                    &default_hostname(),
+                    &sans,
+                )?;
+                eprintln!(
+                    "kore-relay v{APP_VERSION} listening on https://{bind}\ntls_fingerprint: {}",
+                    tls_id.cert_fingerprint
+                );
+                if let Some(ref spki) = tls_id.spki_fingerprint {
+                    eprintln!("spki_fingerprint: {spki}");
+                }
+                let state = kore_relay::RelayState::new(relay_tok)
+                    .with_tls_fingerprint(tls_id.cert_fingerprint.clone());
+                let app = kore_relay::build_router(state);
+                let listener = tokio::net::TcpListener::bind(bind).await?;
+                kore_daemon::tls::serve_tls_listener(listener, tls_id.acceptor, app, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+            } else {
+                eprintln!("kore-relay v{APP_VERSION} listening on http://{bind}");
+                serve_relay(bind, relay_tok).await
+            }
         }
         Command::Session { action } => match action {
             None => print_help_and_ok(&["session"]),
@@ -1281,9 +1348,10 @@ async fn run_main(cli: Cli) -> Result<()> {
                             identity: None,
                             block: Some(target.clone()),
                         },
-                        kore_proto::endpoint::KoreEndpointSpec::Unix { .. } => {
+                        kore_proto::endpoint::KoreEndpointSpec::Unix { .. }
+                        | kore_proto::endpoint::KoreEndpointSpec::Relay(_) => {
                             return Err(CliExitError::usage(
-                                "--transport mosh requires a remote host endpoint (mosh://, ssh://, or https://), not unix://",
+                                "--transport mosh requires a direct remote host endpoint (mosh://, ssh://, or https://), not unix:// or relay://",
                             )
                             .into());
                         }

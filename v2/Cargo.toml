@@ -10,11 +10,9 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.1"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/Tiiiktak/kore"
-rust-version = "1.78"
 
 [workspace.dependencies]
 anyhow = "1"

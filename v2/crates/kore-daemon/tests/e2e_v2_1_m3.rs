@@ -45,10 +45,16 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "kore-v21-m3-{tag}-{}-{}",
+    let short_tag: String = tag.chars().take(6).collect();
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let p = base.join(format!(
+        "km3-{short_tag}-{}-{}",
         std::process::id(),
-        &Uuid::new_v4().simple().to_string()[..8]
+        &Uuid::new_v4().simple().to_string()[..6]
     ));
     kore_proto::fs_sec::ensure_private_dir(&p).unwrap();
     p
@@ -1291,7 +1297,12 @@ async fn e2e_m3_targets_perform_block_event_hosts_and_server_ops() {
         .json()
         .await
         .unwrap();
-    assert_eq!(creators["creators"][0]["name"], TERMINAL_CREATOR);
+    assert!(
+        creators["creators"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c["name"] == TERMINAL_CREATOR)),
+        "expected {TERMINAL_CREATOR} in block_creator.list: {creators}"
+    );
 
     let stop_busy = http
         .post(format!("{base}/api/v2/call/server.stop"))

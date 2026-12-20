@@ -497,6 +497,91 @@ fn decode_private_key_pem(pem: &str) -> Result<PrivateKeyDer<'static>> {
     ))
 }
 
+/// Custom `rustls` server certificate verifier enforcing an exact SHA-256 leaf cert or SPKI pin.
+#[derive(Debug)]
+struct DaemonPinnedCertVerifier {
+    pin: kore_proto::endpoint::TlsPin,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl DaemonPinnedCertVerifier {
+    #[allow(deprecated)]
+    fn new(pin: kore_proto::endpoint::TlsPin) -> Self {
+        Self {
+            pin,
+            provider: Arc::new(rustls::crypto::ring::default_provider()),
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for DaemonPinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self.pin.matches_cert_der(end_entity.as_ref()) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Build a `tokio_tungstenite::Connector` pinned to `pin` for outbound WSS connections (e.g. `kore-relay`).
+#[allow(deprecated)]
+pub fn build_pinned_ws_connector(
+    pin: kore_proto::endpoint::TlsPin,
+) -> Result<tokio_tungstenite::Connector> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("configure rustls client protocol versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(DaemonPinnedCertVerifier::new(pin)))
+        .with_no_client_auth();
+    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(cfg)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

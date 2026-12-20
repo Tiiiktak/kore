@@ -21,8 +21,8 @@ use crate::shim::probe_shim_meta;
 use crate::store::StoredBlockMeta;
 use crate::types::{
     apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, BellScanner,
-    ManagedBlock, ShimCtrl, ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES,
-    SHIM_INPUT_QUEUE_CAP,
+    ClipboardRing, ManagedBlock, Osc133CommandTracker, Osc52Scanner, ShimCtrl, ShimInput,
+    DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, SHIM_INPUT_QUEUE_CAP,
 };
 
 impl PtyManager {
@@ -142,6 +142,9 @@ impl PtyManager {
                             program_status: ProgramStatusState::default(),
                             osc7577: Osc7577Scanner::with_state(resume_token, resume_records),
                             bell_scanner: BellScanner::default(),
+                            osc52: Osc52Scanner::default(),
+                            clipboard: ClipboardRing::default(),
+                            command_history: Osc133CommandTracker::default(),
                         };
                         // Insert BEFORE spawning pump so initial AttachAck/Data never race `None`!
                         self.blocks
@@ -256,6 +259,9 @@ impl PtyManager {
                 program_status: ProgramStatusState::default(),
                 osc7577: Osc7577Scanner::with_state(meta.resume_token, meta.resume_records),
                 bell_scanner: BellScanner::default(),
+                osc52: Osc52Scanner::default(),
+                clipboard: ClipboardRing::default(),
+                command_history: Osc133CommandTracker::default(),
             };
             self.blocks
                 .lock()
@@ -510,6 +516,9 @@ mod tests {
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(String::new()),
             bell_scanner: BellScanner::default(),
+            osc52: Osc52Scanner::default(),
+            clipboard: ClipboardRing::default(),
+            command_history: Osc133CommandTracker::default(),
         };
         mgr.blocks.lock().unwrap().insert("block:ephem001".into(), blk);
         assert!(mgr.store.load_all().is_empty());
