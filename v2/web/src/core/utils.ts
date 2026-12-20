@@ -1,11 +1,6 @@
 import type {
   AppPrefs,
-  PaneTab,
-  ServerLayoutTree,
-  ServerSplitNode,
-  SessionBlock,
   UiSplitNode,
-  Workspace,
 } from './types'
 
 export const DEFAULT_PREFS: AppPrefs = {
@@ -262,105 +257,4 @@ export function updateSplitRatioInTree(
 export function balanceSplitTree(node: UiSplitNode): UiSplitNode {
   if (node.type === 'pane') return node
   return { ...node, ratio: 0.5, a: balanceSplitTree(node.a), b: balanceSplitTree(node.b) }
-}
-
-/** Convert authoritative server layout tree into a Workspace while preserving live pane IDs. */
-export function projectServerLayoutTree(
-  tree: ServerLayoutTree,
-  existingWorkspaces: Workspace[],
-  activeWorkspaceId: string | null,
-  sessions: SessionBlock[],
-  defaultNodeIp: string,
-): Workspace | null {
-  if (!tree.root) return null
-
-  const activeWs =
-    existingWorkspaces.find((w) => w.id === activeWorkspaceId) ?? existingWorkspaces[0] ?? null
-  const existingByBlock = new Map<string, Extract<PaneTab, { kind: 'terminal' }>>()
-
-  const indexWs = (ws: Workspace | null) => {
-    if (!ws) return
-    for (const p of Object.values(ws.panes)) {
-      if (p.kind !== 'terminal') continue
-      if (p.entity_id) existingByBlock.set(p.entity_id, p)
-      existingByBlock.set(p.name, p)
-    }
-  }
-  for (const ws of existingWorkspaces) {
-    if (ws !== activeWs) indexWs(ws)
-  }
-  indexWs(activeWs)
-
-  const sessById = new Map<string, SessionBlock>()
-  for (const s of sessions) {
-    if (s.entity_id) sessById.set(s.entity_id, s)
-    sessById.set(s.name, s)
-  }
-
-  const panes: Record<string, PaneTab> = {}
-  const blockToPaneId = new Map<string, string>()
-
-  const convert = (node: ServerSplitNode): UiSplitNode => {
-    if (node.type === 'leaf') {
-      const bid = node.block_id
-      const prev = existingByBlock.get(bid)
-      const live = sessById.get(bid)
-      const paneId = prev?.id ?? `pane-${bid}`
-      const tab: Extract<PaneTab, { kind: 'terminal' }> = {
-        id: paneId,
-        kind: 'terminal',
-        node_ip: live?.node_ip ?? prev?.node_ip ?? defaultNodeIp,
-        name: live?.name ?? prev?.name ?? bid,
-        entity_id: live?.entity_id ?? prev?.entity_id ?? bid,
-        cwd: live?.live_cwd || live?.cwd || prev?.cwd || '',
-        label: prev?.label ?? live?.title ?? live?.generated_title,
-        provider: live?.detected_provider || live?.provider || prev?.provider,
-        ephemeral: live?.ephemeral ?? prev?.ephemeral,
-      }
-      panes[paneId] = tab
-      blockToPaneId.set(bid, paneId)
-      if (tab.entity_id) blockToPaneId.set(tab.entity_id, paneId)
-      blockToPaneId.set(tab.name, paneId)
-      return { type: 'pane', paneId }
-    }
-    return {
-      type: 'split',
-      id: node.id || uid('sp'),
-      dir: node.dir === 'col' ? 'col' : 'row',
-      ratio: clamp(node.ratio, 0.1, 0.9),
-      a: convert(node.a),
-      b: convert(node.b),
-    }
-  }
-
-  const root = convert(tree.root)
-  const paneIds = collectPaneIds(root)
-  const focusedPaneId =
-    (tree.focused_block && blockToPaneId.get(tree.focused_block)) ||
-    (activeWs && paneIds.includes(activeWs.focusedPaneId) ? activeWs.focusedPaneId : paneIds[0]) ||
-    ''
-  const zoomedPaneId =
-    (tree.zoomed_block && blockToPaneId.get(tree.zoomed_block)) || null
-  const primaryPane = panes[focusedPaneId] ?? panes[paneIds[0]]
-  const nodeIp =
-    (primaryPane && primaryPane.kind === 'terminal' ? primaryPane.node_ip : '') ||
-    activeWs?.node_ip ||
-    defaultNodeIp
-  const cwd =
-    (primaryPane && primaryPane.kind === 'terminal' ? primaryPane.cwd : '') ||
-    activeWs?.cwd ||
-    ''
-
-  return {
-    id: activeWs?.id ?? uid('ws'),
-    title: activeWs?.title || (cwd ? basenamePath(cwd) : undefined),
-    node_ip: nodeIp,
-    cwd,
-    pinned: activeWs?.pinned,
-    root,
-    panes,
-    focusedPaneId,
-    zoomedPaneId,
-    updatedAt: Date.now(),
-  }
 }

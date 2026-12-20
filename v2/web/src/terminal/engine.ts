@@ -357,9 +357,10 @@ export class TerminalEngine {
       }
       if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && k === 'k') return false;
       if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && k === 'p') return false;
-      if (ev.metaKey && !ev.altKey && (k === '\\' || k === 'b' || k === 'd' || k === 'w' || k === 't')) return false;
-      if (ev.metaKey && ev.shiftKey && (ev.key === 'Enter' || k === 'z')) return false;
-      if (ev.altKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) return false;
+      if (ev.metaKey && !ev.altKey && (k === '\\' || k === 'b' || k === 'd' || k === 'w' || k === 't' || k === '[' || k === ']')) return false;
+      if (ev.metaKey && ev.shiftKey && (ev.key === 'Enter' || k === 'z' || k === '[' || k === ']')) return false;
+      if ((ev.metaKey || ev.ctrlKey) && ev.altKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) return false;
+      if (ev.altKey && !ev.metaKey && !ev.ctrlKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) return false;
       return true;
     });
 

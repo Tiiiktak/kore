@@ -209,6 +209,24 @@ function WorkbenchApp() {
         appStore.toggleSidebar()
         return
       }
+      if (mod && e.altKey && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') { e.preventDefault(); void appStore.focusPaneDirection('left'); return }
+        if (e.key === 'ArrowRight') { e.preventDefault(); void appStore.focusPaneDirection('right'); return }
+        if (e.key === 'ArrowUp') { e.preventDefault(); void appStore.focusPaneDirection('up'); return }
+        if (e.key === 'ArrowDown') { e.preventDefault(); void appStore.focusPaneDirection('down'); return }
+      }
+      if (mod && !e.altKey && (e.key === '[' || e.key === '{')) {
+        e.preventDefault()
+        if (e.shiftKey) void appStore.focusPreviousWindow()
+        else void appStore.focusPreviousPane()
+        return
+      }
+      if (mod && !e.altKey && (e.key === ']' || e.key === '}')) {
+        e.preventDefault()
+        if (e.shiftKey) void appStore.focusNextWindow()
+        else void appStore.focusNextPane()
+        return
+      }
       if (e.altKey && !mod && e.key === 'ArrowLeft') {
         e.preventDefault()
         appStore.navigateBack()

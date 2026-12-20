@@ -73,8 +73,7 @@ export function SplitStage({
   const activeV21Session = getActiveSessionView(snap.model)
   const activeV21Window = getActiveWindowView(snap.model)
   const useV21Stage = Boolean(
-    !mobile &&
-      snap.mainView === 'workspace' &&
+    snap.mainView === 'workspace' &&
       !activeIsLocalUtility &&
       activeV21Session &&
       activeV21Window,
@@ -92,6 +91,34 @@ export function SplitStage({
     setReloadKeys((m) => ({ ...m, [paneId]: (m[paneId] ?? 0) + 1 }))
 
   if (mobile) {
+    if (useV21Stage && activeV21Session && activeV21Window) {
+      return (
+        <div className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col overflow-hidden">
+          <V21WindowStage
+            key={`${activeV21Session.session_id}:${activeV21Window.window_id}`}
+            sessionId={activeV21Session.session_id}
+            windowView={activeV21Window}
+            model={snap.model}
+            mobile
+            mobileHasAlert={mobileHasAlert}
+            sidebarOpen={false}
+            multiHost={multiHost}
+            sessionMap={sessionMap}
+            activityMap={activityMap}
+            blockMetaMap={snap.model.blockMeta}
+            undoBanner={snap.model.undoCloseBanner}
+            reloadKeys={reloadKeys}
+            onReload={bumpReload}
+            onOpenMobileMenu={onOpenMobileMenu}
+            onOpenSettings={onOpenSettings}
+            onOpenShare={onOpenShare}
+            renderFiles={renderFiles}
+            renderBrowser={renderBrowser}
+          />
+        </div>
+      )
+    }
+
     const paneIds = activeWs ? collectPaneIds(activeWs.root).filter((id) => Boolean(activeWs.panes[id])) : []
     const activePaneId =
       activeWs && activeWs.panes[activeWs.focusedPaneId] ? activeWs.focusedPaneId : paneIds[0]
@@ -189,6 +216,7 @@ export function SplitStage({
             key={`${activeV21Session.session_id}:${activeV21Window.window_id}`}
             sessionId={activeV21Session.session_id}
             windowView={activeV21Window}
+            model={snap.model}
             sidebarOpen={sidebarOpen}
             multiHost={multiHost}
             sessionMap={sessionMap}

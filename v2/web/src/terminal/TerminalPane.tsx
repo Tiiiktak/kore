@@ -155,6 +155,22 @@ export function TerminalPane({
   useEffect(() => { engineRef.current?.setStickyModifiers(modifiers); }, [modifiers]);
 
   useEffect(() => {
+    const resolvedBlockId = blockId || session?.entity_id || name;
+    const onTermAction = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ blockId?: string; paneId?: string; action?: 'clear' | 'reset' }>).detail;
+      if (!detail) return;
+      const matches =
+        (detail.paneId && detail.paneId === paneId) ||
+        (detail.blockId && detail.blockId === resolvedBlockId);
+      if (!matches) return;
+      if (detail.action === 'clear') engineRef.current?.clearTerminalLocal();
+      else if (detail.action === 'reset') engineRef.current?.resetTerminalLocal();
+    };
+    window.addEventListener('kore:term-action', onTermAction);
+    return () => window.removeEventListener('kore:term-action', onTermAction);
+  }, [blockId, session?.entity_id, name, paneId]);
+
+  useEffect(() => {
     if (!isDormant || !focused || !visible || waking) return;
     const onKey = (ev: globalThis.KeyboardEvent) => {
       if (ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey) return;

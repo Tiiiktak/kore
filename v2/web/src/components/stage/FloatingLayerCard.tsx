@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
-import { GripHorizontal, LayoutPanelLeft, Minus, X } from 'lucide-react'
-import type { BlockRuntimeMeta } from '@/core/objectModel'
+import { ArrowDownToLine, GripHorizontal, LayoutPanelLeft, Minus, Server, WifiOff, X } from 'lucide-react'
+import { resolveBlockHostStatus, type BlockRuntimeMeta, type ObjectModelState } from '@/core/objectModel'
 import type { LayerView, Rect } from '@/core/protocol'
 import { appStore } from '@/core/store'
 import type { ActivityRecord, PaneTab, SessionBlock } from '@/core/types'
@@ -10,6 +10,43 @@ import { PaneLeaf } from '@/components/stage/PaneLeaf'
 const MIN_W = 0.2
 const MIN_H = 0.2
 
+type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
+
+const RESIZE_HANDLES: Array<{ dir: ResizeDir; className: string; label: string }> = [
+  { dir: 'n', className: 'inset-x-2.5 top-0 h-1.5 cursor-ns-resize', label: '向上调整高度' },
+  { dir: 's', className: 'inset-x-2.5 bottom-0 h-1.5 cursor-ns-resize', label: '向下调整高度' },
+  { dir: 'w', className: 'inset-y-2.5 left-0 w-1.5 cursor-ew-resize', label: '向左调整宽度' },
+  { dir: 'e', className: 'inset-y-2.5 right-0 w-1.5 cursor-ew-resize', label: '向右调整宽度' },
+  { dir: 'nw', className: 'top-0 left-0 size-3 cursor-nwse-resize', label: '左上角调整大小' },
+  { dir: 'ne', className: 'top-0 right-0 size-3 cursor-nesw-resize', label: '右上角调整大小' },
+  { dir: 'sw', className: 'bottom-0 left-0 size-3 cursor-nesw-resize', label: '左下角调整大小' },
+  { dir: 'se', className: 'right-0 bottom-0 size-3.5 cursor-nwse-resize', label: '右下角调整大小' },
+]
+
+export function computeResizedBounds(origin: Rect, dir: ResizeDir, dx: number, dy: number): Rect {
+  let [x, y, w, h] = origin
+  const right = x + w
+  const bottom = y + h
+
+  if (dir.includes('e')) {
+    w = clamp(w + dx, MIN_W, Math.max(MIN_W, 1 - x))
+  }
+  if (dir.includes('s')) {
+    h = clamp(h + dy, MIN_H, Math.max(MIN_H, 1 - y))
+  }
+  if (dir.includes('w')) {
+    const nextX = clamp(x + dx, 0, Math.max(0, right - MIN_W))
+    w = right - nextX
+    x = nextX
+  }
+  if (dir.includes('n')) {
+    const nextY = clamp(y + dy, 0, Math.max(0, bottom - MIN_H))
+    h = bottom - nextY
+    y = nextY
+  }
+  return [x, y, w, h]
+}
+
 export function FloatingLayerCard({
   sessionId,
   layer,
@@ -17,6 +54,7 @@ export function FloatingLayerCard({
   stageRef,
   focusedBlockId,
   multiHost,
+  model,
   sessionMap,
   activityMap,
   blockMetaMap,
@@ -32,6 +70,7 @@ export function FloatingLayerCard({
   stageRef: React.RefObject<HTMLDivElement | null>
   focusedBlockId: string | null
   multiHost: boolean
+  model: Pick<ObjectModelState, 'hosts' | 'hostReachability' | 'serverStatus'>
   sessionMap: Map<string, SessionBlock>
   activityMap: Map<string, ActivityRecord>
   blockMetaMap: Record<string, BlockRuntimeMeta>
@@ -49,6 +88,7 @@ export function FloatingLayerCard({
   if (!primaryBlock) return null
 
   const meta = blockMetaMap[primaryBlock.block_id]
+  const hostStatus = resolveBlockHostStatus(primaryBlock, model)
   const liveSession =
     Array.from(sessionMap.values()).find(
       (s) => s.entity_id === primaryBlock.block_id || s.name === primaryBlock.block_id,
@@ -100,7 +140,7 @@ export function FloatingLayerCard({
     window.addEventListener('pointerup', onUp)
   }
 
-  const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
+  const startResize = (dir: ResizeDir) => (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     e.preventDefault()
     e.stopPropagation()
@@ -109,15 +149,14 @@ export function FloatingLayerCard({
 
     const startX = e.clientX
     const startY = e.clientY
-    const [ox, oy, ow, oh] = layer.bounds
+    const origin: Rect = [...layer.bounds] as Rect
     setDragging(true)
+    void appStore.raiseLayer(sessionId, layer.layer_id)
 
     const onMove = (ev: PointerEvent) => {
       const dx = (ev.clientX - startX) / stageRect.width
       const dy = (ev.clientY - startY) / stageRect.height
-      const nw = clamp(ow + dx, MIN_W, Math.max(MIN_W, 1 - ox))
-      const nh = clamp(oh + dy, MIN_H, Math.max(MIN_H, 1 - oy))
-      const next: Rect = [ox, oy, nw, nh]
+      const next = computeResizedBounds(origin, dir, dx, dy)
       latestBoundsRef.current = next
       void appStore.resizeLayer(sessionId, layer.layer_id, next, false)
     }
@@ -163,9 +202,22 @@ export function FloatingLayerCard({
         <div className="text-muted-foreground flex min-w-0 items-center gap-1.5 text-[11px]">
           <GripHorizontal className="size-3.5 shrink-0 opacity-65" />
           <span className="text-foreground/90 truncate font-medium">{tab.label}</span>
-          <span className="bg-foreground/[0.06] rounded-full px-1.5 py-0.2 font-mono text-[9.5px]">
+          <span className="bg-foreground/[0.06] shrink-0 rounded-full px-1.5 py-0.2 font-mono text-[9.5px]">
             浮动
           </span>
+          {hostStatus.hostLabel && (
+            <span
+              className={cn(
+                'inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.2 font-mono text-[9.5px]',
+                hostStatus.reachable
+                  ? 'bg-[var(--info-bg)] text-[var(--info)]'
+                  : 'bg-[var(--bad-bg)] text-[var(--bad)]',
+              )}
+            >
+              {hostStatus.reachable ? <Server className="size-2.5" /> : <WifiOff className="size-2.5" />}
+              <span className="max-w-[72px] truncate">{hostStatus.hostLabel}</span>
+            </span>
+          )}
         </div>
         <div
           className="flex shrink-0 items-center gap-0.5"
@@ -173,10 +225,19 @@ export function FloatingLayerCard({
         >
           <button
             type="button"
+            title="置底（下移层级）"
+            aria-label="下移浮动层"
+            onClick={() => void appStore.lowerLayer(sessionId, layer.layer_id)}
+            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
+          >
+            <ArrowDownToLine className="size-3" />
+          </button>
+          <button
+            type="button"
             title="最小化浮动窗"
             aria-label="最小化浮动窗"
             onClick={() => void appStore.setLayerState(sessionId, layer.layer_id, 'minimized')}
-            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors"
+            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
             <Minus className="size-3" />
           </button>
@@ -185,7 +246,7 @@ export function FloatingLayerCard({
             title="停靠回平铺层"
             aria-label="停靠回平铺层"
             onClick={() => void appStore.unfloatBlock(sessionId, primaryBlock.block_id)}
-            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors"
+            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
             <LayoutPanelLeft className="size-3" />
           </button>
@@ -194,7 +255,7 @@ export function FloatingLayerCard({
             title="关闭浮动窗"
             aria-label="关闭浮动窗"
             onClick={() => void appStore.closeLayer(sessionId, layer.layer_id)}
-            className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-5.5 items-center justify-center rounded-full transition-colors"
+            className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
             <X className="size-3" />
           </button>
@@ -209,6 +270,8 @@ export function FloatingLayerCard({
           v21BlockId={primaryBlock.block_id}
           v21LayerKind="floating"
           blockMeta={meta}
+          remoteHostLabel={hostStatus.hostLabel}
+          blockReachable={hostStatus.reachable}
           focused={isFocused}
           visible
           zoomed={false}
@@ -227,13 +290,17 @@ export function FloatingLayerCard({
         />
       </div>
 
-      {/* Bottom-right resize handle */}
-      <div
-        role="separator"
-        aria-label="调整浮动窗大小"
-        onPointerDown={startResize}
-        className="absolute right-0 bottom-0 z-30 size-3.5 cursor-nwse-resize"
-      />
+      {/* 8-direction edge & corner resize handles */}
+      {RESIZE_HANDLES.map((h) => (
+        <div
+          key={h.dir}
+          role="separator"
+          aria-label={h.label}
+          data-resize-dir={h.dir}
+          onPointerDown={startResize(h.dir)}
+          className={cn('absolute z-30 touch-none', h.className)}
+        />
+      ))}
     </div>
   )
 }

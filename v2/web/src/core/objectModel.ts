@@ -65,6 +65,15 @@ export interface BlockRuntimeMeta {
     progress: number | null
     updatedAt: number
   } | null
+  /** OSC 7577 program resume records. */
+  programResume?: {
+    records: Array<Record<string, unknown>>
+    reason: string
+    updatedAt: number
+  } | null
+  /** Terminal bell (`\x07`) counter & latest timestamp. */
+  bellCount?: number
+  lastBellAt?: number
   lastNotification?: {
     title: string
     body: string
@@ -82,6 +91,7 @@ export interface ObjectModelState {
   hostReachability: Record<string, boolean>
   activeSessionId: string | null
   focusHistory: FocusPlace[]
+  focusForwardStack: FocusPlace[]
   focusHistoryCursor: number | null
   undoCloseBanner: UndoCloseBanner | null
   blockMeta: Record<string, BlockRuntimeMeta>
@@ -98,6 +108,8 @@ export interface ActivityGroupItem {
   record: ProgramStatusRecord | null
   unread: boolean
   progress: number | null
+  progressState?: string | null
+  lastBellAt?: number
   exitCode?: number
   updatedAt: number
 }
@@ -121,6 +133,7 @@ export function createEmptyObjectModel(): ObjectModelState {
     hostReachability: {},
     activeSessionId: null,
     focusHistory: [],
+    focusForwardStack: [],
     focusHistoryCursor: null,
     undoCloseBanner: null,
     blockMeta: {},
@@ -278,6 +291,107 @@ export function normalizeBlockHost(
     return undefined
   }
   return q
+}
+
+/**
+ * Resolve display label and reachability for a federated remote block.
+ * Returns `hostLabel: null` when the block runs on the local daemon.
+ */
+export function resolveBlockHostStatus(
+  block: BlockView | undefined,
+  model: Pick<ObjectModelState, 'hosts' | 'hostReachability' | 'serverStatus'>,
+): { hostLabel: string | null; reachable: boolean } {
+  if (!block) return { hostLabel: null, reachable: true }
+  const localHostId = model.serverStatus?.host_id
+  const localNodeId = model.serverStatus?.node_id
+  const remoteHostId = block.host_id?.trim() || ''
+  const remoteNodeId = block.node_id?.trim() || ''
+  const isLocal =
+    (!remoteHostId && !remoteNodeId) ||
+    (Boolean(localHostId) && remoteHostId === localHostId) ||
+    (Boolean(localNodeId) && remoteNodeId === localNodeId)
+
+  let hostLabel: string | null = null
+  let hostOnline = true
+
+  if (!isLocal) {
+    const matched = model.hosts.find(
+      (h) =>
+        (remoteNodeId && h.node_id === remoteNodeId) ||
+        (remoteHostId && (h.host_id === remoteHostId || h.id === remoteHostId)),
+    )
+    hostLabel = matched?.label || remoteHostId || remoteNodeId || null
+    if (matched && matched.online === false) hostOnline = false
+  }
+
+  const reachOverride =
+    (remoteNodeId && remoteNodeId in model.hostReachability
+      ? model.hostReachability[remoteNodeId]
+      : undefined) ??
+    (remoteHostId && remoteHostId in model.hostReachability
+      ? model.hostReachability[remoteHostId]
+      : undefined)
+
+  const reachable = block.reachable !== false && reachOverride !== false && hostOnline
+  return { hostLabel, reachable }
+}
+
+function splitDirectionWeight(node: ViewLayoutNode | null | undefined, dir: SplitDirection): number {
+  if (!node) return 0
+  if (node.block_id) return 1
+  if (!node.split) return 1
+  if (node.split.direction === dir) {
+    return splitDirectionWeight(node.split.before, dir) + splitDirectionWeight(node.split.after, dir)
+  }
+  return 1
+}
+
+export interface BalancedSplitResize {
+  splitId: string
+  direction: SplitDirection
+  beforeBlockId: string
+  afterBlockId: string
+  ratio: number
+}
+
+/**
+ * Compute balanced split ratios for every split in a v2.1 layout tree,
+ * producing exact `session.resize_pane` payloads (e.g. equal halves / thirds).
+ */
+export function collectBalancedSplitUpdates(
+  node: ViewLayoutNode | null | undefined,
+  out: BalancedSplitResize[] = [],
+): BalancedSplitResize[] {
+  if (!node || !node.split) return out
+  const sp = node.split
+  const bw = Math.max(1, splitDirectionWeight(sp.before, sp.direction))
+  const aw = Math.max(1, splitDirectionWeight(sp.after, sp.direction))
+  const targetRatio = Math.max(0.12, Math.min(0.88, Math.round((bw / (bw + aw)) * 1000) / 1000))
+  const beforeBlockId = rightmostBlockId(sp.before)
+  const afterBlockId = leftmostBlockId(sp.after)
+  if (beforeBlockId && afterBlockId && Math.abs((sp.ratio || 0.5) - targetRatio) > 0.005) {
+    out.push({
+      splitId: sp.split_id,
+      direction: sp.direction,
+      beforeBlockId,
+      afterBlockId,
+      ratio: targetRatio,
+    })
+  }
+  collectBalancedSplitUpdates(sp.before, out)
+  collectBalancedSplitUpdates(sp.after, out)
+  return out
+}
+
+export function balanceLayoutRatios(node: ViewLayoutNode | null): ViewLayoutNode | null {
+  if (!node || !node.split) return node
+  const sp = node.split
+  const bw = Math.max(1, splitDirectionWeight(sp.before, sp.direction))
+  const aw = Math.max(1, splitDirectionWeight(sp.after, sp.direction))
+  const targetRatio = Math.max(0.12, Math.min(0.88, Math.round((bw / (bw + aw)) * 1000) / 1000))
+  const before = balanceLayoutRatios(sp.before) ?? sp.before
+  const after = balanceLayoutRatios(sp.after) ?? sp.after
+  return { ...node, split: { ...sp, ratio: targetRatio, before, after } }
 }
 
 // ---------------------------------------------------------------------------
@@ -464,7 +578,11 @@ export function applySessionView(model: ObjectModelState, view: SessionView): Ob
   }
 }
 
-export function recordFocusPlace(model: ObjectModelState, place: FocusPlace): ObjectModelState {
+export function recordFocusPlace(
+  model: ObjectModelState,
+  place: FocusPlace,
+  opts?: { preserveForwardStack?: boolean },
+): ObjectModelState {
   const top = model.focusHistory[model.focusHistory.length - 1]
   if (
     top &&
@@ -483,6 +601,7 @@ export function recordFocusPlace(model: ObjectModelState, place: FocusPlace): Ob
   return {
     ...model,
     focusHistory: nextHistory,
+    focusForwardStack: opts?.preserveForwardStack ? model.focusForwardStack : [],
     focusHistoryCursor: null,
     blockMeta,
   }
@@ -581,6 +700,29 @@ export function applyBlockEvent(
       }
       break
     }
+    case 'program_resume_changed': {
+      const rawRecords = Array.isArray(p.records)
+        ? p.records.filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+        : []
+      const reason = typeof p.reason === 'string' ? p.reason : 'changed'
+      next = {
+        ...prev,
+        programResume:
+          rawRecords.length > 0
+            ? { records: rawRecords, reason, updatedAt: Date.now() }
+            : null,
+      }
+      break
+    }
+    case 'bell': {
+      next = {
+        ...prev,
+        bellCount: (prev.bellCount ?? 0) + 1,
+        lastBellAt: Date.now(),
+        unread: prev.unread || !isFocused,
+      }
+      break
+    }
     default:
       return { model }
   }
@@ -665,6 +807,23 @@ export function applyTermMetadataEvent(
       return {
         model: { ...model, blockMeta: { ...model.blockMeta, [blockId]: { ...prev, dormant: false } } },
       }
+    }
+    case 'program_resume':
+    case 'program_resume_changed': {
+      return applyBlockEvent(model, {
+        block_id: blockId,
+        creator_name: 'kore.terminal',
+        name: 'program_resume_changed',
+        payload,
+      })
+    }
+    case 'bell': {
+      return applyBlockEvent(model, {
+        block_id: blockId,
+        creator_name: 'kore.terminal',
+        name: 'bell',
+        payload,
+      })
     }
     default:
       return { model }
@@ -879,9 +1038,12 @@ export function groupBlocksByActivity(
             meta?.primaryStatus?.progress ??
             meta?.progress?.progress ??
             null
-          const updatedAt = meta?.primaryStatus?.updated_at
-            ? parseTimestampMs(meta.primaryStatus.updated_at)
-            : meta?.semanticPrompt?.updatedAt ?? 0
+          const updatedAt = Math.max(
+            meta?.primaryStatus?.updated_at ? parseTimestampMs(meta.primaryStatus.updated_at) : 0,
+            meta?.semanticPrompt?.updatedAt ?? 0,
+            meta?.progress?.updatedAt ?? 0,
+            meta?.lastBellAt ?? 0,
+          )
           groups[state].push({
             sessionId: summary.session_id,
             sessionLabel: summary.label || 'default',
@@ -893,6 +1055,8 @@ export function groupBlocksByActivity(
             record: meta?.primaryStatus ?? null,
             unread: Boolean(meta?.unread),
             progress: typeof progress === 'number' ? progress : null,
+            progressState: meta?.progress?.state ?? null,
+            lastBellAt: meta?.lastBellAt,
             exitCode: meta?.lastExit?.exit_code ?? meta?.semanticPrompt?.exitCode,
             updatedAt,
           })

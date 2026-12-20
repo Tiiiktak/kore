@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { Activity } from 'lucide-react'
+import { Activity, Bell } from 'lucide-react'
 import {
   groupBlocksByActivity,
   type ActivityGroupItem,
@@ -9,6 +9,7 @@ import type { ProgramStatusStateKind } from '@/core/protocol'
 import { appStore } from '@/core/store'
 import { cn } from '@/core/utils'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
+import { ProgressPie } from '@/components/icons/ProgressPie'
 import { StatusDot } from '@/components/icons/StatusDot'
 
 const GROUP_META: Array<{
@@ -102,6 +103,8 @@ export function SidebarActivityList({
     onAfterSelect?.()
   }
 
+  const now = Date.now()
+
   return (
     <div className="flex flex-col gap-3">
       {sections.map(({ meta, items }) => (
@@ -129,6 +132,15 @@ export function SidebarActivityList({
               item.record?.title ||
               (item.record?.kind && item.record.kind !== 'none' ? item.record.kind : '') ||
               `${item.sessionLabel} / ${item.windowLabel}`
+            const hasProgress = item.progress !== null || item.progressState === 'indeterminate'
+            const progressIndeterminate = item.progressState === 'indeterminate'
+            const recentBell = Boolean(item.lastBellAt && now - item.lastBellAt < 15_000)
+            const barTone =
+              item.progressState === 'error'
+                ? 'bg-[var(--bad)]'
+                : item.progressState === 'paused' || item.progressState === 'warning'
+                  ? 'bg-[var(--warn)]'
+                  : 'bg-[var(--info)]'
 
             return (
               <button
@@ -136,7 +148,7 @@ export function SidebarActivityList({
                 type="button"
                 onClick={() => jumpTo(item)}
                 className={cn(
-                  'flex w-full cursor-pointer items-start gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors',
+                  'relative flex w-full cursor-pointer items-start gap-2 overflow-hidden rounded-[8px] px-2.5 py-1.5 text-left transition-colors',
                   isActive
                     ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
                     : 'text-foreground/80 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
@@ -152,6 +164,12 @@ export function SidebarActivityList({
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <span className="flex items-center gap-1.5">
                     <span className="min-w-0 truncate text-[12.5px] leading-4">{item.blockLabel}</span>
+                    {recentBell && (
+                      <Bell
+                        className="kore-bell-pulse size-2.5 shrink-0 text-[var(--warn)]"
+                        aria-label="终端响铃"
+                      />
+                    )}
                     {item.unread && !isActive && (
                       <span
                         className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]"
@@ -159,9 +177,10 @@ export function SidebarActivityList({
                         aria-label="未读"
                       />
                     )}
-                    {item.progress !== null && (
-                      <span className="bg-foreground/[0.07] text-muted-foreground ml-auto shrink-0 rounded px-1 py-0.2 font-mono text-[9.5px] tabular-nums">
-                        {item.progress}%
+                    {hasProgress && (
+                      <span className="bg-foreground/[0.07] text-muted-foreground ml-auto inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.2 font-mono text-[9.5px] tabular-nums">
+                        <ProgressPie progress={item.progress} state={item.progressState} />
+                        <span>{item.progress !== null ? `${item.progress}%` : '…'}</span>
                       </span>
                     )}
                     {typeof item.exitCode === 'number' && item.exitCode !== 0 && (
@@ -174,6 +193,22 @@ export function SidebarActivityList({
                     {detail}
                   </span>
                 </span>
+
+                {hasProgress && (
+                  <span
+                    aria-hidden
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-foreground/[0.06]"
+                  >
+                    {progressIndeterminate ? (
+                      <span className={cn('kore-progress-indeterminate block h-full rounded-full', barTone)} />
+                    ) : (
+                      <span
+                        className={cn('block h-full transition-[width] duration-200', barTone)}
+                        style={{ width: `${Math.max(4, Math.min(100, item.progress ?? 0))}%` }}
+                      />
+                    )}
+                  </span>
+                )}
               </button>
             )
           })}

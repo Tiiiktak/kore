@@ -4,12 +4,15 @@ import { idb } from './idb'
 import {
   applySessionView,
   applyTermMetadataEvent,
+  balanceLayoutRatios,
+  collectBalancedSplitUpdates,
   createEmptyObjectModel,
   findBlockLocation,
   findSplitAdjacentBlocks,
   getActiveSessionView,
   getActiveWindowView,
   getFloatingLayers,
+  getTiledLayer,
   markBlockRead,
   normalizeBlockHost,
   recordFocusPlace,
@@ -17,7 +20,7 @@ import {
   type ObjectModelState,
 } from './objectModel'
 import { claimPairingCode, parsePairingUri, type PairingParseResult } from './pairing'
-import type { LayerState, Rect, SplitDirection } from './protocol'
+import type { FocusDirection, LayerState, Rect, SplitDirection } from './protocol'
 import { koreRpc, shellLayoutSpec } from './rpc'
 import type {
   ActivityRecord,
@@ -26,7 +29,6 @@ import type {
   PaneTab,
   RosterData,
   SavedProject,
-  ServerLayoutTree,
   ServerProfile,
   SessionBlock,
   SyncedAppState,
@@ -43,7 +45,6 @@ import {
   normalizePath,
   persistTerminalLocalPrefs,
   projectKey,
-  projectServerLayoutTree,
   readStoredPrefsFallback,
   uid,
 } from './utils'
@@ -99,7 +100,6 @@ export interface AppStoreSnapshot {
   mobileTab: 'projects' | 'stage' | 'overview'
   nodeFilter: string | null
   searchQuery: string
-  cloudSyncRev: number
   canGoBack: boolean
   canGoForward: boolean
 }
@@ -141,7 +141,6 @@ let state: AppStoreSnapshot = {
   mobileTab: 'stage',
   nodeFilter: null,
   searchQuery: '',
-  cloudSyncRev: 0,
   canGoBack: false,
   canGoForward: false,
 }
@@ -699,7 +698,172 @@ export const appStore = {
   },
 
   async renameWindow(sessionId: string, windowId: string, label: string): Promise<void> {
-    await koreRpc.windowSetLabel(sessionId, windowId, label.trim())
+    const trimmed = label.trim()
+    const view = state.model.views[sessionId]
+    if (view && trimmed) {
+      patch({
+        model: {
+          ...state.model,
+          views: {
+            ...state.model.views,
+            [sessionId]: {
+              ...view,
+              windows: view.windows.map((w) => (w.window_id === windowId ? { ...w, label: trimmed } : w)),
+            },
+          },
+        },
+      })
+    }
+    await koreRpc.windowSetLabel(sessionId, windowId, trimmed)
+  },
+
+  async moveWindow(sessionId: string, windowId: string, beforeWindowId?: string): Promise<void> {
+    const view = state.model.views[sessionId]
+    if (view) {
+      const target = view.windows.find((w) => w.window_id === windowId)
+      if (target) {
+        const rest = view.windows.filter((w) => w.window_id !== windowId)
+        if (beforeWindowId) {
+          const idx = rest.findIndex((w) => w.window_id === beforeWindowId)
+          if (idx >= 0) rest.splice(idx, 0, target)
+          else rest.push(target)
+        } else {
+          rest.push(target)
+        }
+        patch({
+          model: {
+            ...state.model,
+            views: { ...state.model.views, [sessionId]: { ...view, windows: rest } },
+          },
+        })
+      }
+    }
+    try {
+      await koreRpc.windowMove({ session_id: sessionId, window_id: windowId, before_window_id: beforeWindowId })
+    } catch {
+      scheduleSessionViewFetch(sessionId, syncCb)
+    }
+  },
+
+  async focusNextWindow(sessionId?: string): Promise<void> {
+    const sv = sessionId ? state.model.views[sessionId] : getActiveSessionView(state.model)
+    if (!sv || sv.windows.length <= 1) return
+    try {
+      await koreRpc.windowFocusNext(sv.session_id, true)
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+    } catch {
+      const idx = sv.windows.findIndex((w) => w.window_id === sv.active_window_id)
+      const next = sv.windows[(idx + 1 + sv.windows.length) % sv.windows.length]
+      if (next) void appStore.focusWindow(sv.session_id, next.window_id)
+    }
+  },
+
+  async focusPreviousWindow(sessionId?: string): Promise<void> {
+    const sv = sessionId ? state.model.views[sessionId] : getActiveSessionView(state.model)
+    if (!sv || sv.windows.length <= 1) return
+    try {
+      await koreRpc.windowFocusPrevious(sv.session_id, true)
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+    } catch {
+      const idx = sv.windows.findIndex((w) => w.window_id === sv.active_window_id)
+      const prev = sv.windows[(idx - 1 + sv.windows.length) % sv.windows.length]
+      if (prev) void appStore.focusWindow(sv.session_id, prev.window_id)
+    }
+  },
+
+  async renameBlock(sessionId: string, blockId: string, label: string): Promise<void> {
+    const trimmed = label.trim()
+    const view = state.model.views[sessionId]
+    if (view && trimmed) {
+      patch({
+        model: {
+          ...state.model,
+          views: {
+            ...state.model.views,
+            [sessionId]: {
+              ...view,
+              windows: view.windows.map((w) => ({
+                ...w,
+                layers: w.layers.map((l) => ({
+                  ...l,
+                  blocks: l.blocks.map((b) => (b.block_id === blockId ? { ...b, label: trimmed } : b)),
+                })),
+              })),
+            },
+          },
+        },
+      })
+    }
+    await koreRpc.paneSetLabel(sessionId, blockId, trimmed)
+  },
+
+  async clearTerminal(sessionId: string | undefined, blockId: string, paneId?: string): Promise<void> {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:term-action', { detail: { blockId, paneId, action: 'clear' } }))
+    }
+    if (sessionId && blockId) {
+      try {
+        await koreRpc.blockMethod({ session_id: sessionId, block_id: blockId, method: 'clear', args: {} })
+      } catch {
+        /* local xterm already cleared */
+      }
+    }
+  },
+
+  async resetTerminal(sessionId: string | undefined, blockId: string, paneId?: string): Promise<void> {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:term-action', { detail: { blockId, paneId, action: 'reset' } }))
+    }
+    if (sessionId && blockId) {
+      try {
+        await koreRpc.blockMethod({ session_id: sessionId, block_id: blockId, method: 'reset', args: {} })
+      } catch {
+        /* local xterm already reset */
+      }
+    }
+  },
+
+  async detachBlock(sessionId: string, blockId: string): Promise<boolean> {
+    try {
+      await koreRpc.paneDetach(sessionId, blockId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async focusPaneDirection(direction: FocusDirection, sessionId?: string): Promise<void> {
+    const sv = sessionId ? state.model.views[sessionId] : getActiveSessionView(state.model)
+    if (!sv) return
+    try {
+      await koreRpc.paneFocusDirection(sv.session_id, direction, false)
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async focusNextPane(sessionId?: string): Promise<void> {
+    const sv = sessionId ? state.model.views[sessionId] : getActiveSessionView(state.model)
+    if (!sv) return
+    try {
+      await koreRpc.paneFocusNext(sv.session_id, true)
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async focusPreviousPane(sessionId?: string): Promise<void> {
+    const sv = sessionId ? state.model.views[sessionId] : getActiveSessionView(state.model)
+    if (!sv) return
+    try {
+      await koreRpc.paneFocusPrevious(sv.session_id, true)
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+    } catch {
+      /* ignore */
+    }
   },
 
   async splitPane(
@@ -732,15 +896,23 @@ export const appStore = {
     }
   },
 
-  async focusBlock(sessionId: string, blockId: string): Promise<void> {
+  async focusBlock(
+    sessionId: string,
+    blockId: string,
+    opts?: { preserveForwardStack?: boolean },
+  ): Promise<void> {
     const loc = findBlockLocation(state.model, blockId)
     let nextModel = markBlockRead(state.model, blockId)
     if (loc) {
-      nextModel = recordFocusPlace(nextModel, {
-        sessionId: loc.sessionId,
-        windowId: loc.windowId,
-        blockId,
-      })
+      nextModel = recordFocusPlace(
+        nextModel,
+        {
+          sessionId: loc.sessionId,
+          windowId: loc.windowId,
+          blockId,
+        },
+        { preserveForwardStack: opts?.preserveForwardStack },
+      )
       const view = nextModel.views[loc.sessionId]
       if (view) {
         nextModel = {
@@ -769,12 +941,33 @@ export const appStore = {
   },
 
   async focusHistoryBack(): Promise<void> {
+    const curSv = getActiveSessionView(state.model)
+    const curWin = getActiveWindowView(state.model)
+    const currentPlace =
+      curSv && curWin && curWin.focused_block_id
+        ? {
+            sessionId: curSv.session_id,
+            windowId: curWin.window_id,
+            blockId: curWin.focused_block_id,
+          }
+        : null
+
     try {
       const res = await koreRpc.focusHistoryReverse({
         cursor: state.model.focusHistoryCursor ?? undefined,
       })
       if (res.reversed && res.session_id && res.block_id) {
-        patch({ model: { ...state.model, focusHistoryCursor: res.cursor ?? null } })
+        const nextForward = currentPlace
+          ? [...state.model.focusForwardStack, currentPlace].slice(-64)
+          : state.model.focusForwardStack
+        patch({
+          model: {
+            ...state.model,
+            focusHistoryCursor: res.cursor ?? null,
+            focusForwardStack: nextForward,
+          },
+          canGoForward: nextForward.length > 0 || nav.canForward(),
+        })
         scheduleSessionViewFetch(res.session_id, syncCb)
         return
       }
@@ -782,6 +975,21 @@ export const appStore = {
       /* fall through to local nav */
     }
     stepNav(-1)
+  },
+
+  async focusHistoryForward(): Promise<void> {
+    const stack = state.model.focusForwardStack
+    if (stack.length > 0) {
+      const next = stack[stack.length - 1]
+      const rest = stack.slice(0, -1)
+      patch({
+        model: { ...state.model, focusForwardStack: rest, focusHistoryCursor: null },
+        canGoForward: rest.length > 0 || nav.canForward(),
+      })
+      await appStore.focusBlock(next.sessionId, next.blockId, { preserveForwardStack: true })
+      return
+    }
+    stepNav(1)
   },
 
   async toggleZoomBlock(sessionId?: string, blockId?: string): Promise<void> {
@@ -864,6 +1072,54 @@ export const appStore = {
       scheduleSessionViewFetch(sessionId, syncCb)
     } catch {
       /* ignore */
+    }
+  },
+
+  async lowerLayer(sessionId: string, layerId: string): Promise<void> {
+    try {
+      await koreRpc.layerLower(sessionId, layerId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async createFloatingLayer(opts?: {
+    sessionId?: string
+    windowId?: string
+    cwd?: string
+    host?: string
+    label?: string
+    provider?: string
+    command?: string[]
+    bounds?: Rect
+  }): Promise<boolean> {
+    const sv = opts?.sessionId ? state.model.views[opts.sessionId] : getActiveSessionView(state.model)
+    if (!sv) return false
+    const win =
+      (opts?.windowId ? sv.windows.find((w) => w.window_id === opts.windowId) : null) ??
+      getActiveWindowView({ ...state.model, activeSessionId: sv.session_id })
+    const bounds = opts?.bounds ?? defaultFloatingBounds(getFloatingLayers(win ?? null).length)
+    const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
+    try {
+      await koreRpc.layerCreate({
+        session_id: sv.session_id,
+        window_id: win?.window_id,
+        bounds,
+        layout: shellLayoutSpec({
+          label: opts?.label,
+          cwd: opts?.cwd || state.prefs.defaultCwd || undefined,
+          host: normalizedHost,
+          provider: opts?.provider,
+          command: opts?.command,
+        }),
+        focus: true,
+      })
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+      patch({ mainView: 'workspace', mobileTab: 'stage' })
+      return true
+    } catch {
+      return false
     }
   },
 
@@ -1140,7 +1396,53 @@ export const appStore = {
     }
   },
 
-  balanceSplits(): void {
+  async balanceSplits(): Promise<void> {
+    const sv = getActiveSessionView(state.model)
+    const win = getActiveWindowView(state.model)
+    const tiled = getTiledLayer(win)
+    if (sv && win && tiled?.layout) {
+      const updates = collectBalancedSplitUpdates(tiled.layout)
+      if (updates.length > 0) {
+        const balanced = balanceLayoutRatios(tiled.layout)
+        patch({
+          model: {
+            ...state.model,
+            views: {
+              ...state.model.views,
+              [sv.session_id]: {
+                ...sv,
+                windows: sv.windows.map((w) =>
+                  w.window_id !== win.window_id
+                    ? w
+                    : {
+                        ...w,
+                        layers: w.layers.map((l) =>
+                          l.layer_id === tiled.layer_id ? { ...l, layout: balanced } : l,
+                        ),
+                      },
+                ),
+              },
+            },
+          },
+        })
+        try {
+          for (const u of updates) {
+            await koreRpc.paneResize({
+              session_id: sv.session_id,
+              direction: u.direction,
+              before_block_id: u.beforeBlockId,
+              after_block_id: u.afterBlockId,
+              ratio: u.ratio,
+            })
+          }
+        } catch {
+          /* refresh authoritative view below */
+        }
+        scheduleSessionViewFetch(sv.session_id, syncCb)
+        return
+      }
+    }
+
     const next = balanceActiveWorkspace(state.workspaces, state.activeWorkspaceId)
     if (next) {
       patch({ workspaces: next })
@@ -1148,30 +1450,11 @@ export const appStore = {
     }
   },
 
-  applyServerLayoutTree(tree: ServerLayoutTree): void {
-    const projected = projectServerLayoutTree(
-      tree,
-      state.workspaces,
-      state.activeWorkspaceId,
-      state.roster?.sessions ?? [],
-      defaultNodeIp(),
-    )
-    if (!projected) return
-    const exists = state.workspaces.some((w) => w.id === projected.id)
-    const workspaces = exists
-      ? state.workspaces.map((w) => (w.id === projected.id ? projected : w))
-      : [...state.workspaces, projected]
-    pushNav('workspace', projected.id, projected.focusedPaneId)
-    patch({ workspaces, activeWorkspaceId: projected.id })
-    persistLocalState()
-    refreshTitleBadge()
-  },
-
   navigateBack(): void {
     void appStore.focusHistoryBack()
   },
   navigateForward(): void {
-    stepNav(1)
+    void appStore.focusHistoryForward()
   },
 
   setPrefs(p: Partial<AppPrefs>): void {
@@ -1239,7 +1522,6 @@ export const appStore = {
       savedProjects: [],
       seenSeqs: {},
       recentDirs: {},
-      cloudSyncRev: 0,
     })
   },
 }

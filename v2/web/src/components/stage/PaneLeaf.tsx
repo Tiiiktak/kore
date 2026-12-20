@@ -1,26 +1,39 @@
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  Bell,
+  Eraser,
   FileCode,
   Folder,
   Globe,
+  History,
   LayoutGrid,
   LayoutPanelLeft,
   Maximize2,
   Menu,
   Minimize2,
+  MoreHorizontal,
+  Pencil,
   PictureInPicture2,
+  PlusSquare,
+  RotateCcw,
   RotateCw,
+  Scale,
   Server,
   Settings,
   Share2,
+  Unplug,
+  WifiOff,
   X,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import type { BlockRuntimeMeta } from '@/core/objectModel'
 import { appStore } from '@/core/store'
 import type { ActivityRecord, PaneTab, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
 import { TerminalPane } from '@/terminal/TerminalPane'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
+import { ProgressPie } from '@/components/icons/ProgressPie'
 import { StatusDot, isSignalState } from '@/components/icons/StatusDot'
 import {
   basenameOf,
@@ -31,6 +44,8 @@ import {
   sessionProvider,
   shortCwd,
 } from '@/components/shell/helpers'
+
+const DRAG_BLOCK_MIME = 'application/x-kore-block'
 
 function SplitRightSvg({ className }: { className?: string }) {
   return (
@@ -82,6 +97,8 @@ export function PaneLeaf({
   v21BlockId,
   v21LayerKind,
   blockMeta,
+  remoteHostLabel,
+  blockReachable = true,
   focused,
   visible,
   zoomed,
@@ -107,6 +124,8 @@ export function PaneLeaf({
   v21BlockId?: string
   v21LayerKind?: 'tiled' | 'floating'
   blockMeta?: BlockRuntimeMeta
+  remoteHostLabel?: string | null
+  blockReachable?: boolean
   focused: boolean
   visible: boolean
   zoomed: boolean
@@ -127,9 +146,51 @@ export function PaneLeaf({
   renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
   renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
 }) {
+  const [renaming, setRenaming] = useState(false)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [swapDropTarget, setSwapDropTarget] = useState(false)
+  const [bellRinging, setBellRinging] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const renameRef = useRef<HTMLInputElement>(null)
+
+  const lastBellAt = blockMeta?.lastBellAt
+  useEffect(() => {
+    if (!lastBellAt) return
+    if (Date.now() - lastBellAt > 6_000) return
+    setBellRinging(true)
+    const t = window.setTimeout(() => setBellRinging(false), 4_500)
+    return () => window.clearTimeout(t)
+  }, [lastBellAt])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [menuOpen])
+
+  useEffect(() => {
+    if (renaming) {
+      window.setTimeout(() => {
+        renameRef.current?.focus()
+        renameRef.current?.select()
+      }, 10)
+    }
+  }, [renaming])
+
   const isTerminal = tab.kind === 'terminal'
   const nodeIp = 'node_ip' in tab ? tab.node_ip || '' : ''
-  const nodeLabel = nodeIp ? appStore.nodeLabel(nodeIp) : ''
+  const nodeLabel = remoteHostLabel || (nodeIp ? appStore.nodeLabel(nodeIp) : '')
   const liveCwd = isTerminal
     ? blockMeta?.pwd || session?.live_cwd || session?.cwd || tab.cwd || '~'
     : tab.kind === 'files'
@@ -158,12 +219,22 @@ export function PaneLeaf({
     : 'idle'
   const showDot = isTerminal && isSignalState(effState)
   const isEphemeral = isTerminal && Boolean(tab.ephemeral ?? session?.ephemeral)
+  const progressState = blockMeta?.progress?.state ?? null
   const progressValue =
     blockMeta?.primaryStatus?.progress ??
     blockMeta?.progress?.progress ??
     null
-  const progressIndeterminate = blockMeta?.progress?.state === 'indeterminate'
+  const progressIndeterminate = progressState === 'indeterminate'
+  const hasProgress = isTerminal && (progressValue !== null || progressIndeterminate)
+  const progressBarTone =
+    progressState === 'error'
+      ? 'bg-[var(--bad)]'
+      : progressState === 'paused' || progressState === 'warning'
+        ? 'bg-[var(--warn)]'
+        : 'bg-[var(--info)]'
+
   const exitCode = blockMeta?.lastExit?.exit_code ?? blockMeta?.semanticPrompt?.exitCode
+  const resumeRecords = blockMeta?.programResume?.records ?? []
   const oscStatusLabel =
     v21ActivityState === 'blocked'
       ? `等待${blockMeta?.primaryStatus?.kind && blockMeta.primaryStatus.kind !== 'none' ? ` · ${blockMeta.primaryStatus.kind}` : ''}`
@@ -202,6 +273,42 @@ export function PaneLeaf({
     <LayoutGrid className="size-3.5 shrink-0 text-[var(--brand)]" />
   )
 
+  const canRename = Boolean(v21SessionId && v21BlockId)
+  const canDragSwap = Boolean(!mobile && v21SessionId && v21BlockId && v21LayerKind === 'tiled' && paneCount > 1)
+
+  const beginRename = () => {
+    if (!canRename) return
+    setRenameDraft(tab.kind === 'terminal' ? tab.label || title : title)
+    setRenaming(true)
+    setMenuOpen(false)
+  }
+
+  const commitRename = async () => {
+    const next = renameDraft.trim()
+    setRenaming(false)
+    if (!next || !v21SessionId || !v21BlockId) return
+    try {
+      await appStore.renameBlock(v21SessionId, v21BlockId, next)
+    } catch {
+      toast.error('重命名面板失败')
+    }
+  }
+
+  const handleClear = () => {
+    setMenuOpen(false)
+    const bid = v21BlockId || (tab.kind === 'terminal' ? tab.entity_id || tab.name : '')
+    if (!bid) return
+    void appStore.clearTerminal(v21SessionId, bid, tab.id)
+  }
+
+  const handleReset = () => {
+    setMenuOpen(false)
+    const bid = v21BlockId || (tab.kind === 'terminal' ? tab.entity_id || tab.name : '')
+    if (!bid) return
+    void appStore.resetTerminal(v21SessionId, bid, tab.id)
+    toast.success('终端已重置')
+  }
+
   return (
     <section
       data-pane-card=""
@@ -212,6 +319,23 @@ export function PaneLeaf({
         if (focused) return
         if (v21SessionId && v21BlockId) void appStore.focusBlock(v21SessionId, v21BlockId)
         else appStore.focusPane(tab.id)
+      }}
+      onDragOver={(e) => {
+        if (!canDragSwap || !e.dataTransfer.types.includes(DRAG_BLOCK_MIME)) return
+        e.preventDefault()
+        e.dataTransfer.dropEffect = 'move'
+        if (!swapDropTarget) setSwapDropTarget(true)
+      }}
+      onDragLeave={() => {
+        if (swapDropTarget) setSwapDropTarget(false)
+      }}
+      onDrop={(e) => {
+        if (!canDragSwap || !v21SessionId || !v21BlockId) return
+        const dragged = e.dataTransfer.getData(DRAG_BLOCK_MIME)
+        setSwapDropTarget(false)
+        if (!dragged || dragged === v21BlockId) return
+        e.preventDefault()
+        void appStore.swapBlocks(v21SessionId, dragged, v21BlockId)
       }}
       className={cn(
         'group/pane relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden',
@@ -253,9 +377,19 @@ export function PaneLeaf({
           <div className="flex min-w-0 flex-1 items-center gap-2 px-1">
             {leadIcon}
             {showDot && <StatusDot state={effState} className="size-2 shrink-0" />}
+            {remoteHostLabel && (
+              <span className="bg-[var(--info-bg)] text-[var(--info)] inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 font-mono text-[10px]">
+                <Server className="size-2.5" />
+                {remoteHostLabel}
+              </span>
+            )}
             <span className="text-foreground min-w-0 truncate text-[15.5px] font-medium" title={title}>
               {title}
             </span>
+            {hasProgress && <ProgressPie progress={progressValue} state={progressState} />}
+            {bellRinging && (
+              <Bell className="kore-bell-pulse size-3.5 shrink-0 text-[var(--warn)]" aria-label="终端响铃" />
+            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
@@ -295,37 +429,69 @@ export function PaneLeaf({
         <header
           data-pane-header=""
           data-focused={focused ? 'true' : undefined}
+          onContextMenu={(e) => {
+            if (!isTerminal) return
+            e.preventDefault()
+            setMenuOpen(true)
+          }}
           className={cn(
             'flex shrink-0 items-center justify-between gap-2 bg-transparent pr-1 transition-[padding-left] duration-150 select-none',
             compactHeader ? 'h-[30px]' : 'h-[var(--chrome-header-h)]',
             reserveLeftSpacer ? 'pl-[84px]' : 'pl-1.5',
           )}
         >
-          {/* Left single-row breadcrumb */}
-          <div className="flex min-w-[100px] flex-1 items-center gap-1.5 overflow-hidden rounded-lg px-1 py-0.5 text-[12.5px]">
+          {/* Left single-row breadcrumb (draggable to swap tiled panes) */}
+          <div
+            draggable={canDragSwap && !renaming}
+            onDragStart={(e) => {
+              if (!canDragSwap || !v21BlockId) return
+              e.dataTransfer.setData(DRAG_BLOCK_MIME, v21BlockId)
+              e.dataTransfer.effectAllowed = 'move'
+            }}
+            title={canDragSwap ? '拖拽到另一面板以交换位置 · 双击标题重命名' : undefined}
+            className={cn(
+              'flex min-w-[100px] flex-1 items-center gap-1.5 overflow-hidden rounded-lg px-1 py-0.5 text-[12.5px]',
+              canDragSwap && !renaming && 'cursor-grab active:cursor-grabbing',
+            )}
+          >
             {leadIcon}
             {showDot && <StatusDot state={effState} className="size-2 shrink-0" />}
 
-            {nodeLabel && (
-              <>
-                <span
-                  className="text-muted-foreground/75 hidden shrink-0 items-center gap-1 sm:inline-flex"
-                  title={`${nodeLabel} (${nodeIp})`}
-                >
-                  <Server className="size-3 shrink-0 opacity-65" />
-                  {multiHost && (
-                    <span
-                      className="size-1.5 shrink-0 rounded-full opacity-80"
-                      style={{ background: nodeDotColor(nodeIp) }}
-                      aria-hidden
-                    />
-                  )}
-                  <span className="max-w-[76px] truncate">{nodeLabel}</span>
-                </span>
-                <span className="text-muted-foreground/30 hidden shrink-0 sm:inline" aria-hidden>
-                  /
-                </span>
-              </>
+            {remoteHostLabel ? (
+              <span
+                title={`远端联邦主机 · ${remoteHostLabel}${!blockReachable ? '（不可达）' : ''}`}
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 font-mono text-[10.5px] font-medium',
+                  blockReachable
+                    ? 'bg-[var(--info-bg)] text-[var(--info)]'
+                    : 'bg-[var(--bad-bg)] text-[var(--bad)]',
+                )}
+              >
+                {blockReachable ? <Server className="size-2.5 shrink-0" /> : <WifiOff className="size-2.5 shrink-0" />}
+                <span className="max-w-[84px] truncate">{remoteHostLabel}</span>
+              </span>
+            ) : (
+              nodeLabel && (
+                <>
+                  <span
+                    className="text-muted-foreground/75 hidden shrink-0 items-center gap-1 sm:inline-flex"
+                    title={`${nodeLabel} (${nodeIp})`}
+                  >
+                    <Server className="size-3 shrink-0 opacity-65" />
+                    {multiHost && (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full opacity-80"
+                        style={{ background: nodeDotColor(nodeIp) }}
+                        aria-hidden
+                      />
+                    )}
+                    <span className="max-w-[76px] truncate">{nodeLabel}</span>
+                  </span>
+                  <span className="text-muted-foreground/30 hidden shrink-0 sm:inline" aria-hidden>
+                    /
+                  </span>
+                </>
+              )
             )}
 
             {isTerminal && projName && (
@@ -348,9 +514,46 @@ export function PaneLeaf({
               </>
             )}
 
-            <span className="text-foreground/95 min-w-[48px] flex-1 truncate font-medium" title={title}>
-              {title}
-            </span>
+            {renaming ? (
+              <input
+                ref={renameRef}
+                value={renameDraft}
+                onChange={(e) => setRenameDraft(e.target.value)}
+                onBlur={() => void commitRename()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    void commitRename()
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setRenaming(false)
+                  }
+                }}
+                aria-label="重命名面板"
+                className="border-ring bg-background text-foreground h-5.5 min-w-[80px] flex-1 rounded border px-1.5 text-[12px] font-medium outline-none"
+              />
+            ) : (
+              <span
+                onDoubleClick={(e) => {
+                  if (!canRename) return
+                  e.stopPropagation()
+                  beginRename()
+                }}
+                className="text-foreground/95 min-w-[48px] flex-1 truncate font-medium"
+                title={canRename ? `${title}（双击重命名）` : title}
+              >
+                {title}
+              </span>
+            )}
+
+            {bellRinging && (
+              <span
+                title="终端收到响铃 (BEL)"
+                className="bg-[var(--warn-bg)] text-[var(--warn)] inline-flex shrink-0 items-center rounded-full p-1"
+              >
+                <Bell className="kore-bell-pulse size-2.5" />
+              </span>
+            )}
 
             {isTerminal && oscStatusLabel && (
               <span
@@ -365,14 +568,26 @@ export function PaneLeaf({
                         : 'bg-[var(--st-busy-bg)] text-[var(--st-busy)]',
                 )}
               >
+                {hasProgress && <ProgressPie progress={progressValue} state={progressState} />}
                 <span>{oscStatusLabel}</span>
                 {progressValue !== null && <span className="font-mono tabular-nums">{progressValue}%</span>}
               </span>
             )}
 
-            {isTerminal && !oscStatusLabel && (progressValue !== null || progressIndeterminate) && (
+            {isTerminal && !oscStatusLabel && hasProgress && (
               <span className="bg-foreground/[0.07] text-muted-foreground hidden shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums sm:inline-flex">
-                {progressValue !== null ? `${progressValue}%` : '…'}
+                <ProgressPie progress={progressValue} state={progressState} />
+                <span>{progressValue !== null ? `${progressValue}%` : '…'}</span>
+              </span>
+            )}
+
+            {isTerminal && resumeRecords.length > 0 && (
+              <span
+                title={`OSC 7577 可恢复会话 (${resumeRecords.length})`}
+                className="bg-foreground/[0.06] text-muted-foreground hidden shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 font-mono text-[9.5px] lg:inline-flex"
+              >
+                <History className="size-2.5 text-[var(--claude)]" />
+                <span>{resumeRecords.length}</span>
               </span>
             )}
 
@@ -396,15 +611,15 @@ export function PaneLeaf({
             ) : null}
           </div>
 
-          {/* Right ghost controls — Rex's 5 pane controls inside Antigravity Onyx chrome */}
-          <div className="flex shrink-0 items-center gap-0.5" data-pane-layout-controls="">
+          {/* Right ghost controls — Rex pane controls inside Antigravity Onyx chrome */}
+          <div className="relative flex shrink-0 items-center gap-0.5" data-pane-layout-controls="">
             {isTerminal && session && (
               <button
                 type="button"
                 onClick={() => onOpenShare(session)}
                 title="分享只读链接"
                 aria-label="分享只读链接"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
               >
                 <Share2 className="size-3.5" />
               </button>
@@ -415,10 +630,110 @@ export function PaneLeaf({
                 onClick={onReload}
                 title="重连终端"
                 aria-label="重连终端"
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
               >
                 <RotateCw className="size-3.5" />
               </button>
+            )}
+            {isTerminal && (
+              <div ref={menuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((v) => !v)}
+                  title="更多终端操作（重命名 / 清屏 / 重置 / 浮动 / 分离）"
+                  aria-label="更多终端操作"
+                  aria-expanded={menuOpen}
+                  className={cn(
+                    'flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer',
+                    menuOpen
+                      ? 'bg-foreground/[0.1] text-foreground'
+                      : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
+                  )}
+                >
+                  <MoreHorizontal className="size-3.5" />
+                </button>
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+4px)] right-0 z-50 w-44 rounded-xl border p-1 shadow-xl"
+                  >
+                    {canRename && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={beginRename}
+                        className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <Pencil className="size-3.5 text-muted-foreground" />
+                        <span>重命名面板</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleClear}
+                      className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                    >
+                      <Eraser className="size-3.5 text-muted-foreground" />
+                      <span>清空终端 (Clear)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleReset}
+                      className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="size-3.5 text-muted-foreground" />
+                      <span>重置终端 (Reset)</span>
+                    </button>
+                    {v21SessionId && (
+                      <>
+                        <div className="my-1 h-px bg-border/60" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            void appStore.createFloatingLayer({ sessionId: v21SessionId, cwd: liveCwd || undefined })
+                          }}
+                          className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                        >
+                          <PlusSquare className="size-3.5 text-muted-foreground" />
+                          <span>新建浮动面板</span>
+                        </button>
+                        {paneCount > 1 && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMenuOpen(false)
+                              void appStore.balanceSplits()
+                            }}
+                            className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                          >
+                            <Scale className="size-3.5 text-muted-foreground" />
+                            <span>均分所有分屏</span>
+                          </button>
+                        )}
+                        {v21BlockId && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMenuOpen(false)
+                              void appStore.detachBlock(v21SessionId, v21BlockId)
+                            }}
+                            className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                          >
+                            <Unplug className="size-3.5 text-muted-foreground" />
+                            <span>分离面板 (Detach)</span>
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
             {isTerminal && <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />}
 
@@ -437,7 +752,7 @@ export function PaneLeaf({
               }}
               title="向右分屏 (⌘D)"
               aria-label="向右分屏"
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
             >
               <SplitRightSvg className="size-4" />
             </button>
@@ -457,7 +772,7 @@ export function PaneLeaf({
               }}
               title="向下分屏 (⇧⌘D)"
               aria-label="向下分屏"
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
             >
               <SplitDownSvg className="size-4" />
             </button>
@@ -474,7 +789,7 @@ export function PaneLeaf({
                 }}
                 title={v21LayerKind === 'floating' ? '取消浮动并停靠' : '浮动为独立窗口'}
                 aria-label={v21LayerKind === 'floating' ? '取消浮动' : '浮动窗口'}
-                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
               >
                 {v21LayerKind === 'floating' ? (
                   <LayoutPanelLeft className="size-3.5" />
@@ -497,7 +812,7 @@ export function PaneLeaf({
                 title={zoomed ? '还原分屏 (⇧⌘↩)' : '最大化面板 (⇧⌘↩)'}
                 aria-label={zoomed ? '还原分屏' : '最大化面板'}
                 className={cn(
-                  'flex size-7 items-center justify-center rounded-full transition-colors',
+                  'flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer',
                   zoomed
                     ? 'bg-foreground/[0.1] text-foreground'
                     : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
@@ -518,7 +833,7 @@ export function PaneLeaf({
               }}
               title="关闭面板 (⌘W)"
               aria-label="关闭面板"
-              className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-full transition-colors"
+              className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
             >
               <X className="size-3.5" />
             </button>
@@ -533,8 +848,30 @@ export function PaneLeaf({
           'relative flex min-h-0 flex-1 flex-col overflow-hidden',
           isTerminal ? 'bg-[var(--term-bg)]' : 'bg-card',
           mobile ? 'rounded-none' : 'agy-inset-card rounded-[10px]',
+          swapDropTarget && 'ring-2 ring-[var(--claude)]/75',
         )}
       >
+        {/* Sleek OSC 9;4 visual progress bar along top edge of card */}
+        {hasProgress && (
+          <div
+            role="progressbar"
+            aria-label="终端任务进度"
+            aria-valuenow={progressValue ?? undefined}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="pointer-events-none absolute inset-x-0 top-0 z-20 h-[2px] overflow-hidden bg-foreground/[0.08]"
+          >
+            {progressIndeterminate ? (
+              <div className={cn('kore-progress-indeterminate h-full rounded-full', progressBarTone)} />
+            ) : (
+              <div
+                className={cn('h-full transition-[width] duration-200 ease-out', progressBarTone)}
+                style={{ width: `${Math.max(2, Math.min(100, progressValue ?? 0))}%` }}
+              />
+            )}
+          </div>
+        )}
+
         <div className="relative min-h-0 flex-1 overflow-hidden">
           {tab.kind === 'terminal' ? (
             <TerminalPane
@@ -561,6 +898,36 @@ export function PaneLeaf({
                 className="border-border bg-card hover:bg-accent text-foreground rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
               >
                 前往集群总览
+              </button>
+            </div>
+          )}
+
+          {/* Unreachable overlay for federated remote blocks */}
+          {!blockReachable && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2.5 bg-background/80 p-4 text-center backdrop-blur-[3px]"
+            >
+              <div className="flex size-10 items-center justify-center rounded-full border border-[var(--bad)]/35 bg-[var(--bad-bg)] text-[var(--bad)]">
+                <WifiOff className="size-4.5" />
+              </div>
+              <div className="text-xs font-semibold text-foreground">
+                远端主机{remoteHostLabel ? `「${remoteHostLabel}」` : ''}暂时不可达
+              </div>
+              <p className="max-w-[260px] text-[11px] leading-relaxed text-muted-foreground">
+                该联邦终端所在节点已断开连接，恢复可达后将自动重新挂载视图。
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  onReload()
+                  void appStore.syncNow()
+                }}
+                className="mt-0.5 inline-flex h-7.5 items-center gap-1.5 rounded-full border border-border bg-popover px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer"
+              >
+                <RotateCw className="size-3" />
+                <span>尝试重连</span>
               </button>
             </div>
           )}

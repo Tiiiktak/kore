@@ -72,24 +72,6 @@ export interface NodeMetrics {
   kore_version?: string
 }
 
-export type ServerSplitNode =
-  | { type: 'leaf'; block_id: string }
-  | {
-      type: 'split'
-      id: string
-      dir: 'row' | 'col'
-      ratio: number
-      a: ServerSplitNode
-      b: ServerSplitNode
-    }
-
-export interface ServerLayoutTree {
-  revision: number
-  root: ServerSplitNode | null
-  focused_block: string | null
-  zoomed_block: string | null
-}
-
 export type PaneTab =
   | {
       id: string

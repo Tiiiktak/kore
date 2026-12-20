@@ -5,6 +5,8 @@ import {
   applyControlEvent,
   applySessionView,
   applyTermMetadataEvent,
+  balanceLayoutRatios,
+  collectBalancedSplitUpdates,
   createEmptyObjectModel,
   findBlockLocation,
   findSplitAdjacentBlocks,
@@ -14,6 +16,7 @@ import {
   getWindowBlockIds,
   groupBlocksByActivity,
   recordFocusPlace,
+  resolveBlockHostStatus,
   updateSplitRatioInLayout,
 } from '../objectModel.ts'
 import type { BootstrapResponse, SessionView } from '../protocol.ts'
@@ -287,5 +290,117 @@ describe('OSC 7501 / OSC 133 / Progress / Notification State Projection', () => 
       body: 'All 42 tests passed',
     })
     assert.equal(noteRes.model.blockMeta['block:b4'].unread, true)
+  })
+
+  it('projects OSC 7577 program_resume_changed and bell block_events', () => {
+    let model = applySessionView(createEmptyObjectModel(), sampleSessionView(10))
+
+    // OSC 7577 program_resume_changed via control block_event
+    model = applyControlEvent(model, {
+      type: 'session_event',
+      payload: {
+        session_id: 'session:s1',
+        event: {
+          type: 'block_event',
+          payload: {
+            block_id: 'block:b2',
+            creator_name: 'kore.terminal',
+            name: 'program_resume_changed',
+            payload: {
+              reason: 'osc_7577',
+              records: [{ id: 'claude-1', app: 'claude', title: 'Fix auth' }],
+            },
+          },
+        },
+      },
+    }).model
+    assert.equal(model.blockMeta['block:b2'].programResume?.records.length, 1)
+    assert.equal(model.blockMeta['block:b2'].programResume?.reason, 'osc_7577')
+
+    // Clearing program_resume via empty records
+    model = applyTermMetadataEvent(model, 'block:b2', {
+      type: 'program_resume',
+      reason: 'exit',
+      records: [],
+    }).model
+    assert.equal(model.blockMeta['block:b2'].programResume, null)
+
+    // Bell on unfocused block b2 increments count, sets lastBellAt, marks unread
+    model = applyControlEvent(model, {
+      type: 'session_event',
+      payload: {
+        session_id: 'session:s1',
+        event: {
+          type: 'block_event',
+          payload: {
+            block_id: 'block:b2',
+            creator_name: 'kore.terminal',
+            name: 'bell',
+            payload: {},
+          },
+        },
+      },
+    }).model
+    assert.equal(model.blockMeta['block:b2'].bellCount, 1)
+    assert.ok(typeof model.blockMeta['block:b2'].lastBellAt === 'number')
+    assert.equal(model.blockMeta['block:b2'].unread, true)
+
+    // Bell on focused block b1 increments count without setting unread
+    model = applyTermMetadataEvent(model, 'block:b1', { type: 'bell' }).model
+    assert.equal(model.blockMeta['block:b1'].bellCount, 1)
+    assert.equal(model.blockMeta['block:b1'].unread, false)
+  })
+
+  it('computes balanced ratios for nested v2.1 splits and resolves federated remote host status', () => {
+    const unbalancedThreeCol = {
+      rect: [0, 0, 1, 1] as [number, number, number, number],
+      split: {
+        split_id: 'sp-outer',
+        direction: 'horizontal' as const,
+        ratio: 0.7,
+        before: { rect: [0, 0, 0.7, 1] as [number, number, number, number], block_id: 'b1' },
+        after: {
+          rect: [0.7, 0, 0.3, 1] as [number, number, number, number],
+          split: {
+            split_id: 'sp-inner',
+            direction: 'horizontal' as const,
+            ratio: 0.25,
+            before: { rect: [0.7, 0, 0.1, 1] as [number, number, number, number], block_id: 'b2' },
+            after: { rect: [0.8, 0, 0.2, 1] as [number, number, number, number], block_id: 'b3' },
+          },
+        },
+      },
+    }
+
+    const updates = collectBalancedSplitUpdates(unbalancedThreeCol)
+    assert.equal(updates.length, 2)
+    assert.equal(updates[0].splitId, 'sp-outer')
+    assert.equal(updates[0].beforeBlockId, 'b1')
+    assert.equal(updates[0].afterBlockId, 'b2')
+    assert.equal(updates[0].ratio, 0.333)
+    assert.equal(updates[1].splitId, 'sp-inner')
+    assert.equal(updates[1].ratio, 0.5)
+
+    const balanced = balanceLayoutRatios(unbalancedThreeCol)
+    assert.equal(balanced?.split?.ratio, 0.333)
+    assert.equal(balanced?.split?.after.split?.ratio, 0.5)
+
+    // Federated block host badge & unreachable resolution
+    const model = {
+      ...createEmptyObjectModel(),
+      serverStatus: { host_id: 'local-mac', node_id: 'node_local' },
+      hosts: [
+        { id: 'h-gpu', label: 'GPU-01', host_id: 'gpu-01', node_id: 'node_gpu', endpoints: [], online: true },
+      ],
+      hostReachability: { node_gpu: false },
+    }
+    assert.deepEqual(
+      resolveBlockHostStatus({ block_id: 'b1', label: 'sh', host_id: 'local-mac' }, model),
+      { hostLabel: null, reachable: true },
+    )
+    assert.deepEqual(
+      resolveBlockHostStatus({ block_id: 'b2', label: 'train', host_id: 'gpu-01', node_id: 'node_gpu' }, model),
+      { hostLabel: 'GPU-01', reachable: false },
+    )
   })
 })
