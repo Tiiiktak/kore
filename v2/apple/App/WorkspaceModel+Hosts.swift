@@ -332,8 +332,46 @@ extension WorkspaceModel {
             return "Paired, but couldn’t save the host: \(error.localizedDescription)"
         }
         reloadHosts()
-        Task { await self.connect(toHost: saved.id) }
-        return nil
+        await connect(toHost: saved.id)
+        return connected ? nil : (hostErrors[saved.id] ?? error)
+    }
+
+    /// Parses a `kore://pair?...` string, redeems it, saves the host profile, and connects.
+    /// Returns an error message on failure, or `nil` on success.
+    func pairAndConnect(uriString: String, label: String? = nil) async -> String? {
+        let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "请输入 kore://pair 配对 URI" }
+        do {
+            let uri = try KorePairingURI(parsing: trimmed)
+            return await pair(uri, label: label?.isEmpty == false ? label : uri.name)
+        } catch {
+            return "配对链接无效：\(error.localizedDescription)"
+        }
+    }
+
+    /// Saves a manual host profile (`http://`, `https://`, `ssh://`, `mosh://`, `relay://`, `unix://`)
+    /// with its Bearer Token and immediately connects. Returns an error message on failure, or `nil` on success.
+    func connectAndSave(urlString: String, token: String, name: String?) async -> String? {
+        let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return "请输入服务器地址" }
+        var draft = KoreHostDraft(address: trimmedURL)
+        draft.name = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        draft.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch draft.outcome(existing: hostStore.list()) {
+        case .failure(let problem):
+            return problem.localizedDescription
+        case .success(.pair(let uri, let label)):
+            return await pair(uri, label: label)
+        case .success(.save(let profile, let savedToken)):
+            let saved: KoreHostProfile
+            do { saved = try hostStore.upsert(profile, token: savedToken) } catch {
+                return error.localizedDescription
+            }
+            reloadHosts()
+            hostErrors[saved.id] = nil
+            await connect(toHost: saved.id)
+            return connected ? nil : (hostErrors[saved.id] ?? error ?? "无法连接目标服务器")
+        }
     }
 
     /// Pins the certificate or accepts the SSH host key the person approved, then connects again.

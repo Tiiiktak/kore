@@ -38,13 +38,16 @@ struct WindowLayoutView: View {
             let shown = floatingPreview.map { WindowFloatingBounds.apply($0.bounds, toLayer: $0.layerID, in: withSplit) } ?? withSplit
             let layout = KoreWindowLayout(window: shown, size: canvas, dividerThickness: Self.dividerHitWidth, scale: displayScale)
             let minimizedLayers = window.layers.filter { $0.kind == .floating && $0.isMinimized }
+            let topLeftBlockID: String? = layout.zoomedBlockID
+                ?? layout.blocks.first(where: { $0.layerKind == .tiled && $0.frame.minX < 2 && $0.frame.minY < 2 })?.blockID
+                ?? layout.blocks.first(where: { $0.layerKind == .tiled })?.blockID
             ZStack(alignment: .topLeading) {
                 ForEach(layout.blocks, id: \.blockID) { item in
                     let frame = item.frame.insetBy(dx: gutter / 2, dy: gutter / 2)
-                    PaneCardView(id: item.blockID)
+                    PaneCardView(id: item.blockID, reservesTitlebarLeading: item.blockID == topLeftBlockID)
                         .frame(width: max(0, frame.width), height: max(0, frame.height))
                         .overlay { dropHighlight(for: item.blockID) }
-                        .shadow(color: item.layerKind == .floating ? .black.opacity(0.22) : .clear, radius: 16, y: 6)
+                        .shadow(color: item.layerKind == .floating ? .black.opacity(0.24) : .clear, radius: 18, y: 7)
                         .position(x: frame.midX - gutter / 2, y: frame.midY - gutter / 2)
                         .zIndex(Double(item.layerIndex) + (item.isZoomed ? 1000 : 0))
                 }
@@ -531,8 +534,22 @@ private struct MinimizedFloatingDockTray: View {
                 .buttonStyle(.plain)
                 .koreGlassSurface(.interactive(), in: Capsule())
                 .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
-                .help("Restore \(title)")
+                .help("恢复 \(title)")
             }
+
+            Button {
+                Task { await model.newFloatingLayer() }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .koreGlassSurface(.interactive(), in: Circle())
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
+            .help("新建浮动面板")
         }
     }
 }

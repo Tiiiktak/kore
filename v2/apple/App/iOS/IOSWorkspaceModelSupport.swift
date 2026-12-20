@@ -8,16 +8,6 @@ import KoreProtocol
 /// between the panes of that window. Nothing here keeps state: every value
 /// comes from `WorkspaceModel.views`, the `session.view` of each session.
 extension WorkspaceModel {
-    /// The tabs of `session`, in tab order.
-    func tabs(in session: String) -> [KoreTabRef] {
-        windows(in: session).map { KoreTabRef(sessionID: session, windowID: $0.windowID) }
-    }
-
-    /// Every placed pane of every window, in sidebar order.
-    var allPaneIDs: [String] {
-        sessions.flatMap { windows(in: $0).flatMap(\.blockIDs) }
-    }
-
     /// The window that places `blockID`.
     func windowView(containing blockID: String?) -> KoreWindowView? {
         guard let blockID, let info = block(blockID) else { return nil }
@@ -33,13 +23,6 @@ extension WorkspaceModel {
     /// The panes of the window that places `blockID`, in layout order.
     func panes(inWindowOf blockID: String?) -> [String] {
         windowView(containing: blockID)?.blockIDs ?? []
-    }
-
-    /// The pane a tab opens on: its focused pane, else its first.
-    func representativeBlock(of tab: KoreTabRef) -> String? {
-        guard let window = window(tab) else { return nil }
-        if let focused = window.focusedBlockID, window.blockIDs.contains(focused) { return focused }
-        return window.blockIDs.first
     }
 
     /// The zoomed pane of the window that places `blockID`.

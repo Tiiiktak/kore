@@ -1,0 +1,592 @@
+#if os(macOS)
+import SwiftUI
+import KoreDesign
+import KoreProtocol
+
+/// Web-style Overview Dashboard (`v2/web/src/views/OverviewView.tsx`) rendered in
+/// official Apple Liquid Glass:
+/// - Liquid Glass header bar with status filter pills (`全部 / 等待处理 / 运行中 / 已完成 / 空闲`),
+///   host filter pills, Refresh, and `+ 新建终端` CTA
+/// - Liquid Glass Host Summary cards (name, online dot, transport badge, session/block counts, quick `+`)
+/// - Liquid Glass Session/Pane cards grid grouped by host with 1-click jump straight into `.workspace`
+struct OverviewDashboardView: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    enum StatusFilter: String, CaseIterable, Identifiable {
+        case all = "全部"
+        case attention = "等待处理"
+        case working = "运行中"
+        case done = "已完成"
+        case idle = "空闲"
+
+        var id: String { rawValue }
+    }
+
+    @State private var statusFilter: StatusFilter = .all
+    @State private var hostFilterID: String? = nil
+    @State private var refreshing = false
+    @State private var spawning = false
+    @Namespace private var filterNS
+
+    private struct OverviewItem: Identifiable {
+        let id: String
+        let tab: KoreTabRef
+        let blockID: String?
+        let block: KorePaneInfo?
+        let title: String
+        let sessionLabel: String
+        let hostKey: String
+        let hostLabel: String
+        let cwd: String?
+        let state: ActivityState
+        let paneCount: Int
+    }
+
+    private var allItems: [OverviewItem] {
+        let activeHostKey = model.activeHostID ?? model.host?.hostID ?? "local"
+        let activeHostName = model.activeHost?.label ?? (model.host?.label.isEmpty == false ? model.host!.label : (model.host?.hostname ?? "本机"))
+
+        return model.tabOrder.map { tab in
+            let win = model.window(tab)
+            let repID = model.representativeBlock(of: tab)
+            let repBlock = repID.flatMap(model.block)
+            let title = win.map { SidebarText.tabTitle($0, in: model) } ?? tab.windowID
+            let sessionLabel = model.sessionLabel(tab.sessionID)
+            let remoteBadge = repID.flatMap { model.remoteHostBadge(for: $0) }
+            let hKey = repBlock?.hostID ?? activeHostKey
+            let hLabel = remoteBadge ?? activeHostName
+            let state = ActivityState(window: win, in: model) ?? .idle
+            return OverviewItem(
+                id: "\(tab.sessionID)::\(tab.windowID)",
+                tab: tab,
+                blockID: repID,
+                block: repBlock,
+                title: title,
+                sessionLabel: sessionLabel,
+                hostKey: hKey,
+                hostLabel: hLabel,
+                cwd: PaneTitle.cwd(repBlock),
+                state: state,
+                paneCount: win?.blockIDs.count ?? 1
+            )
+        }
+    }
+
+    private func matches(_ item: OverviewItem, filter: StatusFilter) -> Bool {
+        switch filter {
+        case .all: return true
+        case .attention: return item.state == .blocked || item.state == .error
+        case .working: return item.state == .working
+        case .done: return item.state == .done
+        case .idle: return item.state == .idle
+        }
+    }
+
+    private var filteredItems: [OverviewItem] {
+        allItems.filter { item in
+            if let hostFilterID, item.hostKey != hostFilterID { return false }
+            return matches(item, filter: statusFilter)
+        }
+        .sorted { lhs, rhs in
+            if lhs.state != rhs.state { return lhs.state < rhs.state }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    private func count(for filter: StatusFilter) -> Int {
+        allItems.filter { item in
+            if let hostFilterID, item.hostKey != hostFilterID { return false }
+            return matches(item, filter: filter)
+        }.count
+    }
+
+    private struct HostSummary: Identifiable {
+        let id: String
+        let profileID: String?
+        let label: String
+        let transport: String
+        let online: Bool
+        let sessionCount: Int
+        let paneCount: Int
+    }
+
+    private var hostSummaries: [HostSummary] {
+        if model.hosts.isEmpty {
+            let name = model.host?.label.isEmpty == false ? model.host!.label : (model.host?.hostname ?? "当前主机")
+            return [
+                HostSummary(
+                    id: model.host?.hostID ?? "local",
+                    profileID: nil,
+                    label: name,
+                    transport: transportBadge(for: model.address),
+                    online: model.connected && model.host?.online != false,
+                    sessionCount: model.sessions.count,
+                    paneCount: model.allPaneIDs.count
+                )
+            ]
+        }
+        return KoreHostDirectory.ordered(model.hosts, active: model.activeHostID).map { profile in
+            let isActive = model.activeHostID == profile.id && model.connected
+            let pooled = model.hostPool.session(for: profile.id)
+            let online = isActive || pooled?.state == .connected
+            let sCount = isActive ? model.sessions.count : (pooled?.sessions.count ?? 0)
+            let pCount = isActive ? model.allPaneIDs.count : (pooled?.views.values.flatMap { $0.windows.flatMap(\.blockIDs) }.count ?? 0)
+            return HostSummary(
+                id: profile.hostID ?? profile.id,
+                profileID: profile.id,
+                label: profile.label,
+                transport: transportBadge(for: profile.primaryEndpoint ?? ""),
+                online: online,
+                sessionCount: sCount,
+                paneCount: pCount
+            )
+        }
+    }
+
+    private var groupedByHost: [(hostKey: String, hostLabel: String, items: [OverviewItem])] {
+        var order: [String] = []
+        var labels: [String: String] = [:]
+        var map: [String: [OverviewItem]] = [:]
+        for item in filteredItems {
+            if map[item.hostKey] == nil {
+                order.append(item.hostKey)
+                labels[item.hostKey] = item.hostLabel
+            }
+            map[item.hostKey, default: []].append(item)
+        }
+        return order.map { key in (key, labels[key] ?? key, map[key] ?? []) }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                // Header toolbar
+                headerBar
+
+                // Host Summary cards
+                if !hostSummaries.isEmpty {
+                    hostSummaryStrip
+                }
+
+                // Session / Pane cards grid
+                if filteredItems.isEmpty {
+                    emptyStateCard
+                } else {
+                    VStack(alignment: .leading, spacing: 18) {
+                        ForEach(groupedByHost, id: \.hostKey) { group in
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 7, height: 7)
+                                    Text(group.hostLabel)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(theme.primaryText)
+                                    Text("\(group.items.count) 个标签")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(theme.secondaryText)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 4)
+
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 12)],
+                                    spacing: 12
+                                ) {
+                                    ForEach(group.items) { item in
+                                        sessionCard(item)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, shell.sidebarVisible ? 16 : 48)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 1280, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .koreScrollEdgeSoft(.vertical)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Header Bar
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("总览")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.primaryText)
+            }
+
+            // Status filter pills in GlassEffectContainer
+            ScrollView(.horizontal, showsIndicators: false) {
+                KoreGlassContainer(spacing: 4) {
+                    HStack(spacing: 4) {
+                        ForEach(StatusFilter.allCases) { filter in
+                            let active = statusFilter == filter
+                            let cnt = count(for: filter)
+                            Button {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    statusFilter = active && filter != .all ? .all : filter
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if let dot = filterDotColor(filter), cnt > 0 {
+                                        Circle().fill(dot).frame(width: 6, height: 6)
+                                    }
+                                    Text(filter.rawValue)
+                                        .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                    Text("\(cnt)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                                }
+                                .padding(.horizontal, 11)
+                                .frame(height: 28)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                            .koreGlassSurface(
+                                active ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(clear: true),
+                                in: Capsule()
+                            )
+                            .koreGlassID("overview-st-\(filter.rawValue)", in: filterNS)
+                        }
+                    }
+                    .padding(3)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            // Trailing CTAs in GlassEffectContainer
+            KoreGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    if statusFilter != .all || hostFilterID != nil {
+                        Button {
+                            statusFilter = .all
+                            hostFilterID = nil
+                        } label: {
+                            Label("清除筛选", systemImage: "xmark")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                        }
+                        .koreGlassButton()
+                    }
+
+                    Button {
+                        Task {
+                            refreshing = true
+                            await model.refresh()
+                            refreshing = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text("刷新")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                    }
+                    .koreGlassButton()
+                    .disabled(refreshing)
+
+                    Button {
+                        shell.newTerminalDefaultCwd = nil
+                        shell.showNewTerminalPopover = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            if spawning {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            Text("新建终端")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                    }
+                    .koreGlassButton(prominent: true)
+                    .disabled(spawning || !model.connected)
+                }
+            }
+        }
+    }
+
+    // MARK: - Host Summary Cards
+
+    private var hostSummaryStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            KoreGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    if hostSummaries.count > 1 {
+                        Button {
+                            hostFilterID = nil
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "square.stack.3d.up")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                    Text("全部机器")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                Text("\(hostSummaries.count) 台主机 · \(allItems.count) 个标签")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(theme.secondaryText)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .frame(minWidth: 150, alignment: .leading)
+                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .koreGlassSurface(
+                            hostFilterID == nil ? .tinted(Color.accentColor.opacity(0.18), interactive: true) : .interactive(),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                    }
+
+                    ForEach(hostSummaries) { host in
+                        let selected = hostFilterID == host.id
+                        HStack(spacing: 10) {
+                            Button {
+                                if let pid = host.profileID, model.activeHostID != pid {
+                                    Task { await model.connect(toHost: pid) }
+                                } else {
+                                    hostFilterID = selected ? nil : host.id
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(host.online ? Color.green : Color.secondary.opacity(0.5))
+                                            .frame(width: 7, height: 7)
+                                        Text(host.label)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(theme.primaryText)
+                                            .lineLimit(1)
+                                        Text(host.transport)
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(theme.secondaryText)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(Color.primary.opacity(0.07), in: Capsule())
+                                    }
+                                    Text("\(host.sessionCount) 会话 · \(host.paneCount) 面板")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(theme.secondaryText)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Task {
+                                    spawning = true
+                                    defer { spawning = false }
+                                    if await model.launchTerminal(hostID: host.profileID) {
+                                        shell.mainView = .workspace
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(theme.secondaryText)
+                                    .frame(width: 26, height: 26)
+                                    .background(Color.primary.opacity(0.06), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("在 \(host.label) 新建终端")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minWidth: 210, alignment: .leading)
+                        .koreGlassSurface(
+                            selected ? .tinted(Color.accentColor.opacity(0.18), interactive: true) : .interactive(),
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Session / Pane Card
+
+    private func sessionCard(_ item: OverviewItem) -> some View {
+        let isSelected = model.selectedTab == item.tab
+        return Button {
+            model.select(tab: item.tab)
+            if let bid = item.blockID { model.select(block: bid) }
+            shell.mainView = .workspace
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 9) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.06))
+                        Image(systemName: PaneTitle.glyph(item.block))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(statusColor(item.state) ?? theme.primaryText)
+                    }
+                    .frame(width: 30, height: 30)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.primaryText)
+                            .lineLimit(1)
+                        Text(item.sessionLabel)
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    statusPill(item.state)
+                }
+
+                HStack(spacing: 6) {
+                    if let cwd = item.cwd, !cwd.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 10))
+                            Text(cwd)
+                                .font(.system(size: 11, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(theme.secondaryText)
+                    } else {
+                        Text("Shell 终端")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.tertiaryText)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if item.paneCount > 1 {
+                        Text("\(item.paneCount) 窗格")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(theme.tertiaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .koreGlassSurface(
+            isSelected ? .tinted(Color.accentColor.opacity(0.14), interactive: true) : .interactive(),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.06), radius: 10, y: 3)
+    }
+
+    private var emptyStateCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "terminal")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(theme.tertiaryText)
+            Text(statusFilter != .all || hostFilterID != nil ? "没有符合筛选的会话" : "还没有运行中的会话")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+            Text("新建一个原生终端或 Agent 会话，或接入更多远程机器。")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.secondaryText)
+            if statusFilter != .all || hostFilterID != nil {
+                Button("清除筛选") {
+                    statusFilter = .all
+                    hostFilterID = nil
+                }
+                .koreGlassButton()
+            } else {
+                Button {
+                    shell.newTerminalDefaultCwd = nil
+                    shell.showNewTerminalPopover = true
+                } label: {
+                    Label("新建终端", systemImage: "plus")
+                }
+                .koreGlassButton(prominent: true)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 48)
+        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - Helpers
+
+    private func filterDotColor(_ filter: StatusFilter) -> Color? {
+        switch filter {
+        case .all: return nil
+        case .attention: return .orange
+        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .done: return .green
+        case .idle: return .secondary
+        }
+    }
+
+    private func statusColor(_ state: ActivityState) -> Color? {
+        switch state {
+        case .blocked: return .orange
+        case .error: return .red
+        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .done: return .green
+        case .idle: return nil
+        }
+    }
+
+    private func statusPill(_ state: ActivityState) -> some View {
+        let label: String
+        let color: Color
+        switch state {
+        case .blocked: label = "等待处理"; color = .orange
+        case .error: label = "异常"; color = .red
+        case .working: label = "运行中"; color = Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .done: label = "已完成"; color = .green
+        case .idle: label = "空闲"; color = .secondary
+        }
+        return HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(state == .idle ? theme.secondaryText : color)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(state == .idle ? 0.08 : 0.15), in: Capsule())
+    }
+
+    private func transportBadge(for raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.hasPrefix("https://") { return "HTTPS" }
+        if lower.hasPrefix("http://") { return "HTTP" }
+        if lower.hasPrefix("ssh://") { return "SSH" }
+        if lower.hasPrefix("mosh://") { return "MOSH" }
+        if lower.hasPrefix("relay://") { return "RELAY" }
+        if lower.hasPrefix("unix://") { return "UNIX" }
+        return "DIRECT"
+    }
+}
+#endif

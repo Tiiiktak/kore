@@ -402,47 +402,623 @@ struct RemoveHostAlert: ViewModifier {
 #endif
 
 #if os(macOS)
-/// The window's content with no connection: connecting progress, the
-/// last failure, or Add Remote Host and the saved hosts.
+/// Web-style Connect / Pairing screen mirrored 1:1 in official Apple Liquid Glass
+/// (`v2/web/src/views/ConnectScreen.tsx`):
+/// - Centered Liquid Glass card (`cornerRadius: 24`)
+/// - Unified `KoreLogoMark(size: 40)` + `"Kore"` + `"多机终端与 Agent 协作工作台"`
+/// - Inset Quick Pairing (`快速配对 (kore://pair)`) box + `"配对"` glass button
+/// - Manual Server URL, Bearer Token (with eye reveal toggle), Profile Name, and `"连接并保存 →"` glass CTA
+/// - Saved hosts quick-connect Liquid Glass card right below when hosts exist
 struct ConnectEmptyState: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    @State private var pairURI = ""
+    @State private var serverURL = "http://127.0.0.1:8198"
+    @State private var token = ""
+    @State private var profileName = ""
+    @State private var showToken = false
+    @State private var busy = false
+    @State private var switchingHostID: String?
+    @State private var localError: String?
+
+    private var sortedHosts: [KoreHostProfile] {
+        KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)
+    }
+
+    private var errorText: String? {
+        localError ?? model.error
+    }
 
     var body: some View {
-        if let id = model.connectingHostID {
-            ContentUnavailableView {
-                Label("Connecting to \(model.host(id: id)?.label ?? "host")…", systemImage: "network")
-            } description: {
-                ProgressView().controlSize(.small)
-            } actions: {
-                Button("Cancel") { model.disconnect(host: id) }.koreGlassButton()
-            }
-        } else {
-            ContentUnavailableView {
-                VStack(spacing: 12) {
-                    KoreLogoMark(size: 56)
-                    Text(model.hosts.isEmpty ? "Connect to Kore" : "Not Connected")
-                        .font(.title2.weight(.semibold))
+        ScrollView {
+            VStack(spacing: 16) {
+                if let connectingID = model.connectingHostID {
+                    connectingCard(hostID: connectingID)
+                } else {
+                    mainConnectCard
+                    if !sortedHosts.isEmpty {
+                        savedHostsCard
+                    }
                 }
-            } description: {
-                Text(model.hosts.isEmpty
-                     ? "Add a Kore HTTP, HTTPS or ssh:// address, or paste a kore://pair link, to see its sessions."
-                     : "Choose a saved host, or add another.")
-            } actions: {
-                VStack(spacing: 10) {
-                    if !model.hosts.isEmpty {
-                        Menu("Connect To") {
-                            ForEach(model.hosts) { profile in
-                                Button(profile.label) { Task { await model.connect(toHost: profile.id) } }
+            }
+            .frame(maxWidth: 444)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 32)
+            .frame(maxWidth: .infinity, minHeight: 520)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func connectingCard(hostID: String) -> some View {
+        VStack(spacing: 14) {
+            KoreLogoMark(size: 44)
+            Text("正在连接到 \(model.host(id: hostID)?.label ?? "主机")…")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+            ProgressView()
+                .controlSize(.regular)
+            Button("取消") {
+                model.disconnect(host: hostID)
+            }
+            .koreGlassButton()
+            .controlSize(.regular)
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity)
+        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 24, y: 10)
+    }
+
+    private var mainConnectCard: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Header: Unified KoreLogoMark + Title + Subtitle
+            HStack(spacing: 14) {
+                KoreLogoMark(size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Kore")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(theme.primaryText)
+                    Text("多机终端与 Agent 协作工作台")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let errorText, !errorText.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.red)
+                        .padding(.top, 1)
+                    Text(errorText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        localError = nil
+                        model.error = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.red.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.red.opacity(scheme == .dark ? 0.18 : 0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.red.opacity(0.28), lineWidth: 0.75)
+                )
+            }
+
+            // Inset Quick Pairing (kore://pair) section
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "link")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(red: 215/255, green: 119/255, blue: 87/255))
+                    Text("快速配对 (kore://pair)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.secondaryText)
+                }
+
+                KoreGlassContainer(spacing: 6) {
+                    HStack(spacing: 8) {
+                        TextField("粘贴 kore://pair?... 配对 URI", text: $pairURI)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(fieldBorder(cornerRadius: 9))
+                            .onChange(of: pairURI) { _, val in
+                                autofillFromPairingURI(val)
+                            }
+                            .onSubmit {
+                                Task { await submitPair() }
+                            }
+
+                        Button {
+                            Task { await submitPair() }
+                        } label: {
+                            Text("配对")
+                                .font(.system(size: 12, weight: .medium))
+                                .padding(.horizontal, 10)
+                                .frame(height: 32)
+                        }
+                        .koreGlassButton()
+                        .disabled(busy || pairURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                (scheme == .dark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(theme.divider, lineWidth: 0.75)
+            )
+
+            // Manual Connection Form
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("服务器地址 (Server URL)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.secondaryText)
+                    TextField("http:// / https:// / ssh:// / mosh:// / relay://", text: $serverURL)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, design: .monospaced))
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(fieldBorder(cornerRadius: 10))
+                        .onSubmit { Task { await submitManual() } }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("访问令牌 (Bearer Token)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.secondaryText)
+                    HStack(spacing: 6) {
+                        Group {
+                            if showToken {
+                                TextField("输入 Daemon Bearer Token", text: $token)
+                            } else {
+                                SecureField("输入 Daemon Bearer Token", text: $token)
                             }
                         }
-                        .fixedSize()
-                        .koreGlassButton(prominent: true)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, design: .monospaced))
+                        .onSubmit { Task { await submitManual() } }
+
+                        Button {
+                            showToken.toggle()
+                        } label: {
+                            Image(systemName: showToken ? "eye.slash" : "eye")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.secondaryText)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(showToken ? "隐藏 Token" : "显示 Token")
                     }
-                    Button("Add Remote Host…") { shell.addHost() }
-                        .koreGlassButton(prominent: model.hosts.isEmpty)
+                    .padding(.leading, 11)
+                    .padding(.trailing, 6)
+                    .frame(height: 36)
+                    .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(fieldBorder(cornerRadius: 10))
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 4) {
+                        Text("配置名称")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.secondaryText)
+                        Text("(可选)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.tertiaryText)
+                    }
+                    TextField("例如：主工作站 / GPU 集群", text: $profileName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .padding(.horizontal, 11)
+                        .frame(height: 36)
+                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(fieldBorder(cornerRadius: 10))
+                        .onSubmit { Task { await submitManual() } }
+                }
+
+                Button {
+                    Task { await submitManual() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if busy {
+                            ProgressView().controlSize(.small)
+                            Text("正在连接…")
+                        } else {
+                            Text("连接并保存")
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                }
+                .koreGlassButton(prominent: true)
+                .disabled(busy || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .padding(.top, 4)
+            }
+        }
+        .padding(24)
+        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.36 : 0.11), radius: 26, y: 10)
+    }
+
+    private var savedHostsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("已保存的服务器")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.secondaryText)
+                Spacer()
+                Text("\(sortedHosts.count) 个")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(theme.tertiaryText)
+            }
+            .padding(.horizontal, 4)
+
+            VStack(spacing: 8) {
+                ForEach(sortedHosts) { profile in
+                    let isLoading = switchingHostID == profile.id
+                    HStack(spacing: 10) {
+                        Button {
+                            Task {
+                                localError = nil
+                                switchingHostID = profile.id
+                                await model.connect(toHost: profile.id)
+                                switchingHostID = nil
+                                if !model.connected {
+                                    localError = model.hostErrors[profile.id] ?? model.error
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
+                                    if isLoading {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "server.rack")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(theme.primaryText)
+                                    }
+                                }
+                                .frame(width: 32, height: 32)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(profile.label)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(theme.primaryText)
+                                        .lineLimit(1)
+                                    Text(profile.primaryEndpoint ?? "")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(theme.secondaryText)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busy || isLoading)
+
+                        Button {
+                            shell.editHost(profile.id, in: model)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.secondaryText)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("编辑服务器配置")
+
+                        Button {
+                            shell.hostToRemove = profile
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除服务器配置")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        (scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.03)),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(theme.divider, lineWidth: 0.6)
+                    )
                 }
             }
+        }
+        .padding(16)
+        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.08), radius: 18, y: 8)
+    }
+
+    private var fieldBackground: Color {
+        scheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.72)
+    }
+
+    private func fieldBorder(cornerRadius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .strokeBorder(scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.10), lineWidth: 0.75)
+    }
+
+    private func autofillFromPairingURI(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("kore://"),
+              let parsed = try? KorePairingURI(parsing: trimmed) else { return }
+        if let first = parsed.addrs.first, !first.isEmpty {
+            serverURL = first
+        }
+        if let label = parsed.name, !label.isEmpty {
+            profileName = label
+        }
+        localError = nil
+    }
+
+    private func submitPair() async {
+        let trimmed = pairURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !busy else { return }
+        localError = nil
+        busy = true
+        defer { busy = false }
+        if let err = await model.pairAndConnect(uriString: trimmed, label: profileName.isEmpty ? nil : profileName) {
+            localError = err
+        }
+    }
+
+    private func submitManual() async {
+        let trimmedURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty, !busy else { return }
+        localError = nil
+        busy = true
+        defer { busy = false }
+        if let err = await model.connectAndSave(urlString: trimmedURL, token: token, name: profileName) {
+            localError = err
+        }
+    }
+}
+
+/// Hosts & Pairing Manager sheet opened from the sidebar footer `主机` button.
+struct HostsManagerSheet: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    @State private var pairInput = ""
+    @State private var pairError: String?
+    @State private var pairing = false
+
+    private var orderedHosts: [KoreHostProfile] {
+        KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("主机与配对管理")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                Spacer()
+                Button {
+                    dismiss()
+                    shell.addHost()
+                } label: {
+                    Label("添加主机", systemImage: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .koreGlassButton(prominent: true)
+                .controlSize(.small)
+
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            }
+
+            // Quick pairing row
+            HStack(spacing: 8) {
+                Image(systemName: "link")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(red: 215/255, green: 119/255, blue: 87/255))
+                TextField("粘贴 kore://pair?... 快速配对新主机", text: $pairInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .onSubmit { Task { await redeemPair() } }
+                Button(pairing ? "配对中…" : "配对") {
+                    Task { await redeemPair() }
+                }
+                .koreGlassButton()
+                .controlSize(.small)
+                .disabled(pairing || pairInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                (scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+
+            if let pairError {
+                Text(pairError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    if orderedHosts.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "network")
+                                .font(.system(size: 26, weight: .light))
+                                .foregroundStyle(.secondary)
+                            Text("尚未保存远程主机")
+                                .font(.system(size: 13, weight: .medium))
+                            Text("粘贴 kore://pair 链接或点击右上角“添加主机”接入更多机器。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 32)
+                    } else {
+                        ForEach(orderedHosts) { profile in
+                            hostRow(profile)
+                        }
+                    }
+                }
+            }
+            .frame(minHeight: 180, maxHeight: 320)
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+
+    private func hostRow(_ profile: KoreHostProfile) -> some View {
+        let isActive = model.activeHostID == profile.id && model.connected
+        let isConnecting = model.connectingHostID == profile.id
+        let poolState = model.hostPool.state(for: profile.id)
+        let isPooled = poolState == .connected
+
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(isActive ? Color.green : (isPooled ? Color.green.opacity(0.6) : (model.hostErrors[profile.id] != nil ? Color.red : Color.secondary.opacity(0.4))))
+                .frame(width: 8, height: 8)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(profile.label)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    if isActive {
+                        Text("当前活动")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.green.opacity(0.14), in: Capsule())
+                    } else if isPooled {
+                        Text("后台已连")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                }
+                Text(profile.primaryEndpoint ?? "")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let err = model.hostErrors[profile.id] {
+                    Text(err)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if isConnecting {
+                ProgressView().controlSize(.small)
+            } else if isActive {
+                Button("断开") { model.disconnect(host: profile.id) }
+                    .koreGlassButton()
+                    .controlSize(.small)
+            } else {
+                Button("连接") {
+                    Task {
+                        await model.connect(toHost: profile.id)
+                        if model.connected { dismiss() }
+                    }
+                }
+                .koreGlassButton()
+                .controlSize(.small)
+            }
+
+            Button {
+                dismiss()
+                shell.editHost(profile.id, in: model)
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("编辑")
+
+            Button {
+                shell.hostToRemove = profile
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("移除")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            (scheme == .dark ? Color.white.opacity(0.045) : Color.black.opacity(0.03)),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.divider, lineWidth: 0.6)
+        )
+    }
+
+    private func redeemPair() async {
+        pairError = nil
+        pairing = true
+        defer { pairing = false }
+        if let err = await model.pairAndConnect(uriString: pairInput) {
+            pairError = err
+        } else {
+            pairInput = ""
+            dismiss()
         }
     }
 }

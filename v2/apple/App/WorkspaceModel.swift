@@ -50,6 +50,49 @@ struct KoreTabRef: Hashable {
     let windowID: String
 }
 
+/// Undo-close floating banner payload shown for 12s after closing a pane, tab, or session.
+struct KoreUndoCloseBanner: Equatable, Identifiable {
+    let id = UUID()
+    let label: String
+    let createdAt = Date()
+}
+
+/// A pinned project directory shown in the sidebar Project view and Quick Launch popover.
+struct KorePinnedProject: Codable, Identifiable, Hashable {
+    var id: String { "\(hostID)::\(path)" }
+    var hostID: String
+    var path: String
+    var alias: String?
+
+    var displayName: String {
+        if let alias, !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return alias
+        }
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.isEmpty || trimmed == "~" { return "~" }
+        return (trimmed as NSString).lastPathComponent
+    }
+}
+
+/// Built-in terminal & coding agent launch presets (matches Web `NewTerminalPopover.tsx`).
+struct KoreAgentPreset: Identifiable, Hashable {
+    let id: String
+    let label: String
+    let driver: String
+    let command: [String]?
+    let symbol: String
+    let tint: Color
+
+    static let all: [KoreAgentPreset] = [
+        KoreAgentPreset(id: "shell", label: "Shell", driver: "shell", command: nil, symbol: "terminal", tint: .secondary),
+        KoreAgentPreset(id: "claude", label: "Claude", driver: "claude", command: ["claude"], symbol: "sun.max.fill", tint: Color(red: 215/255, green: 119/255, blue: 87/255)),
+        KoreAgentPreset(id: "codex", label: "Codex", driver: "codex", command: ["codex"], symbol: "cube.fill", tint: Color(red: 242/255, green: 167/255, blue: 27/255)),
+        KoreAgentPreset(id: "agy", label: "AGY", driver: "antigravity", command: ["agy"], symbol: "sparkles", tint: Color(red: 74/255, green: 123/255, blue: 255/255)),
+        KoreAgentPreset(id: "gemini", label: "Gemini", driver: "gemini", command: ["gemini"], symbol: "sparkle", tint: Color(red: 74/255, green: 123/255, blue: 255/255)),
+        KoreAgentPreset(id: "opencode", label: "OpenCode", driver: "opencode", command: ["opencode"], symbol: "chevron.left.forwardslash.chevron.right", tint: Color(red: 56/255, green: 181/255, blue: 74/255)),
+    ]
+}
+
 @MainActor
 final class WorkspaceModel: ObservableObject {
     @Published var address = ""
@@ -87,6 +130,12 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var canNavigateForward = false
     /// Count of recent undoable closes initiated by this client.
     @Published private(set) var undoCloseCount = 0
+    /// Floating undo-close banner auto-dismissed after 12 seconds (matches Web `V21WindowStage.tsx`).
+    @Published private(set) var undoBanner: KoreUndoCloseBanner?
+    /// User-pinned project directories shown in Sidebar Project mode & Quick Launcher.
+    @Published var pinnedProjects: [KorePinnedProject] = []
+    /// Recent working directories keyed by host ID (or `"local"`).
+    @Published private(set) var recentDirsByHost: [String: [String]] = [:]
     /// Saved hosts (`KoreHostStore`; tokens in the Keychain), see
     /// `WorkspaceModel+Hosts.swift`.
     @Published var hosts: [KoreHostProfile] = []
@@ -145,6 +194,9 @@ final class WorkspaceModel: ObservableObject {
     private var viewReads: Set<String> = []
     private var viewRereads: Set<String> = []
     private var pollTask: Task<Void, Never>?
+    private var undoBannerDismissTask: Task<Void, Never>?
+    private static let pinnedProjectsDefaultsKey = "kore.sidebar.pinnedProjects.v1"
+    private static let recentDirsDefaultsKey = "kore.sidebar.recentDirs.v1"
     private struct FocusPlace: Equatable, Hashable {
         let sessionID: String
         let windowID: String
@@ -162,6 +214,14 @@ final class WorkspaceModel: ObservableObject {
         let hostStore = hostStore ?? Self.makeHostStore()
         self.hostStore = hostStore
         hosts = hostStore.list()
+        if let data = UserDefaults.standard.data(forKey: Self.pinnedProjectsDefaultsKey),
+           let decoded = try? JSONDecoder().decode([KorePinnedProject].self, from: data) {
+            pinnedProjects = decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: Self.recentDirsDefaultsKey),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            recentDirsByHost = decoded
+        }
     }
 
     /// The app's store. `-KoreHostStoreSuite NAME` keeps hosts in another
@@ -190,6 +250,23 @@ final class WorkspaceModel: ObservableObject {
 
     /// The windows of a session, in tab order.
     func windows(in session: String) -> [KoreWindowView] { views[session]?.windows ?? [] }
+
+    /// The tabs of `session`, in tab order.
+    func tabs(in session: String) -> [KoreTabRef] {
+        windows(in: session).map { KoreTabRef(sessionID: session, windowID: $0.windowID) }
+    }
+
+    /// Every placed pane of every window, in sidebar order.
+    var allPaneIDs: [String] {
+        sessions.flatMap { windows(in: $0).flatMap(\.blockIDs) }
+    }
+
+    /// The pane a tab opens on: its focused pane, else its first.
+    func representativeBlock(of tab: KoreTabRef) -> String? {
+        guard let window = window(tab) else { return nil }
+        if let focused = window.focusedBlockID, window.blockIDs.contains(focused) { return focused }
+        return window.blockIDs.first
+    }
 
     /// Every tab in sidebar order, for `client.tab.next` and `.goto`.
     var tabOrder: [KoreTabRef] {
@@ -408,6 +485,9 @@ final class WorkspaceModel: ObservableObject {
         canNavigateBack = false
         canNavigateForward = false
         undoCloseCount = 0
+        undoBannerDismissTask?.cancel()
+        undoBannerDismissTask = nil
+        undoBanner = nil
         selectedSession = nil; selectedBlock = nil; connected = false; busy = false
     }
 
@@ -685,6 +765,7 @@ final class WorkspaceModel: ObservableObject {
 
     func closeBlock(_ id: String) async {
         guard let api, let info = block(id) else { return }
+        let closedLabel = !info.title.isEmpty ? info.title : (!info.label.isEmpty ? info.label : id)
         do {
             if let stream = terminalStream,
                (try? await stream.callControl(method: "block.close",
@@ -692,9 +773,11 @@ final class WorkspaceModel: ObservableObject {
                                                         "block_id": .string(id),
                                                         "undoable": .bool(true)])) != nil {
                 undoCloseCount += 1
+                showUndoBanner(label: closedLabel)
             } else {
                 try await api.closeBlock(session: info.sessionID, block: id, undoable: true)
                 undoCloseCount += 1
+                showUndoBanner(label: closedLabel)
             }
         } catch {
             self.error = Self.message(error)
@@ -928,6 +1011,7 @@ final class WorkspaceModel: ObservableObject {
             return false
         }
         undoCloseCount = max(0, undoCloseCount - 1)
+        dismissUndoBanner()
         await refresh()
         if let blockID = result?.blockID, block(blockID) != nil {
             select(block: blockID)
@@ -937,6 +1021,177 @@ final class WorkspaceModel: ObservableObject {
             select(session: sessionID)
         }
         return true
+    }
+
+    func dismissUndoBanner() {
+        undoBannerDismissTask?.cancel()
+        undoBannerDismissTask = nil
+        undoBanner = nil
+    }
+
+    private func showUndoBanner(label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let banner = KoreUndoCloseBanner(label: trimmed.isEmpty ? "终端" : trimmed)
+        undoBanner = banner
+        undoBannerDismissTask?.cancel()
+        undoBannerDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled, let self, self.undoBanner?.id == banner.id else { return }
+            self.undoBanner = nil
+        }
+    }
+
+    // MARK: Pinned Projects & Quick Launch
+
+    func pinProject(hostID: String, path: String, alias: String? = nil) {
+        let norm = normalizeProjectPath(path)
+        guard !norm.isEmpty else { return }
+        let key = hostID.isEmpty ? (activeHostID ?? host?.hostID ?? "local") : hostID
+        let entry = KorePinnedProject(hostID: key, path: norm, alias: alias)
+        if !pinnedProjects.contains(where: { $0.id == entry.id }) {
+            pinnedProjects.append(entry)
+            persistPinnedProjects()
+        }
+    }
+
+    func unpinProject(id: String) {
+        pinnedProjects.removeAll { $0.id == id }
+        persistPinnedProjects()
+    }
+
+    func recordRecentDirectory(_ path: String, hostID: String?) {
+        let norm = normalizeProjectPath(path)
+        guard !norm.isEmpty else { return }
+        let key = (hostID?.isEmpty == false ? hostID! : nil) ?? activeHostID ?? host?.hostID ?? "local"
+        var list = recentDirsByHost[key] ?? []
+        list.removeAll { $0 == norm }
+        list.insert(norm, at: 0)
+        if list.count > 12 { list = Array(list.prefix(12)) }
+        recentDirsByHost[key] = list
+        if let data = try? JSONEncoder().encode(recentDirsByHost) {
+            UserDefaults.standard.set(data, forKey: Self.recentDirsDefaultsKey)
+        }
+    }
+
+    func recentWorkingDirectories(forHostID hostID: String? = nil) -> [String] {
+        let key = (hostID?.isEmpty == false ? hostID! : nil) ?? activeHostID ?? host?.hostID ?? "local"
+        var out: [String] = []
+        var seen: Set<String> = []
+        func add(_ raw: String?) {
+            guard let raw else { return }
+            let norm = normalizeProjectPath(raw)
+            guard !norm.isEmpty, seen.insert(norm).inserted else { return }
+            out.append(norm)
+        }
+        for d in recentDirsByHost[key] ?? [] { add(d) }
+        for p in pinnedProjects where hostID == nil || p.hostID == key { add(p.path) }
+        for bid in allPaneIDs {
+            if let cwd = block(bid)?.cwd, !cwd.isEmpty { add(cwd) }
+        }
+        add("~")
+        return Array(out.prefix(6))
+    }
+
+    private func persistPinnedProjects() {
+        if let data = try? JSONEncoder().encode(pinnedProjects) {
+            UserDefaults.standard.set(data, forKey: Self.pinnedProjectsDefaultsKey)
+        }
+    }
+
+    func normalizeProjectPath(_ raw: String) -> String {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: path), url.scheme == "file" { path = url.path }
+        if path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        if path == "/root" || path.hasPrefix("/root/") {
+            return "~" + path.dropFirst(5)
+        }
+        for prefix in ["/home/", "/Users/"] where path.hasPrefix(prefix) {
+            let rest = path.dropFirst(prefix.count)
+            guard let slash = rest.firstIndex(of: "/") else { return "~" }
+            return "~" + rest[slash...]
+        }
+        return path
+    }
+
+    /// Launches a new terminal or coding agent (matching Web `NewTerminalPopover.tsx`) via
+    /// `KoreObjectAPI` (`session.new_split`, `session.new_window`, or `session.create`).
+    @discardableResult
+    func launchTerminal(
+        hostID: String? = nil,
+        cwd: String? = nil,
+        label: String? = nil,
+        command: [String]? = nil,
+        provider: String? = nil,
+        split: String? = nil,
+        asNewSession: Bool = false
+    ) async -> Bool {
+        // If targeting another saved host profile, switch connection first when needed.
+        if let targetHostID = hostID, !targetHostID.isEmpty,
+           targetHostID != activeHostID,
+           hosts.contains(where: { $0.id == targetHostID }) {
+            await connect(toHost: targetHostID)
+        }
+        guard let api else { return false }
+        let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveCwd = (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil
+        let trimmedLabel = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = (trimmedLabel?.isEmpty == false) ? trimmedLabel : nil
+        let daemonHost: String? = {
+            guard let hostID, !hostID.isEmpty else { return nil }
+            if hostID == activeHostID || hostID == host?.hostID { return nil }
+            return hosts.first(where: { $0.id == hostID })?.hostID ?? hostID
+        }()
+
+        let spec = KoreLayoutSpec.shell(
+            label: effectiveLabel,
+            cwd: effectiveCwd,
+            command: command,
+            provider: provider,
+            host: daemonHost
+        )
+        if let effectiveCwd {
+            recordRecentDirectory(effectiveCwd, hostID: hostID)
+        }
+
+        do {
+            if let split, let anchor = selectedBlock, let info = block(anchor) {
+                let (axis, side): (KoreSplitDirection, KoreSplitSide) = switch split {
+                case "left": (.horizontal, .before)
+                case "down": (.vertical, .after)
+                case "up": (.vertical, .before)
+                default: (.horizontal, .after)
+                }
+                let created = try await api.newSplit(session: info.sessionID, anchor: anchor, direction: axis, side: side, layout: spec)
+                await readView(info.sessionID)
+                if let created {
+                    select(block: created)
+                }
+                return true
+            }
+
+            if asNewSession || (selectedSession == nil && sessions.isEmpty) {
+                let id = try await api.createSession(label: effectiveLabel, layout: spec)
+                if let list = try? await api.sessions() { applySessionList(list) }
+                await readView(id)
+                select(session: id)
+                return true
+            }
+
+            let targetSession = selectedSession ?? sessions.first!
+            try await api.newWindow(session: targetSession, layout: spec, label: effectiveLabel)
+            await readView(targetSession)
+            selectedSession = targetSession
+            if let latestWindow = views[targetSession]?.windows.last {
+                select(tab: KoreTabRef(sessionID: targetSession, windowID: latestWindow.windowID))
+            } else {
+                selectedBlock = selectedWindow?.focusedBlockID
+                synchronizeTerminalStream()
+            }
+            return true
+        } catch {
+            self.error = Self.message(error)
+            return false
+        }
     }
 
     /// Resets the terminal emulator locally and asks the daemon (`block.method("reset")`,
@@ -1029,6 +1284,15 @@ final class WorkspaceModel: ObservableObject {
 
     func closeTab(_ tab: KoreTabRef) async {
         guard let api else { return }
+        let win = window(tab)
+        let closedLabel: String = {
+            if let win, !Self.isDefaultWindowLabel(win) { return win.label }
+            if let bid = win?.focusedBlockID ?? win?.blockIDs.first, let b = block(bid) {
+                if !b.title.isEmpty { return b.title }
+                if !b.label.isEmpty { return b.label }
+            }
+            return win?.label ?? "标签页"
+        }()
         do {
             if let stream = terminalStream,
                (try? await stream.callControl(method: "session.close_window",
@@ -1036,9 +1300,11 @@ final class WorkspaceModel: ObservableObject {
                                                         "window_id": .string(tab.windowID),
                                                         "undoable": .bool(true)])) != nil {
                 undoCloseCount += 1
+                showUndoBanner(label: closedLabel)
             } else {
                 try await api.closeWindow(session: tab.sessionID, window: tab.windowID, undoable: true)
                 undoCloseCount += 1
+                showUndoBanner(label: closedLabel)
             }
         } catch {
             self.error = Self.message(error)
@@ -1048,15 +1314,18 @@ final class WorkspaceModel: ObservableObject {
 
     func closeSession(_ session: String) async {
         guard let api else { return }
+        let closedLabel = sessionLabel(session)
         do {
             if let stream = terminalStream,
                (try? await stream.callControl(method: "session.destroy",
                                               payload: ["session_id": .string(session),
                                                         "undoable": .bool(true)])) != nil {
                 undoCloseCount += 1
+                showUndoBanner(label: closedLabel)
             } else {
                 try await api.destroySession(session, undoable: true)
                 undoCloseCount += 1
+                showUndoBanner(label: closedLabel)
             }
         } catch {
             self.error = Self.message(error)

@@ -22,18 +22,42 @@ extension KoreJSONValue: ExpressibleByStringLiteral, ExpressibleByBooleanLiteral
 /// A layout of new blocks, as `session.new_window`, `session.new_split`,
 /// `session.new_layer` and `session.create` take it (`LayoutSpec`).
 public indirect enum KoreLayoutSpec: Equatable, Sendable {
-    case block(flavor: String = KoreLayoutSpec.shellFlavor, label: String? = nil)
+    case block(flavor: String = KoreLayoutSpec.shellFlavor, label: String? = nil, host: String? = nil, options: [String: KoreJSONValue]? = nil)
     case split(direction: KoreSplitDirection, before: KoreLayoutSpec, after: KoreLayoutSpec, ratio: Double? = nil)
 
     public static let shellFlavor = "kore.terminal.shell"
     /// One new shell block.
     public static let shell = KoreLayoutSpec.block()
 
+    /// Builds a terminal shell block specification carrying optional launch metadata
+    /// (`cwd`, `command`, `provider`, `host`, `label`) matching Web `shellLayoutSpec`.
+    public static func shell(
+        label: String? = nil,
+        cwd: String? = nil,
+        command: [String]? = nil,
+        provider: String? = nil,
+        host: String? = nil,
+        flavor: String = KoreLayoutSpec.shellFlavor
+    ) -> KoreLayoutSpec {
+        var opts: [String: KoreJSONValue] = [:]
+        if let cwd, !cwd.isEmpty { opts["cwd"] = .string(cwd) }
+        if let command, !command.isEmpty { opts["command"] = .array(command.map(KoreJSONValue.string)) }
+        if let provider, !provider.isEmpty { opts["provider"] = .string(provider) }
+        return .block(
+            flavor: flavor,
+            label: label?.isEmpty == false ? label : nil,
+            host: host?.isEmpty == false ? host : nil,
+            options: opts.isEmpty ? nil : opts
+        )
+    }
+
     public var json: KoreJSONValue {
         switch self {
-        case let .block(flavor, label):
+        case let .block(flavor, label, host, options):
             var block: [String: KoreJSONValue] = ["flavor": .string(flavor)]
             if let label { block["label"] = .string(label) }
+            if let host { block["host"] = .string(host) }
+            if let options, !options.isEmpty { block["options"] = .object(options) }
             return ["block": .object(block)]
         case let .split(direction, before, after, ratio):
             var split: [String: KoreJSONValue] = ["direction": .string(direction.rawValue), "before": before.json, "after": after.json]

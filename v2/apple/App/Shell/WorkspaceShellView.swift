@@ -7,17 +7,38 @@ import KoreTerminalCore
 /// Per-window shell state (Rex keeps it per `WorkspaceWindow`).
 @MainActor
 final class ShellState: ObservableObject {
+    enum MainView: Hashable { case workspace, overview }
+    enum SidebarMode: String, CaseIterable, Hashable { case workspace, activity, project }
+
     @Published var sidebarVisible = true
     @Published var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
-    @Published var showsActivity = false
+    @Published var mainView: MainView = .workspace
+    @Published var sidebarMode: SidebarMode = .workspace {
+        didSet {
+            let act = (sidebarMode == .activity)
+            if showsActivity != act { showsActivity = act }
+        }
+    }
+    @Published var showsActivity = false {
+        didSet {
+            if showsActivity && sidebarMode != .activity {
+                sidebarMode = .activity
+            } else if !showsActivity && sidebarMode == .activity {
+                sidebarMode = .workspace
+            }
+        }
+    }
+    @Published var selectedHostFilter: String? = nil
+    @Published var showNewTerminalPopover = false
+    @Published var newTerminalDefaultCwd: String? = nil
+    @Published var showHostsManagerSheet = false
     @Published var paletteVisible = false
     /// Add Remote Host or Edit Host, with its form.
     @Published var hostSheet: HostSheetRequest?
     /// A host waiting for "Remove Host" confirmation.
     @Published var hostToRemove: KoreHostProfile?
     @Published var collapsedSessions: Set<String> = []
-    /// The footer's Filter field (Rex turns the footer into it from Filter
-    /// Hosts) and the hosts popover's choice.
+    /// The sidebar filter query.
     @Published var filterActive = false
     @Published var filterText = ""
     @Published var hostsPopover = false
@@ -194,8 +215,12 @@ struct WorkspaceShellView: View {
             if !inside, toolbarAutoHide == "on_hover" { hoverSidebarReveal = false }
         }
         .overlay(alignment: .topLeading) {
-            SidebarToggleButton()
-                .offset(x: SidebarMetrics.hideSidebarFrame.minX, y: SidebarMetrics.hideSidebarFrame.minY)
+            if !effectiveSidebarVisible {
+                CollapsedSidebarFloatingCapsule()
+                    .padding(.leading, 82)
+                    .padding(.top, 9)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
+            }
         }
         .background(WindowBackdrop().ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
@@ -214,6 +239,11 @@ struct WorkspaceShellView: View {
                 .environmentObject(model)
                 .environmentObject(shell)
         }
+        .sheet(isPresented: $shell.showHostsManagerSheet) {
+            HostsManagerSheet()
+                .environmentObject(model)
+                .environmentObject(shell)
+        }
         .background {
             // A second presenter: the trust prompt can follow the host sheet.
             Color.clear.sheet(item: $model.trustPrompt) { prompt in
@@ -223,7 +253,17 @@ struct WorkspaceShellView: View {
         .modifier(RemoveHostAlert(shell: shell))
         .overlay(alignment: .top) { banners }
         .overlay(alignment: notificationAlignment) { notificationToasts }
-        .overlay(alignment: .bottom) { SequenceHintView() }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                if let undoBanner = model.undoBanner {
+                    UndoCloseFloatingBanner(banner: undoBanner)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                SequenceHintView()
+            }
+            .padding(.bottom, 14)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.undoBanner)
+        }
         .frame(minWidth: 520, minHeight: 360)
     }
 
@@ -271,7 +311,9 @@ struct WorkspaceShellView: View {
 
     @ViewBuilder private var content: some View {
         if !model.connected {
-            emptyCard { ConnectEmptyState() }
+            ConnectEmptyState()
+        } else if shell.mainView == .overview {
+            OverviewDashboardView()
         } else if let window = model.selectedWindow {
             // The selected session's active window: its tiled layer and its
             // floating layers, as `session.view` describes them.
@@ -279,18 +321,25 @@ struct WorkspaceShellView: View {
         } else if model.sessions.isEmpty {
             emptyCard {
                 ContentUnavailableView {
-                    Label("No Sessions", systemImage: "terminal")
+                    Label("暂无会话", systemImage: "terminal")
+                } description: {
+                    Text("新建一个原生终端或启动 AI Agent 会话。")
                 } actions: {
-                    Button("New Session") { Task { await model.newSession() } }.koreGlassButton(prominent: true)
+                    Button("新建终端") {
+                        shell.newTerminalDefaultCwd = nil
+                        shell.showNewTerminalPopover = true
+                    }
+                    .koreGlassButton(prominent: true)
                 }
             }
         } else {
             // A session with no windows (all its blocks are detached).
             emptyCard {
                 ContentUnavailableView {
-                    Label("No Tabs", systemImage: "rectangle.on.rectangle")
+                    Label("暂无标签页", systemImage: "rectangle.on.rectangle")
                 } actions: {
-                    Button("New Tab") { Task { await model.newTab() } }.koreGlassButton(prominent: true)
+                    Button("新建标签页") { Task { await model.newTab() } }
+                        .koreGlassButton(prominent: true)
                 }
             }
         }
@@ -299,10 +348,7 @@ struct WorkspaceShellView: View {
     private func emptyCard<C: View>(@ViewBuilder _ inner: () -> C) -> some View {
         inner()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor), ignoresSafeAreaEdges: [])
-            .clipShape(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous)
-                .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 1))
+            .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
     }
 
     /// Rex's floating notices (`FloatingNotice`): errors, reconnecting.
@@ -347,7 +393,7 @@ private struct Notice: View {
 /// header of the card at the window's top-left corner adds this much
 /// leading space.
 enum ShellTitlebarReserve {
-    static let hiddenSidebar: CGFloat = 116
+    static let hiddenSidebar: CGFloat = 192
 }
 
 private struct ShellTitlebarReserveKey: EnvironmentKey {
@@ -383,7 +429,128 @@ private struct SidebarResizeHandle: View {
                     width = min(max(base + value.translation.width, ShellMetrics.sidebarMinWidth), ShellMetrics.sidebarMaxWidth)
                 }
                 .onEnded { _ in start = nil })
+            .onTapGesture(count: 2) {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                    width = ShellMetrics.sidebarWidth
+                }
+            }
+            .help("拖拽调整宽度 · 双击还原")
             .offset(x: 3)
+    }
+}
+
+/// Floating Liquid Glass capsule shown cleanly beside traffic lights when the sidebar is collapsed.
+private struct CollapsedSidebarFloatingCapsule: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
+    @Environment(\.koreTheme) private var theme
+
+    var body: some View {
+        KoreGlassContainer(spacing: 4) {
+            HStack(spacing: 4) {
+                Button {
+                    WorkspaceActions.shared.perform("client.sidebar.toggle")
+                } label: {
+                    Image(systemName: "sidebar.leading")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 26)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.primaryText)
+                .koreGlassSurface(.interactive(), in: Capsule())
+                .help("展开工作区栏 (⌘B)")
+
+                if model.connected {
+                    Button {
+                        shell.mainView = (shell.mainView == .overview) ? .workspace : .overview
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(shell.mainView == .overview ? Color.accentColor : theme.primaryText)
+                    .koreGlassSurface(
+                        shell.mainView == .overview ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
+                        in: Capsule()
+                    )
+                    .help("总览")
+
+                    Button {
+                        shell.newTerminalDefaultCwd = nil
+                        shell.showNewTerminalPopover = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .koreGlassSurface(.interactive(), in: Capsule())
+                    .help("新建终端 / 启动 Agent")
+                    .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: .bottom) {
+                        NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
+                            shell.showNewTerminalPopover = false
+                        }
+                        .environmentObject(model)
+                        .environmentObject(shell)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bottom-center Liquid Glass floating Undo-Close Capsule Banner (matching Web `V21WindowStage.tsx`).
+struct UndoCloseFloatingBanner: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.koreTheme) private var theme
+    let banner: KoreUndoCloseBanner
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("已关闭「\(banner.label)」")
+                .font(.system(size: 12))
+                .foregroundStyle(theme.primaryText)
+                .lineLimit(1)
+
+            Button {
+                Task { _ = await model.undoClose() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("撤销")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("⇧⌘Z")
+                        .font(.system(size: 10, design: .monospaced))
+                        .opacity(0.75)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+            }
+            .koreGlassButton(prominent: true)
+
+            Button {
+                model.dismissUndoBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.secondaryText)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("忽略撤销提示")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .koreGlassSurface(.regular, in: Capsule())
+        .shadow(color: .black.opacity(0.20), radius: 14, y: 5)
     }
 }
 

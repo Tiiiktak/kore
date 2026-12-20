@@ -169,6 +169,23 @@ final class ObjectModelTests: XCTestCase {
         XCTAssertFalse(view.isStale(comparedTo: 7))
         XCTAssertFalse(view.isStale(comparedTo: 3), "events can arrive out of revision order")
     }
+
+    func testShellLayoutSpecEncodesLaunchOptions() throws {
+        let spec = KoreLayoutSpec.shell(
+            label: "Claude Dev",
+            cwd: "~/workspace/kore",
+            command: ["claude", "--resume"],
+            provider: "claude",
+            host: "host:gpu-1"
+        )
+        let data = try JSONEncoder().encode(spec.json)
+        let expected = Data(#"{"block":{"flavor":"kore.terminal.shell","label":"Claude Dev","host":"host:gpu-1","options":{"cwd":"~/workspace/kore","command":["claude","--resume"],"provider":"claude"}}}"#.utf8)
+        try assertSameJSON(data, expected, "shellLayoutSpec options")
+
+        let plainData = try JSONEncoder().encode(KoreLayoutSpec.shell.json)
+        let plainExpected = Data(#"{"block":{"flavor":"kore.terminal.shell"}}"#.utf8)
+        try assertSameJSON(plainData, plainExpected, "plain shell spec omits empty options")
+    }
 }
 
 // MARK: - Default labels

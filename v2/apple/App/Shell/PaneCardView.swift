@@ -22,34 +22,35 @@ struct PaneCardView: View {
     @Environment(\.korePaneHeaderVisibility) private var headerVisibility
     @Environment(\.colorScheme) private var scheme
     @Environment(\.korePaneFill) private var fill
+    @Environment(\.shellTitlebarReserve) private var titlebarReserve
     let id: String
+    var reservesTitlebarLeading: Bool = false
     @State private var hovering = false
 
     private var isFocused: Bool { model.selectedBlock == id }
     private var block: KorePaneInfo? { model.block(id) }
     private var glass: Bool { fill.terminalIsClear }
-    private var radius: CGFloat { fill.cornerRadiusOverride ?? density.paneRadius }
+    private var radius: CGFloat { fill.cornerRadiusOverride ?? ShellMetrics.cardRadius }
+    private var leadingReserve: CGFloat { reservesTitlebarLeading ? titlebarReserve : 0 }
 
     var body: some View {
         VStack(spacing: 0) {
             if headerVisibility == .always {
-                PaneHeaderView(id: id, isFocused: isFocused)
+                PaneHeaderView(id: id, isFocused: isFocused, leadingReserve: leadingReserve)
                     .frame(height: PaneHeaderMetrics.height(density))
-                    // `ignoresSafeAreaEdges: []`: the card sits in the window's
-                    // transparent title bar band, which is top safe area. A
-                    // plain `.background(_:)` extends its fill through that
-                    // band, so the terminal's fill (drawn after the header)
-                    // covered the header buttons, and SwiftUI turned real
-                    // clicks on it into window drags. AXPress skips hit
-                    // testing, which is why only real clicks failed.
+                    // `ignoresSafeAreaEdges: []`: keep the header inside the card's
+                    // coordinate space so buttons remain clickable in the top titlebar band.
                     .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
+                    .overlay(alignment: .bottom) {
+                        PaneHeaderProgressBar(progress: model.terminalPanes[id]?.progress)
+                    }
             }
             terminal
                 .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
         }
         .overlay(alignment: .top) {
             if headerVisibility == .onHover, hovering {
-                PaneHeaderView(id: id, isFocused: isFocused, floating: true)
+                PaneHeaderView(id: id, isFocused: isFocused, floating: true, leadingReserve: leadingReserve)
                     .frame(height: density.floatingHeaderHeight)
                     .koreGlassSurface(.regular, in: Capsule())
                     .padding(.horizontal, 8)
@@ -60,7 +61,7 @@ struct PaneCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(PaneTheme.border(scheme, focused: isFocused), lineWidth: 1)
+                .strokeBorder(PaneTheme.border(scheme, focused: isFocused), lineWidth: isFocused ? 1.1 : 0.8)
         )
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.12), value: hovering)
@@ -118,33 +119,77 @@ struct PaneCardView: View {
 /// Header geometry. Comfortable is Rex's measured 36 pt row; Compact keeps
 /// KoreDesign's compact height.
 enum PaneHeaderMetrics {
-    static func height(_ density: KorePaneDensity) -> CGFloat { density == .comfortable ? 36 : density.paneHeaderHeight }
-    /// Content sits 1 pt above the row's middle (Rex: glyph y+9, buttons y+6 in 36 pt).
-    static let contentLift: CGFloat = 2
+    static func height(_ density: KorePaneDensity) -> CGFloat { density == .comfortable ? 34 : density.paneHeaderHeight }
+    static let contentLift: CGFloat = 1
     static let glyphLeading: CGFloat = 11
-    static let titleGap: CGFloat = 4
+    static let titleGap: CGFloat = 5
     static let buttonTrailing: CGFloat = 7
     static let buttonSize: CGFloat = 22
-    static let buttonSpacing: CGFloat = 2
+    static let buttonSpacing: CGFloat = 3
     static let handleHeight: CGFloat = 26
 }
 
-/// The header row: the move handle (glyph and title), a gap that drags the
-/// window, and the buttons.
+/// Thin 2px OSC 9;4 accent progress bar along the bottom edge of a pane header.
+private struct PaneHeaderProgressBar: View {
+    let progress: KoreTerminalProgressState?
+
+    var body: some View {
+        if let progress, let state = progress.state, state != .remove {
+            let tint: Color = state == .error ? .red : (state == .pause ? .orange : .accentColor)
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(tint.opacity(0.18))
+                    if state == .indeterminate {
+                        Rectangle()
+                            .fill(tint)
+                            .frame(width: proxy.size.width * 0.35)
+                    } else {
+                        let fraction = min(max(Double(progress.progress) / 100.0, 0), 1)
+                        Rectangle()
+                            .fill(tint)
+                            .frame(width: proxy.size.width * fraction)
+                    }
+                }
+            }
+            .frame(height: 2)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+/// The frosted Liquid Glass header row: Agent/Program glyph, title, remote host badge,
+/// live status dot, window drag stretch, and Liquid Glass action buttons.
 struct PaneHeaderView: View {
     @EnvironmentObject private var model: WorkspaceModel
     let id: String
     let isFocused: Bool
     var floating = false
+    var leadingReserve: CGFloat = 0
+
+    private var statusDotColor: Color? {
+        guard let state = ActivityState(block: model.block(id)) else { return nil }
+        switch state {
+        case .blocked: return .orange
+        case .error: return .red
+        case .working: return Color(red: 74/255, green: 123/255, blue: 255/255)
+        case .done: return .green
+        case .idle: return nil
+        }
+    }
 
     var body: some View {
-        // Rex keeps the buttons pinned to the trailing edge and draws them
-        // over the title when a pane is narrow, so Close and Zoom stay
-        // clickable at any width. In one HStack they were pushed past the
-        // card's edge, where they were clipped but still in the AX tree.
         HStack(spacing: 0) {
+            if leadingReserve > 0 {
+                Color.clear.frame(width: leadingReserve, height: 1)
+            }
             PaneMoveHandle(id: id)
                 .layoutPriority(1)
+            if let dotColor = statusDotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                    .padding(.leading, 4)
+            }
             if let badge = model.remoteHostBadge(for: id) {
                 HStack(spacing: 3) {
                     Image(systemName: "globe")
@@ -170,8 +215,7 @@ struct PaneHeaderView: View {
                 .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
         }
         .padding(.bottom, floating ? 0 : PaneHeaderMetrics.contentLift)
-        // Rex dims the unfocused cards' title and buttons.
-        .opacity(isFocused ? 1 : 0.5)
+        .opacity(isFocused ? 1 : 0.62)
         .clipped()
         .contentShape(Rectangle())
         .contextMenu { PaneHeaderMenu(id: id) }
@@ -473,6 +517,7 @@ enum PaneButtonVisibility {
 /// Restore Pane (selected) and Close.
 struct PaneHeaderButtons: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
     @AppStorage(PaneButtonVisibility.splitRightKey) private var showSplitRight = true
     @AppStorage(PaneButtonVisibility.splitDownKey) private var showSplitDown = true
     @AppStorage(PaneButtonVisibility.floatKey) private var showFloat = true
@@ -484,32 +529,51 @@ struct PaneHeaderButtons: View {
     var body: some View {
         let zoomed = model.effectiveZoomedBlock == id
         let floating = model.block(id)?.layerKind == .floating
-        HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
-            if !zoomed {
-                if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
-                if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
-                if showFloat {
-                    button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
-                           floating: floating, selected: floating)
+        let findOpen = shell.findBarBlockID == id
+        KoreGlassContainer(spacing: 4) {
+            HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
+                if !zoomed {
+                    if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
+                    if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
+                    if showFloat {
+                        button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
+                               floating: floating, selected: floating)
+                    }
+                    if floating && showMinimize {
+                        PaneHeaderButton(
+                            command: .float,
+                            symbol: "minus",
+                            title: "最小化浮动窗口",
+                            shortcut: WorkspaceActions.shared.shortcutLabel("pane.minimize_floating"),
+                            selected: false,
+                            enabled: model.connected
+                        ) {
+                            model.select(block: id)
+                            WorkspaceActions.shared.perform("pane.minimize_floating")
+                        }
+                    }
+                    if showZoom { button(.zoom, "arrow.up.left.and.arrow.down.right") }
+                } else {
+                    button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true, selected: true)
                 }
-                if floating && showMinimize {
-                    PaneHeaderButton(
-                        command: .float,
-                        symbol: "minus",
-                        title: "Minimize Floating Window",
-                        shortcut: WorkspaceActions.shared.shortcutLabel("pane.minimize_floating"),
-                        selected: false,
-                        enabled: model.connected
-                    ) {
-                        model.select(block: id)
-                        WorkspaceActions.shared.perform("pane.minimize_floating")
+                PaneHeaderButton(
+                    command: .resetTerminal,
+                    symbol: "magnifyingglass",
+                    title: "在终端中查找",
+                    shortcut: "⌘F",
+                    selected: findOpen,
+                    enabled: model.connected
+                ) {
+                    model.select(block: id)
+                    if findOpen {
+                        shell.closeFind()
+                    } else {
+                        shell.openFind(for: id, in: model)
                     }
                 }
-                if showZoom { button(.zoom, "arrow.up.left.and.arrow.down.right") }
-            } else {
-                button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true, selected: true)
+                button(.resetTerminal, "arrow.counterclockwise")
+                if showClose { button(.close, "xmark") }
             }
-            if showClose { button(.close, "xmark") }
         }
     }
 
@@ -523,11 +587,6 @@ struct PaneHeaderButtons: View {
     }
 }
 
-/// Rex's header buttons: a circle behind the glyph on hover (about 7% of
-/// the label colour, rgb 15 → 32 in Dark) and the glyph going from the
-/// secondary to the primary colour; the selected Restore button is an
-/// accent-tinted circle with an accent glyph (rgb 19,27,42 behind
-/// 59,107,203 in Dark).
 private struct PaneHeaderButton: View {
     let command: PaneCommand
     let symbol: String
@@ -541,15 +600,15 @@ private struct PaneHeaderButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 12, weight: selected ? .semibold : .regular))
                 .frame(width: PaneHeaderMetrics.buttonSize, height: PaneHeaderMetrics.buttonSize)
-                .background(Circle().fill(selected ? Color.accentColor.opacity(0.16)
-                    : Color.primary.opacity(hovering && enabled ? 0.07 : 0)))
+                .background(Circle().fill(selected ? Color.accentColor.opacity(0.20)
+                    : Color.primary.opacity(hovering && enabled ? 0.09 : 0)))
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(selected ? Color.accentColor : (hovering && enabled ? Color.primary : Color.secondary))
-        .opacity(enabled ? 1 : 0.4)
+        .opacity(enabled ? 1 : 0.38)
         .disabled(!enabled)
         .onHover { hovering = $0 }
         .paneTooltip(title, shortcut: shortcut)
