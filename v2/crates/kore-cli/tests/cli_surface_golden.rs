@@ -996,3 +996,85 @@ fn golden_all_34_rex_commands_help_polish_and_six_new_commands() {
     let (rc, _, err) = s_out(&env.cmd().args(["server", "stop", "--if-idle"]).output().unwrap());
     assert_eq!(rc, 0, "server stop --if-idle after killing all sessions failed: stderr={err}");
 }
+
+#[test]
+fn golden_universal_agent_injection_project_scope_codex_json_and_acp_help() {
+    let env = TestEnv::new("agent-universal");
+
+    // 1. `kore acp --help` documents ACP bridge flags cleanly
+    let (rc, out, err) = s_out(&env.cmd().args(["acp", "--help"]).output().unwrap());
+    assert_eq!(rc, 0, "acp --help failed: stderr={err}");
+    assert!(out.contains("--inject-context"), "out={out}");
+    assert!(out.contains("--osc-bridge"), "out={out}");
+    assert!(out.contains("--osc-log"), "out={out}");
+
+    // 2. `kore __internal skill --feature-session-naming=true` has accurate v2.1 guide & zero stale v2.0 commands
+    let (rc, out, err) = s_out(
+        &env.cmd()
+            .args(["__internal", "skill", "--feature-session-naming=true"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "stderr={err}");
+    assert!(out.contains("kore ls"), "missing v2.1 kore ls");
+    assert!(out.contains("kore run ") && out.contains("run --wait"), "missing kore run --wait");
+    assert!(out.contains("kore acp"), "missing kore acp");
+    assert!(out.contains("Session Naming"), "missing session naming guidance");
+    assert!(!out.contains("kore session list"), "stale v2.0 command found");
+    assert!(!out.contains("kore forward add"), "stale v2.0 command found");
+    assert!(!out.contains("kore send-key C-a"), "stale v2.0 command found");
+
+    // 3. `kore __internal session-start --agent codex` emits valid Codex JSON hookSpecificOutput
+    let (rc, out, err) = s_out(
+        &env.cmd()
+            .env("KORE_BLOCK", "block:gold01")
+            .env("KORE_SESSION", "session:gold01")
+            .args(["__internal", "session-start", "--agent", "codex"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "stderr={err}");
+    let cj: serde_json::Value = serde_json::from_str(&out).expect("codex session-start must emit JSON");
+    assert_eq!(cj["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert!(
+        cj["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("KORE_BLOCK=block:gold01")
+    );
+
+    // 4. `kore skill setup --project --json` writes under CWD (project repo) and NEVER touches $HOME!
+    let project_dir = env.root.join("my-repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (rc, out, err) = s_out(
+        &env.cmd()
+            .current_dir(&project_dir)
+            .args(["skill", "setup", "--project", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "skill setup --project failed: stderr={err}");
+    let pj: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(pj["scope"], "project");
+    assert!(
+        project_dir.join(".agents/skills/kore/SKILL.md").exists(),
+        "universal shared skill should be installed under project root"
+    );
+    assert!(
+        !env.home.join(".agents/skills/kore/SKILL.md").exists(),
+        "--project must NOT write into $HOME"
+    );
+
+    // 5. `kore skill setup` in an empty $HOME (no detected agents) STILL installs universal ~/.agents/skills/kore/SKILL.md!
+    let (rc, _out, err) = s_out(
+        &env.cmd()
+            .args(["skill", "setup", "--session-naming=true", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "universal fallback setup failed: stderr={err}");
+    let shared_skill = env.home.join(".agents/skills/kore/SKILL.md");
+    assert!(shared_skill.exists(), "universal fallback skill must exist");
+    let stub = std::fs::read_to_string(&shared_skill).unwrap();
+    assert!(stub.contains("kore __internal skill --feature-session-naming=true"));
+}

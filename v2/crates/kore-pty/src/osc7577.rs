@@ -178,6 +178,7 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
             "--effort",
             "--agent",
             "--add-dir",
+            "--append-system-prompt",
         ],
         bool_flags: &["--dangerously-skip-permissions", "--verbose"],
         except_words: &[
@@ -281,7 +282,97 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         bool_flags: &["--auto-approve", "--yolo"],
         except_words: &["-p", "--print", "--prompt", "exec"],
     },
+    BuiltinTrustRule {
+        name: "goose",
+        program: "goose",
+        resume_flag: "--name",
+        kept_env: &["GOOSE_CONFIG_DIR"],
+        value_flags: &["--name", "--model", "--provider"],
+        bool_flags: &["--resume"],
+        except_words: &["run", "configure", "info", "mcp"],
+    },
+    BuiltinTrustRule {
+        name: "amp",
+        program: "amp",
+        resume_flag: "--resume",
+        kept_env: &["AMP_CONFIG_DIR"],
+        value_flags: &["--resume", "--model"],
+        bool_flags: &["--dangerously-allow-all"],
+        except_words: &["login", "logout", "threads"],
+    },
+    BuiltinTrustRule {
+        name: "aider",
+        program: "aider",
+        resume_flag: "--chat-history-file",
+        kept_env: &[],
+        value_flags: &["--chat-history-file", "--model", "--config"],
+        bool_flags: &["--restore-chat-history", "--yes", "--auto-commits"],
+        except_words: &["--message", "-m", "--version"],
+    },
 ];
+
+/// Load additional trusted program basenames configured in `kore.toml` under
+/// `[resume]` (`trust = ["my-agent", ...]`, or `trust = "my-agent,other"`).
+pub fn load_custom_resume_trust_programs() -> Vec<String> {
+    let path = std::env::var("KORE_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".config/kore/kore.toml"))
+        });
+    let Some(p) = path else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return Vec::new();
+    };
+    parse_custom_trust_from_toml(&raw)
+}
+
+pub fn parse_custom_trust_from_toml(raw: &str) -> Vec<String> {
+    let mut in_resume = false;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with('[') && stripped.ends_with(']') {
+            let sec = stripped[1..stripped.len() - 1].trim();
+            in_resume = sec == "resume" || sec == "resume.trust";
+            continue;
+        }
+        if !in_resume {
+            continue;
+        }
+        if let Some((lhs, rhs)) = stripped.split_once('=') {
+            let k = lhs.trim().trim_matches('"').trim_matches('\'');
+            if k == "trust" || k == "programs" {
+                let v = rhs.trim();
+                let inner = v.trim_start_matches('[').trim_end_matches(']');
+                for part in inner.split(',') {
+                    let prog = part
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .trim();
+                    if !prog.is_empty()
+                        && prog
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        out.push(prog.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 fn is_forbidden_env_key(k: &str) -> bool {
     let upper = k.to_ascii_uppercase();
@@ -525,7 +616,34 @@ pub fn evaluate_trust_rule_with_cmdline(
     };
     let basename = basename_str(prog);
     let Some(rule) = BUILTIN_TRUST_RULES.iter().find(|r| r.program == basename) else {
-        return Err("no_rule");
+        // Check user-configured `resume.trust` in `kore.toml` for custom/future agents.
+        let custom = load_custom_resume_trust_programs();
+        if !custom.iter().any(|p| p == basename) {
+            return Err("no_rule");
+        }
+        let Some(cmdline) = real_cmdline else {
+            return Err("launch_unreadable");
+        };
+        let Some(real_prog) = cmdline.first() else {
+            return Err("launch_unreadable");
+        };
+        let real_base = basename_str(real_prog);
+        let launch_prog = if real_base == basename {
+            real_prog.clone()
+        } else if is_script_interpreter(real_base)
+            && cmdline.get(1).is_some_and(|s| basename_str(s) == basename)
+        {
+            cmdline[1].clone()
+        } else {
+            return Err("program_differs");
+        };
+        if command.len() < 2 || command.iter().skip(1).any(|a| a.chars().any(char::is_control)) {
+            return Err("flag_value");
+        }
+        let mut rebuilt = Vec::with_capacity(command.len());
+        rebuilt.push(launch_prog);
+        rebuilt.extend(command.iter().skip(1).cloned());
+        return Ok(("custom", rebuilt, BTreeMap::new()));
     };
 
     // Validate reported command strictly with per-flag arity and excepted words.

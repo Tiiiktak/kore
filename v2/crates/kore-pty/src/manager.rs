@@ -17,7 +17,10 @@ use kore_vt::create_engine;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::agent_inject::{build_injected_env, EnvInjectionContext};
+use crate::agent_inject::{
+    augment_agent_launch_command, auto_inject_enabled, auto_prepare_agent_on_launch,
+    build_injected_env, EnvInjectionContext,
+};
 pub use crate::agent_inject::{validate_user_env_pair, validate_user_env_pairs};
 use crate::binder::probe_live_process;
 use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
@@ -340,6 +343,27 @@ impl PtyManager {
             opts.env,
         );
 
+        // Automatic idempotent agent readiness & context injection at pane launch
+        // (respects `KORE_AUTO_INJECT`; never clobbers existing user configs).
+        if let Some(home_dir) = env_vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| PathBuf::from(v))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        {
+            auto_prepare_agent_on_launch(&command, agent_profile.as_deref(), &home_dir);
+        }
+        let launch_command = if auto_inject_enabled() {
+            if let Some((_, prompt)) = env_vars.iter().find(|(k, _)| k == "KORE_AGENT_PROMPT") {
+                augment_agent_launch_command(&command, agent_profile.as_deref(), prompt)
+            } else {
+                command.clone()
+            }
+        } else {
+            command.clone()
+        };
+
         spawn_shim(
             &self.shim_bin,
             &sock_path,
@@ -347,7 +371,7 @@ impl PtyManager {
             size,
             DEFAULT_RING_BYTES,
             &meta,
-            &command,
+            &launch_command,
             &env_vars,
         )
         .await?;

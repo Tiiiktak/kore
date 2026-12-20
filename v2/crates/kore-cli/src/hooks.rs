@@ -249,8 +249,83 @@ fn write_osc_bytes(osc: &str, emit_stdout: bool) {
     }
 }
 
+fn build_session_start_text(
+    server: &str,
+    host: &str,
+    session: &str,
+    window: &str,
+    block: &str,
+    pane_known: bool,
+) -> String {
+    let mut lines = vec!["You're running in a Kore terminal.".to_string()];
+    if !server.trim().is_empty() {
+        lines.push(format!("KORE_SERVER={}", server.trim()));
+    }
+    if !host.trim().is_empty() {
+        lines.push(format!("KORE_HOST={}", host.trim()));
+    }
+    if !session.trim().is_empty() {
+        lines.push(format!("KORE_SESSION={}", session.trim()));
+    }
+    if !window.trim().is_empty() {
+        lines.push(format!("KORE_WINDOW={}", window.trim()));
+    }
+    if pane_known {
+        lines.push(format!("KORE_BLOCK={block}"));
+    }
+    lines.push(String::new());
+    if pane_known {
+        lines.push(
+            "KORE_BLOCK identifies your terminal pane. Run `kore whoami --json` for full \
+             host/session info, or pass `-S HOST` / `--node IP` to work on other machines."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "Note: running inside a shared background agent process; do not rely on $KORE_BLOCK \
+             or `kore whoami` to locate your pane. Pass explicit block IDs from `kore ls`."
+                .to_string(),
+        );
+    }
+    lines.push(
+        "Use `kore` to manage sessions/windows/blocks, run commands (`kore run --wait -- <cmd>`), \
+         inspect output (`kore capture -b`), send keys (`kore send-key -b`), arrange splits \
+         (`kore split/focus/zoom/move/swap/resize`), copy files (`kore cp`), and forward ports (`kore forward`)."
+            .to_string(),
+    );
+    lines.push("The kore skill (/kore) has full examples; or run `kore skill show`.".to_string());
+    lines.join("\n")
+}
+
+/// Format `SessionStart` hook stdout payload:
+/// - For Codex (`agent == "codex"`): emits Codex-compatible JSON `hookSpecificOutput`.
+/// - For Claude Code & other agents: emits concise plain-text context.
+pub(crate) fn format_session_start_output(
+    eff_agent: &str,
+    server: &str,
+    host: &str,
+    session: &str,
+    window: &str,
+    block: &str,
+    pane_known: bool,
+) -> String {
+    let ctx = build_session_start_text(server, host, session, window, block, pane_known);
+    if eff_agent.eq_ignore_ascii_case("codex") {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": ctx,
+            }
+        })
+        .to_string()
+    } else {
+        ctx
+    }
+}
+
 /// Hidden `kore __internal session-start` entrypoint invoked by agent `SessionStart` hooks.
-/// Emits 0 bytes outside Kore; warns when running under a shared background process host.
+/// Emits 0 bytes outside Kore; emits Codex-compatible JSON when `agent=codex` (or `KORE_AGENT=codex`);
+/// warns when running under a shared background process host.
 pub fn session_start(agent: Option<&str>) {
     let block = std::env::var("KORE_BLOCK").unwrap_or_default();
     let block = block.trim();
@@ -262,6 +337,16 @@ pub fn session_start(agent: Option<&str>) {
     let session = std::env::var("KORE_SESSION").unwrap_or_default();
     let window = std::env::var("KORE_WINDOW").unwrap_or_default();
     let pane_known = !detect_shared_background_host();
+    let eff_agent = agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("KORE_AGENT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "generic".into());
 
     if let Some(payload) = read_optional_stdin_json() {
         let osc_tok = std::env::var("KORE_OSC7577_TOKEN")
@@ -271,10 +356,9 @@ pub fn session_start(agent: Option<&str>) {
         let cwd = std::env::current_dir()
             .ok()
             .and_then(|p| p.to_str().map(ToString::to_string));
-        let eff_agent = agent.unwrap_or("generic");
-        let reporting_pid = resolve_reporting_agent_pid(eff_agent);
+        let reporting_pid = resolve_reporting_agent_pid(&eff_agent);
         let osc = build_hook_event_osc(
-            eff_agent,
+            &eff_agent,
             "session-start",
             Some(&payload),
             osc_tok.as_deref(),
@@ -284,40 +368,10 @@ pub fn session_start(agent: Option<&str>) {
         write_osc_bytes(&osc, false);
     }
 
-    println!("You're running in a Kore terminal.");
-    if !server.trim().is_empty() {
-        println!("KORE_SERVER={}", server.trim());
-    }
-    if !host.trim().is_empty() {
-        println!("KORE_HOST={}", host.trim());
-    }
-    if !session.trim().is_empty() {
-        println!("KORE_SESSION={}", session.trim());
-    }
-    if !window.trim().is_empty() {
-        println!("KORE_WINDOW={}", window.trim());
-    }
-    if pane_known {
-        println!("KORE_BLOCK={block}");
-    }
-    println!();
-    if pane_known {
-        println!(
-            "KORE_BLOCK identifies your terminal pane. Run `kore whoami --json` for full \
-             host/session info, or pass `-S HOST` / `--node IP` to work on other machines."
-        );
-    } else {
-        println!(
-            "Note: running inside a shared background agent process; do not rely on $KORE_BLOCK \
-             or `kore whoami` to locate your pane. Pass explicit block IDs from `kore ls`."
-        );
-    }
-    println!(
-        "Use `kore` to manage sessions/windows/blocks, run commands (`kore run --wait -- <cmd>`), \
-         inspect output (`kore capture`), send keys (`kore send-key`), arrange splits \
-         (`kore split/focus/zoom/move/swap/resize`), copy files (`kore cp`), and forward ports (`kore forward`)."
+    let out = format_session_start_output(
+        &eff_agent, &server, &host, &session, &window, block, pane_known,
     );
-    println!("The kore skill (/kore) has full examples; or run `kore skill show`.");
+    println!("{out}");
 }
 
 /// Runtime handler for `kore __internal hook-event --agent <agent> --event <slug>`
@@ -411,25 +465,69 @@ mod tests {
         ));
         let claude = profile_by_kind(AgentKind::Claude);
         let codex = profile_by_kind(AgentKind::Codex);
+        let gemini = profile_by_kind(AgentKind::Gemini);
         let agy = profile_by_kind(AgentKind::Agy);
         let claude_path = claude.hook_path(&dir).unwrap();
         let codex_path = codex.hook_path(&dir).unwrap();
-        let agy_path = agy.hook_path(&dir).unwrap();
+        let gemini_path = gemini.hook_path(&dir).unwrap();
+        assert!(agy.hook_path(&dir).is_none());
+        assert_eq!(agy.skill_path(&dir), Some(dir.join(".agents/skills/kore/SKILL.md")));
 
         assert!(install_hook_file(&codex_path, codex, false).unwrap().starts_with("skipped"));
         assert_eq!(install_hook_file(&claude_path, claude, true).unwrap(), "installed");
         assert_eq!(inspect_hook_file(&claude_path, claude), FileInstallState::Current);
+        // Verify Claude PreToolUse/PostToolUse/Notification include explicit `"matcher": ""`
+        let claude_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        for ev in ["PreToolUse", "PostToolUse", "Notification"] {
+            assert_eq!(
+                claude_doc["hooks"][ev][0]["matcher"], "",
+                "Claude {ev} hook must include empty matcher"
+            );
+        }
         assert_eq!(remove_hook_file(&claude_path, false).unwrap(), "removed");
         assert_eq!(inspect_hook_file(&claude_path, claude), FileInstallState::Missing);
 
-        fs::create_dir_all(agy_path.parent().unwrap()).unwrap();
-        fs::write(&agy_path, "{ not valid json").unwrap();
-        assert!(install_hook_file(&agy_path, agy, false).is_err());
-        assert_eq!(inspect_hook_file(&agy_path, agy), FileInstallState::Unreadable);
+        fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+        fs::write(&gemini_path, "{ not valid json").unwrap();
+        assert!(install_hook_file(&gemini_path, gemini, false).is_err());
+        assert_eq!(inspect_hook_file(&gemini_path, gemini), FileInstallState::Unreadable);
 
         assert!(is_shared_background_ancestor_cmdline("/usr/bin/codex app-server --stdio"));
         assert!(!is_shared_background_ancestor_cmdline("/bin/bash -l"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_start_output_emits_codex_json_and_claude_plaintext() {
+        let codex_out = format_session_start_output(
+            "codex",
+            "unix:///tmp/kore/daemon.sock",
+            "h1",
+            "session:s1",
+            "window:w1",
+            "block:b1",
+            true,
+        );
+        let parsed: Value = serde_json::from_str(&codex_out).expect("codex must emit valid JSON");
+        assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains("KORE_BLOCK=block:b1"));
+        assert!(ctx.contains("kore run --wait"));
+
+        let claude_out = format_session_start_output(
+            "claude",
+            "unix:///tmp/kore/daemon.sock",
+            "h1",
+            "session:s1",
+            "window:w1",
+            "block:b1",
+            true,
+        );
+        assert!(claude_out.starts_with("You're running in a Kore terminal."));
+        assert!(claude_out.contains("KORE_BLOCK=block:b1"));
     }
 
     #[test]

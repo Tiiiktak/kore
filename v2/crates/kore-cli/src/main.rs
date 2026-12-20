@@ -1,5 +1,6 @@
 //! `kore` v2 — Single static Rust binary (Daemon + Relay + Full REX-Parity Multiplexer CLI).
 
+mod acp_cmd;
 mod client;
 mod cobra_err;
 mod commands;
@@ -416,6 +417,8 @@ enum Command {
         /// Optional command path (unknown topics print root help and exit 0)
         topic: Vec<String>,
     },
+    /// [Kore-only] Bridge any ACP (Agent Client Protocol) coding agent to Kore OSC status and terminal blocks
+    Acp(acp_cmd::AcpArgs),
     /// [Kore-only] Internal entrypoints invoked by skill stubs and SessionStart hooks
     #[command(name = "__internal", hide = true)]
     Internal {
@@ -552,9 +555,9 @@ enum HostsAction {
 enum SkillAction {
     /// Check SKILL.md stubs and lifecycle hooks across supported agents
     Status {
-        /// [Kore-only] Target agent: claude, codex, agy, generic, or all
-        #[arg(long)]
-        agent: Option<String>,
+        /// Target agent (`claude`, `codex`, `opencode`, `pi`, `agy`, `gemini`, `shared`, `all`)
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
         /// [Kore-only] Override home directory (defaults to $HOME)
         #[arg(long)]
         home: Option<PathBuf>,
@@ -568,7 +571,7 @@ enum SkillAction {
     /// Install Kore SKILL.md stubs and lifecycle hooks without clobbering user hooks
     #[command(alias = "install")]
     Setup {
-        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `agy`, `generic`, `all`)
+        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `agy`, `gemini`, `shared`, `all`)
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
         /// [Kore-only] Override home directory (defaults to $HOME)
@@ -599,7 +602,7 @@ enum SkillAction {
     /// Remove Kore-owned SKILL.md stubs and lifecycle hooks (preserves user hooks and foreign files)
     #[command(alias = "uninstall")]
     Remove {
-        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `agy`, `generic`, `all`)
+        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `agy`, `gemini`, `shared`, `all`)
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
         /// [Kore-only] Override home directory (defaults to $HOME)
@@ -1808,22 +1811,31 @@ async fn run_main(cli: Cli) -> Result<()> {
         }
         Command::Skill { action } => match action {
             None => print_help_and_ok(&["skill"]),
-            Some(SkillAction::Status { agent, home, project, json }) => {
-                let effective_home = if project {
-                    std::env::current_dir().ok()
-                } else {
-                    home
-                };
-                skill::status_with_opts(agent.as_deref(), effective_home.as_deref(), project, json)
-            }
-            Some(SkillAction::Setup { agents, home, project, dry_run, force, session_naming: _, json }) => {
+            Some(SkillAction::Status { agents, home, project, json }) => {
                 let effective_home = if project {
                     std::env::current_dir().ok()
                 } else {
                     home
                 };
                 let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
-                skill::setup_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, force, json)
+                skill::status_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, json)
+            }
+            Some(SkillAction::Setup { agents, home, project, dry_run, force, session_naming, json }) => {
+                let effective_home = if project {
+                    std::env::current_dir().ok()
+                } else {
+                    home
+                };
+                let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
+                skill::setup_with_opts(
+                    agent_arg.as_deref(),
+                    effective_home.as_deref(),
+                    project,
+                    dry_run,
+                    force,
+                    session_naming.unwrap_or(false),
+                    json,
+                )
             }
             Some(SkillAction::Remove { agents, home, project, dry_run, json }) => {
                 let effective_home = if project {
@@ -1835,7 +1847,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                 skill::remove_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, false, json)
             }
             Some(SkillAction::Show) => {
-                skill::show();
+                skill::show_with_opts(false);
                 Ok(())
             }
             Some(SkillAction::HookEnv) => {
@@ -1914,9 +1926,27 @@ async fn run_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Acp(args) => {
+            let v21_opt = if args.no_daemon_terminal {
+                None
+            } else {
+                make_client(srv, cli_tgt, tok, fp, None, req_timeout, false)
+                    .ok()
+                    .map(|(c, r)| std::sync::Arc::new(v21_rpc::V21Client::new(c, r.explicit_server)))
+            };
+            let code = acp_cmd::cmd_acp(args, v21_opt).await?;
+            if code != 0 {
+                return Err(CliExitError {
+                    code,
+                    message: String::new(),
+                }
+                .into());
+            }
+            Ok(())
+        }
         Command::Internal { action } => match action {
-            InternalAction::Skill { session_naming: _ } => {
-                skill::show();
+            InternalAction::Skill { session_naming } => {
+                skill::show_with_opts(session_naming.unwrap_or(false));
                 Ok(())
             }
             InternalAction::SessionStart { agent } => {

@@ -994,44 +994,59 @@ fn e2e_agent_skill_and_hook_install_status_uninstall_idempotency() {
     fs::create_dir_all(home.join(".gemini/skills/kore")).unwrap();
     fs::write(
         home.join(".gemini/skills/kore/SKILL.md"),
-        "---\nname: kore\n---\nuser custom agy skill\n",
+        "---\nname: kore\n---\nuser custom gemini skill\n",
     )
     .unwrap();
 
-    // 1. Install across claude, codex, agy (`--agent all`) without --force
+    // 1. Install across all core agents (`--agent all`: claude, codex, opencode, pi, agy, gemini) without --force
     let r1 = install_agent_integrations(&home, Some("all"), false, true, true).unwrap();
-    assert_eq!(r1.hooks.len(), 3);
-    assert_eq!(r1.skills.len(), 3);
-    assert!(r1.hooks.iter().all(|h| h.status == "installed"));
+    // Shared skill (.agents/skills/kore/SKILL.md) deduplicated once + claude + gemini = 3 skill paths
+    assert_eq!(r1.skills.len(), 3, "expected 3 deduplicated skill paths: {:?}", r1.skills);
+    assert_eq!(r1.hooks.len(), 3, "expected 3 hook-supporting agents installed: {:?}", r1.hooks);
+    for h in r1.hooks.iter().filter(|h| h.status != "unsupported") {
+        assert_eq!(h.status, "installed", "unexpected hook status: {h:?}");
+    }
 
-    // claude & codex skills installed; agy foreign skill was protected!
-    let agy_skill = r1.skills.iter().find(|s| s.agent == "agy").unwrap();
+    // claude & shared (.agents) skills installed; gemini foreign skill was protected!
+    let gemini_skill = r1.skills.iter().find(|s| s.agent == "gemini").unwrap();
     assert!(
-        agy_skill.status.starts_with("skipped (foreign"),
-        "foreign agy skill should be protected: {:?}",
-        agy_skill
+        gemini_skill.status.starts_with("conflict (foreign"),
+        "foreign gemini skill should be protected: {:?}",
+        gemini_skill
     );
     assert!(
         fs::read_to_string(home.join(".gemini/skills/kore/SKILL.md"))
             .unwrap()
-            .contains("user custom agy skill")
+            .contains("user custom gemini skill")
     );
+    assert!(home.join(".agents/skills/kore/SKILL.md").exists());
 
-    // 2. Force-install agy skill, then check status across all 3 agents -> all `current`!
-    let r_agy = install_agent_integrations(&home, Some("agy"), true, true, true).unwrap();
-    assert_eq!(r_agy.skills[0].status, "installed");
-    assert_eq!(r_agy.hooks[0].status, "current");
+    // 2. Force-install gemini skill, then check status across all 6 core agents -> skills current, supported hooks current!
+    let r_gem = install_agent_integrations(&home, Some("gemini"), true, true, true).unwrap();
+    assert_eq!(r_gem.skills[0].status, "installed");
+    assert_eq!(r_gem.hooks[0].status, "current");
 
     let st1 = inspect_agent_integrations(&home, Some("all"), true, true).unwrap();
-    assert_eq!(st1.skills.len(), 3);
-    assert_eq!(st1.hooks.len(), 3);
+    assert_eq!(st1.skills.len(), 6);
+    assert_eq!(st1.hooks.len(), 6);
     assert!(st1.skills.iter().all(|s| s.status == "current"), "{st1:?}");
-    assert!(st1.hooks.iter().all(|h| h.status == "current"), "{st1:?}");
+    assert!(
+        st1.hooks
+            .iter()
+            .filter(|h| h.status != "unsupported")
+            .all(|h| h.status == "current"),
+        "{st1:?}"
+    );
 
     // 3. Re-running install is completely idempotent (`current`, no duplicate hook entries).
     let r2 = install_agent_integrations(&home, Some("all"), false, true, true).unwrap();
     assert!(r2.skills.iter().all(|s| s.status == "current"));
-    assert!(r2.hooks.iter().all(|h| h.status == "current"));
+    assert!(
+        r2.hooks
+            .iter()
+            .filter(|h| h.status != "unsupported")
+            .all(|h| h.status == "current")
+    );
 
     let claude_json: Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
@@ -1042,8 +1057,13 @@ fn e2e_agent_skill_and_hook_install_status_uninstall_idempotency() {
     assert_eq!(claude_json["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(claude_json["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
     assert_eq!(claude_json["hooks"]["Notification"].as_array().unwrap().len(), 1);
+    assert_eq!(claude_json["hooks"]["PreToolUse"][0]["matcher"], "");
+    assert_eq!(claude_json["hooks"]["PostToolUse"][0]["matcher"], "");
+    assert_eq!(claude_json["hooks"]["Notification"][0]["matcher"], "");
 
-    // Verify codex hooks.json has 0600 permissions on Unix
+    // Verify codex config.toml has features.codex_hooks = true and hooks.json has 0600 permissions
+    let codex_cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert!(codex_cfg.contains("codex_hooks = true"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1055,8 +1075,8 @@ fn e2e_agent_skill_and_hook_install_status_uninstall_idempotency() {
         assert_eq!(mode, 0o600, "codex hooks.json must be mode 0600");
     }
 
-    // 4. Verify `build_hook_event_osc` produces valid OSC 7501 + signed OSC 7577 for claude/codex/agy
-    for agent in ["claude", "codex", "agy"] {
+    // 4. Verify `build_hook_event_osc` produces valid OSC 7501 + signed OSC 7577 for claude/codex/agy/gemini
+    for agent in ["claude", "codex", "agy", "gemini"] {
         let osc = build_hook_event_osc(
             agent,
             "pre-tool-use",
@@ -1072,10 +1092,15 @@ fn e2e_agent_skill_and_hook_install_status_uninstall_idempotency() {
         assert!(osc.contains(&format!("title={title_b64}")), "{agent} missing base64 title");
     }
 
-    // 5. Uninstall across all 3 agents -> removes Kore entries cleanly, preserves user hooks!
+    // 5. Uninstall across all core agents -> removes Kore entries cleanly, preserves user hooks!
     let u1 = uninstall_agent_integrations(&home, Some("all"), false, true, true).unwrap();
     assert!(u1.skills.iter().all(|s| s.status == "removed"));
-    assert!(u1.hooks.iter().all(|h| h.status == "removed"));
+    assert!(
+        u1.hooks
+            .iter()
+            .filter(|h| h.status != "unsupported")
+            .all(|h| h.status == "removed")
+    );
 
     let claude_after: Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
@@ -1093,11 +1118,21 @@ fn e2e_agent_skill_and_hook_install_status_uninstall_idempotency() {
 
     let st2 = inspect_agent_integrations(&home, Some("all"), true, true).unwrap();
     assert!(st2.skills.iter().all(|s| s.status == "missing"));
-    assert!(st2.hooks.iter().all(|h| h.status == "missing"));
+    assert!(
+        st2.hooks
+            .iter()
+            .filter(|h| h.status != "unsupported")
+            .all(|h| h.status == "missing")
+    );
 
     // Second uninstall is idempotent no-op!
     let u2 = uninstall_agent_integrations(&home, Some("all"), false, true, true).unwrap();
-    assert!(u2.hooks.iter().all(|h| h.status == "absent"));
+    assert!(
+        u2.hooks
+            .iter()
+            .filter(|h| h.status != "unsupported")
+            .all(|h| h.status == "absent")
+    );
 
     let _ = fs::remove_dir_all(&home);
 }

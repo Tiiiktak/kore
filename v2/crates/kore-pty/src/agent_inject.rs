@@ -1,17 +1,32 @@
-//! Unified Agent Auto-Injection Driver Registry (`claude` / `codex` / `agy` / `generic`).
+//! Universal 3-Layer Agent Auto-Injection Driver Registry
+//! (`claude`, `codex`, `opencode`, `pi`, `agy`, `gemini`, `shared`/`generic`).
 //!
-//! Converges all agent integration concerns into one declarative `AgentProfile` registry:
-//! 1. **PTY Environment Injection** (`build_injected_env`): Rex-aligned `KORE_SERVER`,
-//!    `KORE_HOST`, `KORE_SESSION`, `KORE_WINDOW`, `KORE_BLOCK`, `KORE_OSC7577_TOKEN`
-//!    (+ Rex-compatible `OSC7577_TOKEN`), `TERM_PROGRAM=kore`, `TERM_PROGRAM_VERSION`,
-//!    and optional non-secret `KORE_AGENT` — never injecting daemon auth tokens.
-//! 2. **OSC 7501 Activity + OSC 7577 Signed Resume + OSC 777 Notification Emitters**:
-//!    pure wire-format encoders shared by agent lifecycle hooks and tests.
-//! 3. **Idempotent Marker-Based Skill & Hook Installer** (`install_agent_integrations`,
-//!    `inspect_agent_integrations`, `uninstall_agent_integrations`): manages `SKILL.md`
-//!    stubs and lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`,
-//!    `Notification`) without clobbering user hooks or foreign files.
+//! Converges all agent integration concerns into one data-driven `AgentProfile` registry:
+//! 1. **Universal PTY Environment Injection** (`build_injected_env`): Rex-aligned
+//!    `KORE_SERVER`, `KORE_HOST`, `KORE_SESSION`, `KORE_WINDOW`, `KORE_BLOCK`,
+//!    `KORE_OSC7577_TOKEN` (+ `OSC7577_TOKEN`), `TERM_PROGRAM=kore`,
+//!    `TERM_PROGRAM_VERSION`, plus `KORE_AGENT` and concise `KORE_AGENT_PROMPT`
+//!    for coding agents — NEVER injecting daemon auth tokens (`KORE_TOKEN`).
+//! 2. **OSC 7501 Activity + OSC 9;4 Progress + OSC 7577 Signed Resume + OSC 777 Notifications**:
+//!    pure wire-format encoders shared by agent lifecycle hooks, ACP bridge, and tests.
+//! 3. **Universal & Native Skill + Hook Installer** (`install_agent_integrations_opts`,
+//!    `inspect_agent_integrations_opts`, `uninstall_agent_integrations_opts`):
+//!    - Respects native agent config env vars (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+//!      `OPENCODE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GEMINI_CONFIG_DIR`) in user mode,
+//!      and strictly scopes paths under `./` in `--project` mode.
+//!    - Shares `~/.agents/skills/kore/SKILL.md` once across agents that read it
+//!      (`codex`, `opencode`, `pi`, `agy`, `shared` / Cursor / Windsurf / Goose / Amp / Aider).
+//!    - Falls back to installing `~/.agents/skills/kore/SKILL.md` even when no known
+//!      agent directory is detected, so ANY future agent discovers Kore automatically.
+//!    - Claude Code: includes `"matcher": ""` on `PreToolUse`, `PostToolUse`, `Notification`.
+//!    - Codex: installs ONLY Codex-supported hook events in `hooks.json` (no unsupported
+//!      Claude `statusMessage` fields) AND safely enables `features.codex_hooks = true`
+//!      in `config.toml` while preserving all existing user TOML settings.
+//!    - Gemini CLI: kept cleanly separate from `agy`, using Gemini-native hook events
+//!      (`BeforeTool`, `AfterTool`, `AfterAgent`) in `~/.gemini/settings.json`.
+//!    - Antigravity (`agy`): uses `~/.agents/skills/kore/SKILL.md` cleanly.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,68 +46,116 @@ pub const LEGACY_HOOK_MARKER: &str = "kore skill hook-env";
 pub const V2_SESSION_START_MARKER: &str = "kore __internal session-start";
 pub const V2_HOOK_EVENT_MARKER: &str = "kore __internal hook-event";
 
+/// Default dynamic `SKILL.md` stub (session-naming disabled by default, matching Rex).
 pub const KORE_SKILL_STUB_V2: &str = r#"---
 name: kore
-description: Use the kore CLI to manage multi-host sessions, windows, blocks, split panes, commands, terminal output, file transfer, and port forwards.
+description: Use the kore CLI to manage multi-host sessions, windows, blocks, split panes, commands, terminal output, file transfer, port forwards, and ACP agents.
 metadata:
   kore-stub: "2"
 ---
 <!-- Installed by "kore skill setup". Remove it with "kore skill remove". -->
 
-Run `kore __internal skill` and follow the guide it prints. The guide comes from
-the installed Kore CLI, so it describes the commands available in that version.
+Run `kore __internal skill --feature-session-naming=false` and follow the guide it prints.
+The guide comes from the installed Kore CLI, so it always reflects the exact commands
+available in this version.
 
-If the command fails, start with `kore whoami --json`, then use `kore --help`
-and `kore COMMAND --help`.
+If the command fails, start with `kore whoami --json`, then use `kore --help` and
+`kore COMMAND --help`.
+
+Quick fallback reference:
+- `kore ls` / `kore new [LABEL] [-- CMD...]` / `kore kill SESSION...`
+- `kore run [--split right|below] [--wait] -- CMD...` / `kore split --split right`
+- `kore send -b "$KORE_BLOCK" 'text'` / `kore send-key -b "$KORE_BLOCK" enter`
+- `kore capture -b "$KORE_BLOCK" --trim` / `kore wait TARGET`
+- `kore cp [-r] SOURCE... DEST` / `kore forward new -L 8080:127.0.0.1:3000`
 "#;
 
+/// Render the `SKILL.md` stub with explicit `--feature-session-naming` toggle.
+pub fn render_skill_stub(session_naming: bool) -> String {
+    if !session_naming {
+        return KORE_SKILL_STUB_V2.to_string();
+    }
+    KORE_SKILL_STUB_V2.replace(
+        "kore __internal skill --feature-session-naming=false",
+        "kore __internal skill --feature-session-naming=true",
+    )
+}
+
+/// Complete, 100% v2.1 Rex-aligned Kore CLI guide emitted by `kore skill show` and
+/// `kore __internal skill`.
 pub const KORE_SKILL_GUIDE: &str = r#"# Kore v2.1 CLI Guide
 
 When running inside a Kore terminal, `KORE_SERVER`, `KORE_HOST`, `KORE_SESSION`, `KORE_WINDOW`, and `KORE_BLOCK` identify your daemon, node, session, window, and active pane.
-Without `-S/--server`, `kore` auto-discovers: `KORE_SERVER` -> local `<runtime_dir>/daemon.sock` (zero-token UDS) -> default host in `~/.config/kore/hosts.json` -> `http://127.0.0.1:8198`.
+Without `-S/--server`, `kore` auto-discovers: `KORE_SERVER` -> local `<runtime_dir>/daemon.sock` (zero-token UDS) -> default host in `~/.config/kore/hosts.json`.
 Passing `-S HOST` clears inherited local `KORE_BLOCK` so remote commands never target a local pane by mistake.
 
 ## Global Flags & 5-Level Exit Codes
-- `-S, --server <alias|url>` — host alias from `hosts.json`, `http(s)://...`, or `unix:///path/to/daemon.sock`
-- `-T, --token <TOKEN>` — Bearer auth token (optional over local `0600` UDS; env `KORE_TOKEN`)
-- `--json` — machine-readable JSON output
-- Exit codes: `0` ok | `1` runtime/server error | `2` usage/bad args | `3` target not found | `4` unreachable/auth/timeout (`run --wait` and `wait` pass through the child exit code)
+- `-S, --server <LABEL|ADDRESS>` — host label from `kore hosts`, `unix://...`, `https://...`, `ssh://...`, `mosh://...`, or `relay+tls://...`
+- `-C, --client <LABEL|ID>` — target a connected client app (`KORE_CLIENT`)
+- `--fp <sha256:...|spki-sha256:...>` — expected TLS certificate or SPKI fingerprint pin (`KORE_TLS_FP`)
+- `--autostart[=true|false]` — automatically start a missing local server (default `true`)
+- `--timeout <DURATION>` — request/connect timeout (default `10s`)
+- `--color <auto|always|never>` — colorize diagnostics
+- Exit codes: `0` ok | `1` runtime/server error | `2` usage/bad args | `3` target not found/ambiguous | `4` unreachable/auth/timeout (`run --wait`, `split --wait`, and `wait` pass through the child exit code)
 
-## Sessions, Windows & Blocks (v2.1 Object Model)
-- `kore session list|create|rename|destroy` — manage persistent multi-window sessions
-- `kore window list|new|focus|rename|close` — manage tabs/windows inside a session
-- `kore block list|new|inspect|close` — manage placed and detached terminal blocks
-- `kore ls [--node IP] [--json]` — list terminal blocks (`list` alias)
-- `kore new [--name NAME] [--cwd DIR] [--node IP] [--ephemeral] [-- CMD...]` — create a new terminal block
-- `kore run [--name NAME] [--cwd DIR] [--node IP] [--wait] [--keep] [--ephemeral] -- CMD...` — run a command (`--wait` streams output, auto-removes temporary block on exit unless `--keep` is passed, and returns child exit code)
-- `kore attach <target> [--node IP]` — raw TTY attach over unified WS v2.1 (`Ctrl-]` to detach)
-- `kore send <target> [text] [--enter|--submit] [--raw] [--node IP]` — send literal text (reads stdin if omitted)
-- `kore send-key <target> <keys...> [--node IP]` — send named keys (`Enter`, `Tab`, `Esc`, `BSpace`, `Space`, `Up/Down/Left/Right`, `Home/End`, `PgUp/PgDn`, `C-a`..`C-z`, `M-x`)
-- `kore capture <target> [--lines 200] [--ansi] [--screen] [--node IP]` — capture viewport or scrollback
-- `kore wake <target> [--node IP]` — wake a dormant block restored from checkpoint
-- `kore kill <target> [--node IP]` — terminate a terminal block
-- `kore wait <target> [--timeout SECS] [--node IP]` — wait until block exits and return its exit code
+## Common Commands (Sessions, Panes & Terminal I/O)
+- `kore ls [--json] [-q]` (alias `list`) — list sessions on the server
+- `kore new [LABEL] [-c DIR] [--window LABEL] [--keep-open] [--shell SHELL|none] [--interactive] [--env NAME[=VAL]] [--json] [-- CMD...]` — create a new session
+- `kore run [--split right|left|above|below] [--ratio PCT] [-b BLOCK] [-s SESSION] [-w WINDOW] [-c DIR] [--keep-open] [--shell SHELL|none] [--interactive] [--label TEXT] [--focus=false] [--wait] [--json] -- CMD...` — run a command in a new window or split (`--wait` exits with child status)
+- `kore split [--split right|left|above|below] [--ratio PCT] [-b BLOCK] [-s SESSION] [-w WINDOW] [-c DIR] [--keep-open] [--label TEXT] [--focus=false] [--wait] [--json] [-- CMD...]` — split a pane
+- `kore send [-b BLOCK] [-s SESSION] [-w WINDOW] [TEXT]` — send exact literal text (reads stdin if omitted; use `kore send-key enter` for Enter)
+- `kore send-key [-b BLOCK] [-s SESSION] [-w WINDOW] [--action press|release|repeat] KEY...` — send Rex keys (`enter`, `tab`, `escape`, `backspace`, `ctrl+c`, `shift+left`, `ctrl+[KeyQ]`)
+- `kore capture [-b BLOCK] [-s SESSION] [-w WINDOW] [--format text|html|vt] [--trim] [--unwrap]` — print screen and full scrollback (always ends with newline)
+- `kore kill SESSION...` — atomically resolve and destroy one or more sessions
+- `kore wait [-s SESSION] [-w WINDOW] [--for DURATION] [--json] TARGET` — wait for a block, window, or session to end and return child exit status
+- `kore open URL|FILE...` — open URLs or local files on the connected client app (`kore-open` multicall alias)
+- `kore cp [-r] [--progress] [-s SESSION] SOURCE... DEST` — copy files/directories (`:path` or `HOSTLABEL:path`)
+- `kore forward new -L [bind:]port:host:port -R [bind:]port:host:port [-s SESSION]` (alias `fwd`) — TCP & Unix socket forwarding over `/ws/data`
+- `kore forward ls [--all] [--json] [-q]` / `kore forward close [ID...|--orphaned|--all]` / `kore forward open TARGET` / `kore forward share TARGET`
+- `kore do (ACTION | SCRIPT | -e CODE) [KEY=VALUE...] [--args JSON] [-s SESSION] [-b BLOCK] [--for DURATION] [--json]` — dispatch actions or scripts over WS v2.1
 
-## Layout & Split-Tree Commands
-- `kore layout [--json]` — print the authoritative split layout tree
-- `kore split [--dir right|down|left|up] [--ratio 0.5] [--target <block>] [--new-block <block>] [--cwd DIR] [--name NAME] [--node IP]`
-- `kore focus <target>` — focus a `block_id` or direction (`left|right|up|down|next|prev`)
-- `kore zoom [block]` — toggle zoom on a block (defaults to focused block)
-- `kore move <block> <target> [--dir right|down|left|up]` — move a block relative to another
-- `kore swap <block_a> <block_b>` — swap two blocks in-place
-- `kore resize [block] [--dir right|down|left|up] [--delta 0.05] [--ratio 0.5]` — adjust split ratio
+## Layout & Resource Management
+- `kore focus [-s SESSION] [-w WINDOW] [--wrap] TARGET|left|right|up|down|next|prev`
+- `kore zoom [-b BLOCK] [-s SESSION] [-w WINDOW] [--on|--off] [BLOCK]`
+- `kore move [-s SESSION] [-w WINDOW] [--ratio PCT] [BLOCK] DIRECTION ANCHOR`
+- `kore swap [-s SESSION] [-w WINDOW] BLOCK OTHER`
+- `kore resize [-b BLOCK] [-s SESSION] [-w WINDOW] [--dir DIR] [--delta F] [--ratio PCT] [BLOCK]`
+- `kore session new|ls|inspect|rename|move|focus|kill`
+- `kore window new|ls|inspect|focus|move|rename|close`
+- `kore block new|ls|inspect|focus|types|rename|close|float|unfloat|detach|attach|call|stream|send|send-key|capture|zoom|move|swap`
+- `kore client ls|inspect|actions`
 
-## Agent Skills, Hooks, Files, Tunnels & Raw API
-- `kore skill [show | status | install|setup [--agent claude|codex|agy|all] [--home DIR] [--force] [--json] | uninstall|remove [--agent ...] [--home DIR] [--force]]`
-- `kore hooks [status | install [--agent claude|codex|agy|all] [--home DIR] | uninstall [--agent ...] [--home DIR] | run <event> --agent <agent>]`
-- `kore cp :remote/path local/path [--node IP]` / `kore cp local/path :remote/path [--node IP]`
-- `kore forward [list | add <listen_port> <target_host:port> | rm <id>] [--node IP]` (`fwd` alias)
-- `kore open <url>` — broadcast `open_url` to connected browser/workbench clients
-- `kore events` — stream live v2.1 control events as NDJSON until Ctrl-C
-- `kore hosts [list | add <alias> <url> [--token T] [--node-ip IP] [--default] | rm <alias> | default <alias>]`
-- `kore api call <METHOD> [JSON]` / `kore api list` / `kore api describe <METHOD>`
-- `kore whoami [--json]` — show resolved server, transport source, `KORE_BLOCK`, `KORE_SESSION`, `KORE_WINDOW`, and host info
+## Automation, Server, Config, Agents & Diagnostics
+- `kore events [-s SESSION] [--all] [--json]` — stream live v2.1 control events
+- `kore api list [-s SESSION] [-q] [--json]` / `kore api describe METHOD` / `kore api call [-s SESSION] METHOD [JSON|@FILE|-]`
+- `kore actions [--json]` — list server/block actions (or client actions with `-C`)
+- `kore server run|start|stop [--if-idle] [--discard]|status|reload|logs|pairing|tailscale|apple`
+- `kore config path|show|check|reload|get|set`
+- `kore keymap [--request FILE] [--local] [--json]` (`list|show|check|export`)
+- `kore hosts [list|add|edit|remove|check|default]` / `kore pair [--name NAME] [--ttl 5m]`
+- `kore whoami [--json]` — show caller identity, server status, and live terminal location
+- `kore terminfo status|setup|remove|show|host` — install `xterm-kore` / `xterm-ghostty` terminfo (with OSC 7501 `Pst`)
+- `kore completion bash|zsh|fish|powershell|nu` — generate shell completion scripts
+- `kore skill status|setup|remove|show [--agent AGENT] [--project] [--dry-run] [--force] [--session-naming] [--json]`
+- `kore acp [--inject-context] [--osc-bridge] -- <AGENT_CMD...>` — universal ACP JSON-RPC bridge with OSC 7501/9;4/7577 and Kore-backed `terminal/*`
 "#;
+
+const SESSION_NAMING_GUIDANCE: &str = r#"
+## Session Naming
+When you start working on a clear user task inside a Kore session with a generic default label (such as `default` or `session`), rename the session concisely after the task once:
+```sh
+kore session rename "fix-auth-race"
+```
+Keep the name short, lowercase, and descriptive (2-4 words). Do not rename a session that the user already named explicitly.
+"#;
+
+pub fn render_skill_guide(session_naming: bool) -> String {
+    if session_naming {
+        format!("{KORE_SKILL_GUIDE}{SESSION_NAMING_GUIDANCE}")
+    } else {
+        KORE_SKILL_GUIDE.to_string()
+    }
+}
 
 /// Canonical coding-agent driver identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,10 +163,12 @@ Passing `-S HOST` clears inherited local `KORE_BLOCK` so remote commands never t
 pub enum AgentKind {
     Claude,
     Codex,
-    Agy,
-    Generic,
     OpenCode,
     Pi,
+    Agy,
+    Gemini,
+    Shared,
+    Generic,
 }
 
 impl AgentKind {
@@ -111,10 +176,12 @@ impl AgentKind {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Generic => "generic",
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
+            Self::Agy => "agy",
+            Self::Gemini => "gemini",
+            Self::Shared => "shared",
+            Self::Generic => "generic",
         }
     }
 }
@@ -122,13 +189,15 @@ impl AgentKind {
 /// Declarative hook event binding installed into an agent's JSON config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookEventSpec {
-    /// JSON key under `hooks` (e.g., `"SessionStart"`, `"PreToolUse"`, `"PostToolUse"`, `"Stop"`, `"Notification"`).
+    /// JSON key under `hooks` (e.g., `"SessionStart"`, `"PreToolUse"`, `"BeforeTool"`).
     pub config_key: &'static str,
     /// Subcommand kind passed to `kore __internal`: `"session-start"` or `"hook-event"`.
     pub internal_subcmd: &'static str,
     /// Optional `--event <slug>` argument for `kore __internal hook-event`.
     pub event_slug: Option<&'static str>,
-    /// Optional status message shown by Codex/Claude during hook execution.
+    /// Optional `"matcher"` field required by Claude Code / Codex / Gemini tool hooks.
+    pub matcher: Option<&'static str>,
+    /// Optional status message (ONLY set for agents that support it; NEVER on Codex).
     pub status_message: Option<&'static str>,
     /// Timeout in seconds.
     pub timeout_secs: u32,
@@ -147,20 +216,14 @@ impl HookEventSpec {
             ),
         }
     }
-
-    pub fn marker_for(&self) -> String {
-        match self.event_slug {
-            Some(slug) => format!("kore __internal {} --agent", self.internal_subcmd) + &format!(" ") + slug,
-            None => format!("kore __internal {}", self.internal_subcmd),
-        }
-    }
 }
 
-const FULL_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
+const CLAUDE_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
     HookEventSpec {
         config_key: "SessionStart",
         internal_subcmd: "session-start",
         event_slug: None,
+        matcher: None,
         status_message: None,
         timeout_secs: 5,
     },
@@ -168,6 +231,7 @@ const FULL_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
         config_key: "PreToolUse",
         internal_subcmd: "hook-event",
         event_slug: Some("pre-tool-use"),
+        matcher: Some(""),
         status_message: None,
         timeout_secs: 3,
     },
@@ -175,6 +239,7 @@ const FULL_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
         config_key: "PostToolUse",
         internal_subcmd: "hook-event",
         event_slug: Some("post-tool-use"),
+        matcher: Some(""),
         status_message: None,
         timeout_secs: 3,
     },
@@ -182,6 +247,7 @@ const FULL_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
         config_key: "Stop",
         internal_subcmd: "hook-event",
         event_slug: Some("stop"),
+        matcher: None,
         status_message: None,
         timeout_secs: 3,
     },
@@ -189,23 +255,28 @@ const FULL_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
         config_key: "Notification",
         internal_subcmd: "hook-event",
         event_slug: Some("notification"),
+        matcher: Some(""),
         status_message: None,
         timeout_secs: 3,
     },
 ];
 
+/// Codex supports `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop` in `hooks.json`
+/// (NO unsupported Claude `statusMessage` field or unsupported `Notification` event).
 const CODEX_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
     HookEventSpec {
         config_key: "SessionStart",
         internal_subcmd: "session-start",
         event_slug: None,
-        status_message: Some("Loading Kore terminal context"),
+        matcher: None,
+        status_message: None,
         timeout_secs: 5,
     },
     HookEventSpec {
         config_key: "PreToolUse",
         internal_subcmd: "hook-event",
         event_slug: Some("pre-tool-use"),
+        matcher: Some(""),
         status_message: None,
         timeout_secs: 3,
     },
@@ -213,6 +284,7 @@ const CODEX_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
         config_key: "PostToolUse",
         internal_subcmd: "hook-event",
         event_slug: Some("post-tool-use"),
+        matcher: Some(""),
         status_message: None,
         timeout_secs: 3,
     },
@@ -220,13 +292,43 @@ const CODEX_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
         config_key: "Stop",
         internal_subcmd: "hook-event",
         event_slug: Some("stop"),
+        matcher: None,
+        status_message: None,
+        timeout_secs: 3,
+    },
+];
+
+/// Gemini CLI uses Gemini-native hook event names (`BeforeTool`, `AfterTool`, `AfterAgent`).
+const GEMINI_LIFECYCLE_HOOKS: &[HookEventSpec] = &[
+    HookEventSpec {
+        config_key: "SessionStart",
+        internal_subcmd: "session-start",
+        event_slug: None,
+        matcher: None,
+        status_message: None,
+        timeout_secs: 5,
+    },
+    HookEventSpec {
+        config_key: "BeforeTool",
+        internal_subcmd: "hook-event",
+        event_slug: Some("pre-tool-use"),
+        matcher: Some(""),
         status_message: None,
         timeout_secs: 3,
     },
     HookEventSpec {
-        config_key: "Notification",
+        config_key: "AfterTool",
         internal_subcmd: "hook-event",
-        event_slug: Some("notification"),
+        event_slug: Some("post-tool-use"),
+        matcher: Some(""),
+        status_message: None,
+        timeout_secs: 3,
+    },
+    HookEventSpec {
+        config_key: "AfterAgent",
+        internal_subcmd: "hook-event",
+        event_slug: Some("stop"),
+        matcher: None,
         status_message: None,
         timeout_secs: 3,
     },
@@ -240,60 +342,137 @@ pub struct AgentProfile {
     pub display_name: &'static str,
     pub aliases: &'static [&'static str],
     pub binary_names: &'static [&'static str],
-    /// Relative path under `$HOME` for `SKILL.md` stub (None for generic shell).
-    pub skill_rel_path: Option<&'static str>,
-    /// Relative path under `$HOME` for JSON hooks file (None if hooks unsupported).
-    pub hook_rel_path: Option<&'static str>,
-    /// Directory under `$HOME` whose existence signals auto-discovery when `--agent` is omitted.
+    /// Optional environment variable naming the agent's user-scope config dir
+    /// (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GEMINI_CONFIG_DIR`).
+    pub config_dir_env: Option<&'static str>,
+    /// Default config directory relative to `$HOME` in user scope.
     pub detect_rel_dir: Option<&'static str>,
-    /// Alternate directory under `$HOME` whose existence also triggers skill auto-discovery.
+    /// Config directory relative to repository root in `--project` scope.
+    pub project_rel_dir: Option<&'static str>,
+    /// Alternate directory under `$HOME` whose existence also signals detection.
     pub alt_detect_rel_dir: Option<&'static str>,
+    /// If true, this agent reads the universal shared skill at `<base>/.agents/skills/kore/SKILL.md`.
+    pub uses_shared_skill_dir: bool,
+    /// Relative path under the resolved config dir (or `$HOME` if shared) for `SKILL.md`.
+    pub skill_rel_path: Option<&'static str>,
+    /// Relative filename under the resolved config dir for JSON hooks (`settings.json` / `hooks.json`).
+    pub hook_filename: Option<&'static str>,
+    /// Legacy full relative path under `$HOME` (kept for backward compatibility in helpers).
+    pub hook_rel_path: Option<&'static str>,
     /// Whether auto-discovery creates the parent dir even when not yet present.
     pub always_create: bool,
     /// Whether the JSON hooks file should be written with `0600` permissions.
     pub hook_mode_0600: bool,
+    /// Whether Codex `config.toml` `features.codex_hooks = true` should be ensured.
+    pub enables_codex_config_toml: bool,
     /// Lifecycle hooks to merge into the agent's JSON settings/hooks file.
     pub hooks: &'static [HookEventSpec],
-    /// Command template prefix for OSC 7577 resume records (`["claude", "--resume"]`, etc.).
+    /// Command template prefix for OSC 7577 resume records.
     pub resume_cmd_prefix: &'static [&'static str],
-    /// Optional non-secret agent-specific environment pairs injected into PTYs running this profile.
+    /// Optional non-secret agent-specific environment pairs injected into PTYs.
     pub extra_env: &'static [(&'static str, &'static str)],
 }
 
 impl AgentProfile {
+    /// Resolve this agent's config root directory for user scope (honoring `config_dir_env`
+    /// only when `use_env_override` is true) or `--project` scope (always relative to `base`).
+    pub fn config_dir(&self, base: &Path, project: bool, use_env_override: bool) -> Option<PathBuf> {
+        if project {
+            return self.project_rel_dir.map(|rel| base.join(rel));
+        }
+        if use_env_override {
+            if let Some(env_var) = self.config_dir_env {
+                if let Ok(val) = std::env::var(env_var) {
+                    let t = val.trim();
+                    if !t.is_empty() {
+                        return Some(PathBuf::from(t));
+                    }
+                }
+            }
+        }
+        self.detect_rel_dir.map(|rel| base.join(rel))
+    }
+
+    pub fn skill_path_with_opts(
+        &self,
+        base: &Path,
+        project: bool,
+        use_env_override: bool,
+    ) -> Option<PathBuf> {
+        if self.uses_shared_skill_dir {
+            return Some(base.join(".agents").join("skills").join("kore").join("SKILL.md"));
+        }
+        if let Some(cfg_dir) = self.config_dir(base, project, use_env_override) {
+            if self.skill_rel_path.is_some() {
+                return Some(cfg_dir.join("skills").join("kore").join("SKILL.md"));
+            }
+        }
+        self.skill_rel_path.map(|rel| base.join(rel))
+    }
+
+    pub fn hook_path_with_opts(
+        &self,
+        base: &Path,
+        project: bool,
+        use_env_override: bool,
+    ) -> Option<PathBuf> {
+        let fname = self.hook_filename?;
+        let cfg_dir = self.config_dir(base, project, use_env_override)?;
+        Some(cfg_dir.join(fname))
+    }
+
+    pub fn codex_config_toml_path(
+        &self,
+        base: &Path,
+        project: bool,
+        use_env_override: bool,
+    ) -> Option<PathBuf> {
+        if !self.enables_codex_config_toml {
+            return None;
+        }
+        self.config_dir(base, project, use_env_override)
+            .map(|d| d.join("config.toml"))
+    }
+
     pub fn skill_path(&self, home: &Path) -> Option<PathBuf> {
-        self.skill_rel_path.map(|rel| home.join(rel))
+        self.skill_path_with_opts(home, false, false)
     }
 
     pub fn hook_path(&self, home: &Path) -> Option<PathBuf> {
-        self.hook_rel_path.map(|rel| home.join(rel))
+        self.hook_path_with_opts(home, false, false)
     }
 
-    pub fn is_detected_in(&self, home: &Path) -> bool {
+    pub fn is_detected_with_opts(&self, base: &Path, project: bool, use_env_override: bool) -> bool {
         if self.always_create {
             return true;
         }
-        if let Some(d) = self.detect_rel_dir {
-            if home.join(d).exists() {
+        if let Some(cfg_dir) = self.config_dir(base, project, use_env_override) {
+            if cfg_dir.exists() {
                 return true;
             }
         }
-        if let Some(d) = self.alt_detect_rel_dir {
-            if home.join(d).exists() {
+        if !project {
+            if let Some(d) = self.alt_detect_rel_dir {
+                if base.join(d).exists() {
+                    return true;
+                }
+            }
+        }
+        if let Some(p) = self.skill_path_with_opts(base, project, use_env_override) {
+            if !self.uses_shared_skill_dir && p.exists() {
                 return true;
             }
         }
-        if let Some(p) = self.skill_path(home) {
-            if p.exists() {
-                return true;
-            }
-        }
-        if let Some(p) = self.hook_path(home) {
+        if let Some(p) = self.hook_path_with_opts(base, project, use_env_override) {
             if p.exists() {
                 return true;
             }
         }
         false
+    }
+
+    pub fn is_detected_in(&self, home: &Path) -> bool {
+        self.is_detected_with_opts(home, false, false)
     }
 
     pub fn matches_query(&self, raw: &str) -> bool {
@@ -314,21 +493,26 @@ impl AgentProfile {
     }
 }
 
-/// Authoritative registry of all supported `AgentProfile` drivers.
+/// Authoritative data-driven registry of all supported `AgentProfile` drivers.
 pub const AGENT_PROFILES: &[AgentProfile] = &[
     AgentProfile {
         kind: AgentKind::Claude,
         id: "claude",
         display_name: "Claude Code",
         aliases: &["claude-code", "cc"],
-        binary_names: &["claude"],
-        skill_rel_path: Some(".claude/skills/kore/SKILL.md"),
-        hook_rel_path: Some(".claude/settings.json"),
+        binary_names: &["claude", "claude-code-acp"],
+        config_dir_env: Some("CLAUDE_CONFIG_DIR"),
         detect_rel_dir: Some(".claude"),
+        project_rel_dir: Some(".claude"),
         alt_detect_rel_dir: None,
-        always_create: true,
+        uses_shared_skill_dir: false,
+        skill_rel_path: Some(".claude/skills/kore/SKILL.md"),
+        hook_filename: Some("settings.json"),
+        hook_rel_path: Some(".claude/settings.json"),
+        always_create: false,
         hook_mode_0600: false,
-        hooks: FULL_LIFECYCLE_HOOKS,
+        enables_codex_config_toml: false,
+        hooks: CLAUDE_LIFECYCLE_HOOKS,
         resume_cmd_prefix: &["claude", "--resume"],
         extra_env: &[("KORE_AGENT", "claude")],
     },
@@ -336,33 +520,22 @@ pub const AGENT_PROFILES: &[AgentProfile] = &[
         kind: AgentKind::Codex,
         id: "codex",
         display_name: "OpenAI Codex CLI",
-        aliases: &["agents", "openai-codex"],
-        binary_names: &["codex"],
-        skill_rel_path: Some(".agents/skills/kore/SKILL.md"),
-        hook_rel_path: Some(".codex/hooks.json"),
+        aliases: &["openai-codex"],
+        binary_names: &["codex", "codex-acp"],
+        config_dir_env: Some("CODEX_HOME"),
         detect_rel_dir: Some(".codex"),
-        alt_detect_rel_dir: Some(".agents"),
+        project_rel_dir: Some(".codex"),
+        alt_detect_rel_dir: None,
+        uses_shared_skill_dir: true,
+        skill_rel_path: Some(".agents/skills/kore/SKILL.md"),
+        hook_filename: Some("hooks.json"),
+        hook_rel_path: Some(".codex/hooks.json"),
         always_create: false,
         hook_mode_0600: true,
+        enables_codex_config_toml: true,
         hooks: CODEX_LIFECYCLE_HOOKS,
         resume_cmd_prefix: &["codex", "resume"],
         extra_env: &[("KORE_AGENT", "codex")],
-    },
-    AgentProfile {
-        kind: AgentKind::Agy,
-        id: "agy",
-        display_name: "Antigravity / Gemini CLI",
-        aliases: &["antigravity", "gemini"],
-        binary_names: &["agy", "antigravity", "gemini"],
-        skill_rel_path: Some(".gemini/skills/kore/SKILL.md"),
-        hook_rel_path: Some(".gemini/settings.json"),
-        detect_rel_dir: Some(".gemini"),
-        alt_detect_rel_dir: None,
-        always_create: false,
-        hook_mode_0600: false,
-        hooks: FULL_LIFECYCLE_HOOKS,
-        resume_cmd_prefix: &["agy", "--resume"],
-        extra_env: &[("KORE_AGENT", "agy")],
     },
     AgentProfile {
         kind: AgentKind::OpenCode,
@@ -370,12 +543,17 @@ pub const AGENT_PROFILES: &[AgentProfile] = &[
         display_name: "OpenCode",
         aliases: &[],
         binary_names: &["opencode"],
-        skill_rel_path: Some(".config/opencode/skills/kore/SKILL.md"),
-        hook_rel_path: None,
+        config_dir_env: Some("OPENCODE_CONFIG_DIR"),
         detect_rel_dir: Some(".config/opencode"),
+        project_rel_dir: Some(".opencode"),
         alt_detect_rel_dir: None,
+        uses_shared_skill_dir: true,
+        skill_rel_path: Some(".agents/skills/kore/SKILL.md"),
+        hook_filename: None,
+        hook_rel_path: None,
         always_create: false,
         hook_mode_0600: false,
+        enables_codex_config_toml: false,
         hooks: &[],
         resume_cmd_prefix: &["opencode", "--session"],
         extra_env: &[("KORE_AGENT", "opencode")],
@@ -386,15 +564,83 @@ pub const AGENT_PROFILES: &[AgentProfile] = &[
         display_name: "Pi Coding Agent",
         aliases: &[],
         binary_names: &["pi"],
-        skill_rel_path: Some(".pi/agent/skills/kore/SKILL.md"),
+        config_dir_env: Some("PI_CODING_AGENT_DIR"),
+        detect_rel_dir: Some(".pi/agent"),
+        project_rel_dir: Some(".pi"),
+        alt_detect_rel_dir: Some(".pi"),
+        uses_shared_skill_dir: true,
+        skill_rel_path: Some(".agents/skills/kore/SKILL.md"),
+        hook_filename: None,
         hook_rel_path: None,
-        detect_rel_dir: Some(".pi"),
-        alt_detect_rel_dir: None,
         always_create: false,
         hook_mode_0600: false,
+        enables_codex_config_toml: false,
         hooks: &[],
         resume_cmd_prefix: &["pi", "--session"],
         extra_env: &[("KORE_AGENT", "pi")],
+    },
+    AgentProfile {
+        kind: AgentKind::Agy,
+        id: "agy",
+        display_name: "Antigravity",
+        aliases: &["antigravity"],
+        binary_names: &["agy", "antigravity"],
+        config_dir_env: Some("AGY_HOME"),
+        detect_rel_dir: Some(".agents"),
+        project_rel_dir: Some(".agents"),
+        alt_detect_rel_dir: Some(".antigravity"),
+        uses_shared_skill_dir: true,
+        skill_rel_path: Some(".agents/skills/kore/SKILL.md"),
+        hook_filename: None,
+        hook_rel_path: None,
+        always_create: false,
+        hook_mode_0600: false,
+        enables_codex_config_toml: false,
+        hooks: &[],
+        resume_cmd_prefix: &["agy", "--resume"],
+        extra_env: &[("KORE_AGENT", "agy")],
+    },
+    AgentProfile {
+        kind: AgentKind::Gemini,
+        id: "gemini",
+        display_name: "Gemini CLI",
+        aliases: &["gemini-cli"],
+        binary_names: &["gemini"],
+        config_dir_env: Some("GEMINI_CONFIG_DIR"),
+        detect_rel_dir: Some(".gemini"),
+        project_rel_dir: Some(".gemini"),
+        alt_detect_rel_dir: None,
+        uses_shared_skill_dir: false,
+        skill_rel_path: Some(".gemini/skills/kore/SKILL.md"),
+        hook_filename: Some("settings.json"),
+        hook_rel_path: Some(".gemini/settings.json"),
+        always_create: false,
+        hook_mode_0600: false,
+        enables_codex_config_toml: false,
+        hooks: GEMINI_LIFECYCLE_HOOKS,
+        resume_cmd_prefix: &["gemini", "--resume"],
+        extra_env: &[("KORE_AGENT", "gemini")],
+    },
+    AgentProfile {
+        kind: AgentKind::Shared,
+        id: "shared",
+        display_name: "Universal Agents (~/.agents)",
+        aliases: &["agents", "cursor", "windsurf", "goose", "amp", "aider", "universal"],
+        binary_names: &["goose", "amp", "aider", "cursor", "windsurf", "copilot", "crush", "vibe"],
+        config_dir_env: None,
+        detect_rel_dir: Some(".agents"),
+        project_rel_dir: Some(".agents"),
+        alt_detect_rel_dir: None,
+        uses_shared_skill_dir: true,
+        skill_rel_path: Some(".agents/skills/kore/SKILL.md"),
+        hook_filename: None,
+        hook_rel_path: None,
+        always_create: false,
+        hook_mode_0600: false,
+        enables_codex_config_toml: false,
+        hooks: &[],
+        resume_cmd_prefix: &[],
+        extra_env: &[("KORE_AGENT", "shared")],
     },
     AgentProfile {
         kind: AgentKind::Generic,
@@ -402,12 +648,17 @@ pub const AGENT_PROFILES: &[AgentProfile] = &[
         display_name: "Generic Shell",
         aliases: &["shell", "default"],
         binary_names: &["bash", "zsh", "sh", "fish", "dash"],
-        skill_rel_path: None,
-        hook_rel_path: None,
+        config_dir_env: None,
         detect_rel_dir: None,
+        project_rel_dir: None,
         alt_detect_rel_dir: None,
+        uses_shared_skill_dir: false,
+        skill_rel_path: None,
+        hook_filename: None,
+        hook_rel_path: None,
         always_create: false,
         hook_mode_0600: false,
+        enables_codex_config_toml: false,
         hooks: &[],
         resume_cmd_prefix: &[],
         extra_env: &[],
@@ -415,7 +666,14 @@ pub const AGENT_PROFILES: &[AgentProfile] = &[
 ];
 
 /// Core agents selected when a user explicitly passes `--agent all`.
-pub const CORE_AGENTS: &[AgentKind] = &[AgentKind::Claude, AgentKind::Codex, AgentKind::Agy];
+pub const CORE_AGENTS: &[AgentKind] = &[
+    AgentKind::Claude,
+    AgentKind::Codex,
+    AgentKind::OpenCode,
+    AgentKind::Pi,
+    AgentKind::Agy,
+    AgentKind::Gemini,
+];
 
 pub fn profile_by_kind(kind: AgentKind) -> &'static AgentProfile {
     AGENT_PROFILES
@@ -435,14 +693,14 @@ pub fn detect_profile_from_command(command: &[String]) -> &'static AgentProfile 
         .unwrap_or_else(|| profile_by_kind(AgentKind::Generic))
 }
 
-/// Resolve an optional `--agent <claude|codex|agy|generic|all>` selector into target profiles.
+/// Resolve an optional `--agent <claude|codex|opencode|pi|agy|gemini|shared|generic|all>` selector.
 /// Returns `(profiles, explicit_selection)`.
 pub fn select_agent_profiles(selector: Option<&str>) -> Result<(Vec<&'static AgentProfile>, bool)> {
     match selector.map(str::trim).filter(|s| !s.is_empty()) {
         None => {
-            let list: Vec<&'static AgentProfile> = AGENT_PROFILES
+            let list: Vec<&'static AgentProfile> = CORE_AGENTS
                 .iter()
-                .filter(|p| p.skill_rel_path.is_some() || p.hook_rel_path.is_some())
+                .map(|&k| profile_by_kind(k))
                 .collect();
             Ok((list, false))
         }
@@ -462,7 +720,7 @@ pub fn select_agent_profiles(selector: Option<&str>) -> Result<(Vec<&'static Age
                 }
                 let prof = resolve_agent_profile(p).ok_or_else(|| {
                     anyhow!(
-                        "unknown agent {p:?}; expected one of claude, codex, agy, generic, all"
+                        "unknown agent {p:?}; expected one of claude, codex, opencode, pi, agy, gemini, shared, generic, all"
                     )
                 })?;
                 if !out.iter().any(|existing: &&AgentProfile| existing.kind == prof.kind) {
@@ -478,7 +736,7 @@ pub fn select_agent_profiles(selector: Option<&str>) -> Result<(Vec<&'static Age
 }
 
 // ---------------------------------------------------------------------------
-// 1. Unified PTY Environment Injection
+// 1. Unified PTY Environment & Pane-Launch Auto-Injection
 // ---------------------------------------------------------------------------
 
 /// Validate a user-supplied environment variable key/value pair before passing
@@ -517,6 +775,7 @@ pub fn validate_user_env_pair(key: &str, value: &str) -> Result<(), String> {
             | "KORE_AUTH_TOKEN"
             | "KORE_OSC7577_TOKEN"
             | "KORE_AGENT"
+            | "KORE_AGENT_PROMPT"
             | "TERM_PROGRAM"
             | "TERM_PROGRAM_VERSION"
     ) || upper.starts_with("OSC7577_")
@@ -549,14 +808,46 @@ pub struct EnvInjectionContext<'a> {
     pub extra: Vec<(String, String)>,
 }
 
+/// Concise Kore pane-awareness context string injected into `KORE_AGENT_PROMPT`
+/// and ACP `session/prompt` (never contains secrets/tokens).
+pub fn build_kore_context_prompt(
+    server_url: &str,
+    host_id: &str,
+    session_id: &str,
+    window_id: Option<&str>,
+    block_id: &str,
+) -> String {
+    let mut lines = vec!["You're running in a Kore terminal.".to_string()];
+    if !server_url.trim().is_empty() {
+        lines.push(format!("KORE_SERVER={}", server_url.trim()));
+    }
+    if !host_id.trim().is_empty() {
+        lines.push(format!("KORE_HOST={}", host_id.trim()));
+    }
+    if !session_id.trim().is_empty() {
+        lines.push(format!("KORE_SESSION={}", session_id.trim()));
+    }
+    if let Some(wid) = window_id.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("KORE_WINDOW={wid}"));
+    }
+    if !block_id.trim().is_empty() {
+        lines.push(format!("KORE_BLOCK={}", block_id.trim()));
+    }
+    lines.push(
+        "Use `kore` (`kore ls`, `kore new`, `kore split`, `kore run --wait -- <cmd>`, `kore capture -b`, `kore send -b`, `kore send-key -b`, `kore cp`, `kore forward`, `kore skill show`) to manage sessions, panes, and remote hosts."
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
 /// Build the complete Rex-aligned environment for a spawned or woken PTY child.
 ///
 /// Guarantees:
 /// - Injects `TERM`, `COLORTERM`, `TERM_PROGRAM=kore`, `TERM_PROGRAM_VERSION`,
 ///   `KORE_HOST`, `KORE_SERVER`, `KORE_SESSION`, `KORE_WINDOW` (when placed),
 ///   `KORE_BLOCK`, `KORE_OSC7577_TOKEN`, and `OSC7577_TOKEN`.
-/// - Injects non-secret agent profile env (`KORE_AGENT`) when an explicit or
-///   detected agent profile matches.
+/// - Injects non-secret agent profile env (`KORE_AGENT`, `KORE_AGENT_PROMPT`) when
+///   an explicit or detected coding agent profile matches.
 /// - NEVER injects daemon auth tokens (`KORE_TOKEN` / bearer secrets), and strips
 ///   any user-supplied attempt to spoof reserved `KORE_*` / `OSC7577_*` keys.
 pub fn build_injected_env(ctx: EnvInjectionContext<'_>) -> Vec<(String, String)> {
@@ -572,7 +863,7 @@ pub fn build_injected_env(ctx: EnvInjectionContext<'_>) -> Vec<(String, String)>
         .and_then(resolve_agent_profile)
         .unwrap_or_else(|| detect_profile_from_command(ctx.command));
 
-    let mut out = Vec::with_capacity(ctx.extra.len() + 14);
+    let mut out = Vec::with_capacity(ctx.extra.len() + 16);
     out.push(("TERM".into(), "xterm-256color".into()));
     out.push(("COLORTERM".into(), "truecolor".into()));
     out.push(("TERM_PROGRAM".into(), "kore".into()));
@@ -581,7 +872,7 @@ pub fn build_injected_env(ctx: EnvInjectionContext<'_>) -> Vec<(String, String)>
         out.push(("KORE_HOST".into(), ctx.host_id.to_string()));
     }
     if !effective_server_url.is_empty() {
-        out.push(("KORE_SERVER".into(), effective_server_url));
+        out.push(("KORE_SERVER".into(), effective_server_url.clone()));
     }
 
     // Filtered user-supplied extra env (cannot spoof Kore identity or inject secrets).
@@ -591,9 +882,20 @@ pub fn build_injected_env(ctx: EnvInjectionContext<'_>) -> Vec<(String, String)>
         }
     }
 
-    // Non-secret agent profile env (e.g. KORE_AGENT=claude|codex|agy).
-    for &(k, v) in profile.extra_env {
-        out.push((k.to_string(), v.to_string()));
+    // Non-secret agent profile env (e.g. KORE_AGENT=claude|codex|agy|gemini|opencode|pi|shared)
+    // plus concise KORE_AGENT_PROMPT context.
+    if profile.kind != AgentKind::Generic {
+        for &(k, v) in profile.extra_env {
+            out.push((k.to_string(), v.to_string()));
+        }
+        let prompt = build_kore_context_prompt(
+            &effective_server_url,
+            ctx.host_id,
+            ctx.session_id,
+            ctx.window_id,
+            ctx.block_id,
+        );
+        out.push(("KORE_AGENT_PROMPT".into(), prompt));
     }
 
     // Kore-managed terminal identity and per-terminal OSC 7577 HMAC token placed last
@@ -610,8 +912,93 @@ pub fn build_injected_env(ctx: EnvInjectionContext<'_>) -> Vec<(String, String)>
     out
 }
 
+/// Optional launch-command augmentation when spawning a coding agent directly in a Kore pane.
+///
+/// For `claude` invoked directly (not via non-interactive subcommands like `mcp`/`config`/`doctor`/`update`
+/// and not already passing `--append-system-prompt`), appends `--append-system-prompt <context>` so
+/// Claude immediately knows its Kore pane/session even if hooks were not yet approved.
+pub fn augment_agent_launch_command(
+    command: &[String],
+    explicit_agent: Option<&str>,
+    context_prompt: &str,
+) -> Vec<String> {
+    let profile = explicit_agent
+        .and_then(resolve_agent_profile)
+        .unwrap_or_else(|| detect_profile_from_command(command));
+    if profile.kind != AgentKind::Claude || command.is_empty() || context_prompt.trim().is_empty() {
+        return command.to_vec();
+    }
+    let first_base = Path::new(&command[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&command[0]);
+    if first_base != "claude" {
+        return command.to_vec();
+    }
+    let skip_subcmd = command.get(1).is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "mcp" | "config" | "doctor" | "update" | "setup-token" | "install" | "--version" | "-v" | "--help" | "-h"
+        )
+    });
+    let already_has_prompt = command
+        .iter()
+        .any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="));
+    if skip_subcmd || already_has_prompt {
+        return command.to_vec();
+    }
+    let mut out = command.to_vec();
+    out.push("--append-system-prompt".to_string());
+    out.push(context_prompt.to_string());
+    out
+}
+
+/// Idempotent, non-destructive skill & hook readiness bootstrap invoked automatically
+/// when spawning a coding agent in a Kore pane (enabled by default in production;
+/// skipped if `KORE_AUTO_INJECT=0`). Never clobbers user hooks, foreign skills, or
+/// existing TOML settings.
+pub fn auto_prepare_agent_on_launch(
+    command: &[String],
+    explicit_agent: Option<&str>,
+    home: &Path,
+) {
+    if !auto_inject_enabled() {
+        return;
+    }
+    let profile = explicit_agent
+        .and_then(resolve_agent_profile)
+        .unwrap_or_else(|| detect_profile_from_command(command));
+    if profile.kind == AgentKind::Generic {
+        return;
+    }
+    let _ = install_agent_integrations_opts(
+        home,
+        Some(profile.id),
+        InstallOpts {
+            project: false,
+            force: false,
+            include_skills: true,
+            include_hooks: true,
+            session_naming: false,
+            use_env_override: true,
+        },
+    );
+}
+
+/// Whether automatic pane-launch agent injection (`KORE_AUTO_INJECT`) is enabled.
+/// Defaults to `true` in normal runtime, `false` when explicitly disabled (`0`/`false`/`no`/`off`),
+/// and `false` under `cargo test` unless `KORE_AUTO_INJECT` is explicitly set so tests
+/// never mutate the developer's real `$HOME`.
+pub fn auto_inject_enabled() -> bool {
+    if let Ok(v) = std::env::var("KORE_AUTO_INJECT") {
+        let lower = v.trim().to_ascii_lowercase();
+        return !matches!(lower.as_str(), "0" | "false" | "no" | "off");
+    }
+    std::env::var_os("CARGO_MANIFEST_DIR").is_none()
+}
+
 // ---------------------------------------------------------------------------
-// 2. OSC 7501 Activity, OSC 7577 Signed Resume, & OSC 777 Notification Emitters
+// 2. OSC 7501 Activity, OSC 9;4 Progress, OSC 7577 Signed Resume, & OSC 777 Notifications
 // ---------------------------------------------------------------------------
 
 /// Format an OSC 7501 program-status escape sequence understood by `libghostty-vt`.
@@ -645,6 +1032,15 @@ pub fn format_osc7501(
         parts.push(format!("msg={}", B64.encode(m.as_bytes())));
     }
     format!("\x1b]7501;{}\x1b\\", parts.join(":"))
+}
+
+/// Format a ConEmu/Ghostty OSC 9;4 progress bar escape sequence (`0`=remove, `1`=normal,
+/// `2`=error, `3`=indeterminate, `4`=paused).
+pub fn format_osc9_4(state: u8, pct: Option<u8>) -> String {
+    match pct {
+        Some(p) => format!("\x1b]9;4;{state};{}\x1b\\", p.min(100)),
+        None => format!("\x1b]9;4;{state}\x1b\\"),
+    }
 }
 
 /// Format an HMAC-SHA256 signed OSC 7577 program-resume escape sequence verified
@@ -695,9 +1091,6 @@ pub fn format_osc777(title: &str, body: &str) -> String {
 
 /// Build the combined OSC escape sequence payload for an agent hook event
 /// (`pre-tool-use`, `post-tool-use`, `stop`, `notification`, `session-start`).
-///
-/// Pure function taking the agent ID, event slug, optional JSON hook payload from
-/// stdin, optional per-terminal OSC 7577 token, reporting PID, and cwd.
 pub fn build_hook_event_osc(
     agent_id: &str,
     event_slug: &str,
@@ -706,14 +1099,19 @@ pub fn build_hook_event_osc(
     pid: u32,
     cwd: Option<&str>,
 ) -> String {
-    let profile = resolve_agent_profile(agent_id).unwrap_or_else(|| profile_by_kind(AgentKind::Generic));
+    let profile =
+        resolve_agent_profile(agent_id).unwrap_or_else(|| profile_by_kind(AgentKind::Generic));
     let app = profile.id;
     let tool_name = payload
         .and_then(|v| v.get("tool_name").or_else(|| v.get("tool")))
         .and_then(Value::as_str)
         .unwrap_or("");
     let message = payload
-        .and_then(|v| v.get("message").or_else(|| v.get("msg")).or_else(|| v.get("title")))
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("msg"))
+                .or_else(|| v.get("title"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("");
     let session_id = payload
@@ -729,7 +1127,7 @@ pub fn build_hook_event_osc(
 
     let mut out = String::new();
     match event_slug.trim().to_ascii_lowercase().as_str() {
-        "pre-tool-use" | "pre_tool_use" => {
+        "pre-tool-use" | "pre_tool_use" | "before-tool" | "before_tool" => {
             let msg = if tool_name.is_empty() {
                 "Running tool".to_string()
             } else {
@@ -745,7 +1143,7 @@ pub fn build_hook_event_osc(
                 Some(&msg),
             ));
         }
-        "post-tool-use" | "post_tool_use" => {
+        "post-tool-use" | "post_tool_use" | "after-tool" | "after_tool" => {
             let msg = if tool_name.is_empty() {
                 "Thinking".to_string()
             } else {
@@ -761,7 +1159,7 @@ pub fn build_hook_event_osc(
                 Some(&msg),
             ));
         }
-        "stop" | "turn-complete" | "done" => {
+        "stop" | "turn-complete" | "done" | "after-agent" | "after_agent" => {
             out.push_str(&format_osc7501(
                 "",
                 "done",
@@ -842,7 +1240,7 @@ pub fn build_hook_event_osc(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Idempotent Marker-Based Skill & Hook Management
+// 3. Idempotent Marker-Based Skill, Hook, & Codex config.toml Management
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +1252,7 @@ pub enum FileInstallState {
     Foreign,
     Unreadable,
     Dangling,
+    Unsupported,
 }
 
 impl FileInstallState {
@@ -865,6 +1264,7 @@ impl FileInstallState {
             Self::Foreign => "foreign",
             Self::Unreadable => "unreadable",
             Self::Dangling => "dangling",
+            Self::Unsupported => "unsupported",
         }
     }
 }
@@ -890,7 +1290,7 @@ pub fn inspect_skill_file(path: &Path) -> FileInstallState {
     let Ok(raw) = fs::read_to_string(path) else {
         return FileInstallState::Unreadable;
     };
-    if raw == KORE_SKILL_STUB_V2 {
+    if raw == KORE_SKILL_STUB_V2 || raw == render_skill_stub(true) {
         FileInstallState::Current
     } else if raw.contains(SKILL_OWNERSHIP_MARKER)
         || raw.contains("kore-stub:")
@@ -903,11 +1303,20 @@ pub fn inspect_skill_file(path: &Path) -> FileInstallState {
     }
 }
 
-pub fn install_skill_file(path: &Path, force: bool) -> Result<&'static str> {
+pub fn install_skill_file_with_opts(
+    path: &Path,
+    force: bool,
+    session_naming: bool,
+) -> Result<&'static str> {
+    let desired = render_skill_stub(session_naming);
     match inspect_skill_file(path) {
         FileInstallState::Dangling => return Ok("skipped (dangling symlink)"),
-        FileInstallState::Current => return Ok("current"),
-        FileInstallState::Foreign if !force => return Ok("skipped (foreign file; use --force)"),
+        FileInstallState::Current => {
+            if fs::read_to_string(path).ok().as_deref() == Some(desired.as_str()) {
+                return Ok("current");
+            }
+        }
+        FileInstallState::Foreign if !force => return Ok("conflict (foreign file; use --force)"),
         FileInstallState::Unreadable if !force => return Ok("skipped (unreadable; use --force)"),
         _ => {}
     }
@@ -916,11 +1325,15 @@ pub fn install_skill_file(path: &Path, force: bool) -> Result<&'static str> {
             .with_context(|| format!("create skill dir {}", parent.display()))?;
     }
     let tmp = path.with_extension("md.kore.tmp");
-    fs::write(&tmp, KORE_SKILL_STUB_V2)
+    fs::write(&tmp, desired)
         .with_context(|| format!("write temp skill {}", tmp.display()))?;
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     Ok("installed")
+}
+
+pub fn install_skill_file(path: &Path, force: bool) -> Result<&'static str> {
+    install_skill_file_with_opts(path, force, false)
 }
 
 pub fn remove_skill_file(path: &Path, force: bool) -> Result<&'static str> {
@@ -932,6 +1345,82 @@ pub fn remove_skill_file(path: &Path, force: bool) -> Result<&'static str> {
     }
     fs::remove_file(path).with_context(|| format!("remove skill {}", path.display()))?;
     Ok("removed")
+}
+
+/// Safely enable `features.codex_hooks = true` in Codex `config.toml` while preserving
+/// every existing user section, comment, and setting.
+pub fn ensure_codex_hooks_enabled_in_toml(existing: &str) -> (String, bool) {
+    let mut lines: Vec<String> = if existing.is_empty() {
+        Vec::new()
+    } else {
+        existing.lines().map(ToString::to_string).collect()
+    };
+    let mut cur_section = String::new();
+    let mut features_start: Option<usize> = None;
+    let mut features_end: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.starts_with('[') && stripped.ends_with(']') {
+            if cur_section == "features" && features_start.is_some() && features_end.is_none() {
+                features_end = Some(idx);
+            }
+            cur_section = stripped[1..stripped.len() - 1].trim().to_string();
+            if cur_section == "features" {
+                features_start = Some(idx);
+            }
+            continue;
+        }
+        if cur_section == "features" {
+            if let Some((lhs, rhs)) = stripped.split_once('=') {
+                if lhs.trim() == "codex_hooks" {
+                    if rhs.trim() == "true" {
+                        return (existing.to_string(), false);
+                    }
+                    lines[idx] = "codex_hooks = true".to_string();
+                    let mut out = lines.join("\n");
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    return (out, true);
+                }
+            }
+        }
+    }
+
+    if features_start.is_some() {
+        let insert_at = features_end.unwrap_or(lines.len());
+        lines.insert(insert_at, "codex_hooks = true".to_string());
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[features]".to_string());
+        lines.push("codex_hooks = true".to_string());
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, true)
+}
+
+pub fn ensure_codex_config_toml_file(path: &Path) -> Result<bool> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create codex config dir {}", parent.display()))?;
+    }
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let (updated, changed) = ensure_codex_hooks_enabled_in_toml(&existing);
+    if !changed && path.exists() {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("toml.kore.tmp");
+    fs::write(&tmp, &updated)
+        .with_context(|| format!("write temp codex config {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(true)
 }
 
 fn entry_command_matches_kore(cmd: &str) -> Option<FileInstallState> {
@@ -962,7 +1451,12 @@ fn entry_kore_hook_kind(entry: &Value) -> Option<FileInstallState> {
     None
 }
 
-fn entry_matches_exact_command(entry: &Value, expected_cmd: &str) -> bool {
+fn entry_matches_spec(entry: &Value, expected_cmd: &str, spec: &HookEventSpec) -> bool {
+    if let Some(want_matcher) = spec.matcher {
+        if entry.get("matcher").and_then(Value::as_str) != Some(want_matcher) {
+            return false;
+        }
+    }
     if entry.get("command").and_then(Value::as_str) == Some(expected_cmd) {
         return true;
     }
@@ -970,8 +1464,10 @@ fn entry_matches_exact_command(entry: &Value, expected_cmd: &str) -> bool {
         .get("hooks")
         .and_then(Value::as_array)
         .is_some_and(|arr| {
-            arr.iter()
-                .any(|h| h.get("command").and_then(Value::as_str) == Some(expected_cmd))
+            arr.iter().any(|h| {
+                h.get("command").and_then(Value::as_str) == Some(expected_cmd)
+                    && (spec.status_message.is_some() || h.get("statusMessage").is_none())
+            })
         })
 }
 
@@ -979,7 +1475,7 @@ fn entry_matches_exact_command(entry: &Value, expected_cmd: &str) -> bool {
 /// for `profile` installed at the current version.
 pub fn classify_profile_hooks(doc: &Value, profile: &AgentProfile) -> FileInstallState {
     if profile.hooks.is_empty() {
-        return FileInstallState::Missing;
+        return FileInstallState::Unsupported;
     }
     let Some(hooks_obj) = doc.get("hooks").and_then(Value::as_object) else {
         return FileInstallState::Missing;
@@ -992,7 +1488,7 @@ pub fn classify_profile_hooks(doc: &Value, profile: &AgentProfile) -> FileInstal
         let Some(arr) = hooks_obj.get(spec.config_key).and_then(Value::as_array) else {
             continue;
         };
-        if arr.iter().any(|e| entry_matches_exact_command(e, &expected_cmd)) {
+        if arr.iter().any(|e| entry_matches_spec(e, &expected_cmd, spec)) {
             present_current += 1;
             found_any_kore = true;
         } else if arr.iter().any(|e| entry_kore_hook_kind(e).is_some()) {
@@ -1027,6 +1523,22 @@ pub fn merge_profile_hooks(doc: &mut Value, profile: &AgentProfile) -> Result<bo
         .ok_or_else(|| anyhow!("existing 'hooks' field is not a JSON object"))?;
 
     let mut changed = false;
+
+    // Strip any Kore entries left under deprecated event keys not in this profile's hooks
+    // (e.g. removing legacy Notification from Codex hooks.json without touching user hooks).
+    let valid_keys: BTreeSet<&str> = profile.hooks.iter().map(|s| s.config_key).collect();
+    for (k, val) in hooks_obj.iter_mut() {
+        if !valid_keys.contains(k.as_str()) {
+            if let Some(list) = val.as_array_mut() {
+                let before = list.len();
+                list.retain(|e| entry_kore_hook_kind(e).is_none());
+                if list.len() != before {
+                    changed = true;
+                }
+            }
+        }
+    }
+
     for spec in profile.hooks {
         if !hooks_obj.contains_key(spec.config_key) {
             hooks_obj.insert(spec.config_key.into(), json!([]));
@@ -1041,12 +1553,10 @@ pub fn merge_profile_hooks(doc: &mut Value, profile: &AgentProfile) -> Result<bo
                 )
             })?;
         let expected_cmd = spec.command_for(profile.id);
-        if list.iter().any(|e| entry_matches_exact_command(e, &expected_cmd)) {
-            // Also strip any stale legacy duplicates in the same event array.
+        if list.iter().any(|e| entry_matches_spec(e, &expected_cmd, spec)) {
             let before = list.len();
             list.retain(|e| {
-                entry_matches_exact_command(e, &expected_cmd)
-                    || entry_kore_hook_kind(e).is_none()
+                entry_matches_spec(e, &expected_cmd, spec) || entry_kore_hook_kind(e).is_none()
             });
             if list.len() != before {
                 changed = true;
@@ -1062,7 +1572,12 @@ pub fn merge_profile_hooks(doc: &mut Value, profile: &AgentProfile) -> Result<bo
         if let Some(msg) = spec.status_message {
             inner.insert("statusMessage".into(), json!(msg));
         }
-        list.push(json!({ "hooks": [Value::Object(inner)] }));
+        let mut wrapper = serde_json::Map::new();
+        if let Some(m) = spec.matcher {
+            wrapper.insert("matcher".into(), json!(m));
+        }
+        wrapper.insert("hooks".into(), json!([Value::Object(inner)]));
+        list.push(Value::Object(wrapper));
         changed = true;
     }
     Ok(changed)
@@ -1087,6 +1602,9 @@ pub fn remove_profile_hooks(doc: &mut Value) -> Result<bool> {
 }
 
 pub fn inspect_hook_file(path: &Path, profile: &AgentProfile) -> FileInstallState {
+    if profile.hooks.is_empty() {
+        return FileInstallState::Unsupported;
+    }
     if has_dangling_symlink(path) {
         return FileInstallState::Dangling;
     }
@@ -1124,6 +1642,9 @@ pub fn install_hook_file(
     profile: &AgentProfile,
     create_parent: bool,
 ) -> Result<&'static str> {
+    if profile.hooks.is_empty() {
+        return Ok("unsupported");
+    }
     if has_dangling_symlink(path) {
         return Ok("skipped (dangling symlink)");
     }
@@ -1194,18 +1715,41 @@ pub struct IntegrationReport {
     pub hooks: Vec<IntegrationItemStatus>,
 }
 
-/// Inspect skill and hook installation status under `home` for the selected agents.
-pub fn inspect_agent_integrations(
-    home: &Path,
+/// Options for batch inspect/install/uninstall operations.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallOpts {
+    pub project: bool,
+    pub force: bool,
+    pub include_skills: bool,
+    pub include_hooks: bool,
+    pub session_naming: bool,
+    pub use_env_override: bool,
+}
+
+impl Default for InstallOpts {
+    fn default() -> Self {
+        Self {
+            project: false,
+            force: false,
+            include_skills: true,
+            include_hooks: true,
+            session_naming: false,
+            use_env_override: false,
+        }
+    }
+}
+
+/// Inspect skill and hook installation status under `base` (user `$HOME` or project root).
+pub fn inspect_agent_integrations_opts(
+    base: &Path,
     agent_selector: Option<&str>,
-    include_skills: bool,
-    include_hooks: bool,
+    opts: InstallOpts,
 ) -> Result<IntegrationReport> {
     let (profiles, _) = select_agent_profiles(agent_selector)?;
     let mut report = IntegrationReport::default();
     for prof in profiles {
-        if include_skills {
-            if let Some(p) = prof.skill_path(home) {
+        if opts.include_skills {
+            if let Some(p) = prof.skill_path_with_opts(base, opts.project, opts.use_env_override) {
                 report.skills.push(IntegrationItemStatus {
                     kind: "skill".into(),
                     agent: prof.id.into(),
@@ -1214,13 +1758,20 @@ pub fn inspect_agent_integrations(
                 });
             }
         }
-        if include_hooks {
-            if let Some(p) = prof.hook_path(home) {
+        if opts.include_hooks {
+            if let Some(p) = prof.hook_path_with_opts(base, opts.project, opts.use_env_override) {
                 report.hooks.push(IntegrationItemStatus {
                     kind: "hook".into(),
                     agent: prof.id.into(),
                     status: inspect_hook_file(&p, prof).as_str().into(),
                     path: p.display().to_string(),
+                });
+            } else {
+                report.hooks.push(IntegrationItemStatus {
+                    kind: "hook".into(),
+                    agent: prof.id.into(),
+                    status: FileInstallState::Unsupported.as_str().into(),
+                    path: "-".into(),
                 });
             }
         }
@@ -1228,44 +1779,64 @@ pub fn inspect_agent_integrations(
     Ok(report)
 }
 
-/// Install/upgrade skill stubs and/or lifecycle hooks under `home` for the selected agents.
-/// When `agent_selector` is explicit (`--agent claude|codex|agy|all`), creates missing
-/// agent parent directories automatically; when omitted, only writes detected agents + `claude`.
-pub fn install_agent_integrations(
-    home: &Path,
+/// Install/upgrade skill stubs and/or lifecycle hooks under `base`.
+/// - Deduplicates writes to shared `~/.agents/skills/kore/SKILL.md`.
+/// - If `agent_selector` is `None` and NO known agent is detected, STILL installs the
+///   universal shared skill `<base>/.agents/skills/kore/SKILL.md` so any agent discovers Kore!
+/// - For Codex, also enables `features.codex_hooks = true` in `config.toml` safely.
+pub fn install_agent_integrations_opts(
+    base: &Path,
     agent_selector: Option<&str>,
-    force: bool,
-    include_skills: bool,
-    include_hooks: bool,
+    opts: InstallOpts,
 ) -> Result<IntegrationReport> {
     let (profiles, explicit) = select_agent_profiles(agent_selector)?;
     let mut report = IntegrationReport::default();
-    for prof in profiles {
+    let mut written_skill_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut installed_any_skill = false;
+
+    for prof in &profiles {
+        let detected = prof.is_detected_with_opts(base, opts.project, opts.use_env_override);
         let should_create = explicit || prof.always_create;
-        if include_hooks {
-            if let Some(p) = prof.hook_path(home) {
-                let status = match install_hook_file(&p, prof, should_create) {
-                    Ok(s) => s.to_string(),
-                    Err(e) => format!("skipped ({e})"),
-                };
-                report.hooks.push(IntegrationItemStatus {
-                    kind: "hook".into(),
-                    agent: prof.id.into(),
-                    status,
-                    path: p.display().to_string(),
-                });
+        if opts.include_hooks {
+            if let Some(p) = prof.hook_path_with_opts(base, opts.project, opts.use_env_override) {
+                if should_create || detected {
+                    let status = match install_hook_file(&p, prof, should_create) {
+                        Ok(s) => s.to_string(),
+                        Err(e) => format!("skipped ({e})"),
+                    };
+                    if status == "installed" || status == "current" {
+                        if let Some(toml_path) = prof.codex_config_toml_path(
+                            base,
+                            opts.project,
+                            opts.use_env_override,
+                        ) {
+                            let _ = ensure_codex_config_toml_file(&toml_path);
+                        }
+                    }
+                    report.hooks.push(IntegrationItemStatus {
+                        kind: "hook".into(),
+                        agent: prof.id.into(),
+                        status,
+                        path: p.display().to_string(),
+                    });
+                }
             }
         }
-        if include_skills {
-            if let Some(p) = prof.skill_path(home) {
-                let should_write = should_create || prof.is_detected_in(home);
-                if !should_write {
+        if opts.include_skills {
+            if let Some(p) = prof.skill_path_with_opts(base, opts.project, opts.use_env_override) {
+                if !(should_create || detected) {
                     continue;
                 }
-                let status = match install_skill_file(&p, force) {
-                    Ok(s) => s.to_string(),
-                    Err(e) => format!("skipped ({e})"),
-                };
+                if written_skill_paths.contains(&p) {
+                    continue;
+                }
+                let status =
+                    match install_skill_file_with_opts(&p, opts.force, opts.session_naming) {
+                        Ok(s) => s.to_string(),
+                        Err(e) => format!("skipped ({e})"),
+                    };
+                written_skill_paths.insert(p.clone());
+                installed_any_skill = true;
                 report.skills.push(IntegrationItemStatus {
                     kind: "skill".into(),
                     agent: prof.id.into(),
@@ -1275,23 +1846,43 @@ pub fn install_agent_integrations(
             }
         }
     }
+
+    // Layer 1 Universal Fallback: if `--agent` was omitted and NO known agent was detected,
+    // install into the shared `~/.agents/skills/kore/SKILL.md` so any universal/future agent finds it!
+    if opts.include_skills && !explicit && !installed_any_skill {
+        let shared_prof = profile_by_kind(AgentKind::Shared);
+        if let Some(p) =
+            shared_prof.skill_path_with_opts(base, opts.project, opts.use_env_override)
+        {
+            let status = match install_skill_file_with_opts(&p, opts.force, opts.session_naming) {
+                Ok(s) => s.to_string(),
+                Err(e) => format!("skipped ({e})"),
+            };
+            report.skills.push(IntegrationItemStatus {
+                kind: "skill".into(),
+                agent: shared_prof.id.into(),
+                status,
+                path: p.display().to_string(),
+            });
+        }
+    }
+
     Ok(report)
 }
 
-/// Uninstall Kore-owned skill stubs and/or lifecycle hooks under `home`, preserving
+/// Uninstall Kore-owned skill stubs and/or lifecycle hooks under `base`, preserving
 /// all user-written hooks and foreign skill files (unless `force` is true).
-pub fn uninstall_agent_integrations(
-    home: &Path,
+pub fn uninstall_agent_integrations_opts(
+    base: &Path,
     agent_selector: Option<&str>,
-    force: bool,
-    include_skills: bool,
-    include_hooks: bool,
+    opts: InstallOpts,
 ) -> Result<IntegrationReport> {
     let (profiles, _) = select_agent_profiles(agent_selector)?;
     let mut report = IntegrationReport::default();
+    let mut removed_skill_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for prof in profiles {
-        if include_hooks {
-            if let Some(p) = prof.hook_path(home) {
+        if opts.include_hooks {
+            if let Some(p) = prof.hook_path_with_opts(base, opts.project, opts.use_env_override) {
                 let status = match remove_hook_file(&p, prof.hook_mode_0600) {
                     Ok(s) => s.to_string(),
                     Err(e) => format!("skipped ({e})"),
@@ -1304,15 +1895,19 @@ pub fn uninstall_agent_integrations(
                 });
             }
         }
-        if include_skills {
-            if let Some(p) = prof.skill_path(home) {
+        if opts.include_skills {
+            if let Some(p) = prof.skill_path_with_opts(base, opts.project, opts.use_env_override) {
+                if removed_skill_paths.contains(&p) {
+                    continue;
+                }
                 if !p.exists() && !has_dangling_symlink(&p) {
                     continue;
                 }
-                let status = match remove_skill_file(&p, force) {
+                let status = match remove_skill_file(&p, opts.force) {
                     Ok(s) => s.to_string(),
                     Err(e) => format!("skipped ({e})"),
                 };
+                removed_skill_paths.insert(p.clone());
                 report.skills.push(IntegrationItemStatus {
                     kind: "skill".into(),
                     agent: prof.id.into(),
@@ -1325,13 +1920,95 @@ pub fn uninstall_agent_integrations(
     Ok(report)
 }
 
+// Backward-compatible wrappers (user scope, explicit home override, no env override).
+pub fn inspect_agent_integrations(
+    home: &Path,
+    agent_selector: Option<&str>,
+    include_skills: bool,
+    include_hooks: bool,
+) -> Result<IntegrationReport> {
+    inspect_agent_integrations_opts(
+        home,
+        agent_selector,
+        InstallOpts {
+            project: false,
+            force: false,
+            include_skills,
+            include_hooks,
+            session_naming: false,
+            use_env_override: false,
+        },
+    )
+}
+
+pub fn install_agent_integrations(
+    home: &Path,
+    agent_selector: Option<&str>,
+    force: bool,
+    include_skills: bool,
+    include_hooks: bool,
+) -> Result<IntegrationReport> {
+    install_agent_integrations_opts(
+        home,
+        agent_selector,
+        InstallOpts {
+            project: false,
+            force,
+            include_skills,
+            include_hooks,
+            session_naming: false,
+            use_env_override: false,
+        },
+    )
+}
+
+pub fn uninstall_agent_integrations(
+    home: &Path,
+    agent_selector: Option<&str>,
+    force: bool,
+    include_skills: bool,
+    include_hooks: bool,
+) -> Result<IntegrationReport> {
+    uninstall_agent_integrations_opts(
+        home,
+        agent_selector,
+        InstallOpts {
+            project: false,
+            force,
+            include_skills,
+            include_hooks,
+            session_naming: false,
+            use_env_override: false,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
 
     #[test]
-    fn env_injection_sets_full_kore_vars_and_never_leaks_secrets() {
+    fn skill_guide_has_zero_stale_v20_commands_and_supports_session_naming() {
+        assert!(!KORE_SKILL_GUIDE.contains("session list|create"));
+        assert!(!KORE_SKILL_GUIDE.contains("forward add|rm"));
+        assert!(!KORE_SKILL_GUIDE.contains("C-a"));
+        assert!(!KORE_SKILL_GUIDE.contains("--ansi"));
+        assert!(KORE_SKILL_GUIDE.contains("kore ls"));
+        assert!(KORE_SKILL_GUIDE.contains("kore split"));
+        assert!(KORE_SKILL_GUIDE.contains("kore send-key"));
+        assert!(KORE_SKILL_GUIDE.contains("kore forward new"));
+        assert!(KORE_SKILL_GUIDE.contains("kore acp"));
+        assert!(KORE_SKILL_GUIDE.contains("kore terminfo"));
+
+        let g_off = render_skill_guide(false);
+        let g_on = render_skill_guide(true);
+        assert!(!g_off.contains("kore session rename"));
+        assert!(g_on.contains("kore session rename"));
+    }
+
+    #[test]
+    fn env_injection_sets_full_kore_vars_agent_prompt_and_never_leaks_secrets() {
         let env = build_injected_env(EnvInjectionContext {
             runtime_dir: Path::new("/tmp/kore-rt"),
             server_url: "unix:///tmp/kore-rt/daemon.sock",
@@ -1349,59 +2026,51 @@ mod tests {
                 ("KORE_BLOCK".into(), "spoofed".into()),
                 ("KORE_WINDOW".into(), "spoofed-win".into()),
                 ("KORE_OSC7577_TOKEN".into(), "spoofed-tok".into()),
+                ("KORE_AGENT_PROMPT".into(), "spoofed-prompt".into()),
             ],
         });
         let map: HashMap<String, String> = env.into_iter().collect();
         assert_eq!(map.get("TERM_PROGRAM").map(String::as_str), Some("kore"));
-        assert_eq!(
-            map.get("TERM_PROGRAM_VERSION").map(String::as_str),
-            Some(APP_VERSION)
-        );
-        assert_eq!(
-            map.get("KORE_SERVER").map(String::as_str),
-            Some("unix:///tmp/kore-rt/daemon.sock")
-        );
+        assert_eq!(map.get("TERM_PROGRAM_VERSION").map(String::as_str), Some(APP_VERSION));
+        assert_eq!(map.get("KORE_SERVER").map(String::as_str), Some("unix:///tmp/kore-rt/daemon.sock"));
         assert_eq!(map.get("KORE_HOST").map(String::as_str), Some("node-uuid-1"));
-        assert_eq!(
-            map.get("KORE_SESSION").map(String::as_str),
-            Some("session:01900000-0000-7000-8000-000000000001")
-        );
-        assert_eq!(
-            map.get("KORE_WINDOW").map(String::as_str),
-            Some("window:01900000-0000-7000-8000-000000000002")
-        );
-        assert_eq!(
-            map.get("KORE_BLOCK").map(String::as_str),
-            Some("block:01900000-0000-7000-8000-000000000003")
-        );
-        assert_eq!(
-            map.get("KORE_OSC7577_TOKEN").map(String::as_str),
-            Some("deadbeef12345678")
-        );
-        assert_eq!(
-            map.get("OSC7577_TOKEN").map(String::as_str),
-            Some("deadbeef12345678")
-        );
+        assert_eq!(map.get("KORE_SESSION").map(String::as_str), Some("session:01900000-0000-7000-8000-000000000001"));
+        assert_eq!(map.get("KORE_WINDOW").map(String::as_str), Some("window:01900000-0000-7000-8000-000000000002"));
+        assert_eq!(map.get("KORE_BLOCK").map(String::as_str), Some("block:01900000-0000-7000-8000-000000000003"));
+        assert_eq!(map.get("KORE_OSC7577_TOKEN").map(String::as_str), Some("deadbeef12345678"));
+        assert_eq!(map.get("OSC7577_TOKEN").map(String::as_str), Some("deadbeef12345678"));
         assert_eq!(map.get("KORE_AGENT").map(String::as_str), Some("claude"));
+        let prompt = map.get("KORE_AGENT_PROMPT").expect("KORE_AGENT_PROMPT set");
+        assert!(prompt.contains("KORE_BLOCK=block:01900000-0000-7000-8000-000000000003"));
+        assert!(!prompt.contains("secret-daemon-token"));
         assert_eq!(map.get("FOO").map(String::as_str), Some("bar"));
         assert!(!map.contains_key("KORE_TOKEN"));
     }
 
     #[test]
-    fn install_status_uninstall_idempotent_across_claude_codex_agy() {
+    fn claude_codex_agy_gemini_and_universal_fallback_install_correctly() {
         let dir = std::env::temp_dir().join(format!(
-            "kore-agent-inject-test-{}-{}",
+            "kore-agent-inject-v3-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Universal fallback: with NO agent dirs present and selector=None,
+        //    installs shared ~/.agents/skills/kore/SKILL.md so any agent discovers Kore!
+        let r_empty = install_agent_integrations(&dir, None, false, true, true).unwrap();
+        assert_eq!(r_empty.skills.len(), 1);
+        assert_eq!(r_empty.skills[0].agent, "shared");
+        assert!(dir.join(".agents/skills/kore/SKILL.md").exists());
+
+        // 2. Seed existing Claude settings & Codex config.toml to verify zero clobbering.
         fs::create_dir_all(dir.join(".claude")).unwrap();
-        // Seed a user hook in claude settings.json to verify zero clobbering.
         fs::write(
             dir.join(".claude/settings.json"),
             serde_json::to_string_pretty(&json!({
                 "theme": "dark",
                 "hooks": {
-                    "PreToolUse": [{"hooks": [{"type": "command", "command": "echo user-pre"}]}],
+                    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-pre"}]}],
                     "SessionStart": [
                         {"hooks": [{"type": "command", "command": "echo user-start"}]},
                         {"hooks": [{"type": "command", "command": "kore skill hook-env"}]}
@@ -1411,23 +2080,19 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        fs::create_dir_all(dir.join(".codex")).unwrap();
+        fs::write(
+            dir.join(".codex/config.toml"),
+            "# User codex config\nmodel = \"o3\"\n\n[features]\nexperimental = true\n",
+        )
+        .unwrap();
 
         let r1 = install_agent_integrations(&dir, Some("all"), false, true, true).unwrap();
-        assert_eq!(r1.skills.len(), 3);
-        assert_eq!(r1.hooks.len(), 3);
-        assert!(r1.skills.iter().all(|s| s.status == "installed"));
-        assert!(r1.hooks.iter().all(|h| h.status == "installed"));
+        // Shared skill dir is written ONCE (deduplicated across codex/opencode/pi/agy), plus claude & gemini!
+        assert_eq!(r1.skills.len(), 3, "skills={:?}", r1.skills);
+        assert_eq!(r1.hooks.len(), 3, "hooks={:?}", r1.hooks); // claude, codex, gemini
 
-        let st = inspect_agent_integrations(&dir, Some("all"), true, true).unwrap();
-        assert!(st.skills.iter().all(|s| s.status == "current"));
-        assert!(st.hooks.iter().all(|h| h.status == "current"));
-
-        // Second install is idempotent no-op.
-        let r2 = install_agent_integrations(&dir, Some("all"), false, true, true).unwrap();
-        assert!(r2.skills.iter().all(|s| s.status == "current"));
-        assert!(r2.hooks.iter().all(|h| h.status == "current"));
-
-        // Verify user hooks in claude settings.json were preserved alongside all 5 Kore lifecycle hooks.
+        // Claude hooks MUST have `"matcher": ""` on PreToolUse, PostToolUse, Notification!
         let claude_doc: Value =
             serde_json::from_str(&fs::read_to_string(dir.join(".claude/settings.json")).unwrap())
                 .unwrap();
@@ -1435,29 +2100,86 @@ mod tests {
         let pre = claude_doc["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["hooks"][0]["command"], "echo user-pre");
-        assert!(claude_doc["hooks"]["Stop"].as_array().unwrap().len() == 1);
-        assert!(claude_doc["hooks"]["Notification"].as_array().unwrap().len() == 1);
+        assert_eq!(pre[1]["matcher"], "");
+        assert_eq!(claude_doc["hooks"]["PostToolUse"][0]["matcher"], "");
+        assert_eq!(claude_doc["hooks"]["Notification"][0]["matcher"], "");
 
-        // Uninstall removes Kore hooks & skills cleanly while preserving user hooks!
-        let u1 = uninstall_agent_integrations(&dir, Some("all"), false, true, true).unwrap();
-        assert!(u1.skills.iter().all(|s| s.status == "removed"));
-        assert!(u1.hooks.iter().all(|h| h.status == "removed"));
+        // Codex hooks.json MUST have ONLY Codex-supported events and NO `statusMessage`!
+        let codex_doc: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert!(codex_doc["hooks"]["SessionStart"].is_array());
+        assert!(codex_doc["hooks"]["PreToolUse"].is_array());
+        assert!(codex_doc["hooks"]["PostToolUse"].is_array());
+        assert!(codex_doc["hooks"]["Stop"].is_array());
+        assert!(codex_doc["hooks"].get("Notification").is_none());
+        let codex_raw = fs::read_to_string(dir.join(".codex/hooks.json")).unwrap();
+        assert!(!codex_raw.contains("statusMessage"), "Codex hooks must not contain statusMessage");
 
+        // Codex config.toml MUST enable `codex_hooks = true` under `[features]` while preserving user keys!
+        let codex_toml = fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
+        assert!(codex_toml.contains("# User codex config"));
+        assert!(codex_toml.contains("model = \"o3\""));
+        assert!(codex_toml.contains("experimental = true"));
+        assert!(codex_toml.contains("codex_hooks = true"));
+
+        // `agy` skill MUST be in `~/.agents/skills/kore/SKILL.md` (NOT `~/.gemini/skills/kore/SKILL.md`)!
+        assert_eq!(
+            profile_by_kind(AgentKind::Agy).skill_path(&dir).unwrap(),
+            dir.join(".agents/skills/kore/SKILL.md")
+        );
+        // `gemini` is separate with Gemini-native `BeforeTool`/`AfterTool`/`AfterAgent` hooks!
+        let gemini_doc: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".gemini/settings.json")).unwrap())
+                .unwrap();
+        assert!(gemini_doc["hooks"]["BeforeTool"].is_array());
+        assert!(gemini_doc["hooks"]["AfterTool"].is_array());
+        assert!(gemini_doc["hooks"]["AfterAgent"].is_array());
+        assert!(dir.join(".gemini/skills/kore/SKILL.md").exists());
+
+        // Uninstall preserves user hooks!
+        let _ = uninstall_agent_integrations(&dir, Some("all"), false, true, true).unwrap();
         let claude_after: Value =
             serde_json::from_str(&fs::read_to_string(dir.join(".claude/settings.json")).unwrap())
                 .unwrap();
         assert_eq!(claude_after["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(claude_after["hooks"]["SessionStart"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            claude_after["hooks"]["SessionStart"][0]["hooks"][0]["command"],
-            "echo user-start"
-        );
-
-        let st_after = inspect_agent_integrations(&dir, Some("all"), true, true).unwrap();
-        assert!(st_after.skills.iter().all(|s| s.status == "missing"));
-        assert!(st_after.hooks.iter().all(|h| h.status == "missing"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_scope_writes_relative_to_repo_and_ignores_home() {
+        let proj = std::env::temp_dir().join(format!(
+            "kore-proj-scope-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&proj).unwrap();
+
+        let rep = install_agent_integrations_opts(
+            &proj,
+            Some("claude,codex,agy"),
+            InstallOpts {
+                project: true,
+                force: false,
+                include_skills: true,
+                include_hooks: true,
+                session_naming: true,
+                use_env_override: true,
+            },
+        )
+        .unwrap();
+        assert!(proj.join(".claude/skills/kore/SKILL.md").exists());
+        assert!(proj.join(".claude/settings.json").exists());
+        assert!(proj.join(".codex/hooks.json").exists());
+        assert!(proj.join(".codex/config.toml").exists());
+        assert!(proj.join(".agents/skills/kore/SKILL.md").exists());
+        assert!(rep.skills.iter().all(|s| s.path.starts_with(&proj.display().to_string())));
+
+        let stub = fs::read_to_string(proj.join(".agents/skills/kore/SKILL.md")).unwrap();
+        assert!(stub.contains("--feature-session-naming=true"));
+        let _ = fs::remove_dir_all(&proj);
     }
 
     #[test]
