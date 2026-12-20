@@ -114,18 +114,25 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
         return Ok((WsSink::Uds(sink), WsStream::Uds(strm)));
     }
 
-    let ws_base = client
-        .base_url
-        .replacen("https://", "wss://", 1)
-        .replacen("http://", "ws://", 1);
-    let path = match relay_host {
-        Some(hid) => format!("/ws/client/{}", pct_encode(hid)),
-        None => "/ws".to_string(),
+    let ws_target = if let Some(hid) = relay_host {
+        let ws_base = client
+            .base_url
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1);
+        format!("{ws_base}/ws/client/{}", pct_encode(hid))
+    } else if let Some(ref relay_ws) = client.relay_ws_url {
+        relay_ws.clone()
+    } else {
+        let ws_base = client
+            .base_url
+            .replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1);
+        format!("{ws_base}/ws")
     };
     let ws_url = if client.token.is_empty() {
-        format!("{ws_base}{path}")
+        ws_target.clone()
     } else {
-        format!("{ws_base}{path}?token={}", pct_encode(&client.token))
+        format!("{ws_target}?token={}", pct_encode(&client.token))
     };
     let ws_connector = crate::tls_client::build_ws_connector(client.tls_pin)?;
     let (ws, _) = tokio::time::timeout(
@@ -134,10 +141,10 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
     )
     .await
     .map_err(|_| {
-        crate::exit::CliExitError::unreachable(format!("connect WS timed out ({ws_base}{path})"))
+        crate::exit::CliExitError::unreachable(format!("connect WS timed out ({ws_target})"))
     })?
     .map_err(|e| {
-        crate::exit::CliExitError::unreachable(format!("connect WS {ws_base}{path}: {e}"))
+        crate::exit::CliExitError::unreachable(format!("connect WS {ws_target}: {e}"))
     })?;
     let (sink, strm) = ws.split();
     Ok((WsSink::Tcp(sink), WsStream::Tcp(strm)))

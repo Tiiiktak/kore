@@ -73,6 +73,9 @@ pub struct KoreClient {
     pub timeout: Duration,
     pub autostart: bool,
     pub tls_pin: Option<TlsPin>,
+    /// Pre-resolved relay WebSocket URL (`ws(s)://.../ws/client/<host_id>`) when
+    /// constructed from a `relay://` or `relay+tls://` endpoint.
+    pub relay_ws_url: Option<String>,
     http: reqwest::Client,
     _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
 }
@@ -104,6 +107,7 @@ impl KoreClient {
         autostart: bool,
     ) -> Result<Self> {
         let mut effective_url = base_url.trim().trim_end_matches('/').to_string();
+        let mut relay_ws_url: Option<String> = None;
         let mut ssh_tunnel: Option<Arc<SshTunnelGuard>> = None;
         let mut pin: Option<TlsPin> = match tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
             Some(fp) => Some(TlsPin::parse(fp).map_err(|e| {
@@ -135,6 +139,19 @@ impl KoreClient {
                 KoreEndpointSpec::Mosh(_) => {
                     // `mosh://` is handled directly by `kore attach`; REST calls report an actionable error.
                 }
+                KoreEndpointSpec::Relay(relay_spec) => {
+                    effective_url = relay_spec.rpc_base_url();
+                    relay_ws_url = Some(relay_spec.ws_client_url());
+                    if pin.is_none() {
+                        if let Some(ref fp) = relay_spec.tls_fingerprint {
+                            pin = Some(TlsPin::parse(fp).map_err(|e| {
+                                crate::exit::CliExitError::usage(format!(
+                                    "invalid TLS fingerprint: {e}"
+                                ))
+                            })?);
+                        }
+                    }
+                }
             }
         }
 
@@ -147,6 +164,7 @@ impl KoreClient {
             timeout,
             autostart,
             tls_pin: pin,
+            relay_ws_url,
             http,
             _ssh_tunnel: ssh_tunnel,
         })

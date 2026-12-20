@@ -1450,6 +1450,7 @@ async fn e2e_ambiguous_target_swap_same_and_single_instance_uds_lock() {
         peers: Vec::new(),
         relay_url: None,
         relay_token: None,
+        relay_tls_fp: None,
         tls_enabled: false,
         tls_cert: None,
         tls_key: None,

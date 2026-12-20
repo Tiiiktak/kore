@@ -648,6 +648,7 @@ pub async fn cmd_hosts_add(
                 KoreEndpointSpec::Http(h) => h.host.clone(),
                 KoreEndpointSpec::Ssh(s) => s.host.clone(),
                 KoreEndpointSpec::Mosh(m) => m.host.clone(),
+                KoreEndpointSpec::Relay(r) => r.host_id.clone(),
                 KoreEndpointSpec::Unix { .. } => "local".to_string(),
             });
             (derived, first)

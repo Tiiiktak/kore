@@ -213,6 +213,7 @@ pub struct DaemonConfig {
     pub runtime_dir: PathBuf,
     pub relay_url: Option<String>,
     pub relay_token: Option<String>,
+    pub relay_tls_fp: Option<String>,
     pub peers: Vec<String>,
     pub join_url: Option<String>,
     /// Enable HTTPS + WSS on the TCP `--bind` listener (auto-generates self-signed ECDSA P-256 cert if no cert/key provided).
@@ -1485,11 +1486,9 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
 
     if let Some(relay_url) = cfg.relay_url.filter(|s| !s.trim().is_empty()) {
         let rtok = cfg.relay_token.unwrap_or_else(|| cfg.token.clone());
-        let _ = state
-            .relay
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .start(state.clone(), Some(relay_url), Some(rtok));
+        let mut r = state.relay.lock().unwrap_or_else(|e| e.into_inner());
+        r.set_tls_fp(cfg.relay_tls_fp);
+        let _ = r.start(state.clone(), Some(relay_url), Some(rtok));
     }
 
     let global_bridge = state.spawn_global_event_bridge();

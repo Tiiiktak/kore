@@ -213,9 +213,16 @@ async fn api_remote_config(
     }
     let relay_url = body["relay_url"].as_str().map(String::from);
     let relay_token = body["relay_token"].as_str().map(String::from);
+    let relay_fp = body["tls_fingerprint"]
+        .as_str()
+        .or_else(|| body["fp"].as_str())
+        .map(String::from);
     {
         let mut r = st.relay.lock().unwrap_or_else(|e| e.into_inner());
         r.set_config(relay_url, relay_token);
+        if relay_fp.is_some() {
+            r.set_tls_fp(relay_fp);
+        }
     }
     let _ = st.store.patch_config(json!({ "remote_access": body.clone(), "remote": body }));
     (StatusCode::OK, Json(build_remote_status(&st)))
@@ -233,11 +240,18 @@ async fn api_remote_start(
     }
     let url_ov = body["relay_url"].as_str().map(String::from);
     let tok_ov = body["relay_token"].as_str().map(String::from);
+    let fp_ov = body["tls_fingerprint"]
+        .as_str()
+        .or_else(|| body["fp"].as_str())
+        .map(String::from);
     if body.as_object().is_some_and(|m| !m.is_empty()) {
         let _ = st.store.patch_config(json!({ "remote_access": body }));
     }
     let res = {
         let mut r = st.relay.lock().unwrap_or_else(|e| e.into_inner());
+        if fp_ov.is_some() {
+            r.set_tls_fp(fp_ov);
+        }
         r.start(st.clone(), url_ov, tok_ov)
     };
     match res {
