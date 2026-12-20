@@ -18,11 +18,6 @@ final class ShellState: ObservableObject {
     @Published var filterText = ""
     @Published var hostsPopover = false
     @Published var hostScope: HostScope = .all
-    /// A session opened from New Session: the window shows it as its only
-    /// pane, as Rex switches the window to the new session, until another
-    /// tab is selected. (The v2.0 daemon keeps one layout tree per host, so
-    /// the new block is also in the shared split.)
-    @Published var soloBlock: String?
     /// Points added to the terminal font size by `client.font.increase` and
     /// `client.font.decrease`; `client.font.reset` clears it.
     @Published var fontSizeOffset: Double = 0
@@ -34,12 +29,9 @@ final class ShellState: ObservableObject {
 
     func toggleSidebar() { sidebarVisible.toggle() }
 
-    /// Rex's New Session: create a session and switch the window to it,
-    /// alone.
+    /// Rex's New Session: create a session and switch the window to it.
     func newSession(_ model: WorkspaceModel) async {
-        let before = Set(model.blocks.map(\.id))
-        await model.createBlock()
-        if let id = model.selectedBlock, !before.contains(id) { soloBlock = id }
+        await model.newSession()
     }
     func toggleCollapsed(_ session: String) {
         if collapsedSessions.contains(session) { collapsedSessions.remove(session) } else { collapsedSessions.insert(session) }
@@ -86,9 +78,6 @@ struct WorkspaceShellView: View {
             WorkspaceActions.shared.register(shell)
         })
         .onChange(of: SidebarText.windowTitle(model)) { _, title in shell.window?.title = title }
-        .onChange(of: model.selectedBlock) { _, selected in
-            if let solo = shell.soloBlock, selected != solo { shell.soloBlock = nil }
-        }
         .environmentObject(shell)
         .environment(\.koreTheme, scheme == .dark ? .koreDark : .merinoLight)
         .modifier(ShellSettingsEnvironment(settings: settings, fontSizeOffset: shell.fontSizeOffset))
@@ -109,22 +98,27 @@ struct WorkspaceShellView: View {
                     Button("Connect…") { shell.showConnection = true }.koreGlassButton(prominent: true)
                 }
             }
-        } else if model.sessionBlocks.isEmpty {
+        } else if let window = model.selectedWindow {
+            // The selected session's active window: its tiled layer and its
+            // floating layers, as `session.view` describes them.
+            WindowLayoutView(window: window)
+        } else if model.sessions.isEmpty {
             emptyCard {
                 ContentUnavailableView {
                     Label("No Sessions", systemImage: "terminal")
                 } actions: {
-                    Button("New Session") { Task { await model.createBlock() } }.koreGlassButton(prominent: true)
+                    Button("New Session") { Task { await model.newSession() } }.koreGlassButton(prominent: true)
                 }
             }
-        } else if let solo = shell.soloBlock, model.selectedBlock == solo, model.block(solo) != nil {
-            PaneCardView(id: solo)
-        } else if let window = model.objectModel?.view.windows.first,
-                  let selected = model.selectedBlock, window.layers.contains(where: { $0.layout?.contains(selected) == true }) {
-            WindowLayoutView(window: window)
-        } else if let first = model.sessionBlocks.first {
-            // A detached block (not in the layout tree) is shown on its own.
-            PaneCardView(id: model.selectedBlock ?? first.id)
+        } else {
+            // A session with no windows (all its blocks are detached).
+            emptyCard {
+                ContentUnavailableView {
+                    Label("No Tabs", systemImage: "rectangle.on.rectangle")
+                } actions: {
+                    Button("New Tab") { Task { await model.newTab() } }.koreGlassButton(prominent: true)
+                }
+            }
         }
     }
 

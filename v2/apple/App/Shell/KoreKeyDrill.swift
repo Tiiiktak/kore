@@ -30,7 +30,7 @@ enum KoreKeyDrill {
             for chord in chords {
                 post(chord)
                 try? await Task.sleep(nanoseconds: UInt64(pause * 1e9))
-                log("after \(chord): selected=\(model.selectedBlock ?? "nil") blocks=\(model.blocks.count) zoom=\(model.effectiveZoomedBlock ?? "nil") sidebar=\(WorkspaceActions.shared.shell?.sidebarVisible == true) palette=\(WorkspaceActions.shared.shell?.paletteVisible == true) font=\(WorkspaceActions.shared.shell?.fontSizeOffset ?? 0)")
+                log("after \(chord): selected=\(model.selectedBlock ?? "nil") tabs=\(model.tabOrder.count) panes=\(model.selectedWindowPaneCount) zoom=\(model.effectiveZoomedBlock ?? "nil") sidebar=\(WorkspaceActions.shared.shell?.sidebarVisible == true) palette=\(WorkspaceActions.shared.shell?.paletteVisible == true) font=\(WorkspaceActions.shared.shell?.fontSizeOffset ?? 0)")
             }
             log("done")
         }

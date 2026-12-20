@@ -60,8 +60,8 @@ enum PaneCommand: CaseIterable {
     }
 
     /// Whether the command can run for pane `id`. Rex disables Float, Zoom
-    /// and Close while the tab has one pane. Kore has no backend for Float
-    /// Pane or Reset Terminal yet, so those stay disabled.
+    /// and Close while the tab has one pane; a floating pane can't float
+    /// again. Kore has no backend for Reset Terminal yet.
     @MainActor func isEnabled(for id: String, in model: WorkspaceModel, hasSelection: Bool = false) -> Bool {
         guard model.connected, model.block(id) != nil else { return false }
         let panes = PaneCommand.paneCount(model)
@@ -69,17 +69,13 @@ enum PaneCommand: CaseIterable {
         case .copy: return hasSelection
         case .paste: return NSPasteboard.general.string(forType: .string)?.isEmpty == false
         case .splitRight, .splitLeft, .splitDown, .splitUp: return !model.busy
-        case .float: return panes >= 2 && PaneCommand.floatIsImplemented
+        case .float: return panes >= 2 && model.block(id)?.layerKind == .tiled
         case .zoom: return panes >= 2 || model.effectiveZoomedBlock == id
         case .close: return panes >= 2
         case .resetTerminal: return false
         case .rename: return true
         }
     }
-
-    /// `WorkspaceActions` has no `pane.float` branch and the v2.0 daemon has
-    /// no floating layers, so Float Pane is disabled at any pane count.
-    static let floatIsImplemented = false
 
     /// Focuses pane `id` and runs the command on it.
     @MainActor func perform(on id: String, in model: WorkspaceModel) {
@@ -94,11 +90,8 @@ enum PaneCommand: CaseIterable {
         }
     }
 
-    /// Panes in the tab: the leaves of the window's tiled layout.
-    @MainActor static func paneCount(_ model: WorkspaceModel) -> Int {
-        if let root = model.effectiveLayoutTree?.root { return SplitTree.leaves(root).count }
-        return model.blocks.count
-    }
+    /// Panes in the tab: every block of the shown window, every layer.
+    @MainActor static func paneCount(_ model: WorkspaceModel) -> Int { model.selectedWindowPaneCount }
 
     /// Rex's terminal context menu, top to bottom.
     static let terminalMenu: [PaneCommand?] = [

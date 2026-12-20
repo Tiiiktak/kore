@@ -67,8 +67,8 @@ struct ShellSidebar: View {
             ForEach(Array(sessions.enumerated()), id: \.element) { index, session in
                 SessionHeaderRow(session: session, first: index == 0)
                 if !shell.collapsedSessions.contains(session) {
-                    ForEach(visibleTabs(in: session), id: \.self) { id in
-                        TabRow(blockID: id)
+                    ForEach(visibleTabs(in: session), id: \.self) { tab in
+                        TabRow(tab: tab)
                     }
                 }
             }
@@ -89,16 +89,18 @@ struct ShellSidebar: View {
         return model.sessions.filter { !visibleTabs(in: $0).isEmpty || shell.filterText.isEmpty }
     }
 
-    private func visibleTabs(in session: String) -> [String] {
+    /// The session's windows, one tab row each, in tab order.
+    private func visibleTabs(in session: String) -> [KoreTabRef] {
         let query = shell.filterText.trimmingCharacters(in: .whitespaces)
-        let ids = model.tabs(in: session)
-        guard !query.isEmpty else { return ids }
-        let label = SidebarText.sessionLabel(session, in: model)
-        return ids.filter { id in
-            let block = model.block(id)
-            return [SidebarText.tabTitle(block, fallback: id), label, block?.cwd ?? ""]
+        let windows = model.windows(in: session)
+        let tabs = windows.map { KoreTabRef(sessionID: session, windowID: $0.windowID) }
+        guard !query.isEmpty else { return tabs }
+        let label = model.sessionLabel(session)
+        return zip(tabs, windows).filter { _, window in
+            let cwd = window.focusedBlockID.flatMap { model.block($0)?.cwd } ?? ""
+            return [SidebarText.tabTitle(window, in: model), label, cwd]
                 .contains { $0.localizedCaseInsensitiveContains(query) }
-        }
+        }.map(\.0)
     }
 }
 
@@ -135,35 +137,18 @@ enum SidebarMetrics {
 /// What the sidebar and the window title call a tab, a session and a host.
 @MainActor
 enum SidebarText {
-    /// Rex's tab title: the program's title when it set one, otherwise
-    /// "<process> <cwd>" ("zsh ~/Downloads").
-    static func tabTitle(_ block: KoreBlock?, fallback: String) -> String {
-        guard let block else { return fallback }
-        if let custom = block.customTitle, !custom.isEmpty { return custom }
-        if let agent = block.agent?.title, !agent.isEmpty { return agent }
-        // A v2.0 block's title defaults to its name; only a title the
-        // program set (OSC 0/2) differs from it.
-        if !block.title.isEmpty, block.title != block.name { return block.title }
-        let process = block.agent?.fgProcess ?? block.fgProcess ?? ""
-        let cwd = PaneTitle.cwd(block) ?? ""
-        let text = [process, cwd].filter { !$0.isEmpty }.joined(separator: " ")
-        if !text.isEmpty { return text }
-        return block.name.isEmpty ? fallback : block.name
-    }
-
-    /// Rex shows the session's name ("kore-cmp"), never its id. A v2.0
-    /// session holds one block whose name is the session's name.
-    static func sessionLabel(_ session: String, in model: WorkspaceModel) -> String {
-        if let name = model.blocks.first(where: { $0.sessionID == session && !$0.name.isEmpty })?.name {
-            return name
-        }
-        return session.hasPrefix("session:") ? String(session.dropFirst("session:".count)) : session
+    /// Rex's tab title: the window's label when a person set one, else
+    /// the focused pane's title ("zsh ~/Downloads").
+    static func tabTitle(_ window: KoreWindowView, in model: WorkspaceModel) -> String {
+        if !WorkspaceModel.isDefaultWindowLabel(window) { return window.label }
+        guard let focused = window.focusedBlockID ?? window.blockIDs.first else { return window.label }
+        return PaneTitle.headerTitle(model.block(focused), fallback: window.label)
     }
 
     /// "<focused tab title> - <session label>", Rex's window title.
     static func windowTitle(_ model: WorkspaceModel) -> String {
-        guard model.connected, let id = model.selectedBlock, let block = model.block(id) else { return "Kore" }
-        return "\(tabTitle(block, fallback: id)) - \(sessionLabel(block.sessionID, in: model))"
+        guard model.connected, let session = model.selectedSession, let window = model.selectedWindow else { return "Kore" }
+        return "\(tabTitle(window, in: model)) - \(model.sessionLabel(session))"
     }
 
     static func hostCount(_ model: WorkspaceModel) -> Int { model.host == nil ? 0 : 1 }
@@ -436,7 +421,7 @@ private struct SessionHeaderRow: View {
 
     var body: some View {
         let collapsed = shell.collapsedSessions.contains(session)
-        let label = SidebarText.sessionLabel(session, in: model)
+        let label = model.sessionLabel(session)
         let help = collapsed ? "Expand Session" : "Collapse Session"
         HStack(spacing: 2) {
             Text(label)
@@ -446,8 +431,7 @@ private struct SessionHeaderRow: View {
                 .padding(.leading, 8)
             Spacer(minLength: 0)
             ToolbarIconButton(symbol: "plus", title: "New Tab", width: 22, height: 16, symbolSize: 11) {
-                model.select(session: session)
-                WorkspaceActions.shared.perform("client.tab.new")
+                Task { await model.newTab(in: session) }
             }
             .disabled(!model.connected)
             .opacity(hovering ? 1 : 0)
@@ -472,24 +456,26 @@ private struct SessionHeaderRow: View {
     }
 }
 
-/// A tab row: glyph and one "<process> <cwd>" title in a 222x32 capsule.
-/// Hover shows a capsule, a Close Tab button and, after about 2 s, a
-/// preview with the full title. The selected row is a glass capsule.
+/// A tab row: one window of the session, with the focused pane's glyph
+/// and title in a 222x32 capsule. Hover shows a capsule, a Close Tab
+/// button and, after about 2 s, a preview with the full title. The
+/// selected row (the shown window) is a glass capsule.
 struct TabRow: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
-    let blockID: String
+    let tab: KoreTabRef
     var twoLine = false
     @State private var hovering = false
 
     var body: some View {
-        let block = model.block(blockID)
-        let selected = model.selectedBlock == blockID
-        let title = SidebarText.tabTitle(block, fallback: blockID)
-        let state = ActivityState(block: block)
+        let window = model.window(tab)
+        let focused = (window?.focusedBlockID ?? window?.blockIDs.first).flatMap(model.block)
+        let selected = model.selectedTab == tab
+        let title = window.map { SidebarText.tabTitle($0, in: model) } ?? tab.windowID
+        let state = ActivityState(window: window, in: model)
         HStack(spacing: 6) {
-            Image(systemName: PaneTitle.glyph(block))
+            Image(systemName: PaneTitle.glyph(focused))
                 .font(.system(size: 12))
                 .foregroundStyle(theme.secondaryText)
                 .frame(width: 16, height: 16)
@@ -500,7 +486,7 @@ struct TabRow: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if twoLine {
-                    Text(subtitle(block, state: state))
+                    Text([model.sessionLabel(tab.sessionID), state?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.system(size: 11))
                         .foregroundStyle(theme.secondaryText)
                         .lineLimit(1)
@@ -510,8 +496,7 @@ struct TabRow: View {
             if hovering {
                 ToolbarIconButton(symbol: "xmark", title: "Close Tab",
                                   tooltip: "Close Tab", width: 16, height: 16, symbolSize: 9) {
-                    model.select(block: blockID)
-                    WorkspaceActions.shared.perform("client.tab.close")
+                    Task { await model.closeTab(tab) }
                 }
             } else if let state, state != .idle {
                 ActivityBadge(state: state)
@@ -525,10 +510,7 @@ struct TabRow: View {
                 .padding(.vertical, -1)
         }
         .contentShape(Rectangle())
-        .onTapGesture {
-            if let session = block?.sessionID, session != model.selectedSession { model.select(session: session) }
-            model.select(block: blockID)
-        }
+        .onTapGesture { model.select(tab: tab) }
         .rexPreview(title)
         .onHover { hovering = $0 }
         .accessibilityElement(children: .combine)
@@ -537,12 +519,7 @@ struct TabRow: View {
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .padding(.horizontal, SidebarMetrics.capsuleInset)
         .padding(.bottom, SidebarMetrics.rowPitch - SidebarMetrics.rowHeight)
-        .contextMenu { SidebarMenus.TabRow(blockID: blockID) }
-    }
-
-    private func subtitle(_ block: KoreBlock?, state: ActivityState?) -> String {
-        let session = block.map { SidebarText.sessionLabel($0.sessionID, in: model) } ?? ""
-        return [session, state?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        .contextMenu { SidebarMenus.TabRow(tab: tab) }
     }
 }
 
@@ -574,8 +551,16 @@ private struct RowCapsule: View {
 enum ActivityState: Int, Comparable, CaseIterable {
     case blocked, error, done, working, idle
 
-    init?(block: KoreBlock?) {
-        switch block?.agent?.activity?.lowercased() {
+    /// The most urgent state of the window's panes (Rex badges a tab by
+    /// its panes' activity).
+    @MainActor init?(window: KoreWindowView?, in model: WorkspaceModel) {
+        guard let window else { return nil }
+        guard let state = window.blockIDs.compactMap({ ActivityState(block: model.block($0)) }).min() else { return nil }
+        self = state
+    }
+
+    init?(block: KorePaneInfo?) {
+        switch block?.activity?.lowercased() {
         case "blocked", "waiting", "needs_input": self = .blocked
         case "error", "failed": self = .error
         case "done", "finished", "complete": self = .done
@@ -625,7 +610,7 @@ private struct ActivityList: View {
     @Environment(\.koreTheme) private var theme
 
     var body: some View {
-        let items = model.tabOrder.map { id in (id, ActivityState(block: model.block(id)) ?? .idle) }
+        let items = model.tabOrder.map { tab in (tab, ActivityState(window: model.window(tab), in: model) ?? .idle) }
         let groups = ActivityState.allCases.filter { state in items.contains { $0.1 == state } }
         if items.isEmpty {
             Text("No Activity").font(.system(size: 12)).foregroundStyle(theme.tertiaryText)
@@ -635,8 +620,8 @@ private struct ActivityList: View {
             let key = "activity:\(state.title)"
             ActivityGroupHeader(title: state.title, key: key, first: index == 0)
             if !shell.collapsedSessions.contains(key) {
-                ForEach(items.filter { $0.1 == state }.map(\.0), id: \.self) { id in
-                    TabRow(blockID: id, twoLine: true)
+                ForEach(items.filter { $0.1 == state }.map(\.0), id: \.self) { tab in
+                    TabRow(tab: tab, twoLine: true)
                 }
             }
         }

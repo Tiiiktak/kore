@@ -22,31 +22,56 @@ struct KoreUIPrompt: Identifiable, Equatable {
     var kind: String
 }
 
+/// What the shell shows for one placed block: where it is in the v2.1
+/// object model, its label, and what its terminal reports (OSC title and
+/// working directory, program status).
+struct KorePaneInfo: Equatable {
+    let id: String
+    let sessionID: String
+    let windowID: String
+    let layerKind: KoreLayerKind
+    /// The block's label; `isCustomLabel` says whether a person set it.
+    let label: String
+    let isCustomLabel: Bool
+    let flavor: String
+    /// OSC 0/2 title and OSC 7 directory from the terminal stream.
+    let title: String
+    let cwd: String
+    /// `program_status` activity, nil when the program reported none.
+    let activity: String?
+    let reachable: Bool
+}
+
+/// A tab row: one window of a session (Rex: Session → Tab).
+struct KoreTabRef: Hashable {
+    let sessionID: String
+    let windowID: String
+}
+
 @MainActor
 final class WorkspaceModel: ObservableObject {
     @Published var address = ""
     @Published var token = ""
     @Published var host: KoreHost?
-    @Published var blocks: [KoreBlock] = []
-    @Published var tree: KoreLayoutTree?
+    /// `session.list`, in the server's order.
+    @Published private(set) var sessionList: [KoreSessionSummary] = []
+    /// `session.view` per session; the highest revision seen wins.
+    @Published private(set) var views: [String: KoreSessionView] = [:]
     @Published var selectedSession: String?
     @Published var selectedBlock: String?
     @Published var error: String?
     @Published var busy = false
     @Published var connected = false
-    @Published var localZoom = false
     @Published private(set) var terminalState: KoreTerminalStreamController.State = .idle
-    @Published private(set) var terminalLayoutTree: KoreLayoutTree?
     @Published private(set) var terminalPanes: [String: KoreTerminalPaneState] = [:]
     @Published private(set) var terminalRTTms: Int?
     @Published private(set) var terminalShouldRetry = false
-    @Published private(set) var serverZoomedBlock: String?
-    @Published private(set) var undoCloseEntries: [KoreUndoCloseEntry] = []
     @Published var pendingPrompt: KoreUIPrompt?
     /// A paste waiting for the person's go-ahead ("Paste Unsafe Text?").
     @Published var unsafePaste: KoreUnsafePaste?
     @Published private(set) var lastOpenURL: URL?
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
+    private var api: KoreObjectAPI?
     private var resources: KoreResources?
     private var terminalStream: KoreTerminalStreamController?
     // Identity: each terminal stream controller gets a fresh client
@@ -70,37 +95,89 @@ final class WorkspaceModel: ObservableObject {
     private var terminalSizes: [String: (cols: Int, rows: Int)] = [:]
     private var terminalObservers: [AnyCancellable] = []
     private var generation = 0
+    /// Sessions whose view is being read, and those to read again after.
+    private var viewReads: Set<String> = []
+    private var viewRereads: Set<String> = []
+    private var pollTask: Task<Void, Never>?
+    /// How often views are read again when no event says so: changes made
+    /// while the event stream is down still arrive.
+    static let pollInterval: TimeInterval = 5
 
-    var sessions: [String] { Array(Set(blocks.map(\.sessionID))).sorted() }
-    var sessionBlocks: [KoreBlock] { blocks.filter { $0.sessionID == selectedSession } }
-    func block(_ id: String) -> KoreBlock? { blocks.first { $0.id == id } }
+    // MARK: Object model
 
-    /// The live terminal layout is authoritative once the WebSocket has
-    /// delivered a tree for the current connection. REST remains the initial
-    /// fallback while the terminal stream is connecting.
-    var effectiveLayoutTree: KoreLayoutTree? {
-        terminalLayoutTree ?? tree
+    /// Session IDs in sidebar order.
+    var sessions: [String] { sessionList.map(\.sessionID) }
+
+    func view(_ session: String?) -> KoreSessionView? { session.flatMap { views[$0] } }
+
+    func sessionLabel(_ session: String) -> String {
+        views[session]?.label.nonEmptyLabel ?? sessionList.first { $0.sessionID == session }?.label.nonEmptyLabel ?? session
     }
 
-    /// Today's v2.0 data as a v2.1 session view: the host's one layout
-    /// tree is one window with one tiled layer; blocks the tree doesn't
-    /// place are detached. Views draw through this until the v2.1 daemon
-    /// sends `session.view` itself.
-    var objectModel: KoreAdaptedObjectModel? {
-        guard let host else { return nil }
-        var adapted = KoreObjectModelAdapter.adapt(blocks: blocks, tree: effectiveLayoutTree, host: host)
-        // A zoom from the REST reply or the stream may be newer than the tree.
-        if let zoomed = effectiveZoomedBlock, !adapted.view.windows.isEmpty,
-           adapted.view.windows[0].layers.contains(where: { $0.layout?.contains(zoomed) == true }) {
-            adapted.view.windows[0].tiledZoomedBlockID = zoomed
-            adapted.view.windows[0].zoomedBlockID = zoomed
-        }
-        return adapted
+    /// The window the shell draws: the selected session's active window.
+    var selectedWindow: KoreWindowView? { view(selectedSession)?.activeWindow }
+
+    /// The windows of a session, in tab order.
+    func windows(in session: String) -> [KoreWindowView] { views[session]?.windows ?? [] }
+
+    /// Every tab in sidebar order, for `client.tab.next` and `.goto`.
+    var tabOrder: [KoreTabRef] {
+        sessions.flatMap { session in windows(in: session).map { KoreTabRef(sessionID: session, windowID: $0.windowID) } }
     }
 
+    var selectedTab: KoreTabRef? {
+        guard let session = selectedSession, let window = view(session)?.activeWindowID else { return nil }
+        return KoreTabRef(sessionID: session, windowID: window)
+    }
+
+    func window(_ tab: KoreTabRef) -> KoreWindowView? {
+        views[tab.sessionID]?.windows.first { $0.windowID == tab.windowID }
+    }
+
+    /// The zoomed pane of the shown window: the focused zoom, else the
+    /// tiled zoom behind a focused floating layer.
     var effectiveZoomedBlock: String? {
-        terminalLayoutTree?.zoomedBlock ?? serverZoomedBlock ?? tree?.zoomedBlock
+        guard let window = selectedWindow else { return nil }
+        return window.zoomedBlockID ?? window.tiledZoomedBlockID
     }
+
+    /// Panes in the shown window, every layer.
+    var selectedWindowPaneCount: Int { selectedWindow?.blockIDs.count ?? 0 }
+
+    func block(_ id: String) -> KorePaneInfo? {
+        for (session, view) in views {
+            for window in view.windows {
+                for layer in window.layers {
+                    guard let block = layer.blocks.first(where: { $0.blockID == id }) else { continue }
+                    return info(block, session: session, window: window.windowID, layer: layer.kind)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func info(_ block: KoreBlockView, session: String, window: String, layer: KoreLayerKind) -> KorePaneInfo {
+        let pane = terminalPanes[block.blockID]
+        let activity = pane?.programStatus.records.isEmpty == false ? pane?.programStatus.activity : nil
+        return KorePaneInfo(id: block.blockID, sessionID: session, windowID: window, layerKind: layer,
+                            label: block.label, isCustomLabel: !Self.isDefaultBlockLabel(block),
+                            flavor: block.flavor, title: pane?.viewport.title ?? "", cwd: pane?.viewport.cwd ?? "",
+                            activity: activity, reachable: block.isReachable)
+    }
+
+    /// A block's label starts as its flavor's short name ("shell"), and an
+    /// empty set gives `Block 89abcdef` (PROTOCOL_V2.md, Entities and IDs).
+    static func isDefaultBlockLabel(_ block: KoreBlockView) -> Bool {
+        let short = block.flavor.split(separator: ".").last.map(String.init) ?? ""
+        return block.label.isEmpty || block.label == short || block.label == KoreDefaultLabel.make("Block", block.blockID)
+    }
+
+    /// A window's label defaults to `Window 89abcdef` from its ID.
+    static func isDefaultWindowLabel(_ window: KoreWindowView) -> Bool {
+        window.label.isEmpty || window.label == KoreDefaultLabel.make("Window", window.windowID)
+    }
+
+    // MARK: Connection
 
     func connect() async {
         guard !busy else { return }
@@ -109,26 +186,29 @@ final class WorkspaceModel: ObservableObject {
             error = "请输入有效的 HTTP 或 HTTPS 地址。"; return
         }
         generation += 1
-        resources = nil; host = nil; blocks = []; tree = nil
-        selectedSession = nil; selectedBlock = nil; connected = false; localZoom = false
+        api = nil; resources = nil; host = nil; sessionList = []; views = [:]
+        selectedSession = nil; selectedBlock = nil; connected = false
         let current = generation
         // Never send the token to a server reached via an HTTP redirect.
         let config = URLSessionConfiguration.ephemeral
         let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
-        let client = KoreResources(http: KoreHTTPClient(endpoint: endpoint, session: session))
+        let http = KoreHTTPClient(endpoint: endpoint, session: session)
+        let client = KoreObjectAPI(http: http)
+        let resources = KoreResources(http: http)
         busy = true; error = nil
         do {
-            async let newHost = client.host()
-            async let newBlocks = client.blocks()
-            async let newTree = client.layoutTree()
-            let result = try await (newHost, newBlocks, newTree)
+            let list = try await client.sessions()
+            var read: [String: KoreSessionView] = [:]
+            for summary in list {
+                if let view = try? await client.view(session: summary.sessionID) { read[summary.sessionID] = view }
+            }
+            let newHost = try? await resources.host()
             guard generation == current else { return }
-            host = result.0; blocks = result.1; tree = result.2
-            resources = client; connected = true
-            serverZoomedBlock = result.2.zoomedBlock
+            host = newHost; sessionList = list; views = read
+            api = client; self.resources = resources; connected = true
             reconcileSelection(synchronizeStream: false)
             startTerminalStream(endpoint: endpoint)
-            await refreshUndoClose()
+            startPolling()
         } catch {
             guard generation == current else { return }
             self.error = Self.message(error)
@@ -136,11 +216,6 @@ final class WorkspaceModel: ObservableObject {
         if generation == current { busy = false }
     }
 
-    /// Connects at launch when the `KoreAutoConnectURL` default is set, e.g.
-    /// `-KoreAutoConnectURL http://127.0.0.1:18298 -KoreAutoConnectTokenFile
-    /// /path/to/token`. The token is read from the file named by
-    /// `KoreAutoConnectTokenFile` so it never appears in arguments or
-    /// defaults; it is kept only for this run, like a typed token.
     /// Connects at launch, for development and end-to-end checks:
     /// `-KoreAutoConnectURL http://127.0.0.1:18298 -KoreAutoConnectTokenFile
     /// /path/to/token`. See `KoreAutoConnect` for what is accepted. Runs at
@@ -159,80 +234,365 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    /// Reads the session list and every session's view again.
     func refresh() async {
-        guard let resources, !busy else { return }
+        guard let api else { return }
         let current = generation
-        busy = true; error = nil
         do {
-            async let newHost = resources.host()
-            async let newBlocks = resources.blocks()
-            async let newTree = resources.layoutTree()
-            let result = try await (newHost, newBlocks, newTree)
+            let list = try await api.sessions()
             guard generation == current else { return }
-            host = result.0; blocks = result.1; tree = result.2
-            serverZoomedBlock = result.2.zoomedBlock
-            reconcileSelection(synchronizeStream: false)
-            synchronizeTerminalStream()
-            await refreshUndoClose()
+            applySessionList(list)
+            for session in list.map(\.sessionID) { await readView(session) }
         } catch {
             guard generation == current else { return }
             self.error = Self.message(error)
         }
-        if generation == current { busy = false }
-    }
-
-    func split(block id: String, direction: String) async {
-        guard let resources, !busy else { return }
-        let current = generation
-        busy = true; error = nil
-        do {
-            let result = try await resources.split(KoreSplitRequest(dir: direction, blockID: id))
-            guard current == generation else { return }
-            tree = result.tree
-            if let created = result.createdBlock { blocks.removeAll { $0.id == created.id }; blocks.append(created); selectedSession = created.sessionID; selectedBlock = created.id }
-            busy = false
-            synchronizeTerminalStream()
-            await refresh()
-            // The daemon may have moved focus as part of the split; mirror it
-            // over the terminal stream when the socket is already open.
-            if let created = result.createdBlock {
-                terminalStream?.select(block: created.id)
-            }
-        } catch {
-            guard current == generation else { return }
-            self.error = Self.message(error); busy = false
-        }
     }
 
     func disconnect() {
-        generation += 1; resources = nil; host = nil; blocks = []; tree = nil
+        generation += 1; api = nil; resources = nil; host = nil; sessionList = []; views = [:]
+        pollTask?.cancel(); pollTask = nil
         terminalStream?.stop()
         terminalStream = nil
-        terminalLayoutTree = nil
         terminalObservers.removeAll()
         terminalState = .idle
-        terminalLayoutTree = nil
         terminalPanes = [:]
         terminalSizes = [:]
         terminalRTTms = nil
         terminalShouldRetry = false
-        serverZoomedBlock = nil
-        undoCloseEntries = []
         pendingPrompt = nil
         lastOpenURL = nil
         terminalNotifications = []
         selectedSession = nil; selectedBlock = nil; connected = false; busy = false
-        token = ""; error = nil; localZoom = false
+        token = ""; error = nil
         Self.autoConnectUsed = true
     }
+
+    /// Reads `session.view` of `session`; one read per session at a time,
+    /// and one more after it when asked again meanwhile. A lower revision
+    /// than the one held is ignored (PROTOCOL_V2.md, `session_view_changed`).
+    private func readView(_ session: String) async {
+        guard let api else { return }
+        guard !viewReads.contains(session) else { viewRereads.insert(session); return }
+        viewReads.insert(session)
+        let current = generation
+        defer { if generation == current { viewReads.remove(session) } }
+        repeat {
+            viewRereads.remove(session)
+            do {
+                let view = try await api.view(session: session)
+                guard generation == current else { return }
+                apply(view)
+            } catch KoreAPIError.server(status: 404, _) {
+                guard generation == current else { return }
+                views[session] = nil
+                sessionList.removeAll { $0.sessionID == session }
+                reconcileSelection()
+                return
+            } catch {
+                return
+            }
+        } while viewRereads.contains(session) && generation == current
+    }
+
+    private func apply(_ view: KoreSessionView) {
+        if let held = views[view.sessionID], held.revision > view.revision { return }
+        if views[view.sessionID] != view { views[view.sessionID] = view }
+        if let index = sessionList.firstIndex(where: { $0.sessionID == view.sessionID }),
+           sessionList[index].label != view.label, !view.label.isEmpty {
+            sessionList[index].label = view.label
+        }
+        reconcileSelection()
+    }
+
+    private func applySessionList(_ list: [KoreSessionSummary]) {
+        guard list != sessionList else { return }
+        sessionList = list
+        let known = Set(list.map(\.sessionID))
+        views = views.filter { known.contains($0.key) }
+        reconcileSelection()
+    }
+
+    /// Events say what changed: re-read the views they touch and the
+    /// session list when it moved.
+    private func handle(_ events: [KoreControlEvent]) {
+        var reread: Set<String> = []
+        var listChanged = events.isEmpty
+        for event in events {
+            switch event.type {
+            case "session_created", "session_destroyed", "session_moved":
+                listChanged = true
+                if let id = event.sessionID, event.type == "session_created" { reread.insert(id) }
+            default:
+                if event.affectsLayout, let id = event.sessionID { reread.insert(id) }
+            }
+        }
+        if listChanged || !reread.isEmpty {
+            Task { [weak self] in
+                guard let self else { return }
+                if listChanged, let list = try? await self.api?.sessions() { self.applySessionList(list) }
+                let targets = listChanged ? Set(self.sessions) : reread
+                for session in targets { await self.readView(session) }
+            }
+        }
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        let interval = Self.pollInterval
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.connected else { return }
+                await self.refresh()
+            }
+        }
+    }
+
+    // MARK: Selection
+
+    /// Shows `session` in the window, at its active window.
     func select(session: String) {
-        selectedSession = session; selectedBlock = sessionBlocks.first?.id; localZoom = false
+        selectedSession = session
+        selectedBlock = view(session)?.activeWindow?.focusedBlockID
         synchronizeTerminalStream()
     }
+
+    /// Shows tab `tab` and makes it the session's active window
+    /// (`session.focus_window`: focus is shared session state).
+    func select(tab: KoreTabRef) {
+        selectedSession = tab.sessionID
+        if var view = views[tab.sessionID], view.activeWindowID != tab.windowID {
+            view.activeWindowID = tab.windowID
+            views[tab.sessionID] = view
+            mutate(tab.sessionID) { try await $0.focus(session: tab.sessionID, window: tab.windowID) }
+        }
+        selectedBlock = window(tab)?.focusedBlockID
+        synchronizeTerminalStream()
+    }
+
+    /// Focuses pane `block` (`session.focus_block`), which also makes its
+    /// window the active one.
     func select(block: String) {
         guard selectedBlock != block else { return }
         selectedBlock = block
+        if let info = self.block(block) {
+            selectedSession = info.sessionID
+            if var view = views[info.sessionID] {
+                view.activeWindowID = info.windowID
+                if let index = view.windows.firstIndex(where: { $0.windowID == info.windowID }) {
+                    view.windows[index].focusedBlockID = block
+                }
+                views[info.sessionID] = view
+            }
+            mutate(info.sessionID) { try await $0.focus(session: info.sessionID, block: block) }
+        }
         synchronizeTerminalStream()
+    }
+
+    // MARK: Mutations (PROTOCOL_V2.md, `POST /api/v2/call/<method>`)
+
+    /// Runs one call for `session`, shows its error, then reads the view.
+    private func mutate(_ session: String?, refreshList: Bool = false,
+                        _ body: @escaping (KoreObjectAPI) async throws -> Void) {
+        guard let api else { return }
+        let current = generation
+        Task { [weak self] in
+            do { try await body(api) } catch {
+                guard let self, self.generation == current else { return }
+                self.error = Self.message(error)
+            }
+            guard let self, self.generation == current else { return }
+            if refreshList, let list = try? await api.sessions() { self.applySessionList(list) }
+            if let session { await self.readView(session) }
+        }
+    }
+
+    /// `pane.split`: a new shell beside `id`; Rex's right/left/down/up.
+    func split(block id: String, direction: String) async {
+        guard let api, let info = block(id) else { return }
+        let (axis, side): (KoreSplitDirection, KoreSplitSide) = switch direction {
+        case "left": (.horizontal, .before)
+        case "down": (.vertical, .after)
+        case "up": (.vertical, .before)
+        default: (.horizontal, .after)
+        }
+        do {
+            let created = try await api.newSplit(session: info.sessionID, anchor: id, direction: axis, side: side)
+            await readView(info.sessionID)
+            if let created { selectedBlock = created; synchronizeTerminalStream() }
+        } catch {
+            self.error = Self.message(error)
+        }
+    }
+
+    func closeBlock(_ id: String) async {
+        guard let api, let info = block(id) else { return }
+        do {
+            try await api.closeBlock(session: info.sessionID, block: id)
+        } catch {
+            self.error = Self.message(error)
+        }
+        await readView(info.sessionID)
+    }
+
+    /// `session.zoom_block`, toggling the pane's zoom.
+    func zoom(block id: String?) async {
+        guard let api, let id, let info = block(id) else { return }
+        do {
+            try await api.zoom(session: info.sessionID, block: id)
+        } catch {
+            self.error = Self.message(error)
+        }
+        await readView(info.sessionID)
+    }
+
+    /// `session.float_block`: Rex floats a pane in a centred layer.
+    func float(block id: String) async {
+        guard let api, let info = block(id) else { return }
+        do {
+            try await api.floatBlock(session: info.sessionID, block: id, bounds: KoreRect(x: 0.2, y: 0.15, w: 0.6, h: 0.65))
+        } catch {
+            self.error = Self.message(error)
+        }
+        await readView(info.sessionID)
+    }
+
+    /// Moves the divider of split `id` to `ratio` (the share of its first
+    /// child) with `session.resize_pane`, naming a block on each side.
+    @discardableResult
+    func resizeSplit(id: String, ratio: Double) async -> Bool {
+        guard let api, let session = selectedSession, let window = selectedWindow else { return false }
+        for layer in window.layers {
+            guard let root = layer.layout, let split = Self.split(id, in: root),
+                  let before = split.before.blockIDs.last, let after = split.after.blockIDs.first else { continue }
+            do {
+                try await api.resizePane(session: session, direction: split.direction, before: before, after: after, ratio: ratio)
+                await readView(session)
+                return true
+            } catch {
+                self.error = Self.message(error)
+                return false
+            }
+        }
+        return false
+    }
+
+    static func split(_ id: String, in node: KoreViewLayoutNode) -> KoreViewSplit? {
+        guard let split = node.split else { return nil }
+        if split.splitID == id { return split }
+        return self.split(id, in: split.before) ?? self.split(id, in: split.after)
+    }
+
+    /// `pane.move`: puts the block on the `direction` side of `target`.
+    func moveBlock(_ id: String, beside target: String, direction: String) async {
+        guard let api, let info = block(id) else { return }
+        let (axis, side): (KoreSplitDirection, KoreSplitSide) = switch direction {
+        case "left": (.horizontal, .before)
+        case "up": (.vertical, .before)
+        case "down": (.vertical, .after)
+        default: (.horizontal, .after)
+        }
+        do {
+            try await api.moveBlock(session: info.sessionID, block: id, anchor: target, direction: axis, side: side)
+        } catch {
+            self.error = Self.message(error)
+        }
+        await readView(info.sessionID)
+    }
+
+    /// New Tab: a window with one shell in `session` (the selected one).
+    func newTab(in session: String? = nil) async {
+        guard let api, let session = session ?? selectedSession ?? sessions.first else {
+            await newSession(); return
+        }
+        do {
+            try await api.newWindow(session: session)
+            await readView(session)
+            selectedSession = session
+            selectedBlock = selectedWindow?.focusedBlockID
+            synchronizeTerminalStream()
+        } catch {
+            self.error = Self.message(error)
+        }
+    }
+
+    /// New Session: `session.create` with one shell, then shows it.
+    func newSession() async {
+        guard let api else { return }
+        do {
+            let id = try await api.createSession()
+            if let list = try? await api.sessions() { applySessionList(list) }
+            await readView(id)
+            select(session: id)
+        } catch {
+            self.error = Self.message(error)
+        }
+    }
+
+    func closeTab(_ tab: KoreTabRef) async {
+        guard let api else { return }
+        do {
+            try await api.closeWindow(session: tab.sessionID, window: tab.windowID)
+        } catch {
+            self.error = Self.message(error)
+        }
+        await readView(tab.sessionID)
+    }
+
+    func closeSession(_ session: String) async {
+        guard let api else { return }
+        do {
+            try await api.destroySession(session)
+        } catch {
+            self.error = Self.message(error)
+        }
+        if let list = try? await api.sessions() { applySessionList(list) }
+    }
+
+    /// Move Tab Up/Down: `session.move_window` one step.
+    func moveTab(_ tab: KoreTabRef, by step: Int) {
+        let ids = windows(in: tab.sessionID).map(\.windowID)
+        guard let index = ids.firstIndex(of: tab.windowID) else { return }
+        let target = index + step
+        guard ids.indices.contains(target) else { return }
+        // Before the window that will follow it; nil puts it last.
+        let before: String? = step < 0 ? ids[target] : (target + 1 < ids.count ? ids[target + 1] : nil)
+        mutate(tab.sessionID) { try await $0.moveWindow(session: tab.sessionID, window: tab.windowID, before: before) }
+    }
+
+    /// Move to Session: `session.transfer_window`.
+    func moveTab(_ tab: KoreTabRef, to session: String) {
+        mutate(tab.sessionID) { [weak self] api in
+            try await api.transferWindow(session: tab.sessionID, window: tab.windowID, to: session)
+            await self?.readView(session)
+            self?.select(session: session)
+        }
+    }
+
+    /// Move Session Up/Down: `session.move` one step.
+    func moveSession(_ session: String, by step: Int) {
+        let ids = sessions
+        guard let index = ids.firstIndex(of: session), ids.indices.contains(index + step) else { return }
+        let target = index + step
+        let before: String? = step < 0 ? ids[target] : (target + 1 < ids.count ? ids[target + 1] : nil)
+        mutate(nil, refreshList: true) { try await $0.moveSession(session, before: before) }
+    }
+
+    /// Rename Pane: `session.set_block_label`; empty restores the default.
+    func renameBlock(_ id: String, title: String) async {
+        guard let info = block(id) else { return }
+        mutate(info.sessionID) { try await $0.setLabel(session: info.sessionID, block: id, label: title) }
+    }
+
+    /// Rename Tab: `session.set_window_label`; empty restores the default.
+    func renameTab(_ tab: KoreTabRef, title: String) {
+        mutate(tab.sessionID) { try await $0.setLabel(session: tab.sessionID, window: tab.windowID, label: title) }
+    }
+
+    /// Rename Session: `session.set_label`; empty restores the server's.
+    func renameSession(_ session: String, title: String) {
+        mutate(session, refreshList: true) { try await $0.setLabel(session: session, label: title) }
     }
 
     func sendTerminalInput(blockID: String, bytes: Data, sequenced: Bool = true) {
@@ -358,155 +718,6 @@ final class WorkspaceModel: ObservableObject {
         terminalStream?.restart()
     }
 
-    func zoom(block id: String?) async {
-        guard let resources else { return }
-        do {
-            let result = try await resources.zoom(blockID: id)
-            serverZoomedBlock = result.zoomedBlock
-            if result.tree.revision >= (terminalLayoutTree?.revision ?? 0) {
-                // The stream will normally deliver the same tree; keeping the
-                // REST result as a fallback avoids a one-frame flicker.
-                terminalLayoutTree = result.tree
-            }
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
-
-    /// Moves the divider of split `id` to `ratio` (the share of its first
-    /// child). The v2.0 daemon resizes "the nearest ancestor split of a
-    /// block in a direction", so this picks a block whose nearest split in
-    /// that direction is this one. Returns false when no block qualifies
-    /// (both children are splits in the same direction).
-    @discardableResult
-    func resizeSplit(id: String, ratio: Double) async -> Bool {
-        guard let resources, let root = effectiveLayoutTree?.root,
-              let (direction, anchor) = Self.resizeAnchor(in: root, splitID: id) else { return false }
-        do {
-            let tree = try await resources.resizeLayout(blockID: anchor, dir: direction, ratio: ratio)
-            if tree.revision >= (terminalLayoutTree?.revision ?? 0) { terminalLayoutTree = tree }
-            return true
-        } catch {
-            self.error = Self.message(error)
-            return false
-        }
-    }
-
-    /// The direction of split `splitID` and a block it is the nearest
-    /// split of in that direction.
-    static func resizeAnchor(in node: KoreLayoutNode, splitID: String) -> (String, String)? {
-        func anchor(_ node: KoreLayoutNode, _ direction: String) -> String? {
-            switch node {
-            case .leaf(let id): return id
-            case let .split(_, d, _, a, b): return d == direction ? nil : (anchor(a, direction) ?? anchor(b, direction))
-            case .unknown: return nil
-            }
-        }
-        switch node {
-        case let .split(id, direction, _, a, b):
-            if id == splitID { return (anchor(a, direction) ?? anchor(b, direction)).map { (direction, $0) } }
-            return resizeAnchor(in: a, splitID: splitID) ?? resizeAnchor(in: b, splitID: splitID)
-        default:
-            return nil
-        }
-    }
-
-    /// Starts a new shell. The v2.0 daemon has one layout per host, so
-    /// this is how New Tab and New Session behave until v2.1 windows land.
-    /// v2.0 has one window per session, so each pane is a tab row in the
-    /// sidebar, in layout order.
-    func tabs(in session: String) -> [String] {
-        let ids = blocks.filter { $0.sessionID == session }.map(\.id)
-        guard let root = effectiveLayoutTree?.root else { return ids }
-        let ordered = Self.leaves(of: root).filter(ids.contains)
-        return ordered + ids.filter { !ordered.contains($0) }
-    }
-
-    /// Every tab in sidebar order, for `client.tab.next` and `.goto`.
-    var tabOrder: [String] { sessions.flatMap(tabs(in:)) }
-
-    /// `pane.move`: puts the block on the `direction` side of `target`.
-    func moveBlock(_ id: String, beside target: String, direction: String) async {
-        guard let resources else { return }
-        do {
-            let tree = try await resources.moveBlock(blockID: id, targetBlockID: target, dir: direction)
-            if tree.revision >= (terminalLayoutTree?.revision ?? 0) { terminalLayoutTree = tree }
-            await refresh()
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
-
-    func createBlock(cwd: String? = nil) async {
-        guard let resources else { return }
-        do {
-            let block = try await resources.createBlock(KoreCreateBlock(cwd: cwd))
-            blocks.removeAll { $0.id == block.id }
-            blocks.append(block)
-            selectedSession = block.sessionID
-            selectedBlock = block.id
-            synchronizeTerminalStream()
-            await refresh()
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
-
-    func closeBlock(_ id: String) async {
-        guard let resources else { return }
-        do {
-            _ = try await resources.undoClose(action: "close", name: id, undoableForSecs: 60)
-            await refresh()
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
-
-    func restoreUndoClose(_ entry: KoreUndoCloseEntry) async {
-        guard let resources else { return }
-        do {
-            let result = try await resources.undoClose(action: "restore", undoID: entry.undoID)
-            if let block = result.block ?? result.session {
-                if !blocks.contains(where: { $0.id == block.id }) { blocks.append(block) }
-                selectedSession = block.sessionID
-                selectedBlock = block.id
-            }
-            await refresh()
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
-
-    func refreshUndoClose() async {
-        guard let resources else { return }
-        do {
-            let data = try await resources.http.send(path: "/api/v2/undo-close")
-            undoCloseEntries = try JSONDecoder().decode(UndoCloseListResponse.self, from: data).entries
-        } catch {
-            // Undo-close is an enhancement; a failure must not poison the main
-            // workspace error banner.
-        }
-    }
-
-    func sendText(to blockID: String, text: String) async {
-        guard let resources else { return }
-        do {
-            try await resources.sendInput(name: blockID, text: text)
-        } catch {
-            self.error = Self.message(error)
-        }
-    }
-
-    func capture(blockID: String, lines: Int = 200) async -> KoreBlockCapture? {
-        guard let resources else { return nil }
-        do {
-            return try await resources.captureBlock(name: blockID, lines: lines)
-        } catch {
-            self.error = Self.message(error)
-            return nil
-        }
-    }
-
     func openURL(_ url: URL) {
         lastOpenURL = url
         #if canImport(UIKit)
@@ -539,8 +750,13 @@ final class WorkspaceModel: ObservableObject {
         let stream = KoreTerminalStreamController(endpoint: endpoint,
                                                   identity: KoreClientIdentity.process(kind: Self.clientKind),
                                                   clientKind: Self.clientKind, session: session,
-                                                  frameScheduler: KoreDisplayFrameClock())
+                                                  frameScheduler: KoreDisplayFrameClock(),
+                                                  readsLayoutTree: false)
         terminalStream = stream
+        stream.onControlEvents = { [weak self, weak stream] events in
+            guard let self, self.terminalStream === stream else { return }
+            self.handle(events)
+        }
         terminalObservers = [
             stream.$state.sink { [weak self, weak stream] state in
                 guard self?.terminalStream === stream else { return }
@@ -550,14 +766,6 @@ final class WorkspaceModel: ObservableObject {
                 } else if case .open = state {
                     self?.terminalShouldRetry = false
                 }
-            },
-            stream.$layoutTree.sink { [weak self, weak stream] tree in
-                guard self?.terminalStream === stream else { return }
-                self?.terminalLayoutTree = tree
-                if let zoomed = tree?.zoomedBlock, !zoomed.isEmpty {
-                    self?.serverZoomedBlock = zoomed
-                }
-                self?.synchronizeTerminalStream()
             },
             stream.$panes.sink { [weak self, weak stream] panes in
                 guard let self, self.terminalStream === stream else { return }
@@ -578,15 +786,15 @@ final class WorkspaceModel: ObservableObject {
         stream.start()
     }
 
-    /// Tracks every pane the current view shows, so split panes stay live
-    /// and keep their engines while focus moves between them; panes of
-    /// closed blocks or other sessions are dropped. The selected pane gets
-    /// the daemon's priority tier.
+    /// Tracks every pane of the shown window, every layer, so split and
+    /// floating panes stay live while focus moves between them (Rex: all
+    /// visible panes are live); panes of other windows are dropped. The
+    /// selected pane gets the daemon's priority tier.
     private func synchronizeTerminalStream() {
         guard connected, let terminalStream else { return }
-        let known = Set(blocks.map(\.id))
+        let tracked = selectedWindow?.blockIDs ?? []
+        let known = Set(views.values.flatMap { $0.windows.flatMap(\.blockIDs) })
         terminalSizes = terminalSizes.filter { known.contains($0.key) }
-        let tracked = visibleTerminalBlocks()
         terminalStream.setTrackedBlocks(tracked)
         for id in tracked {
             if let size = terminalSizes[id] { terminalStream.reportViewportSize(blockID: id, cols: size.cols, rows: size.rows) }
@@ -594,44 +802,24 @@ final class WorkspaceModel: ObservableObject {
         terminalStream.select(block: selectedBlock)
     }
 
-    /// Blocks drawn by `WorkspaceContent` for the current state, in layout order.
-    private func visibleTerminalBlocks() -> [String] {
-        // Zooming (server or local) only hides the other panes; they stay
-        // tracked so unzooming shows them without a fresh snapshot.
-        let sessionIDs = Set(sessionBlocks.map(\.id))
-        var blocks: [String] = []
-        if let root = effectiveLayoutTree?.root {
-            let leaves = Self.leaves(of: root)
-            if let selected = selectedBlock, leaves.contains(selected) {
-                // The v2.0 tree is one per host and holds blocks of many
-                // sessions; the shell draws it whole, and every visible
-                // pane streams (Rex: all visible panes are live).
-                let known = Set(self.blocks.map(\.id))
-                blocks = leaves.filter { known.contains($0) }
-            } else {
-                blocks = leaves.filter { sessionIDs.contains($0) }
-            }
-        }
-        if blocks.isEmpty { blocks = sessionBlocks.map(\.id) }
-        if let zoomed = effectiveZoomedBlock, sessionIDs.contains(zoomed), !blocks.contains(zoomed) { blocks.append(zoomed) }
-        return blocks
-    }
-
-    private static func leaves(of node: KoreLayoutNode) -> [String] {
-        switch node {
-        case let .leaf(id): return [id]
-        case let .split(_, _, _, a, b): return leaves(of: a) + leaves(of: b)
-        case .unknown: return []
-        }
-    }
-
+    /// Keeps the selection on something that exists: the selected session,
+    /// else the first; its active window's focused pane, else the first.
+    /// The server's focus wins once its view arrives.
     private func reconcileSelection(synchronizeStream: Bool = true) {
-        if !sessions.contains(selectedSession ?? "") { selectedSession = sessions.first }
-        if !sessionBlocks.contains(where: { $0.id == selectedBlock }) { selectedBlock = sessionBlocks.first?.id }
-        if synchronizeStream {
-            synchronizeTerminalStream()
+        if !sessions.contains(selectedSession ?? "") {
+            // A session with a window to show, as Rex opens on one.
+            selectedSession = sessions.first { views[$0]?.activeWindow != nil } ?? sessions.first
         }
+        let window = selectedWindow
+        let ids = window?.blockIDs ?? []
+        if let focused = window?.focusedBlockID, ids.contains(focused) {
+            if selectedBlock != focused { selectedBlock = focused }
+        } else if !ids.contains(selectedBlock ?? "") {
+            selectedBlock = ids.first
+        }
+        if synchronizeStream { synchronizeTerminalStream() }
     }
+
     private static func message(_ error: Error) -> String {
         if let api = error as? KoreAPIError {
             switch api {
@@ -643,15 +831,10 @@ final class WorkspaceModel: ObservableObject {
         return error.localizedDescription
     }
 
-    private struct UndoCloseListResponse: Decodable {
-        let entries: [KoreUndoCloseEntry]
-        enum CodingKeys: String, CodingKey { case entries, items }
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            entries = try c.decodeIfPresent([KoreUndoCloseEntry].self, forKey: .entries)
-                ?? c.decode([KoreUndoCloseEntry].self, forKey: .items)
-        }
-    }
+}
+
+private extension String {
+    var nonEmptyLabel: String? { isEmpty ? nil : self }
 }
 
 final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {

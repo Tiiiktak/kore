@@ -489,6 +489,19 @@ public struct KoreListBlocksResponse: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Labels
+
+/// The labels the server gives windows and blocks that have none.
+public enum KoreDefaultLabel {
+    /// Rust `default_label`: the prefix and the last eight hex digits of
+    /// the ID's body ("Window 89abcdef", "Block 89abcdef").
+    public static func make(_ prefix: String, _ id: String) -> String {
+        let body = id.firstIndex(of: ":").map { id[id.index(after: $0)...] } ?? Substring(id)
+        let hex = body.filter(\.isHexDigit).lowercased()
+        return "\(prefix) \(hex.suffix(8))"
+    }
+}
+
 // MARK: - Helpers
 
 /// Immutable heap box that breaks the node/split recursion while keeping value semantics.

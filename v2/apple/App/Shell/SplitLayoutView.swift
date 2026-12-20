@@ -117,9 +117,7 @@ struct WindowLayoutView: View {
     }
 
     private static func split(_ id: String, in node: KoreViewLayoutNode) -> KoreViewSplit? {
-        guard let split = node.split else { return nil }
-        if split.splitID == id { return split }
-        return self.split(id, in: split.before) ?? self.split(id, in: split.after)
+        WorkspaceModel.split(id, in: node)
     }
 
     /// The leaf next to the divider: the last one before it, the first after it.
@@ -241,15 +239,4 @@ enum WindowRatio {
     }
 }
 
-/// Pure helpers over the v2.0 split tree.
-enum SplitTree {
-    /// Leaves in layout order (left to right, top to bottom).
-    static func leaves(_ node: KoreLayoutNode) -> [String] {
-        switch node {
-        case .leaf(let id): return [id]
-        case let .split(_, _, _, a, b): return leaves(a) + leaves(b)
-        case .unknown: return []
-        }
-    }
-}
 #endif

@@ -2,6 +2,7 @@
 import SwiftUI
 import KoreDesign
 import KoreWorkbench
+import KoreProtocol
 
 /// Rex's sidebar context menus, item for item
 /// (`research/rex-ui-compare/rex-ax-08-*.txt`): the tab row, the session
@@ -15,10 +16,10 @@ enum SidebarMenus {
     /// runs them on the clicked row, so the row is selected first.
     struct TabRow: View {
         @EnvironmentObject private var model: WorkspaceModel
-        let blockID: String
+        let tab: KoreTabRef
 
         var body: some View {
-            let select = { model.select(block: blockID) }
+            let select = { model.select(tab: tab) }
             ActionItem("client.tab.rename", title: "Rename Tab…", before: select)
             ActionItem("client.tab.mute", title: "Mute Tab", before: select)
             ActionItem("client.tab.unread", title: "Mark as Unread", before: select)
@@ -26,13 +27,11 @@ enum SidebarMenus {
             ActionItem("client.tab.move.backward", title: "Move Tab Up", before: select)
             ActionItem("client.tab.move.forward", title: "Move Tab Down", before: select)
             Menu("Move to Session") {
-                let own = model.block(blockID)?.sessionID
-                ForEach(model.sessions.filter { $0 != own }, id: \.self) { session in
-                    // `client.tab.move` with a session target has no
-                    // backend in v2.0 (one block per session).
-                    Button(SidebarText.sessionLabel(session, in: model)) {}.disabled(true)
+                ForEach(model.sessions.filter { $0 != tab.sessionID }, id: \.self) { session in
+                    Button(model.sessionLabel(session)) { model.moveTab(tab, to: session) }
                 }
             }
+            .disabled(model.sessions.count < 2)
             Divider()
             ActionItem("client.tab.close", title: "Close Tab", before: select)
         }
@@ -46,13 +45,14 @@ enum SidebarMenus {
 
         var body: some View {
             let select = { model.select(session: session) }
+            let index = model.sessions.firstIndex(of: session) ?? 0
             ActionItem("client.tab.new", title: "New Tab in Session", before: select, showsShortcut: false)
             Divider()
             ActionItem("session.rename", title: "Rename Session…", before: select)
             Button("Copy Session Link") {}.disabled(true)
             Divider()
-            Button("Move Session Up") {}.disabled(true)
-            Button("Move Session Down") {}.disabled(true)
+            Button("Move Session Up") { model.moveSession(session, by: -1) }.disabled(index == 0)
+            Button("Move Session Down") { model.moveSession(session, by: 1) }.disabled(index >= model.sessions.count - 1)
             Divider()
             ActionItem("session.close", title: "Close Session", before: select)
         }

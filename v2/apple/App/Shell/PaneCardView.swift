@@ -25,7 +25,7 @@ struct PaneCardView: View {
     @State private var hovering = false
 
     private var isFocused: Bool { model.selectedBlock == id }
-    private var block: KoreBlock? { model.block(id) }
+    private var block: KorePaneInfo? { model.block(id) }
     private var glass: Bool { fill.terminalIsClear }
     private var radius: CGFloat { density.paneRadius }
 
@@ -407,26 +407,27 @@ private struct PaneHeaderButton: View {
 
 /// What a pane shows as its title, cwd and glyph.
 enum PaneTitle {
-    static func title(_ block: KoreBlock?, fallback: String) -> String {
+    /// The program's title (OSC 0/2) when it set one, else the block's label.
+    static func title(_ block: KorePaneInfo?, fallback: String) -> String {
         guard let block else { return fallback }
-        if let custom = block.customTitle, !custom.isEmpty { return custom }
+        if block.isCustomLabel { return block.label }
         if !block.title.isEmpty { return block.title }
-        if let fg = block.fgProcess, !fg.isEmpty { return fg }
-        return block.name.isEmpty ? fallback : block.name
+        return block.label.isEmpty ? fallback : block.label
     }
 
     /// The header's one string, as Rex shows it: "zsh ~/path", or the
-    /// custom title alone when the pane was renamed.
-    static func headerTitle(_ block: KoreBlock?, fallback: String) -> String {
-        if let custom = block?.customTitle, !custom.isEmpty { return custom }
+    /// custom label alone when the pane was renamed.
+    static func headerTitle(_ block: KorePaneInfo?, fallback: String) -> String {
+        if let block, block.isCustomLabel { return block.label }
         let title = title(block, fallback: fallback)
         guard let cwd = cwd(block), !title.contains(cwd) else { return title }
         return "\(title) \(cwd)"
     }
 
-    /// The cwd with a home directory shortened to `~`, as Rex shows it.
-    static func cwd(_ block: KoreBlock?) -> String? {
-        guard let cwd = block?.cwd, !cwd.isEmpty else { return nil }
+    /// The cwd (OSC 7) with a home directory shortened to `~`, as Rex shows it.
+    static func cwd(_ block: KorePaneInfo?) -> String? {
+        guard var cwd = block?.cwd, !cwd.isEmpty else { return nil }
+        if let url = URL(string: cwd), url.scheme == "file" { cwd = url.path }
         return abbreviate(cwd)
     }
 
@@ -441,8 +442,9 @@ enum PaneTitle {
     }
 
     /// SF Symbols stand in for Rex's program glyph set.
-    static func glyph(_ block: KoreBlock?) -> String {
-        let program = (block?.agent?.provider ?? block?.fgProcess ?? "").lowercased()
+    static func glyph(_ block: KorePaneInfo?) -> String {
+        // The program is the title's first word ("zsh ~", "vim notes.md").
+        let program = (block?.title.split(separator: " ").first.map(String.init) ?? "").lowercased()
         switch program {
         case let p where ["claude", "codex", "agy", "gemini", "opencode", "cursor", "pi"].contains(where: p.contains):
             return "sparkles"

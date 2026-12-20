@@ -3,6 +3,7 @@ import AppKit
 import SwiftUI
 import KoreDesign
 import KoreWorkbench
+import KoreProtocol
 
 /// What the palette panel shows. Rex uses one panel (`CommandPalettePanel`)
 /// for the command palette, Change Session, the Add Remote Host address
@@ -11,10 +12,16 @@ enum PaletteMode: Equatable {
     case commands
     case sessions
     case address
-    case rename(blockID: String, kind: PaletteRenameKind)
+    case rename(PaletteRenameTarget)
 }
 
-enum PaletteRenameKind: Equatable { case pane, tab }
+/// What a rename field renames: a pane (`session.set_block_label`), a tab
+/// (`session.set_window_label`) or a session (`session.set_label`).
+enum PaletteRenameTarget: Equatable {
+    case pane(blockID: String)
+    case tab(KoreTabRef)
+    case session(String)
+}
 
 /// Rex 1.0.1's panel, measured from the AX tree and 2x captures
 /// (`research/rex-ui-compare/rex-ax-05-*.txt`, `rex-ax-02-addremotehost.txt`,
@@ -64,8 +71,8 @@ final class PaletteState: ObservableObject {
         case .commands: return "Search Commands"
         case .sessions: return "Change Session"
         case .address: return "ssh://me@host, https://host, /sock"
-        case .rename(let id, let kind):
-            return PaletteContent.currentTitle(of: id) ?? (kind == .pane ? "Pane Title" : "Tab Title")
+        case .rename(let target):
+            return PaletteContent.currentTitle(of: target)
         }
     }
 
@@ -119,9 +126,9 @@ final class PaletteState: ObservableObject {
                 message = (problem, true)
             }
             return
-        case .rename(let id, _) where !text.isEmpty:
+        case .rename(let target) where !text.isEmpty:
             PalettePanelController.shared.dismiss()
-            PaletteContent.rename(id, to: text)
+            PaletteContent.rename(target, to: text)
             return
         default:
             break
@@ -163,8 +170,8 @@ enum PaletteContent {
         case .commands: return commandRows(query: query)
         case .sessions: return sessionRows(query: query)
         case .address: return []
-        case .rename(let id, _):
-            return [PaletteRow(id: "restore", title: "Restore Default Title") { rename(id, to: "") }]
+        case .rename(let target):
+            return [PaletteRow(id: "restore", title: "Restore Default Title") { rename(target, to: "") }]
         }
     }
 
@@ -243,7 +250,7 @@ enum PaletteContent {
         guard let model = WorkspaceActions.shared.model, model.connected else { return [] }
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         return model.sessions.compactMap { session -> PaletteRow? in
-            let label = SidebarText.sessionLabel(session, in: model)
+            let label = model.sessionLabel(session)
             if !q.isEmpty, score(q, title: label.lowercased(), extra: session.lowercased()) == nil { return nil }
             return PaletteRow(id: session, title: label, checked: session == model.selectedSession) {
                 WorkspaceActions.shared.switchSession(to: session)
@@ -253,15 +260,23 @@ enum PaletteContent {
 
     // Rename
 
-    static func currentTitle(of blockID: String) -> String? {
-        guard let block = WorkspaceActions.shared.model?.block(blockID) else { return nil }
-        if let custom = block.customTitle, !custom.isEmpty { return custom }
-        return block.title.isEmpty ? block.name : block.title
+    /// The field's placeholder: what the target is called now.
+    static func currentTitle(of target: PaletteRenameTarget) -> String {
+        guard let model = WorkspaceActions.shared.model else { return "Title" }
+        switch target {
+        case .pane(let id): return model.block(id).map { PaneTitle.headerTitle($0, fallback: id) } ?? "Pane Title"
+        case .tab(let tab): return model.window(tab).map { SidebarText.tabTitle($0, in: model) } ?? "Tab Title"
+        case .session(let id): return model.sessionLabel(id)
+        }
     }
 
-    static func rename(_ blockID: String, to title: String) {
+    static func rename(_ target: PaletteRenameTarget, to title: String) {
         guard let model = WorkspaceActions.shared.model else { return }
-        Task { await model.renameBlock(blockID, title: title) }
+        switch target {
+        case .pane(let id): Task { await model.renameBlock(id, title: title) }
+        case .tab(let tab): model.renameTab(tab, title: title)
+        case .session(let id): model.renameSession(id, title: title)
+        }
     }
 
     // Address

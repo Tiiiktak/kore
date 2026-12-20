@@ -26,12 +26,12 @@ struct WorkspaceView: View {
                 if !model.connected {
                     ContentUnavailableView("连接 Kore", systemImage: "server.rack", description: Text("输入 Kore v2 服务地址后查看主机与会话。"))
                         .overlay(alignment: .bottom) { Button("连接服务器") { showConnection = true }.padding(.bottom, 40) }
-                } else if model.sessionBlocks.isEmpty {
+                } else if model.selectedWindow == nil {
                     ContentUnavailableView("没有会话", systemImage: "terminal", description: Text("服务器没有可显示的终端。"))
                 } else {
                     WorkspaceContent()
                 }
-            }.navigationTitle(model.selectedSession ?? "工作区")
+            }.navigationTitle(model.selectedSession.map(model.sessionLabel) ?? "工作区")
                 .toolbar {
                     ToolbarItem { Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }.disabled(!model.connected || model.busy).help("刷新") }
                 }
@@ -61,15 +61,19 @@ struct Sidebar: View {
                     Label { VStack(alignment: .leading) { Text(host.label.isEmpty ? host.hostname : host.label); Text(host.online ? "在线" : "离线").font(.caption).foregroundStyle(.secondary) } } icon: { Image(systemName: "server.rack").foregroundStyle(host.online ? .green : .secondary) }
                 } else { Button("连接服务器") { showConnection = true } }
             }
-            Section("会话") {
-                ForEach(model.sessions, id: \.self) { session in
-                    Button { model.select(session: session) } label: {
-                        HStack { Image(systemName: "rectangle.stack"); Text(session).lineLimit(1); Spacer(); Text("\(model.blocks.filter { $0.sessionID == session }.count)").font(.caption).foregroundStyle(.secondary) }
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).listRowBackground(model.selectedSession == session ? Color.accentColor.opacity(0.2) : Color.clear)
+            // Session → Tab (window), as `session.view` lists them.
+            ForEach(model.sessions, id: \.self) { session in
+                Section(model.sessionLabel(session)) {
+                    ForEach(model.windows(in: session), id: \.windowID) { window in
+                        let tab = KoreTabRef(sessionID: session, windowID: window.windowID)
+                        Button { model.select(tab: tab) } label: {
+                            HStack { Image(systemName: "rectangle.stack"); Text(window.label).lineLimit(1); Spacer(); Text("\(window.blockIDs.count)").font(.caption).foregroundStyle(.secondary) }
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).listRowBackground(model.selectedTab == tab ? Color.accentColor.opacity(0.2) : Color.clear)
+                    }
                 }
-                if model.connected && model.sessions.isEmpty { Text("暂无会话").foregroundStyle(.secondary) }
             }
+            if model.connected && model.sessions.isEmpty { Text("暂无会话").foregroundStyle(.secondary) }
         }.listStyle(.sidebar)
     }
 }
@@ -79,7 +83,7 @@ struct WorkspaceContent: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) { Text(model.selectedSession ?? "会话").font(.headline); Text("实时终端流 · 本地选择").font(.caption).foregroundStyle(.secondary) }
+                VStack(alignment: .leading, spacing: 2) { Text(model.selectedWindow?.label ?? "会话").font(.headline); Text("实时终端流 · 本地选择").font(.caption).foregroundStyle(.secondary) }
                 Spacer()
                 TerminalStatusLabel()
                 if let zoomed = model.effectiveZoomedBlock, !zoomed.isEmpty {
@@ -104,7 +108,6 @@ struct WorkspaceContent: View {
                     }
                     .help(url.absoluteString)
                 }
-                Button { model.localZoom.toggle() } label: { Image(systemName: model.localZoom ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.help("在本地放大或恢复选中 pane")
             }.padding(12)
             Divider()
             if let notification = model.terminalNotifications.first {
@@ -121,74 +124,35 @@ struct WorkspaceContent: View {
                 .padding(.vertical, 5)
                 .background(.yellow.opacity(0.14))
             }
-            if let zoomed = model.effectiveZoomedBlock,
-              model.block(zoomed)?.sessionID == model.selectedSession {
+            if let zoomed = model.effectiveZoomedBlock {
                 PaneView(id: zoomed)
-            } else if model.localZoom, let id = model.selectedBlock {
-                PaneView(id: id)
-            } else if let root = model.effectiveLayoutTree?.root, containsSessionBlock(root) {
-                LayoutView(node: root, session: model.selectedSession ?? "")
-            } else {
-                ScrollView { LazyVStack(spacing: 1) { ForEach(model.sessionBlocks, id: \.id) { block in PaneView(id: block.id).frame(minHeight: 220) } } }
-            }
-            if !model.undoCloseEntries.isEmpty {
-                Divider()
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        Label("可恢复的关闭", systemImage: "arrow.uturn.backward")
-                            .font(.caption).foregroundStyle(.secondary)
-                        ForEach(model.undoCloseEntries, id: \.undoID) { entry in
-                            Button {
-                                Task { await model.restoreUndoClose(entry) }
-                            } label: {
-                                Label(entry.label.isEmpty ? entry.name : entry.label, systemImage: "arrow.uturn.backward")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("恢复已关闭的终端")
-                        }
+            } else if let window = model.selectedWindow {
+                // The tiled layer, then each normal floating layer below it.
+                VStack(spacing: 1) {
+                    if let root = window.layers.first?.layout { LayoutView(node: root) }
+                    ForEach(window.layers.dropFirst().filter { !$0.isMinimized }, id: \.layerID) { layer in
+                        if let root = layer.layout { LayoutView(node: root).frame(minHeight: 200) }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
                 }
             }
-        }
-    }
-    private func containsSessionBlock(_ node: KoreLayoutNode) -> Bool {
-        switch node {
-        case .leaf(let id): return model.block(id)?.sessionID == model.selectedSession
-        case .split(_, _, _, let a, let b): return containsSessionBlock(a) || containsSessionBlock(b)
-        case .unknown: return false
         }
     }
 }
 
 struct LayoutView: View {
-    @EnvironmentObject private var model: WorkspaceModel
-    let node: KoreLayoutNode
-    let session: String
+    let node: KoreViewLayoutNode
     var body: some View {
-        switch node {
-        case .leaf(let id):
-            if model.block(id)?.sessionID == session { PaneView(id: id) }
-        case let .split(_, direction, ratio, a, b):
-            if hasBlock(a) && hasBlock(b) {
-                GeometryReader { geometry in
-                    if direction == "row" {
-                        HStack(spacing: 1) { LayoutView(node: a, session: session).frame(width: max(0, (geometry.size.width - 1) * CGFloat(min(max(ratio, 0.1), 0.9)))); LayoutView(node: b, session: session) }.background(.secondary.opacity(0.3))
-                    } else if direction == "col" {
-                        VStack(spacing: 1) { LayoutView(node: a, session: session).frame(height: max(0, (geometry.size.height - 1) * CGFloat(min(max(ratio, 0.1), 0.9)))); LayoutView(node: b, session: session) }.background(.secondary.opacity(0.3))
-                    } else { ContentUnavailableView("未知分屏方向", systemImage: "questionmark.square", description: Text(direction)) }
+        if let id = node.blockID {
+            PaneView(id: id)
+        } else if let split = node.split {
+            GeometryReader { geometry in
+                let ratio = CGFloat(min(max(split.ratio, 0.1), 0.9))
+                if split.direction == .horizontal {
+                    HStack(spacing: 1) { LayoutView(node: split.before).frame(width: max(0, (geometry.size.width - 1) * ratio)); LayoutView(node: split.after) }.background(.secondary.opacity(0.3))
+                } else {
+                    VStack(spacing: 1) { LayoutView(node: split.before).frame(height: max(0, (geometry.size.height - 1) * ratio)); LayoutView(node: split.after) }.background(.secondary.opacity(0.3))
                 }
-            } else if hasBlock(a) { LayoutView(node: a, session: session) }
-            else if hasBlock(b) { LayoutView(node: b, session: session) }
-        case .unknown(let type, _): ContentUnavailableView("未知布局", systemImage: "questionmark.square", description: Text(type))
-        }
-    }
-    private func hasBlock(_ node: KoreLayoutNode) -> Bool {
-        switch node {
-        case .leaf(let id): return model.block(id)?.sessionID == session
-        case .split(_, _, _, let a, let b): return hasBlock(a) || hasBlock(b)
-        case .unknown: return false
+            }
         }
     }
 }
@@ -201,16 +165,15 @@ struct PaneView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "terminal").foregroundStyle(.secondary)
-                Text(model.block(id)?.title.nonEmpty ?? model.block(id)?.name ?? id).lineLimit(1).font(.callout.weight(.medium))
+                Text(model.block(id)?.title.nonEmpty ?? model.block(id)?.label ?? id).lineLimit(1).font(.callout.weight(.medium))
                 Spacer(minLength: 4)
-                Text(model.block(id)?.status ?? "未知").font(.caption).foregroundStyle(.secondary)
                 Menu {
                     Button("向右分屏") { splitDirection = "right" }
                     Button("向下分屏") { splitDirection = "down" }
                     Divider()
                     Button(model.effectiveZoomedBlock == id ? "退出放大" : "放大 pane") { Task { await model.zoom(block: id) } }
                     Button("关闭 pane", role: .destructive) { Task { await model.closeBlock(id) } }
-                } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize().disabled(model.busy).help("分屏控制")
+                } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize().help("分屏控制")
             }.padding(.horizontal, 10).frame(height: 36).background(model.selectedBlock == id ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08))
                 .contentShape(Rectangle()).onTapGesture { model.select(block: id) }
             Divider()

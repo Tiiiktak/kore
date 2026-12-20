@@ -183,10 +183,17 @@ final class WorkspaceActions: ObservableObject {
         case "pane.split", "pane.close", "pane.zoom", "pane.focus", "pane.focus_next", "pane.focus_previous",
              "pane.move", "pane.send_key", "pane.select_all", "pane.copy", "pane.paste",
              "client.scroll.top", "client.scroll.bottom", "client.scroll.page_up", "client.scroll.page_down",
-             "client.scroll.lines", "client.tab.close":
+             "client.scroll.lines":
             return pane
-        case "pane.rename", "client.tab.rename", "pane.insert_path", "client.find.open":
+        case "pane.float":
+            return pane && (model?.selectedWindowPaneCount ?? 0) >= 2
+                && model?.selectedBlock.flatMap { model?.block($0)?.layerKind } == .tiled
+        case "client.tab.close", "client.tab.move.backward", "client.tab.move.forward":
+            return connected && model?.selectedTab != nil
+        case "pane.rename", "pane.insert_path", "client.find.open":
             return pane
+        case "client.tab.rename", "session.rename":
+            return connected && model?.selectedSession != nil
         case "client.close":
             return !pane
         case "client.tab.new", "session.new", "session.refresh", "client.tab.next", "client.tab.previous",
@@ -198,8 +205,6 @@ final class WorkspaceActions: ObservableObject {
             return connected && (model?.sessions.count ?? 0) > 1
         case "client.host.add", "client.debug.copy":
             return true
-        case "session.undo_close":
-            return connected && model?.undoCloseEntries.isEmpty == false
         case "client.sidebar.toggle", "client.sidebar.activity.toggle", "client.palette.toggle",
              "client.settings", "client.window.close", "client.window.fullscreen.toggle",
              "client.font.increase", "client.font.decrease", "client.host.connect",
@@ -229,10 +234,17 @@ final class WorkspaceActions: ObservableObject {
             var direction = args?["direction"]?.stringValue ?? "right"
             if direction == "auto" { direction = longerSide(of: id) }
             Task { await model.split(block: id, direction: direction) }
-        case "pane.close", "client.tab.close":
+        case "pane.close":
             // A menu's Close in another window (Settings) closes that window.
             if let key = NSApp.keyWindow, !isWorkspaceWindow(key) { key.performClose(nil); return }
             if let id = selected { Task { await model.closeBlock(id) } }
+        case "client.tab.close":
+            if let key = NSApp.keyWindow, !isWorkspaceWindow(key) { key.performClose(nil); return }
+            if let tab = model.selectedTab { Task { await model.closeTab(tab) } }
+        case "client.tab.move.backward", "client.tab.move.forward":
+            if let tab = model.selectedTab { model.moveTab(tab, by: resolved.action == "client.tab.move.forward" ? 1 : -1) }
+        case "pane.float":
+            if let id = selected { Task { await model.float(block: id) } }
         case "client.close", "client.window.close":
             (NSApp.keyWindow ?? shell?.window)?.performClose(nil)
         case "pane.zoom":
@@ -254,26 +266,26 @@ final class WorkspaceActions: ObservableObject {
                   let direction = KoreFocusDirection(rawValue: raw), let window = focusWindow,
                   let target = KoreFocusNavigation.neighbor(direction, in: window, wrap: false) else { return }
             Task { await model.moveBlock(id, beside: target, direction: raw) }
-        case "client.tab.new", "session.new":
-            Task { await model.createBlock() }
+        case "client.tab.new":
+            Task { await model.newTab() }
+        case "session.new":
+            Task { await model.newSession() }
         case "client.tab.next", "client.tab.previous":
             let order = model.tabOrder
             guard !order.isEmpty else { return }
-            let index = selected.flatMap(order.firstIndex(of:)) ?? 0
+            let index = model.selectedTab.flatMap(order.firstIndex(of:)) ?? 0
             let step = resolved.action == "client.tab.next" ? 1 : order.count - 1
-            model.select(block: order[(index + step) % order.count])
+            model.select(tab: order[(index + step) % order.count])
         case "client.tab.goto":
             let order = model.tabOrder
             guard let index = args?["index"]?.numberValue.map({ Int($0) }), !order.isEmpty else { return }
             if index == -1 {
-                model.select(block: order[order.count - 1])
+                model.select(tab: order[order.count - 1])
             } else if (1...order.count).contains(index) {
-                model.select(block: order[index - 1])
+                model.select(tab: order[index - 1])
             }
         case "session.refresh":
             Task { await model.refresh() }
-        case "session.undo_close":
-            if let entry = model.undoCloseEntries.first { Task { await model.restoreUndoClose(entry) } }
         case "client.sidebar.toggle":
             shell?.toggleSidebar()
         case "client.sidebar.activity.toggle":
@@ -285,13 +297,14 @@ final class WorkspaceActions: ObservableObject {
         case "client.host.add":
             presentPalette(.address)
         case "pane.rename":
-            if let id = selected { presentRename(blockID: id, kind: .pane) }
+            if let id = selected { presentRename(blockID: id) }
         case "client.tab.rename":
-            if let id = selected { presentRename(blockID: id, kind: .tab) }
+            if let tab = model.selectedTab { presentPalette(.rename(.tab(tab))) }
+        case "session.rename":
+            if let session = model.selectedSession { presentPalette(.rename(.session(session))) }
         case "session.close":
             guard let session = model.selectedSession else { return }
-            let ids = model.blocks.filter { $0.sessionID == session }.map(\.id)
-            Task { for id in ids { await model.closeBlock(id) } }
+            Task { await model.closeSession(session) }
         case "session.next", "session.previous":
             let sessions = model.sessions
             guard !sessions.isEmpty else { return }
@@ -381,11 +394,11 @@ final class WorkspaceActions: ObservableObject {
         }
     }
 
-    /// Rex's Rename Pane / Rename Tab palette for a block: typing a title
-    /// and Return renames it; the "Restore Default Title" row clears the
-    /// custom title. Both go through `WorkspaceModel.renameBlock`.
-    func presentRename(blockID: String, kind: PaletteRenameKind = .pane) {
-        presentPalette(.rename(blockID: blockID, kind: kind))
+    /// Rex's Rename Pane palette for a block: typing a title and Return
+    /// sets its label (`session.set_block_label`); the "Restore Default
+    /// Title" row sets an empty one, which restores the default.
+    func presentRename(blockID: String) {
+        presentPalette(.rename(.pane(blockID: blockID)))
     }
 
     /// Change Session: shows the session in the window, focusing its first
@@ -430,7 +443,7 @@ final class WorkspaceActions: ObservableObject {
             var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
             parts?.user = nil; parts?.password = nil; parts?.query = nil
             lines.append("Server: \(parts?.string ?? "?") (\(model.host?.version ?? "?"))")
-            lines.append("Sessions: \(model.sessions.count), panes: \(model.blocks.count)")
+            lines.append("Sessions: \(model.sessions.count), tabs: \(model.tabOrder.count)")
             lines.append("Terminal stream: \(model.terminalState)")
         } else {
             lines.append("Server: not connected")
@@ -443,7 +456,7 @@ final class WorkspaceActions: ObservableObject {
     /// The window with the client's focus, which leads the server's while
     /// a focus change is on its way.
     private var focusWindow: KoreWindowView? {
-        guard var window = model?.objectModel?.view.windows.first else { return nil }
+        guard var window = model?.selectedWindow else { return nil }
         if let selected = model?.selectedBlock { window.focusedBlockID = selected }
         return window
     }
