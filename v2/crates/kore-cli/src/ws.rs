@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Unified WebSocket v2 client over TCP (`ws://`/`wss://`) and local UDS (`unix://`).
 //!
 //! Powers `kore attach` (raw TTY + `KORESNP1` viewport-first render + `Ctrl-]` detach),

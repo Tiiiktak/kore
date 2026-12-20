@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! HTTP + local Unix Domain Socket (`unix://`) REST transport client for Kore v2 `/api/v2/*`.
 
 use std::sync::Arc;

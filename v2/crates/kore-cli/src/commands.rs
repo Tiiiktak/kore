@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Terminal block CLI command handlers (`new`, `ls`, `run`, `send`, `send-key`,
 //! `capture`, `wake`, `kill`).
 

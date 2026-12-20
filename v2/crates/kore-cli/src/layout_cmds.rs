@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! REX-class authoritative split-tree layout CLI commands (`split`, `focus`, `zoom`,
 //! `move`, `swap`, `resize`, `layout`).
 

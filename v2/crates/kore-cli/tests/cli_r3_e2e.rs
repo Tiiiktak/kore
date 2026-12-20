@@ -124,9 +124,21 @@ fn e2e_cold_autostart_concurrent_sigkill_wait_and_secret_stripping() {
     );
 
     // 2. Verify daemon secrets injected into parent env are stripped from PTY children!
+    let seed_sess = base_cmd(&rdir_cold, &home)
+        .args(["new", "secret-sess", "--json"])
+        .output()
+        .expect("create session for secret check");
+    assert!(
+        seed_sess.status.success(),
+        "seed session failed: {}",
+        String::from_utf8_lossy(&seed_sess.stderr)
+    );
     let secret_chk = base_cmd(&rdir_cold, &home)
         .args([
             "run",
+            "-s",
+            "secret-sess",
+            "--keep-open",
             "--wait",
             "--",
             "/bin/sh",
@@ -140,31 +152,53 @@ fn e2e_cold_autostart_concurrent_sigkill_wait_and_secret_stripping() {
         "secret check failed: stderr={}",
         String::from_utf8_lossy(&secret_chk.stderr)
     );
-    let stdout = String::from_utf8_lossy(&secret_chk.stdout);
+    let secret_bid = String::from_utf8_lossy(&secret_chk.stdout).trim().to_string();
     assert!(
-        stdout.contains("ENV:NONE|NONE|NONE:END"),
-        "daemon secret env vars leaked into PTY child! stdout={stdout:?}"
+        secret_bid.starts_with("block:"),
+        "run --wait stdout should be block:<uuid>, got {secret_bid:?}"
+    );
+    let cap_out = base_cmd(&rdir_cold, &home)
+        .args(["capture", "-s", "secret-sess", "-b", &secret_bid])
+        .output()
+        .expect("capture secret check block");
+    assert!(
+        cap_out.status.success(),
+        "capture secret check failed: stderr={}",
+        String::from_utf8_lossy(&cap_out.stderr)
+    );
+    let captured = String::from_utf8_lossy(&cap_out.stdout);
+    assert!(
+        captured.contains("ENV:NONE|NONE|NONE:END"),
+        "daemon secret env vars leaked into PTY child! captured={captured:?}"
     );
 
     // 3. Verify SIGKILL child exits 1 (NOT 247) and `--json` reports exit_code: -1!
     let new_sig = base_cmd(&rdir_cold, &home)
         .args([
             "new",
-            "sigkill-blk",
+            "sigkill-sess",
+            "--keep-open",
+            "--json",
             "--",
             "/bin/sh",
             "-c",
             "sleep 0.3; kill -9 $$",
         ])
         .output()
-        .expect("spawn sigkill block");
+        .expect("spawn sigkill session");
     assert!(
         new_sig.status.success(),
         "new sigkill failed: {}",
         String::from_utf8_lossy(&new_sig.stderr)
     );
+    let new_sig_json: serde_json::Value =
+        serde_json::from_slice(&new_sig.stdout).expect("valid new --json");
+    let sig_bid = new_sig_json["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .expect("initial block_id")
+        .to_string();
     let wait_sig = base_cmd(&rdir_cold, &home)
-        .args(["wait", "sigkill-blk", "--json"])
+        .args(["wait", "-s", "sigkill-sess", &sig_bid, "--json"])
         .output()
         .expect("wait sigkill block");
     assert_eq!(
@@ -183,7 +217,7 @@ fn e2e_cold_autostart_concurrent_sigkill_wait_and_secret_stripping() {
         "SIGKILL stderr should mention signal: {wait_stderr:?}"
     );
     let _ = base_cmd(&rdir_cold, &home)
-        .args(["kill", "sigkill-blk"])
+        .args(["kill", "secret-sess", "sigkill-sess"])
         .output();
 
     // 4. Five rounds of 3-way concurrent first-run autostarts against fresh empty runtime dirs

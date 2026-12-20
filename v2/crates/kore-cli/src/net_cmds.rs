@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! File transfer (`cp`), browser/file open (`open`), `whoami`, and `api` command handlers.
 
 use std::fs::{self, File};
