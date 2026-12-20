@@ -230,6 +230,9 @@ public final class KoreTerminalStreamController: ObservableObject {
         resumeDeltaTasks.removeAll()
         reflowTasks.values.forEach { $0.cancel() }
         reflowTasks.removeAll()
+        inputRetryTasks.values.forEach { $0.cancel() }
+        inputRetryTasks.removeAll()
+        inputRetryAttempts.removeAll()
         hasBoundOnce = false
         state = .idle
     }
@@ -274,6 +277,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             screens.removeValue(forKey: id)
             reflowTasks.removeValue(forKey: id)?.cancel()
             desiredSizes.removeValue(forKey: id)
+            cancelInputRetry(id)
             panes.removeValue(forKey: id)
             coalescer.remove(id)
             if selectedBlock == id { selectedBlock = nil }
@@ -387,6 +391,58 @@ public final class KoreTerminalStreamController: ObservableObject {
 
     /// Sequenced input items sent and not yet acknowledged.
     public func inFlightInputCount(blockID: String) -> Int { panes[blockID]?.input.pending.count ?? 0 }
+
+    /// How long to wait before sending `in_flight` input again; doubles per
+    /// attempt up to `inputRetryMaxDelay`, and starts over once every item
+    /// answered `in_flight` has a final answer.
+    nonisolated static let inputRetryDelay: Duration = .milliseconds(100)
+    nonisolated static let inputRetryMaxDelay: Duration = .seconds(5)
+    private var inputRetryTasks: [String: Task<Void, Never>] = [:]
+    private var inputRetryAttempts: [String: Int] = [:]
+
+    /// The delay before retry number `attempt` (0 based).
+    nonisolated static func inputRetryDelay(attempt: Int) -> Duration {
+        min(inputRetryDelay * (1 << min(attempt, 10)), inputRetryMaxDelay)
+    }
+
+    /// Retries go out on this timer only. An ack on this connection is not
+    /// a sign the original finished: in the case `in_flight` exists for, the
+    /// original is on another connection (an old half-open socket) whose
+    /// ack never arrives here, and resending on every ack would put the
+    /// whole waiting set on the wire per keystroke.
+    private func scheduleInputRetry(_ id: String) {
+        guard inputRetryTasks[id] == nil else { return }
+        let attempt = inputRetryAttempts[id, default: 0]
+        inputRetryAttempts[id] = attempt + 1
+        let delay = Self.inputRetryDelay(attempt: attempt)
+        inputRetryTasks[id] = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.inputRetryTasks[id] = nil
+            guard var pane = self.panes[id] else { return }
+            let items = pane.input.takeRetries()
+            self.panes[id] = pane
+            self.resend(items, on: id)
+        }
+    }
+
+    /// Drops a pane's retry timer and backoff.
+    private func cancelInputRetry(_ id: String) {
+        inputRetryTasks.removeValue(forKey: id)?.cancel()
+        inputRetryAttempts[id] = nil
+    }
+
+    private func resend(_ items: [KorePendingInput], on id: String) {
+        guard !items.isEmpty, isBound, subscribed.contains(id), let subID = panes[id]?.subID else {
+            // Not subscribed: the next subscribe replays everything pending.
+            return
+        }
+        enqueue { socket in
+            for item in items {
+                try await socket.sendTerminalInput(subID: subID, clientSeq: item.clientSeq, bytes: item.bytes)
+            }
+        }
+    }
 
     /// Bytes of sequenced input sent and not yet acknowledged.
     public func inFlightInputBytes(blockID: String) -> Int { panes[blockID]?.input.inFlightBytes ?? 0 }
@@ -825,6 +881,10 @@ public final class KoreTerminalStreamController: ObservableObject {
         panes[id]?.started = true
         panes[id]?.paused = false
         let size = desiredSizes[id]
+        // The replay below sends every pending item again, so retries from
+        // the last connection have nothing left to do.
+        panes[id]?.input.clearRetries()
+        cancelInputRetry(id)
         let pending = panes[id]?.input.pending ?? []
         let focus = selectedBlock == id
         enqueue { socket in
@@ -874,14 +934,29 @@ public final class KoreTerminalStreamController: ObservableObject {
             guard let id = object["id"] as? String, var pane = panes[id],
                   let seq = (object["client_seq"] as? NSNumber)?.uint64Value,
                   !ignoredInputAcks.contains(seq) else { return }
+            var retry = false
             if object["ok"] as? Bool ?? true {
                 _ = pane.input.acknowledge(seq)
             } else {
                 let message = object["error"] as? String ?? "input rejected"
-                _ = pane.input.reject(seq, error: message)
-                pane.lastError = message
+                switch pane.input.reject(seq, error: message) {
+                case .retryLater:
+                    retry = true
+                case .unknownSequence:
+                    break
+                case .rejected, .accepted:
+                    pane.lastError = message
+                }
             }
             panes[id] = pane
+            if retry {
+                // Sent again on the retry timer (PROTOCOL_V2.md §2.1.1).
+                scheduleInputRetry(id)
+            } else if pane.input.retrying.isEmpty {
+                // Every item answered `in_flight` has its final answer: the
+                // next one starts the backoff over.
+                cancelInputRetry(id)
+            }
             pumpInput(id)
         case "geom":
             guard let id = object["id"] as? String,

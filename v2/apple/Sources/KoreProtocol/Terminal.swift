@@ -60,6 +60,10 @@ public struct KorePendingInput: Equatable, Sendable {
 public enum KoreInputAckDisposition: Equatable, Sendable {
     case accepted(deduped: Bool)
     case rejected(String)
+    /// `in_flight`: the daemon is still writing an earlier copy of this
+    /// `client_seq`, or its dedup window is full of writes in flight. The
+    /// input stays pending and is sent again later (PROTOCOL_V2.md §2.1.1).
+    case retryLater
     case unknownSequence
 }
 
@@ -202,13 +206,54 @@ public struct KoreInputTrackingState: Equatable, Sendable {
             return .unknownSequence
         }
         pending.remove(at: index)
+        awaitingRetry.removeAll { $0 == clientSeq }
+        retrying.remove(clientSeq)
         return .accepted(deduped: false)
     }
 
+    /// The daemon's answer for a duplicate whose original is still being
+    /// written, or for a window full of writes in flight.
+    public static let inFlightError = "in_flight"
+
+    /// Items the daemon answered `in_flight`, to send again with the same
+    /// `client_seq`, oldest first.
+    public private(set) var awaitingRetry: [UInt64] = []
+
+    /// Every `client_seq` answered `in_flight` that has no final answer yet
+    /// (an ack, or another error), whether or not it was sent again since.
+    /// The retry backoff starts over only once this is empty.
+    public private(set) var retrying: Set<UInt64> = []
+
     public mutating func reject(_ clientSeq: UInt64, error: String) -> KoreInputAckDisposition {
         guard clientSeq != 0 else { return .rejected(error) }
+        if error == Self.inFlightError {
+            // A late answer for input that already has its final one: nothing
+            // to do, and nothing to show.
+            guard pending.contains(where: { $0.clientSeq == clientSeq }) else { return .unknownSequence }
+            // Never drop it: the original may still fail and roll back.
+            if !awaitingRetry.contains(clientSeq) { awaitingRetry.append(clientSeq) }
+            retrying.insert(clientSeq)
+            return .retryLater
+        }
         pending.removeAll { $0.clientSeq == clientSeq }
+        awaitingRetry.removeAll { $0 == clientSeq }
+        retrying.remove(clientSeq)
         return .rejected(error)
+    }
+
+    /// Takes the items waiting to be sent again, in `client_seq` order.
+    /// They stay in `retrying` until they get a final answer.
+    public mutating func takeRetries() -> [KorePendingInput] {
+        let seqs = Set(awaitingRetry)
+        awaitingRetry.removeAll()
+        return pending.filter { seqs.contains($0.clientSeq) }
+    }
+
+    /// Forgets the retry state, when every pending item is about to be sent
+    /// again anyway (a new subscription replays them all).
+    public mutating func clearRetries() {
+        awaitingRetry.removeAll()
+        retrying.removeAll()
     }
 
     /// Returns the oldest pending item matching `clientSeq` for replay.
@@ -221,6 +266,7 @@ public struct KoreInputTrackingState: Equatable, Sendable {
     public mutating func discardPending(reason _: String = "identity_or_boot_changed") {
         pending.removeAll()
         outgoing.removeAll()
+        clearRetries()
     }
 }
 
