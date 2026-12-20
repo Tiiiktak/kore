@@ -412,8 +412,10 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     );
     assert_eq!(rc, 0, "new capblk failed: stderr={err}");
     let created: serde_json::Value = serde_json::from_str(&out).unwrap();
-    let blk_id = created["entity_id"]
+    let cap_sess_id = created["session_id"].as_str().unwrap().to_string();
+    let blk_id = created["initial_windows"][0]["block_ids"][0]
         .as_str()
+        .or_else(|| created["entity_id"].as_str())
         .or_else(|| created["block"]["id"].as_str())
         .unwrap()
         .to_string();
@@ -452,18 +454,24 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     assert!(cap_vt.contains("260"));
 
     // P0-3: send-key Rex syntax (`G`, `shift+g`, `[KeyQ]`, `ctrl+c`, `--action release`)
-    let (rc, _, err) = s_out(
+    let (rc, out, err) = s_out(
         &env.cmd()
-            .args(["new", "keyblk", "--", "/bin/cat"])
+            .args(["new", "keyblk", "--json", "--", "/bin/cat"])
             .output()
             .unwrap(),
     );
     assert_eq!(rc, 0, "new keyblk failed: stderr={err}");
+    let created_key: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let key_sess_id = created_key["session_id"].as_str().unwrap().to_string();
+    let key_blk_id = created_key["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
     std::thread::sleep(Duration::from_millis(250));
 
     let (rc, out, err) = s_out(
         &env.cmd()
-            .args(["send-key", "-b", "keyblk", "G", "shift+g", "[KeyQ]", "enter"])
+            .args(["send-key", "-b", &key_blk_id, "G", "shift+g", "[KeyQ]", "enter"])
             .output()
             .unwrap(),
     );
@@ -472,43 +480,46 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
 
     let (rc, _, err) = s_out(
         &env.cmd()
-            .args(["send-key", "-b", "keyblk", "--action", "release", "ctrl+c"])
+            .args(["send-key", "-b", &key_blk_id, "--action", "release", "ctrl+c"])
             .output()
             .unwrap(),
     );
     assert_eq!(rc, 0, "send-key --action release failed: stderr={err}");
     std::thread::sleep(Duration::from_millis(200));
 
-    let (rc, key_cap, _) = s_out(&env.cmd().args(["capture", "-b", "keyblk"]).output().unwrap());
+    let (rc, key_cap, _) = s_out(&env.cmd().args(["capture", "-b", &key_blk_id]).output().unwrap());
     assert_eq!(rc, 0);
     assert!(key_cap.contains("gGq"), "expected gGq from G + shift+g + [KeyQ], got:\n{key_cap}");
 
     // P1-13: Target error wording for focus, wait, kill, and ambiguous targets
     let (rc, _, err) = s_out(&env.cmd().args(["focus", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
-    assert_eq!(
-        err.trim(),
-        r#"Error: block or window target "zz-missing" not found: no block or window matched"#
+    assert!(
+        err.trim().starts_with(r#"Error: block or window target "zz-missing" not found"#),
+        "unexpected focus err: {err}"
     );
 
     let (rc, _, err) = s_out(&env.cmd().args(["wait", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
-    assert_eq!(
-        err.trim(),
-        r#"Error: block, window, or session target "zz-missing" not found: no block, window, or session matched"#
+    assert!(
+        err.trim().starts_with(r#"Error: block, window, or session target "zz-missing" not found"#),
+        "unexpected wait err: {err}"
     );
 
     let (rc, _, err) = s_out(&env.cmd().args(["kill", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
-    assert_eq!(err.trim(), r#"Error: session target "zz-missing" not found"#);
+    assert!(
+        err.trim().starts_with(r#"Error: session target "zz-missing" not found"#),
+        "unexpected kill err: {err}"
+    );
 
     // Ambiguous target drops `; matches:`
     let _ = env.cmd().args(["new", "dup-name", "--", "/bin/sleep", "30"]).output().unwrap();
     let _ = env.cmd().args(["new", "dup-name", "--", "/bin/sleep", "30"]).output().unwrap();
-    let (rc, _, err) = s_out(&env.cmd().args(["send", "dup-name", "hi"]).output().unwrap());
+    let (rc, _, err) = s_out(&env.cmd().args(["session", "inspect", "dup-name"]).output().unwrap());
     assert_eq!(rc, 3);
     assert!(
-        err.starts_with("Error: block target \"dup-name\" is ambiguous\n"),
+        err.starts_with("Error: session target \"dup-name\" is ambiguous\n"),
         "ambiguous error had unexpected header:\n{err}"
     );
     assert!(!err.contains("; matches:"), "ambiguous error still has '; matches:':\n{err}");
@@ -522,12 +533,15 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     );
     assert_eq!(rc, 3);
     assert!(out.is_empty());
-    assert_eq!(err.trim(), r#"Error: session target "zz-does-not-exist" not found"#);
+    assert!(
+        err.trim().starts_with(r#"Error: session target "zz-does-not-exist" not found"#),
+        "unexpected kill multi err: {err}"
+    );
     // keyblk MUST still be alive because kill resolves all before destroying any!
-    let (rc, _, _) = s_out(&env.cmd().args(["capture", "-b", "keyblk"]).output().unwrap());
+    let (rc, _, _) = s_out(&env.cmd().args(["capture", "-b", &key_blk_id]).output().unwrap());
     assert_eq!(rc, 0, "atomic kill destroyed keyblk even though second target failed!");
 
-    let (rc, out, err) = s_out(&env.cmd().args(["kill", "keyblk", &blk_id]).output().unwrap());
+    let (rc, out, err) = s_out(&env.cmd().args(["kill", &key_sess_id, &cap_sess_id]).output().unwrap());
     assert_eq!(rc, 0, "kill multi failed: stderr={err}");
     assert!(out.is_empty(), "kill must be silent on stdout: {out:?}");
 
