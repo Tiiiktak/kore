@@ -49,12 +49,15 @@ def test_pane_tap_probe_and_paint_alt_screen_restores_modes(tmp_path):
         "cvis": False,
         "mouse_any": True,
         "mouse_sgr": True,
+        "hist_size": 0,
     }
 
     painted = tap._paint(pr, hist=True)
     # Explicitly enters alternate screen, positions cursor (1-indexed), hides cursor,
     # and restores mouse tracking + SGR mode.
-    assert painted.startswith(b"\x1b[?1049h\x1b[H\x1b[2J")
+    # Wrapped in DEC 2026 synchronized output for an atomic first paint.
+    assert painted.startswith(b"\x1b[?2026h\x1b[?1049h\x1b[H\x1b[2J")
+    assert painted.endswith(b"\x1b[?2026l")
     assert b"\x1b[11;6H" in painted
     assert b"\x1b[?25l" in painted
     assert b"\x1b[?1000h\x1b[?1002h\x1b[?1006h" in painted
@@ -80,7 +83,7 @@ def test_pane_tap_paint_normal_screen_exits_alt_and_replays_history(tmp_path):
     pr = tap._probe()
     assert pr is not None and pr["alt"] is False and pr["cvis"] is True
     painted = tap._paint(pr, hist=True)
-    assert painted.startswith(b"\x1b[?1049l")
+    assert painted.startswith(b"\x1b[?2026h\x1b[?1049l")
     assert b"old-line-1\r\nold-line-2" in painted
     assert b"prompt$ " in painted
     assert b"\x1b[3;1H\x1b[?25h" in painted

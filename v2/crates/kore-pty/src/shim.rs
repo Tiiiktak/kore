@@ -98,14 +98,41 @@ pub enum ShimFrame {
     Error(String),
 }
 
-/// Ensure the C99 `kore-pty-shim` binary is compiled into `<runtime_dir>/bin/`.
+/// Ensure the C99 `kore-pty-shim` binary is compiled into `<runtime_dir>/bin/`
+/// inside a verified `0700` directory, validating ownership, permissions, and
+/// compiled-binary SHA-256 integrity before executing any cached binary.
 pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
+    kore_proto::fs_sec::ensure_private_dir(runtime_dir)
+        .with_context(|| format!("verify runtime dir {}", runtime_dir.display()))?;
     let digest = Sha256::digest(SHIM_C_SOURCE.as_bytes());
     let hash12: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
     let bin_dir = runtime_dir.join("bin");
-    fs::create_dir_all(&bin_dir)?;
+    kore_proto::fs_sec::ensure_private_dir(&bin_dir)
+        .with_context(|| format!("verify shim bin dir {}", bin_dir.display()))?;
     let bin_path = bin_dir.join(format!("kore-pty-shim-{hash12}"));
-    if bin_path.is_file() {
+    let sha_path = bin_dir.join(format!("kore-pty-shim-{hash12}.sha256"));
+    if bin_path.exists() {
+        kore_proto::fs_sec::verify_owned_executable(&bin_path)
+            .with_context(|| format!("verify cached shim binary {}", bin_path.display()))?;
+        kore_proto::fs_sec::verify_private_file(&sha_path).with_context(|| {
+            format!(
+                "refusing unverified cached shim binary {} (missing/unsafe digest {})",
+                bin_path.display(),
+                sha_path.display()
+            )
+        })?;
+        let expected_sha = fs::read_to_string(&sha_path)?.trim().to_ascii_lowercase();
+        let bin_bytes = fs::read(&bin_path)?;
+        let actual_sha: String = Sha256::digest(&bin_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if expected_sha.len() != 64 || !kore_proto::auth::ct_eq(&expected_sha, &actual_sha) {
+            bail!(
+                "refusing tampered shim binary {} (SHA-256 mismatch)",
+                bin_path.display()
+            );
+        }
         return Ok(bin_path);
     }
 
@@ -115,13 +142,15 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
         .unwrap_or(0);
     let src_path = bin_dir.join(format!("kore_pty_shim_{hash12}.{}.{nonce}.c", std::process::id()));
     let tmp_bin = bin_dir.join(format!("kore-pty-shim-{hash12}.tmp.{}.{nonce}", std::process::id()));
-    fs::write(&src_path, SHIM_C_SOURCE)?;
+    let tmp_sha = bin_dir.join(format!("kore-pty-shim-{hash12}.sha256.tmp.{}.{nonce}", std::process::id()));
+    kore_proto::fs_sec::write_private_file_new(&src_path, SHIM_C_SOURCE.as_bytes())?;
 
     let compiler = if Command::new("gcc").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
         "gcc"
     } else if Command::new("cc").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
         "cc"
     } else {
+        let _ = fs::remove_file(&src_path);
         bail!("no C compiler (gcc/cc) found to build kore-pty-shim");
     };
 
@@ -138,7 +167,14 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
         let _ = fs::remove_file(&tmp_bin);
         bail!("failed to compile kore_pty_shim.c (exit {:?})", status.code());
     }
-    fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o700))?;
+    let bin_bytes = fs::read(&tmp_bin)?;
+    let actual_sha: String = Sha256::digest(&bin_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    kore_proto::fs_sec::write_private_file_new(&tmp_sha, format!("{actual_sha}\n").as_bytes())?;
+    fs::rename(&tmp_sha, &sha_path)?;
     fs::rename(&tmp_bin, &bin_path)?;
     Ok(bin_path)
 }
@@ -156,8 +192,11 @@ pub async fn spawn_shim(
     env_vars: &[(String, String)],
 ) -> Result<()> {
     if let Some(parent) = sock_path.parent() {
-        fs::create_dir_all(parent)?;
+        kore_proto::fs_sec::ensure_private_dir(parent)
+            .with_context(|| format!("verify shim socket dir {}", parent.display()))?;
     }
+    kore_proto::fs_sec::verify_owned_executable(shim_bin)
+        .with_context(|| format!("verify shim binary {}", shim_bin.display()))?;
     let meta_json = serde_json::to_string(meta)?;
     let mut cmd = tokio::process::Command::new(shim_bin);
     cmd.arg("--sock")
@@ -182,9 +221,35 @@ pub async fn spawn_shim(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Isolate spawned PTY child from any inherited Kore/tmux parent env vars
-    for k in ["TMUX", "TMUX_PANE", "KORE_PTY_SHIM"] {
+    // Isolate spawned PTY child from daemon secrets, transport config, and parent mux vars.
+    for k in [
+        "TMUX",
+        "TMUX_PANE",
+        "KORE_PTY_SHIM",
+        "KORE_TOKEN",
+        "KORE_RELAY_TOKEN",
+        "KORE_RELAY_URL",
+        "KORE_JOIN_URL",
+        "KORE_ALLOW_ROOT",
+        "KORE_ALLOW_PLAINTEXT",
+        "KORE_HOST_ID",
+        "KORE_LABEL",
+        "KORE_BIND",
+        "KORE_RUNTIME_DIR",
+    ] {
         cmd.env_remove(k);
+    }
+    // Defense-in-depth: strip any other KORE_TOKEN* / KORE_RELAY_* / KORE_JOIN_* / KORE_ALLOW_* env var.
+    for (k, _) in std::env::vars_os() {
+        if let Some(ks) = k.to_str() {
+            if ks.starts_with("KORE_TOKEN")
+                || ks.starts_with("KORE_RELAY_")
+                || ks.starts_with("KORE_JOIN_")
+                || ks.starts_with("KORE_ALLOW_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
     }
     for (k, v) in env_vars {
         cmd.env(k, v);

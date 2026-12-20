@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use bytes::Bytes;
 use kore_proto::model::PaneSize;
-use kore_proto::wire::{ResizeLeaseAction, ScrollbackChunk, ScrollbackRequest};
+use kore_proto::wire::{ResizeLeaseAction, ScrollbackRequest};
 use kore_proto::APP_VERSION;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -22,11 +22,12 @@ use uuid::Uuid;
 use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
 use crate::ws::dedup::sanitize_client_id;
+use crate::ws::input_queue::AckTarget;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::pump::{emit_attach_payload, spawn_broadcast_pusher, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
 use crate::ws::{
-    pack_frame, tier_for_sub, unpack_frame, BroadcastEvent, FTYPE_PING_PONG, FTYPE_TERM_INPUT,
+    pack_frame, unpack_frame, BroadcastEvent, FTYPE_PING_PONG, FTYPE_TERM_INPUT,
     FTYPE_TERM_RESIZE, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ,
 };
 
@@ -48,7 +49,11 @@ struct SubEntry {
 impl SubEntry {
     async fn shutdown(&mut self) {
         match &mut self.backend {
-            SubBackend::Local { task, .. } => task.abort(),
+            SubBackend::Local { task, .. } => {
+                // Only abort the output pump; the daemon-scoped `(client_id, block_id)`
+                // input queue keeps draining reserved items in strict FIFO order (F1/F2).
+                task.abort();
+            }
             SubBackend::Remote(bridge) => bridge.shutdown().await,
         }
     }
@@ -149,7 +154,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         // Session hello handling does not spawn PTYs; a bogus shim path avoids
         // compiling the Linux-only shim just to exercise pure WS control state.
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
@@ -199,7 +204,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -242,7 +247,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -301,7 +306,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -355,7 +360,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&rdir).unwrap();
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
         let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
             "host".into(),
             rdir.clone(),
@@ -457,12 +462,14 @@ impl SessionCtx {
     async fn remove_sub(&mut self, id: &str) {
         if let Some(mut old) = self.subs_by_id.remove(id) {
             old.shutdown().await;
+            self.outbox.clear_sub(old.sub_id);
             if self.num_to_id.get(&old.sub_id).map(String::as_str) == Some(id) {
                 self.num_to_id.remove(&old.sub_id);
             }
             if self.focused.load(Ordering::Relaxed) == old.sub_id {
                 let next_focus = self.num_to_id.keys().copied().next().unwrap_or(0);
                 self.focused.store(next_focus, Ordering::Relaxed);
+                self.outbox.set_focused_sub(next_focus);
             }
             if let SubBackend::Local { block_id, .. } = old.backend {
                 let _ = self.st.pty.own_block(&block_id, &self.bound_client_id, ResizeLeaseAction::Disown, None);
@@ -470,11 +477,15 @@ impl SessionCtx {
         }
     }
 
-    /// Execute `TERM_INPUT` locally with `(client_id, block_id, client_seq)` deduplication.
+    /// Execute `TERM_INPUT` locally with `(client_id, block_id, client_seq)` deduplication
+    /// and true shim-accepted backpressure (FIFO per subscription, never blocking other
+    /// multiplexed panes on the same WebSocket).
     ///
     /// - `client_seq == 0`: unsequenced, always written (never stored in dedup cache).
-    /// - Duplicate `client_seq > 0`: skips PTY write, still replies Tier-0 ACK (`ok: true, deduped: true`).
-    /// - Failed PTY write: NOT recorded in dedup cache so caller retry succeeds once recovered.
+    /// - Already committed `client_seq > 0`: replies Tier-0 ACK (`ok: true, deduped: true`).
+    /// - Currently in-flight `client_seq > 0`: replies Tier-0 ACK (`ok: false, deduped: false, error: "in_flight"`)
+    ///   per PROTOCOL_V2 §2.1.1 so the client retains and retries it rather than discarding un-written input.
+    /// - Failed or over-budget PTY write: rolled back in dedup cache so caller retry succeeds.
     fn write_local_input(
         &self,
         sub_key: &str,
@@ -483,60 +494,18 @@ impl SessionCtx {
         client_seq: u64,
         bytes: Bytes,
     ) {
-        if bytes.is_empty() {
-            self.outbox.send_json(
-                OutboxTier::Critical,
-                &json!({
-                    "t": "term_input_ack",
-                    "id": sub_key,
-                    "sub_id": sub_id,
-                    "client_seq": client_seq,
-                    "ok": true,
-                    "deduped": false,
-                }),
-            );
-            return;
-        }
-        let reserved = self
-            .st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_reserve(&self.bound_client_id, block_id, client_seq);
-        if !reserved {
-            self.outbox.send_json(
-                OutboxTier::Critical,
-                &json!({
-                    "t": "term_input_ack",
-                    "id": sub_key,
-                    "sub_id": sub_id,
-                    "client_seq": client_seq,
-                    "ok": true,
-                    "deduped": true,
-                }),
-            );
-            return;
-        }
-        let res = self.st.pty.write_input(block_id, bytes);
-        if res.is_err() {
-            self.st
-                .input_dedup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rollback(&self.bound_client_id, block_id, client_seq);
-        }
-        let mut ack = json!({
-            "t": "term_input_ack",
-            "id": sub_key,
-            "sub_id": sub_id,
-            "client_seq": client_seq,
-            "ok": res.is_ok(),
-            "deduped": false,
-        });
-        if let Err(e) = res {
-            ack["error"] = json!(e.to_string());
-        }
-        self.outbox.send_json(OutboxTier::Critical, &ack);
+        self.st.input_queues.submit(
+            &self.st,
+            &self.bound_client_id,
+            block_id,
+            AckTarget {
+                sub_key: sub_key.to_string(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
+            client_seq,
+            bytes,
+        );
     }
 
     fn handle_binary(&mut self, raw: &[u8]) {
@@ -573,10 +542,9 @@ impl SessionCtx {
             }
             (FTYPE_TERM_SCROLLBACK_REQ, SubBackend::Local { block_id, .. }) => {
                 let req: ScrollbackRequest = serde_json::from_slice(payload)
-                    .unwrap_or(ScrollbackRequest { before_line: None, count: 200 });
+                    .unwrap_or(ScrollbackRequest { before_line: None, count: 200, epoch: None });
                 let count = req.count.clamp(1, 2000);
-                if let Ok((start, total, lines)) = self.st.pty.scrollback_slice(block_id, req.before_line, count) {
-                    let chunk = ScrollbackChunk { start_line: start, total_lines: total, lines };
+                if let Ok(chunk) = self.st.pty.scrollback_slice(block_id, req.before_line, count, req.epoch) {
                     if let Ok(pl) = serde_json::to_vec(&chunk) {
                         self.outbox.send_binary(OutboxTier::Bulk, pack_frame(FTYPE_TERM_SCROLLBACK, sub_id, 0, &pl));
                     }
@@ -717,6 +685,7 @@ impl SessionCtx {
                 if let Some(id) = self.resolve_sub_key(&v) {
                     if let Some(e) = self.subs_by_id.get(&id) {
                         self.focused.store(e.sub_id, Ordering::Relaxed);
+                        self.outbox.set_focused_sub(e.sub_id);
                     }
                 }
             }
@@ -732,6 +701,7 @@ impl SessionCtx {
                         match &e.backend {
                             SubBackend::Local { paused, .. } => paused.store(true, Ordering::Relaxed),
                             SubBackend::Remote(b) => {
+                                b.set_paused(true);
                                 let _ = b.forward_text(txt);
                             }
                         }
@@ -823,10 +793,11 @@ impl SessionCtx {
             };
             if self.focused.load(Ordering::Relaxed) == 0 {
                 self.focused.store(sub_id, Ordering::Relaxed);
+                self.outbox.set_focused_sub(sub_id);
             }
             let bridge = RemoteBridge::spawn(
                 peer.ws_v2_url(), self.bound_client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
-                Arc::clone(&self.focused), self.outbox.clone(),
+                self.outbox.clone(),
             );
             self.num_to_id.insert(sub_id, id.clone());
             self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Remote(bridge) });
@@ -846,20 +817,42 @@ impl SessionCtx {
         };
         if self.focused.load(Ordering::Relaxed) == 0 {
             self.focused.store(sub_id, Ordering::Relaxed);
+            self.outbox.set_focused_sub(sub_id);
         }
 
-        let tier = tier_for_sub(&self.focused, sub_id);
-        self.outbox.send_json(tier, &json!({ "t": "geom", "id": id, "cols": attach.block.size.cols, "rows": attach.block.size.rows }));
-        let init_seq = emit_attach_payload(&self.st, &block_id, sub_id, tier, want_sb, &attach, &self.outbox);
+        let init_seq = emit_attach_payload(&self.st, Some(&id), &block_id, sub_id, want_sb, false, &attach, &self.outbox);
 
         let paused = Arc::new(AtomicBool::new(false));
         let last_sent_seq = Arc::new(AtomicU64::new(init_seq));
         let task = spawn_local_pump(
             &self.st, id.clone(), sub_id, block_id.clone(), attach.rx,
-            Arc::clone(&paused), Arc::clone(&last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
+            Arc::clone(&paused), Arc::clone(&last_sent_seq), self.outbox.clone(),
+        );
+        // Re-bind the daemon-scoped `(client_id, block_id)` input queue's ACK sink
+        // to this new subscription so any in-flight writes from a prior sub/reconnect
+        // deliver their `term_input_ack` here (F1/F2).
+        self.st.input_queues.bind_ack_target(
+            &self.bound_client_id,
+            &block_id,
+            AckTarget {
+                sub_key: id.clone(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
         );
         self.num_to_id.insert(sub_id, id.clone());
-        self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Local { block_id, paused, last_sent_seq, task } });
+        self.subs_by_id.insert(
+            id,
+            SubEntry {
+                sub_id,
+                backend: SubBackend::Local {
+                    block_id,
+                    paused,
+                    last_sent_seq,
+                    task,
+                },
+            },
+        );
     }
 
     fn handle_resume(&mut self, id: &str, explicit_since: u64) {
@@ -867,21 +860,30 @@ impl SessionCtx {
         let sub_id = entry.sub_id;
         match &mut entry.backend {
             SubBackend::Remote(b) => {
-                if let Err(err) = b.forward_text(json!({ "t": "term_resume", "id": id, "since_seq": explicit_since }).to_string()) {
+                if let Err(err) = b.resume(id, explicit_since) {
                     self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": err }));
                 }
             }
-            SubBackend::Local { block_id, paused, last_sent_seq, task } => {
+            SubBackend::Local { block_id, paused, last_sent_seq, task, .. } => {
                 task.abort();
                 paused.store(false, Ordering::Relaxed);
-                let eff_since = if explicit_since > 0 { explicit_since } else { last_sent_seq.load(Ordering::Relaxed) };
+                let overflowed = self.outbox.needs_resync(sub_id);
+                let queued_seq = last_sent_seq.load(Ordering::Relaxed);
+                let eff_since = if overflowed {
+                    0
+                } else {
+                    // When `!overflowed`, all frames up to `queued_seq` are still
+                    // intact in FIFO order inside `self.outbox`. Advancing
+                    // `eff_since` to at least `queued_seq` guarantees the appended
+                    // delta never duplicates queued-but-undelivered `TERM_DATA`.
+                    explicit_since.max(queued_seq)
+                };
                 let Ok(att) = self.st.pty.attach(block_id, eff_since) else { return };
-                let tier = tier_for_sub(&self.focused, sub_id);
-                let new_seq = emit_attach_payload(&self.st, block_id, sub_id, tier, false, &att, &self.outbox);
+                let new_seq = emit_attach_payload(&self.st, None, block_id, sub_id, false, overflowed, &att, &self.outbox);
                 last_sent_seq.store(new_seq, Ordering::Relaxed);
                 *task = spawn_local_pump(
                     &self.st, id.to_string(), sub_id, block_id.clone(), att.rx,
-                    Arc::clone(paused), Arc::clone(last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
+                    Arc::clone(paused), Arc::clone(last_sent_seq), self.outbox.clone(),
                 );
             }
         }
@@ -899,7 +901,13 @@ impl SessionCtx {
         if let Some(entry) = self.subs_by_id.get(&id) {
             match &entry.backend {
                 SubBackend::Local { block_id, .. } => {
-                    self.write_local_input(&id, entry.sub_id, block_id, client_seq, Bytes::from(raw_bytes));
+                    self.write_local_input(
+                        &id,
+                        entry.sub_id,
+                        block_id,
+                        client_seq,
+                        Bytes::from(raw_bytes),
+                    );
                 }
                 SubBackend::Remote(b) => {
                     if let Err(err) = b.forward_text(raw_txt) {

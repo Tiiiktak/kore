@@ -4,8 +4,14 @@
 set -euo pipefail
 
 VER="${LIBGHOSTTY_VT_VERSION:-1.1.0}"
-ROOT="${LIBGHOSTTY_VT_ROOT:-/var/lib/dshok-hot/libghostty-vt}"
-ZIG="${ZIG_BIN:-/var/lib/dshok-hot/zig/zig017/zig}"
+ROOT="${LIBGHOSTTY_VT_ROOT:-${TMPDIR:-/tmp}/libghostty-vt-build}"
+if [ -n "${ZIG_BIN:-}" ]; then
+  ZIG="$ZIG_BIN"
+elif [ -x /var/lib/dshok-hot/zig/zig017/zig ]; then
+  ZIG="/var/lib/dshok-hot/zig/zig017/zig"
+else
+  ZIG="$(command -v zig)"
+fi
 TARGET="${1:-x86_64-linux-musl}"
 PREFIX="${2:-$ROOT/install-${TARGET##*-}}"
 
@@ -14,12 +20,12 @@ DEPS="$ROOT/deps-$VER/libghostty-vt-$VER-deps"
 
 mkdir -p "$ROOT"
 if [ ! -d "$SRC" ]; then
-  curl -fSL "https://release.files.ghostty.org/$VER/libghostty-vt-$VER.tar.gz" -o "$ROOT/libghostty-vt-$VER.tar.gz"
+  curl -fSL "https://release.files.ghostty.org/libghostty-vt/$VER/libghostty-vt-$VER.tar.gz" -o "$ROOT/libghostty-vt-$VER.tar.gz"
   mkdir -p "$SRC"
   tar xzf "$ROOT/libghostty-vt-$VER.tar.gz" -C "$SRC" --strip-components=1
 fi
 if [ ! -d "$DEPS" ]; then
-  curl -fSL "https://release.files.ghostty.org/$VER/libghostty-vt-$VER-deps.tar.gz" -o "$ROOT/libghostty-vt-$VER-deps.tar.gz"
+  curl -fSL "https://release.files.ghostty.org/libghostty-vt/$VER/libghostty-vt-$VER-deps.tar.gz" -o "$ROOT/libghostty-vt-$VER-deps.tar.gz"
   mkdir -p "$ROOT/deps-$VER"
   tar xzf "$ROOT/libghostty-vt-$VER-deps.tar.gz" -C "$ROOT/deps-$VER"
 fi

@@ -29,9 +29,15 @@ pub struct GhosttySnapshotDecoderImpl {
     _opaque: [u8; 0],
 }
 
+#[repr(C)]
+pub struct GhosttyTrackedGridRefImpl {
+    _opaque: [u8; 0],
+}
+
 pub type GhosttyTerminal = *mut GhosttyTerminalImpl;
 pub type GhosttyFormatter = *mut GhosttyFormatterImpl;
 pub type GhosttySnapshotDecoder = *mut GhosttySnapshotDecoderImpl;
+pub type GhosttyTrackedGridRef = *mut GhosttyTrackedGridRefImpl;
 pub type GhosttyAllocator = c_void;
 
 #[repr(C)]
@@ -285,6 +291,35 @@ pub const GHOSTTY_FORMATTER_OPT_EXTRAS: GhosttyFormatterOption = 5;
 
 pub type GhosttyFormatterExtras = u32;
 pub const GHOSTTY_FORMATTER_EXTRAS_NONE: GhosttyFormatterExtras = 0;
+pub const GHOSTTY_FORMATTER_EXTRA_PALETTE: GhosttyFormatterExtras = 1 << 0;
+pub const GHOSTTY_FORMATTER_EXTRA_MODES: GhosttyFormatterExtras = 1 << 1;
+pub const GHOSTTY_FORMATTER_EXTRA_SCROLLING_REGION: GhosttyFormatterExtras = 1 << 2;
+pub const GHOSTTY_FORMATTER_EXTRA_TABSTOPS: GhosttyFormatterExtras = 1 << 3;
+pub const GHOSTTY_FORMATTER_EXTRA_PWD: GhosttyFormatterExtras = 1 << 4;
+pub const GHOSTTY_FORMATTER_EXTRA_KEYBOARD: GhosttyFormatterExtras = 1 << 5;
+pub const GHOSTTY_FORMATTER_EXTRA_CURSOR: GhosttyFormatterExtras = 1 << 6;
+pub const GHOSTTY_FORMATTER_EXTRA_STYLE: GhosttyFormatterExtras = 1 << 7;
+pub const GHOSTTY_FORMATTER_EXTRA_HYPERLINK: GhosttyFormatterExtras = 1 << 8;
+pub const GHOSTTY_FORMATTER_EXTRA_PROTECTION: GhosttyFormatterExtras = 1 << 9;
+pub const GHOSTTY_FORMATTER_EXTRA_KITTY_KEYBOARD: GhosttyFormatterExtras = 1 << 10;
+pub const GHOSTTY_FORMATTER_EXTRA_CHARSETS: GhosttyFormatterExtras = 1 << 11;
+pub const GHOSTTY_FORMATTER_EXTRAS_ALL: GhosttyFormatterExtras = 0xFFF;
+
+#[repr(C)]
+pub struct GhosttyRenderStateOpaque {
+    _private: [u8; 0],
+}
+pub type GhosttyRenderState = *mut GhosttyRenderStateOpaque;
+
+pub type GhosttyRenderStateData = c_int;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE: GhosttyRenderStateData = 10;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING: GhosttyRenderStateData = 12;
+
+pub type GhosttyCursorStyle = c_int;
+pub const GHOSTTY_CURSOR_STYLE_BAR: GhosttyCursorStyle = 0;
+pub const GHOSTTY_CURSOR_STYLE_BLOCK: GhosttyCursorStyle = 1;
+pub const GHOSTTY_CURSOR_STYLE_UNDERLINE: GhosttyCursorStyle = 2;
+pub const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: GhosttyCursorStyle = 3;
 
 pub type GhosttyTerminalWritePtyFn =
     extern "C" fn(terminal: GhosttyTerminal, userdata: *mut c_void, data: *const u8, len: usize);
@@ -349,6 +384,23 @@ extern "C" {
         point: GhosttyPoint,
         out_ref: *mut GhosttyGridRef,
     ) -> GhosttyResult;
+    pub fn ghostty_terminal_grid_ref_track(
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyTrackedGridRef,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_free(ref_handle: GhosttyTrackedGridRef);
+    pub fn ghostty_tracked_grid_ref_has_value(ref_handle: GhosttyTrackedGridRef) -> bool;
+    pub fn ghostty_tracked_grid_ref_point(
+        ref_handle: GhosttyTrackedGridRef,
+        tag: GhosttyPointTag,
+        out_point: *mut GhosttyPointCoordinate,
+    ) -> GhosttyResult;
+    pub fn ghostty_tracked_grid_ref_set(
+        ref_handle: GhosttyTrackedGridRef,
+        terminal: GhosttyTerminal,
+        point: GhosttyPoint,
+    ) -> GhosttyResult;
 
     pub fn ghostty_formatter_terminal_new(
         allocator: *const GhosttyAllocator,
@@ -367,6 +419,21 @@ extern "C" {
         out_len: *mut usize,
     ) -> GhosttyResult;
     pub fn ghostty_formatter_free(formatter: GhosttyFormatter);
+
+    pub fn ghostty_render_state_new(
+        allocator: *const GhosttyAllocator,
+        state: *mut GhosttyRenderState,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_free(state: GhosttyRenderState);
+    pub fn ghostty_render_state_update(
+        state: GhosttyRenderState,
+        terminal: GhosttyTerminal,
+    ) -> GhosttyResult;
+    pub fn ghostty_render_state_get(
+        state: GhosttyRenderState,
+        data: GhosttyRenderStateData,
+        out: *mut c_void,
+    ) -> GhosttyResult;
 
     pub fn ghostty_terminal_compress(
         terminal: GhosttyTerminal,

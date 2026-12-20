@@ -19,6 +19,7 @@ proxied page regardless of the iframe attribute.
 Run: `python -m pytest -q tests` (stdlib only).
 """
 
+import __future__
 import ast
 import hashlib
 import hmac
@@ -37,7 +38,9 @@ def _server_defs(*names, **ns):
             if (isinstance(n, ast.FunctionDef) and n.name in names)
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in names for t in n.targets))]
     ns = {"hmac": hmac, "hashlib": hashlib, "time": time, "socket": socket, **ns}
-    exec(compile(ast.Module(body=body, type_ignores=[]), "server.py", "exec"), ns)
+    # server.py uses `from __future__ import annotations`; keep PEP 604 hints lazy on 3.9.
+    flags = __future__.annotations.compiler_flag
+    exec(compile(ast.Module(body=body, type_ignores=[]), "server.py", "exec", flags=flags), ns)
     return ns
 
 

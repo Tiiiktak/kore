@@ -7,35 +7,52 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-const REQ_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Typed HTTP error preserving status code for 5-level CLI exit code classification.
+/// Typed HTTP error preserving status code and optional machine-readable API
+/// error code (e.g. `"ambiguous"`, `"not_found"`) for 5-level CLI exit classification.
 #[derive(Debug)]
 pub struct HttpStatusError {
     pub status: u16,
     pub method: String,
     pub path: String,
     pub message: String,
+    pub code: Option<String>,
 }
 
 impl HttpStatusError {
+    #[allow(dead_code)]
     pub fn new(
         status: u16,
         method: impl Into<String>,
         path: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
+        Self::with_code(status, method, path, message, None)
+    }
+
+    pub fn with_code(
+        status: u16,
+        method: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+        code: Option<String>,
+    ) -> Self {
         Self {
             status,
             method: method.into(),
             path: path.into(),
             message: message.into(),
+            code,
         }
     }
 }
 
 impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code.is_some() {
+            return f.write_str(&self.message);
+        }
         write!(f, "HTTP {} {} {}: {}", self.status, self.method, self.path, self.message)
     }
 }
@@ -47,19 +64,38 @@ pub struct KoreClient {
     pub base_url: String,
     pub token: String,
     pub default_node: Option<String>,
+    pub client_target: Option<String>,
+    pub timeout: Duration,
+    pub autostart: bool,
     http: reqwest::Client,
 }
 
 impl KoreClient {
+    #[allow(dead_code)]
     pub fn new(base_url: String, token: String, default_node: Option<String>) -> Result<Self> {
+        Self::with_options(base_url, token, default_node, None, DEFAULT_REQ_TIMEOUT, true)
+    }
+
+    pub fn with_options(
+        base_url: String,
+        token: String,
+        default_node: Option<String>,
+        client_target: Option<String>,
+        timeout: Duration,
+        autostart: bool,
+    ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(REQ_TIMEOUT)
+            .connect_timeout(timeout)
+            .timeout(timeout)
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             default_node: default_node.filter(|s| !s.trim().is_empty()),
+            client_target: client_target.filter(|s| !s.trim().is_empty()),
+            timeout,
+            autostart,
             http,
         })
     }
@@ -83,7 +119,16 @@ impl KoreClient {
             format!("/{path}")
         };
         let (status, bytes) = if let Some(sock) = self.uds_path() {
-            uds_http_request(sock, method, &norm_path, &self.token, body).await?
+            uds_http_request(
+                sock,
+                method,
+                &norm_path,
+                &self.token,
+                body,
+                self.timeout,
+                self.autostart,
+            )
+            .await?
         } else {
             self.tcp_http_request(method, &norm_path, body).await?
         };
@@ -97,14 +142,29 @@ impl KoreClient {
         };
 
         if status >= 400 {
-            let msg = parsed["error"]
+            let msg = parsed["error"]["message"]
                 .as_str()
+                .or_else(|| parsed["error"].as_str())
                 .or_else(|| parsed["raw"].as_str())
                 .unwrap_or("request failed");
-            return Err(HttpStatusError::new(status, method, norm_path, msg).into());
+            let code = parsed["error"]["code"]
+                .as_str()
+                .or_else(|| parsed["code"].as_str())
+                .map(String::from);
+            return Err(HttpStatusError::with_code(status, method, norm_path, msg, code).into());
         }
         if parsed.get("ok") == Some(&Value::Bool(false)) {
-            let msg = parsed["error"].as_str().unwrap_or("request returned ok=false");
+            let msg = parsed["error"]["message"]
+                .as_str()
+                .or_else(|| parsed["error"].as_str())
+                .unwrap_or("request returned ok=false");
+            if let Some(code) = parsed["error"]["code"]
+                .as_str()
+                .or_else(|| parsed["code"].as_str())
+                .map(String::from)
+            {
+                return Err(HttpStatusError::with_code(status, method, norm_path, msg, Some(code)).into());
+            }
             return Err(anyhow!("{method} {norm_path}: {msg}"));
         }
         Ok(parsed)
@@ -163,6 +223,15 @@ impl KoreClient {
         self.api("GET", &path, None).await
     }
 
+    pub async fn get_block(&self, target: &str, node_ip: Option<&str>) -> Result<Value> {
+        crate::exit::validate_target(target)?;
+        let mut path = format!("/api/v2/blocks/{}", pct_encode(target));
+        if let Some(n) = self.effective_node(node_ip) {
+            path.push_str(&format!("?node_ip={}", pct_encode(n)));
+        }
+        self.api("GET", &path, None).await
+    }
+
     pub async fn create_block(&self, mut body: Value, node_ip: Option<&str>) -> Result<Value> {
         if let Some(n) = self.effective_node(node_ip) {
             if let Some(obj) = body.as_object_mut() {
@@ -182,6 +251,7 @@ impl KoreClient {
         node_ip: Option<&str>,
         skip_undo: bool,
     ) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         let mut body = json!({ "name": name });
         if skip_undo {
             body["skip_undo"] = json!(true);
@@ -193,6 +263,7 @@ impl KoreClient {
     }
 
     pub async fn wake_block(&self, name: &str, node_ip: Option<&str>) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         let mut body = json!({ "name": name });
         if let Some(n) = self.effective_node(node_ip) {
             body["node_ip"] = json!(n);
@@ -206,6 +277,7 @@ impl KoreClient {
         node_ip: Option<&str>,
         mut payload: Value,
     ) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("name".into(), json!(name));
             if let Some(n) = self.effective_node(node_ip) {
@@ -223,6 +295,7 @@ impl KoreClient {
         ansi: bool,
         screen: bool,
     ) -> Result<Value> {
+        crate::exit::validate_target(name)?;
         let mut path = format!(
             "/api/v2/blocks/capture?name={}&lines={}&ansi={}&screen={}",
             pct_encode(name),
@@ -320,7 +393,10 @@ impl KoreClient {
     }
 
     pub async fn open_url(&self, url: &str) -> Result<Value> {
-        let body = json!({ "url": url });
+        let mut body = json!({ "url": url });
+        if let Some(ref cid) = self.client_target {
+            body["client"] = json!(cid);
+        }
         self.api("POST", "/api/v2/open-url", Some(&body)).await
     }
 
@@ -340,26 +416,37 @@ impl KoreClient {
     }
 
     pub async fn layout_focus(&self, target: &str) -> Result<Value> {
+        crate::exit::validate_target(target)?;
         self.api("POST", "/api/v2/layout/focus", Some(&json!({ "target": target })))
             .await
     }
 
     pub async fn layout_zoom(&self, block_id: Option<&str>) -> Result<Value> {
+        if let Some(id) = block_id {
+            crate::exit::validate_target(id)?;
+        }
         let body = block_id.map_or_else(|| json!({}), |id| json!({ "block_id": id }));
         self.api("POST", "/api/v2/layout/zoom", Some(&body)).await
     }
 
     pub async fn layout_move(&self, block_id: &str, target_block_id: &str, dir: &str) -> Result<Value> {
+        crate::exit::validate_target(block_id)?;
+        crate::exit::validate_target(target_block_id)?;
         let body = json!({ "block_id": block_id, "target_block_id": target_block_id, "dir": dir });
         self.api("POST", "/api/v2/layout/move", Some(&body)).await
     }
 
     pub async fn layout_swap(&self, block_a: &str, block_b: &str) -> Result<Value> {
+        crate::exit::validate_target(block_a)?;
+        crate::exit::validate_target(block_b)?;
         let body = json!({ "block_a": block_a, "block_b": block_b });
         self.api("POST", "/api/v2/layout/swap", Some(&body)).await
     }
 
     pub async fn layout_resize(&self, body: Value) -> Result<Value> {
+        if let Some(id) = body.get("block_id").and_then(Value::as_str) {
+            crate::exit::validate_target(id)?;
+        }
         self.api("POST", "/api/v2/layout/resize", Some(&body)).await
     }
 }
@@ -387,6 +474,8 @@ async fn uds_http_request(
     path: &str,
     token: &str,
     body: Option<&Value>,
+    timeout: Duration,
+    autostart: bool,
 ) -> Result<(u16, Vec<u8>)> {
     let payload = match body {
         Some(v) => serde_json::to_vec(v)?,
@@ -412,10 +501,31 @@ async fn uds_http_request(
     let mut req_bytes = req.into_bytes();
     req_bytes.extend_from_slice(&payload);
 
-    let raw = tokio::time::timeout(REQ_TIMEOUT, async {
-        let mut stream = UnixStream::connect(sock_path)
-            .await
-            .with_context(|| format!("connect UDS {sock_path}"))?;
+    let raw = tokio::time::timeout(timeout, async {
+        let mut stream = UnixStream::connect(sock_path).await.map_err(|e| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound && !autostart {
+                format!("no Kore server is running at {sock_path}, and autostart is disabled")
+            } else {
+                format!("connect UDS {sock_path}: {e}")
+            };
+            anyhow::Error::from(crate::exit::CliExitError::unreachable(msg))
+        })?;
+        #[cfg(unix)]
+        {
+            let expected_uid = unsafe { libc::geteuid() };
+            let cred = stream.peer_cred().map_err(|e| {
+                anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                    "verify UDS peer credentials for {sock_path}: {e}"
+                )))
+            })?;
+            if cred.uid() != expected_uid {
+                return Err(crate::exit::CliExitError::unreachable(format!(
+                    "refusing UDS {sock_path}: server uid {} does not match euid {expected_uid}",
+                    cred.uid()
+                ))
+                .into());
+            }
+        }
         stream.write_all(&req_bytes).await?;
         stream.flush().await?;
         let mut buf = Vec::with_capacity(4096);
@@ -423,7 +533,7 @@ async fn uds_http_request(
         Ok::<Vec<u8>, anyhow::Error>(buf)
     })
     .await
-    .map_err(|_| anyhow!("UDS request timed out ({sock_path})"))??;
+    .map_err(|_| crate::exit::CliExitError::unreachable(format!("UDS request timed out ({sock_path})")))??;
 
     parse_http_response(&raw)
 }

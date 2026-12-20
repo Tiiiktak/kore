@@ -12,6 +12,8 @@ use kore_proto::snapshot::ViewportSnapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::osc7577::ProgramResumeRecord;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +32,10 @@ pub struct StoredBlockMeta {
     pub checkpoint_seq: u64,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resume_token: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_records: Vec<ProgramResumeRecord>,
 }
 
 pub struct VtStore {
@@ -38,8 +44,9 @@ pub struct VtStore {
 
 impl VtStore {
     pub fn open(runtime_dir: &Path) -> Result<Self> {
+        kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
         let dir = runtime_dir.join("vt");
-        fs::create_dir_all(&dir)?;
+        kore_proto::fs_sec::ensure_private_dir(&dir)?;
         Ok(Self { dir })
     }
 

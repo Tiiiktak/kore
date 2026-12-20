@@ -1007,6 +1007,17 @@ class TestLivePtyDaemonRexFeatures(unittest.TestCase):
 
     def test_pty_env_injection_new_rpcs_termios_mode_bits_and_backend_events_since(self) -> None:
         virt_sock = os.path.join(self._td.name, "ssh-agent.sock")
+        # BROWSER=kore-open is only injected when a kore-open executable exists, and the
+        # daemon caches that check at startup (backends/base.py, native_pty.py). Give the
+        # daemon a stub so the test does not depend on kore being installed on PATH.
+        bin_dir = os.path.join(self._td.name, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        stub = os.path.join(bin_dir, "kore-open")
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stub, 0o755)
+        with mock.patch.dict(os.environ, {"KORE_BIN_DIR": bin_dir}):
+            self.client.ensure_daemon()
         meta = self.backend.create(
             SessionSpec(
                 name="envrpc",

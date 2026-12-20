@@ -225,8 +225,14 @@ class WS:
         self.s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
     def recv_json(self, timeout: float = 10) -> dict | None:
-        self.s.settimeout(timeout)
+        # Absolute deadline: non-text frames (pings, WS v3 binary terminal data) are skipped,
+        # and a busy stream would otherwise keep this loop alive forever, one frame at a time.
+        end = time.time() + timeout
         while True:
+            left = end - time.time()
+            if left <= 0:
+                raise socket.timeout("no JSON frame before deadline")
+            self.s.settimeout(left)
             b0, b1 = self._need(2)
             n = b1 & 0x7F
             if n == 126:

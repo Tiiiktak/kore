@@ -19,4 +19,5 @@ pub mod tunnels;
 pub mod uds;
 pub mod ws;
 
-pub use server::{serve, spawn_uds_listener, DaemonConfig, DaemonState, IsLocalUds};
+pub use kore_pty::vt_engine_version;
+pub use server::{serve, serve_with_lock, spawn_uds_listener, DaemonConfig, DaemonState, IsLocalUds};

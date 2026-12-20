@@ -2,29 +2,86 @@
 //! native `kore-vt` engines, 4 MiB byte rings, and CRC32 `VtStore` checkpoints.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
+use kore_proto::terminal_event::ProgramStatusState;
 use kore_proto::wire::ResizeLeaseAction;
+use kore_proto::APP_VERSION;
 use kore_vt::create_engine;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::binder::probe_live_process;
+use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
 use crate::ring::ByteRing;
-use crate::shim::{ensure_shim_binary, probe_shim_meta, spawn_shim, ShimStoredMeta};
+use crate::shim::{
+    encode_resize, ensure_shim_binary, probe_shim_meta, spawn_shim, write_frame, ShimStoredMeta,
+    C2S_KILL_AND_EXIT, C2S_RESIZE,
+};
 use crate::store::VtStore;
-pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts};
+pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, default_shell_cmd, resolve_cwd, sock_path_for,
-    unix_now, ManagedBlock, ResizeLease, ServerEnv, ShimCmd, DEFAULT_RING_BYTES,
-    DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
+    unix_now, ManagedBlock, ResizeLease, ServerEnv, ShimCtrl, ShimInput, DEFAULT_RING_BYTES,
+    DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
 };
+
+/// Typed error returned when resolving a user-supplied block target.
+#[derive(Debug, Clone)]
+pub enum ResolveBlockError {
+    NotFound(String),
+    Ambiguous {
+        query: String,
+        candidates: Vec<BlockInfo>,
+    },
+}
+
+impl std::fmt::Display for ResolveBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(q) => write!(f, "block target \"{q}\" not found"),
+            Self::Ambiguous { query, candidates } => {
+                write!(f, "block target \"{query}\" is ambiguous; matches:")?;
+                for c in candidates {
+                    let label = c.name.strip_prefix("kore-").unwrap_or(&c.name);
+                    let hex: String = c.id.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
+                    let short = if hex.len() > 6 {
+                        &hex[hex.len() - 6..]
+                    } else {
+                        hex.as_str()
+                    };
+                    write!(f, "\n  {label}  …{short}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ResolveBlockError {}
+
+/// Handle representing an input write that has ALREADY been enqueued into the
+/// block's shim writer channel. Awaiting `wait()` completes once the shim socket
+/// accepts every chunk (or errors if the shim closes first).
+pub struct PendingShimWrite {
+    done_rx: Option<oneshot::Receiver<()>>,
+}
+
+impl PendingShimWrite {
+    pub async fn wait(self) -> Result<()> {
+        let Some(rx) = self.done_rx else {
+            return Ok(());
+        };
+        rx.await
+            .map_err(|_| anyhow!("shim closed before accepting input"))
+    }
+}
 
 pub struct PtyManager {
     pub(crate) host_id: String,
@@ -33,6 +90,49 @@ pub struct PtyManager {
     pub(crate) store: VtStore,
     pub(crate) server_env: Mutex<ServerEnv>,
     pub(crate) blocks: Arc<Mutex<HashMap<String, ManagedBlock>>>,
+    pub(crate) global_tx: broadcast::Sender<GlobalBlockEvent>,
+}
+
+/// Validate a user-supplied environment variable key/value pair before passing
+/// it to a PTY child. Enforces POSIX identifier syntax `[A-Za-z_][A-Za-z0-9_]*`,
+/// rejects `=` and NUL bytes, and blocks Kore-managed reserved variables.
+pub fn validate_user_env_pair(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.contains('=') || key.contains('\0') {
+        return Err(format!("invalid env key {key:?}: must match [A-Za-z_][A-Za-z0-9_]*"));
+    }
+    let mut chars = key.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !first_ok || !rest_ok {
+        return Err(format!("invalid env key {key:?}: must match [A-Za-z_][A-Za-z0-9_]*"));
+    }
+    if value.contains('\0') {
+        return Err(format!("invalid env value for {key:?}: NUL byte not allowed"));
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "KORE_BLOCK"
+            | "KORE_SESSION"
+            | "KORE_SERVER"
+            | "KORE_HOST"
+            | "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+    ) || upper.starts_with("OSC7577_")
+        || upper.starts_with("TERM_PROGRAM")
+    {
+        return Err(format!("env key {key:?} is reserved by Kore"));
+    }
+    Ok(())
+}
+
+pub fn validate_user_env_pairs(pairs: &[(String, String)]) -> Result<(), String> {
+    for (k, v) in pairs {
+        validate_user_env_pair(k, v)?;
+    }
+    Ok(())
 }
 
 impl PtyManager {
@@ -44,6 +144,7 @@ impl PtyManager {
         shim_bin: PathBuf,
     ) -> Result<Self> {
         let store = VtStore::open(&runtime_dir)?;
+        let (global_tx, _) = broadcast::channel(256);
         Ok(Self {
             host_id: host_id.clone(),
             runtime_dir,
@@ -54,19 +155,23 @@ impl PtyManager {
                 host_id,
             }),
             blocks: Arc::new(Mutex::new(HashMap::new())),
+            global_tx,
         })
     }
 
-    /// Boot `PtyManager`: compiles C99 shim, re-attaches any live shims from `<runtime_dir>/s/`,
-    /// and hydrates any unattached `VtStore` checkpoints as dormant blocks!
+    /// Boot `PtyManager`: validates private dirs, compiles C99 shim, re-attaches
+    /// any live shims from `<runtime_dir>/s/`, and hydrates any unattached
+    /// `VtStore` checkpoints as dormant blocks!
     pub async fn boot(host_id: String, runtime_dir: PathBuf) -> Result<Arc<Self>> {
-        fs::create_dir_all(runtime_dir.join("s"))?;
+        kore_proto::fs_sec::ensure_private_dir(&runtime_dir)?;
+        kore_proto::fs_sec::ensure_private_dir(&runtime_dir.join("s"))?;
         let shim_bin = ensure_shim_binary(&runtime_dir)?;
         let store = VtStore::open(&runtime_dir)?;
         let server_env = ServerEnv {
             server_url: std::env::var("KORE_SERVER").unwrap_or_default(),
             host_id: host_id.clone(),
         };
+        let (global_tx, _) = broadcast::channel(256);
         let mgr = Arc::new(Self {
             host_id,
             runtime_dir,
@@ -74,6 +179,7 @@ impl PtyManager {
             store,
             server_env: Mutex::new(server_env),
             blocks: Arc::new(Mutex::new(HashMap::new())),
+            global_tx,
         });
         mgr.recover_on_startup().await;
         Ok(mgr)
@@ -100,25 +206,51 @@ impl PtyManager {
         &self,
         block_id: &str,
         name: &str,
+        resume_token: &str,
         extra: Vec<(String, String)>,
     ) -> Vec<(String, String)> {
         let (server_url, host_id) = {
             let env = self.server_env.lock().unwrap_or_else(|e| e.into_inner());
             (env.server_url.clone(), env.host_id.clone())
         };
-        let mut out = Vec::with_capacity(extra.len() + 6);
+        let mut out = Vec::with_capacity(extra.len() + 10);
         out.push(("TERM".into(), "xterm-256color".into()));
         out.push(("COLORTERM".into(), "truecolor".into()));
+        out.push(("TERM_PROGRAM".into(), "kore".into()));
+        out.push(("TERM_PROGRAM_VERSION".into(), APP_VERSION.into()));
         if !host_id.is_empty() {
             out.push(("KORE_HOST".into(), host_id));
         }
         if !server_url.is_empty() {
             out.push(("KORE_SERVER".into(), server_url));
         }
-        out.extend(extra);
+        for (k, v) in extra {
+            if validate_user_env_pair(&k, &v).is_ok() {
+                out.push((k, v));
+            }
+        }
+        // Kore-managed terminal identity and OSC 7577 MAC token are placed last so
+        // user `--env` pairs cannot spoof block identity or resume verification.
         out.push(("KORE_BLOCK".into(), block_id.to_string()));
         out.push(("KORE_SESSION".into(), name.to_string()));
+        if !resume_token.is_empty() {
+            out.push(("OSC7577_TOKEN".into(), resume_token.to_string()));
+        }
         out
+    }
+
+    pub fn subscribe_global_events(&self) -> broadcast::Receiver<GlobalBlockEvent> {
+        self.global_tx.subscribe()
+    }
+
+    pub fn program_status(&self, block_id: &str) -> Option<ProgramStatusState> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(block_id).map(|b| b.program_status.clone())
+    }
+
+    pub fn program_resume_records(&self, block_id: &str) -> Option<Vec<ProgramResumeRecord>> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(block_id).map(|b| b.osc7577.records().to_vec())
     }
 
     pub async fn create_block(self: &Arc<Self>, opts: CreateBlockOpts) -> Result<BlockInfo> {
@@ -152,7 +284,8 @@ impl PtyManager {
             provider: "shell".into(),
             created_at: now,
         };
-        let env_vars = self.build_block_env(&id, &name, opts.env);
+        let resume_token = Uuid::new_v4().simple().to_string();
+        let env_vars = self.build_block_env(&id, &name, &resume_token, opts.env);
 
         spawn_shim(
             &self.shim_bin,
@@ -168,7 +301,9 @@ impl PtyManager {
 
         let (bin, _) = probe_shim_meta(&sock_path).await?;
         let (tx, _) = broadcast::channel(256);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ShimCmd>();
+        let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
+        let input_writing = Arc::new(AtomicBool::new(false));
         let vt = create_engine(size, DEFAULT_SCROLLBACK_LINES);
         let ring = ByteRing::new(DEFAULT_RING_BYTES);
 
@@ -201,18 +336,31 @@ impl PtyManager {
             vt,
             ring,
             tx,
-            cmd_tx: Some(cmd_tx),
+            input_tx: Some(input_tx),
+            ctrl_tx: Some(ctrl_tx),
+            input_writing: Arc::clone(&input_writing),
             lease: None,
             fg_pgid: bin.fg_pgid,
             shim_mode_bits: bin.mode_bits,
             waking: false,
             last_output_at: None,
+            resume_token: resume_token.clone(),
+            program_status: ProgramStatusState::default(),
+            osc7577: Osc7577Scanner::new(resume_token),
+        };
+        let initial_cp = if !opts.ephemeral {
+            Some(Self::build_checkpoint(&blk))
+        } else {
+            None
         };
         self.blocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), blk);
-        self.spawn_shim_pump(id, sock_path, 0, cmd_rx);
+        if let Some((cp_meta, cp_snap)) = initial_cp {
+            self.save_checkpoint_pair(&cp_meta, &cp_snap);
+        }
+        self.spawn_shim_pump(id, sock_path, 0, input_rx, ctrl_rx, input_writing);
         Ok(info)
     }
 
@@ -348,25 +496,64 @@ impl PtyManager {
             .unwrap_or(false)
     }
 
-    pub fn resolve_block_id(&self, query: &str) -> Option<String> {
+    pub fn resolve_block_id_checked(&self, query: &str) -> std::result::Result<String, ResolveBlockError> {
         let q = query.trim();
         if q.is_empty() {
-            return None;
+            return Err(ResolveBlockError::NotFound(query.to_string()));
         }
+        let q_lower = q.to_ascii_lowercase();
         let stripped = q.strip_prefix("kore-").unwrap_or(q);
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(q) {
-            return Some(q.to_string());
+            return Ok(q.to_string());
         }
-        if let Some(b) = map.values().find(|b| {
-            let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
-            b.info.name == q || b_stripped == stripped || b.info.session_id == q
-        }) {
-            return Some(b.info.id.clone());
+        // Exact ID match (case-insensitive for hex IDs)
+        let exact_id: Vec<&ManagedBlock> = map
+            .values()
+            .filter(|b| b.info.id.eq_ignore_ascii_case(q))
+            .collect();
+        if exact_id.len() == 1 {
+            return Ok(exact_id[0].info.id.clone());
         }
-        map.values()
-            .find(|b| b.info.id.ends_with(q))
-            .map(|b| b.info.id.clone())
+        // Name / stripped-label / session_id match (must be unique!)
+        let mut by_name: Vec<BlockInfo> = map
+            .values()
+            .filter(|b| {
+                let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
+                b.info.name == q || b_stripped == stripped || b.info.session_id == q
+            })
+            .map(|b| b.info.clone())
+            .collect();
+        by_name.sort_by(|a, b| a.id.cmp(&b.id));
+        match by_name.len() {
+            1 => return Ok(by_name[0].id.clone()),
+            n if n > 1 => {
+                return Err(ResolveBlockError::Ambiguous {
+                    query: q.to_string(),
+                    candidates: by_name,
+                });
+            }
+            _ => {}
+        }
+        // Case-insensitive ID suffix match (must be unique!)
+        let mut by_suffix: Vec<BlockInfo> = map
+            .values()
+            .filter(|b| b.info.id.to_ascii_lowercase().ends_with(&q_lower))
+            .map(|b| b.info.clone())
+            .collect();
+        by_suffix.sort_by(|a, b| a.id.cmp(&b.id));
+        match by_suffix.len() {
+            1 => Ok(by_suffix[0].id.clone()),
+            n if n > 1 => Err(ResolveBlockError::Ambiguous {
+                query: q.to_string(),
+                candidates: by_suffix,
+            }),
+            _ => Err(ResolveBlockError::NotFound(q.to_string())),
+        }
+    }
+
+    pub fn resolve_block_id(&self, query: &str) -> Option<String> {
+        self.resolve_block_id_checked(query).ok()
     }
 
     /// Viewport-first attach: returns ONLY visible viewport (~2.6 KiB) or exact `since_seq` delta!
@@ -403,12 +590,13 @@ impl PtyManager {
         block_id: &str,
         before_line: Option<usize>,
         count: usize,
-    ) -> Result<(usize, usize, Vec<String>)> {
+        req_epoch: Option<u64>,
+    ) -> Result<kore_proto::wire::ScrollbackChunk> {
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let blk = map
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        Ok(blk.vt.scrollback_slice(before_line, count))
+        Ok(blk.vt.scrollback_slice(before_line, count, req_epoch))
     }
 
     pub fn capture(&self, block_id: &str, lines: usize, ansi: bool, screen_only: bool) -> Result<String> {
@@ -423,16 +611,60 @@ impl PtyManager {
         })
     }
 
+    /// Enqueue PTY input synchronously (non-blocking) without waiting for shim write
+    /// completion. Returns an error if the bounded input queue is full so callers never
+    /// experience silent drops.
     pub fn write_input(&self, block_id: &str, data: Bytes) -> Result<()> {
         let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let blk = map
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        let Some(tx) = &blk.cmd_tx else {
+        let Some(tx) = &blk.input_tx else {
             bail!("block {block_id} is dormant/exited; wake it first");
         };
-        tx.send(ShimCmd::Input(data))
-            .map_err(|_| anyhow!("shim input channel closed"))
+        tx.try_send(ShimInput { data, done: None }).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => anyhow!("shim input queue full"),
+            mpsc::error::TrySendError::Closed(_) => anyhow!("shim input channel closed"),
+        })
+    }
+
+    /// Cancel-safely acquire a slot in the bounded shim input channel and enqueue `data`.
+    /// If the future is dropped before returning `Ok`, zero bytes were enqueued so the
+    /// caller may safely roll back any dedup reservation. Once `Ok(pending)` is returned,
+    /// the bytes are owned by the shim writer; call `pending.wait().await` to observe
+    /// shim acceptance.
+    pub async fn enqueue_input(&self, block_id: &str, data: Bytes) -> Result<PendingShimWrite> {
+        if data.is_empty() {
+            return Ok(PendingShimWrite { done_rx: None });
+        }
+        let tx = {
+            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            let blk = map
+                .get(block_id)
+                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            blk.input_tx
+                .clone()
+                .ok_or_else(|| anyhow!("block {block_id} is dormant/exited; wake it first"))?
+        };
+        let permit = tx
+            .reserve_owned()
+            .await
+            .map_err(|_| anyhow!("shim input channel closed"))?;
+        let (done_tx, done_rx) = oneshot::channel();
+        permit.send(ShimInput {
+            data,
+            done: Some(done_tx),
+        });
+        Ok(PendingShimWrite {
+            done_rx: Some(done_rx),
+        })
+    }
+
+    /// Write PTY input with true end-to-end backpressure, returning `Ok(())` only after
+    /// the shim writer has handed every chunk to the shim Unix socket (which applies
+    /// EPOLLIN backpressure when `pty_out` reaches high-water and never discards input).
+    pub async fn write_input_acked(&self, block_id: &str, data: Bytes) -> Result<()> {
+        self.enqueue_input(block_id, data).await?.wait().await
     }
 
     /// Authoritative REX resize lease (`take` | `request` | `disown`).
@@ -479,8 +711,23 @@ impl PtyManager {
             if geom_changed {
                 blk.info.size = clamped;
                 blk.vt.resize(clamped);
-                if let Some(tx) = &blk.cmd_tx {
-                    let _ = tx.send(ShimCmd::Resize(clamped));
+                if let Some(tx) = &blk.ctrl_tx {
+                    let _ = tx.send(ShimCtrl::Resize(clamped));
+                }
+                // If input is currently backpressured on the attached socket, also deliver
+                // C2S_RESIZE out-of-band so PTY TIOCSWINSZ stays in sync with daemon VT.
+                let input_busy = blk.input_writing.load(Ordering::Relaxed)
+                    || blk
+                        .input_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.capacity() < SHIM_INPUT_QUEUE_CAP);
+                if input_busy && tokio::runtime::Handle::try_current().is_ok() {
+                    let sock_path = blk.sock_path.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                            let _ = write_frame(&mut stream, C2S_RESIZE, &encode_resize(clamped)).await;
+                        }
+                    });
                 }
                 let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
             } else {
@@ -496,8 +743,18 @@ impl PtyManager {
         let blk = map
             .remove(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        if let Some(tx) = &blk.cmd_tx {
-            let _ = tx.send(ShimCmd::KillAndExit(350));
+        if let Some(tx) = &blk.ctrl_tx {
+            let _ = tx.send(ShimCtrl::KillAndExit(350));
+        }
+        // Out-of-band kill over a fresh non-attached UDS connection so killing a block
+        // whose attached connection is EPOLLIN-paused (wedged PTY reader) still succeeds.
+        let sock_path = blk.sock_path.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await {
+                    let _ = write_frame(&mut stream, C2S_KILL_AND_EXIT, &350u32.to_le_bytes()).await;
+                }
+            });
         }
         self.store.remove(block_id);
         Ok(())

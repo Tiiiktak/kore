@@ -174,6 +174,22 @@ CONTROL_FRAME_TYPES: tuple[str, ...] = (
     "client_action_reply",
 )
 
+# The web workbench's view of the wire (web/src/lib/contracts.generated.ts). The web
+# client dropped its chat/queue UI and consumes the v2 daemon's `layout_tree` push, so its
+# TypeScript contract is a client projection; COMMAND_TYPES / CONTROL_FRAME_TYPES above stay
+# authoritative for the Python server.
+WEB_COMMAND_TYPES: tuple[str, ...] = (
+    "session.start",
+    "session.stop",
+    "session.promote",
+)
+WEB_CONTROL_FRAME_TYPES: tuple[str, ...] = tuple(
+    t
+    for ft in CONTROL_FRAME_TYPES
+    if ft != "queue_update"
+    for t in ((ft, "layout_tree") if ft == "layout_sync" else (ft,))
+)
+
 
 @dataclass(frozen=True)
 class SlashCommandSpec:
@@ -255,7 +271,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -444,7 +459,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -569,7 +583,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -692,7 +705,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -810,7 +822,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -926,7 +937,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -1073,7 +1083,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -1211,7 +1220,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -1334,7 +1342,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -1472,7 +1479,6 @@ DEFAULT_KEYBINDINGS: tuple[KeybindingSpec, ...] = (
     KeybindingSpec("nav.forward", "焦点历史前进", "导航与会话", "navigation", "alt+mod+]", "", "normal", True),
     KeybindingSpec("workspace.prev", "上一个工作区", "导航与会话", "navigation", "mod+shift+[", "", "normal", True),
     KeybindingSpec("workspace.next", "下一个工作区", "导航与会话", "navigation", "mod+shift+]", "", "normal", True),
-    KeybindingSpec("session.toggle_mode", "切换对话 / 终端视图", "导航与会话", "navigation", "mod+shift+m", "", "normal", False),
     KeybindingSpec("session.mark_unread", "标记当前会话为未读", "导航与会话", "navigation", "alt+mod+u", "", "normal", True),
     # Terminal UX (2)
     KeybindingSpec("term.find", "在终端中搜索", "终端操作", "terminal", "mod+f", "", "normal", True),
@@ -1740,8 +1746,25 @@ def render_typescript_contracts() -> str:
     return f"""// AUTO-GENERATED from src/kore/contracts/schema.py — DO NOT EDIT MANUALLY.
 // Regenerate via: python3 scripts/gen_contracts.py
 
-import type {{ QueuedMessageItem }} from '@/lib/chat/events'
 import type {{ Roster }} from '@/lib/types'
+
+export type ServerSplitNode =
+  | {{ type: 'leaf'; block_id: string }}
+  | {{
+      type: 'split'
+      id: string
+      dir: 'row' | 'col'
+      ratio: number
+      a: ServerSplitNode
+      b: ServerSplitNode
+    }}
+
+export interface ServerLayoutTree {{
+  revision: number
+  root: ServerSplitNode | null
+  focused_block: string | null
+  zoomed_block: string | null
+}}
 
 export const PROTOCOL_VERSION = {PROTOCOL_VERSION} as const
 
@@ -1782,13 +1805,13 @@ export type BindingConfidence = {_ts_union(BINDING_CONFIDENCES)}
 
 export type TitleSource = {_ts_union(TITLE_SOURCES)}
 
-export type CommandType = {_ts_union(COMMAND_TYPES)}
+export type CommandType = {_ts_union(WEB_COMMAND_TYPES)}
 
 export type CommandStatus = {_ts_union(COMMAND_STATUSES)}
 
 export type EffectStatus = {_ts_union(EFFECT_STATUSES)}
 
-export type ControlFrameType = {_ts_union(CONTROL_FRAME_TYPES)}
+export type ControlFrameType = {_ts_union(WEB_CONTROL_FRAME_TYPES)}
 
 export interface SlashCommandSpec {{
   cmd: string
@@ -2061,6 +2084,12 @@ export interface WsLayoutSyncFrame {{
   payload: Record<string, unknown>
 }}
 
+export interface WsLayoutTreeFrame {{
+  t: 'layout_tree'
+  seq?: number
+  tree: ServerLayoutTree
+}}
+
 export interface WsOpenUrlFrame {{
   t: 'open_url'
   seq: number
@@ -2082,15 +2111,6 @@ export interface WsProjectionUpdateFrame {{
   seq: number
   session_key: string
   projection: SessionProjection
-}}
-
-export interface WsQueueUpdateFrame {{
-  t: 'queue_update'
-  seq: number
-  session_key: string
-  node_ip: string
-  name: string
-  items: QueuedMessageItem[]
 }}
 
 export interface WsCommandReceiptFrame {{
@@ -2149,11 +2169,11 @@ export type ControlServerFrame =
   | WsUiPromptFrame
   | WsUiPromptResolvedFrame
   | WsLayoutSyncFrame
+  | WsLayoutTreeFrame
   | WsOpenUrlFrame
   | WsClientActionFrame
   | WsRosterFrame
   | WsProjectionUpdateFrame
-  | WsQueueUpdateFrame
   | WsCommandReceiptFrame
   | WsCapabilitiesFrame
 
