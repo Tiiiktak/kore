@@ -358,8 +358,15 @@ class KoreWsClient {
     return this.sendJson({ t: 'term_resume', id, since_seq: Math.max(0, Math.floor(sinceSeq || 0)) })
   }
 
-  requestScrollback(subId: number, beforeLine: number | null, count = 200): boolean {
-    const payload = encodeJsonPayload({ before_line: beforeLine, count: Math.max(1, Math.min(2000, Math.floor(count))) })
+  requestScrollback(subId: number, beforeLine: number | null, count = 200, epoch?: number): boolean {
+    const body: Record<string, unknown> = {
+      before_line: beforeLine,
+      count: Math.max(1, Math.min(2000, Math.floor(count))),
+    }
+    if (epoch !== undefined && epoch > 0) {
+      body.epoch = Math.floor(epoch)
+    }
+    const payload = encodeJsonPayload(body)
     return this.sendBinary(packFrame(FTYPE_TERM_SCROLLBACK_REQ, subId, 0, payload))
   }
 

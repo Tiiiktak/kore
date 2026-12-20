@@ -29,15 +29,23 @@ fn viewport_snapshot_is_compact_and_preserves_cursor_sgr_and_scrollback() {
     let wire = vp.to_bytes(true).unwrap();
     assert!(wire.len() < 4096, "expected <4 KiB viewport snapshot, got {}", wire.len());
 
-    let (start, total, chunk) = vt.scrollback_slice(None, 50);
-    assert_eq!(total, vt.scrollback_len());
-    assert_eq!(chunk.len(), 50);
-    assert_eq!(start + chunk.len(), total);
+    let chunk = vt.scrollback_slice(None, 50, Some(vp.scrollback_epoch));
+    assert_eq!(chunk.total_lines, vt.scrollback_len());
+    assert_eq!(chunk.base_line, 0);
+    assert_eq!(chunk.epoch, vp.scrollback_epoch);
+    assert_eq!(chunk.lines.len(), 50);
+    assert_eq!(chunk.start_line + chunk.lines.len(), chunk.total_lines);
     assert!(
-        chunk.last().unwrap().contains("line 017"),
+        chunk.lines.last().unwrap().contains("line 017"),
         "expected newest scrollback near line 017x, got {:?}",
-        chunk.last()
+        chunk.lines.last()
     );
+
+    // Legacy epoch-less request returns relative coordinates (base_line=0, epoch=0).
+    let legacy = vt.scrollback_slice(None, 50, None);
+    assert_eq!(legacy.epoch, 0);
+    assert_eq!(legacy.base_line, 0);
+    assert_eq!(legacy.lines, chunk.lines);
 }
 
 #[test]

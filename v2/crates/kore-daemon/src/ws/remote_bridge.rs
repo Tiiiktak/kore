@@ -4,7 +4,7 @@
 //! `TERM_INPUT`, `TERM_RESIZE`, `TERM_SCROLLBACK_REQ` plus text control frames
 //! (`term_pause`, `term_resume`, `term_input`, `own_block`, `resize`).
 
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,17 +15,27 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 
-use crate::ws::outbox::{OutboxTier, PriorityOutbox};
-use crate::ws::{tier_for_ftype, HEADER_LEN, WIRE_VERSION};
+use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
+use crate::ws::{
+    pack_frame, FTYPE_PING_PONG, FTYPE_TERM_EVENT, FTYPE_TERM_SCROLLBACK, HEADER_LEN, WIRE_VERSION,
+};
 
 const REMOTE_SUB_ID: u16 = 1;
 const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const BRIDGE_QUEUE_CAP: usize = 1024;
 
+enum BridgeOutbound {
+    Wire(TungMsg),
+    ResyncNow,
+}
+
 pub struct RemoteBridge {
     local_id: String,
-    peer_tx: Option<mpsc::Sender<TungMsg>>,
+    local_sub_id: u16,
+    outbox: PriorityOutbox,
+    paused: Arc<AtomicBool>,
+    peer_tx: Option<mpsc::Sender<BridgeOutbound>>,
     task: JoinHandle<()>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -54,16 +64,17 @@ impl RemoteBridge {
         name: String,
         since_seq: u64,
         want_scrollback: bool,
-        focused: Arc<AtomicU16>,
         outbox: PriorityOutbox,
     ) -> Self {
-        let (peer_tx, peer_rx) = mpsc::channel::<TungMsg>(BRIDGE_QUEUE_CAP);
+        let (peer_tx, peer_rx) = mpsc::channel::<BridgeOutbound>(BRIDGE_QUEUE_CAP);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let paused = Arc::new(AtomicBool::new(false));
         let profile = BridgeProfile {
             local_id: local_id.clone(),
             local_sub_id,
-            focused,
-            outbox,
+            block_name: name.clone(),
+            outbox: outbox.clone(),
+            paused: Arc::clone(&paused),
         };
         let task = tokio::spawn(run_remote_bridge(
             ws_url,
@@ -78,6 +89,9 @@ impl RemoteBridge {
         ));
         Self {
             local_id,
+            local_sub_id,
+            outbox,
+            paused,
             peer_tx: Some(peer_tx),
             task,
             shutdown_tx: Some(shutdown_tx),
@@ -97,10 +111,36 @@ impl RemoteBridge {
         let Some(tx) = &self.peer_tx else {
             return Err("remote bridge closed");
         };
-        tx.try_send(TungMsg::Binary(buf)).map_err(|e| match e {
+        tx.try_send(BridgeOutbound::Wire(TungMsg::Binary(buf))).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => "remote bridge send queue full",
             mpsc::error::TrySendError::Closed(_) => "remote bridge disconnected",
         })
+    }
+
+    /// Record local pause state so an overflow while paused does NOT send a bare
+    /// `sub` upstream (which would silently unpause the remote subscription).
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Resume a remote subscription. If the local outbox overflowed while paused,
+    /// triggers an explicit `seq_gap(outbox_overflow)` + fresh `sub(since_seq: 0)`;
+    /// otherwise forwards `term_resume` upstream normally.
+    pub fn resume(&self, id: &str, explicit_since: u64) -> Result<(), &'static str> {
+        self.paused.store(false, Ordering::Relaxed);
+        if self.outbox.needs_resync(self.local_sub_id) {
+            let Some(tx) = &self.peer_tx else {
+                return Err("remote bridge closed");
+            };
+            tx.try_send(BridgeOutbound::ResyncNow).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => "remote bridge send queue full",
+                mpsc::error::TrySendError::Closed(_) => "remote bridge disconnected",
+            })
+        } else {
+            self.forward_text(
+                json!({ "t": "term_resume", "id": id, "since_seq": explicit_since }).to_string(),
+            )
+        }
     }
 
     /// Forward a text control frame (`term_pause`, `term_resume`, `term_input`, `own_block`, `resize`),
@@ -130,7 +170,7 @@ impl RemoteBridge {
         let Some(tx) = &self.peer_tx else {
             return Err("remote bridge closed");
         };
-        tx.try_send(TungMsg::Text(remapped)).map_err(|e| match e {
+        tx.try_send(BridgeOutbound::Wire(TungMsg::Text(remapped))).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => "remote bridge send queue full",
             mpsc::error::TrySendError::Closed(_) => "remote bridge disconnected",
         })
@@ -161,8 +201,9 @@ impl RemoteBridge {
 struct BridgeProfile {
     local_id: String,
     local_sub_id: u16,
-    focused: Arc<AtomicU16>,
+    block_name: String,
     outbox: PriorityOutbox,
+    paused: Arc<AtomicBool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -173,7 +214,7 @@ async fn run_remote_bridge(
     name: String,
     since_seq: u64,
     want_scrollback: bool,
-    peer_rx: mpsc::Receiver<TungMsg>,
+    peer_rx: mpsc::Receiver<BridgeOutbound>,
     mut shutdown_rx: oneshot::Receiver<()>,
     profile: BridgeProfile,
 ) {
@@ -240,28 +281,93 @@ async fn run_remote_bridge(
 async fn remote_bridge_loop(
     mut sink: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, TungMsg>,
     mut stream: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>,
-    mut peer_rx: mpsc::Receiver<TungMsg>,
+    mut peer_rx: mpsc::Receiver<BridgeOutbound>,
     mut shutdown_rx: oneshot::Receiver<()>,
     profile: BridgeProfile,
 ) {
     let BridgeProfile {
         local_id,
         local_sub_id,
-        focused,
+        block_name,
         outbox,
+        paused,
     } = profile;
 
     let mut clean_shutdown = false;
+    let mut last_upstream_seq: u64 = 0;
+    let mut awaiting_resub_viewport = false;
     loop {
+        let is_paused = paused.load(Ordering::Relaxed);
         tokio::select! {
             _ = &mut shutdown_rx => {
                 clean_shutdown = true;
                 break;
             }
+            needs_resync = outbox.wait_resync(local_sub_id), if !is_paused => {
+                if !needs_resync {
+                    clean_shutdown = true;
+                    break;
+                }
+                if paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                // Use non-zero monotonic gap_seq (at least last_upstream_seq.max(1))
+                // so clients tracking lastAppliedSeq >= 0 never ignore seq_gap(seq=0),
+                // and suppress in-flight old upstream TERM_DATA until the resub
+                // TERM_VIEWPORT arrives.
+                let gap_seq = last_upstream_seq.max(1);
+                awaiting_resub_viewport = true;
+                let ev = serde_json::to_vec(&json!({
+                    "type": "seq_gap",
+                    "seq": gap_seq,
+                    "reason": "outbox_overflow",
+                }))
+                .unwrap_or_default();
+                outbox.send_resync_frames(
+                    local_sub_id,
+                    vec![WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, local_sub_id, gap_seq, &ev))],
+                );
+                let resub = json!({
+                    "t": "sub",
+                    "id": local_id,
+                    "sub_id": REMOTE_SUB_ID,
+                    "name": block_name,
+                    "since_seq": 0,
+                    "want_scrollback": false,
+                });
+                if sink.send(TungMsg::Text(resub.to_string())).await.is_err() {
+                    break;
+                }
+            }
             outbound = peer_rx.recv() => {
                 match outbound {
-                    Some(msg) => {
+                    Some(BridgeOutbound::Wire(msg)) => {
                         if sink.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(BridgeOutbound::ResyncNow) => {
+                        let gap_seq = last_upstream_seq.max(1);
+                        awaiting_resub_viewport = true;
+                        let ev = serde_json::to_vec(&json!({
+                            "type": "seq_gap",
+                            "seq": gap_seq,
+                            "reason": "outbox_overflow",
+                        }))
+                        .unwrap_or_default();
+                        outbox.send_resync_frames(
+                            local_sub_id,
+                            vec![WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, local_sub_id, gap_seq, &ev))],
+                        );
+                        let resub = json!({
+                            "t": "sub",
+                            "id": local_id,
+                            "sub_id": REMOTE_SUB_ID,
+                            "name": block_name,
+                            "since_seq": 0,
+                            "want_scrollback": false,
+                        });
+                        if sink.send(TungMsg::Text(resub.to_string())).await.is_err() {
                             break;
                         }
                     }
@@ -276,11 +382,27 @@ async fn remote_bridge_loop(
                     Some(Ok(TungMsg::Binary(mut raw))) => {
                         if raw.len() >= HEADER_LEN && raw[0] == WIRE_VERSION {
                             let ftype = raw[1];
+                            let hdr_seq = u64::from_be_bytes([
+                                raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+                            ]);
+                            if ftype == super::FTYPE_TERM_VIEWPORT {
+                                awaiting_resub_viewport = false;
+                                last_upstream_seq = last_upstream_seq.max(hdr_seq);
+                            } else if ftype == super::FTYPE_TERM_DATA {
+                                if awaiting_resub_viewport {
+                                    continue;
+                                }
+                                last_upstream_seq = last_upstream_seq.max(hdr_seq);
+                            }
                             let be = local_sub_id.to_be_bytes();
                             raw[2] = be[0];
                             raw[3] = be[1];
-                            let tier = tier_for_ftype(&focused, local_sub_id, ftype);
-                            if !outbox.send_binary(tier, Bytes::from(raw)) && outbox.is_closed() {
+                            let ok = match ftype {
+                                FTYPE_PING_PONG => outbox.send_binary(OutboxTier::Critical, Bytes::from(raw)),
+                                FTYPE_TERM_SCROLLBACK => outbox.send_binary(OutboxTier::Bulk, Bytes::from(raw)),
+                                _ => outbox.send_binary_sub(local_sub_id, Bytes::from(raw)),
+                            };
+                            if !ok && outbox.is_closed() {
                                 clean_shutdown = true;
                                 break;
                             }
@@ -294,17 +416,17 @@ async fn remote_bridge_loop(
                         if v["id"].as_str() != Some(local_id.as_str()) {
                             continue;
                         }
-                        let tier = match t {
+                        let ok = match t {
                             "term_input_ack" => {
                                 if let Some(obj) = v.as_object_mut() {
                                     obj.insert("sub_id".into(), json!(local_sub_id));
                                 }
-                                OutboxTier::Critical
+                                outbox.send_json(OutboxTier::Critical, &v)
                             }
-                            "err" => OutboxTier::Critical,
-                            _ => OutboxTier::Active,
+                            "err" => outbox.send_json(OutboxTier::Critical, &v),
+                            _ => outbox.send_json_sub(local_sub_id, &v),
                         };
-                        if !outbox.send_json(tier, &v) && outbox.is_closed() {
+                        if !ok && outbox.is_closed() {
                             clean_shutdown = true;
                             break;
                         }
@@ -321,9 +443,11 @@ async fn remote_bridge_loop(
     // so aborting the bridge task can never leak a detached writer task.
     if clean_shutdown {
         let _ = tokio::time::timeout(BRIDGE_DRAIN_TIMEOUT, async {
-            while let Ok(msg) = peer_rx.try_recv() {
-                if sink.send(msg).await.is_err() {
-                    return;
+            while let Ok(cmd) = peer_rx.try_recv() {
+                if let BridgeOutbound::Wire(msg) = cmd {
+                    if sink.send(msg).await.is_err() {
+                        return;
+                    }
                 }
             }
             let _ = sink.close().await;
