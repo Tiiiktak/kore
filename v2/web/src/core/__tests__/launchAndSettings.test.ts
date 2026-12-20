@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import {
+  buildAcpBridgeCommand,
+  inferAcpProvider,
+  isUuidLike,
+  resolveFriendlyHostLabel,
+  splitShellTokens,
+} from '../acp.ts'
 import { createEmptyObjectModel, normalizeBlockHost } from '../objectModel.ts'
 import { shellLayoutSpec } from '../rpc.ts'
 import {
@@ -117,5 +124,99 @@ describe('Terminal Settings Propagation (scrollback & cursorStyle)', () => {
     assert.equal(termOptions.scrollback, 2000)
     assert.equal(termOptions.cursorStyle, 'underline')
     assert.equal(termOptions.fontSize, 15)
+  })
+})
+
+describe('ACP Agent Bridge Command Builder & Friendly Host Labels', () => {
+  it('splits shell command tokens while respecting quotes and escapes', () => {
+    assert.deepEqual(splitShellTokens('claude-code-acp --model "claude 4"'), [
+      'claude-code-acp',
+      '--model',
+      'claude 4',
+    ])
+    assert.deepEqual(splitShellTokens("gemini --experimental-acp --flag 'a b'"), [
+      'gemini',
+      '--experimental-acp',
+      '--flag',
+      'a b',
+    ])
+  })
+
+  it('builds kore acp -- <cmd> cleanly without double-wrapping', () => {
+    assert.deepEqual(buildAcpBridgeCommand('', 'claude'), ['kore', 'acp', '--', 'claude-code-acp'])
+    assert.deepEqual(buildAcpBridgeCommand('', 'codex'), ['kore', 'acp', '--', 'codex-acp'])
+    assert.deepEqual(buildAcpBridgeCommand('', 'opencode'), ['kore', 'acp', '--', 'opencode', 'acp'])
+    assert.deepEqual(buildAcpBridgeCommand('', 'gemini'), ['kore', 'acp', '--', 'gemini', '--experimental-acp'])
+    assert.deepEqual(buildAcpBridgeCommand('goose acp --verbose'), [
+      'kore',
+      'acp',
+      '--',
+      'goose',
+      'acp',
+      '--verbose',
+    ])
+    // Already wrapped -> preserve without nesting `kore acp -- kore acp`
+    assert.deepEqual(buildAcpBridgeCommand('kore acp -- codex-acp'), ['kore', 'acp', '--', 'codex-acp'])
+    assert.deepEqual(buildAcpBridgeCommand('-- my-agent --stdio'), ['kore', 'acp', '--', 'my-agent', '--stdio'])
+  })
+
+  it('infers agent provider driver from ACP argv', () => {
+    assert.equal(inferAcpProvider(['kore', 'acp', '--', 'claude-code-acp']), 'claude')
+    assert.equal(inferAcpProvider(['kore', 'acp', '--', 'codex-acp']), 'codex')
+    assert.equal(inferAcpProvider(['kore', 'acp', '--', 'opencode', 'acp']), 'opencode')
+    assert.equal(inferAcpProvider(['kore', 'acp', '--', 'gemini', '--experimental-acp']), 'gemini')
+    assert.equal(inferAcpProvider(['kore', 'acp', '--', 'agy']), 'antigravity')
+    assert.equal(inferAcpProvider(['kore', 'acp', '--', 'custom-agent']), 'acp')
+  })
+
+  it('resolves friendly daemon host labels and avoids raw UUIDs', () => {
+    const rawUuid = '550e8400-e29b-41d4-a716-446655440000'
+    assert.equal(isUuidLike(rawUuid), true)
+    assert.equal(isUuidLike('代码机-v2'), false)
+
+    const roster = {
+      ok: true,
+      sessions: [],
+      nodes: [
+        { node_ip: '192.0.2.10', self: true, hostname: 'linux-dev-01' },
+        { node_ip: '198.51.100.20', self: false, hostname: 'gpu-box' },
+      ],
+      prefix: 'kore-',
+      version: '2.1.0',
+      labels: {
+        nodes: {
+          '192.0.2.10': { name: '代码机-v2' },
+        },
+        sessions: {},
+      },
+    }
+
+    assert.equal(
+      resolveFriendlyHostLabel({
+        ipOrId: '192.0.2.10',
+        roster,
+        serverStatus: { host_id: rawUuid, node_id: rawUuid },
+      }),
+      '代码机-v2',
+    )
+    // Passing empty ipOrId or raw UUID matching self serverStatus still resolves friendly daemon label
+    assert.equal(
+      resolveFriendlyHostLabel({
+        ipOrId: rawUuid,
+        roster,
+        serverStatus: { host_id: rawUuid, node_id: rawUuid },
+      }),
+      '代码机-v2',
+    )
+    assert.equal(
+      resolveFriendlyHostLabel({
+        ipOrId: '',
+        roster,
+        serverStatus: { host_id: rawUuid, node_id: rawUuid },
+      }),
+      '代码机-v2',
+    )
+    // Remote host without explicit label falls back to hostname
+    assert.equal(resolveFriendlyHostLabel({ ipOrId: '198.51.100.20', roster }), 'gpu-box')
   })
 })

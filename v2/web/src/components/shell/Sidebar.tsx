@@ -146,7 +146,7 @@ export function Sidebar({
 
   if (!mobile && snap.sidebarCollapsed) return null
 
-  const health = wsHealthMeta(snap.wsState, snap.rttMs, snap.roster?.version)
+  const health = wsHealthMeta(snap.wsState, snap.rttMs, snap.model.serverStatus?.version || snap.roster?.version)
   const widthPx = Math.max(MIN_W, Math.min(MAX_W, snap.sidebarWidth || DEFAULT_W))
   const defaultNodeIp = nodes.find((n) => n.self)?.node_ip || nodes[0]?.node_ip || ''
 
@@ -403,10 +403,7 @@ export function Sidebar({
             model={snap.model}
             searchQuery={snap.searchQuery}
             mobileHome={mobileHome}
-            hostLabel={
-              snap.profiles.find((p) => p.id === snap.activeProfileId)?.name ||
-              (defaultNodeIp ? appStore.nodeLabel(defaultNodeIp) : 'Local Host')
-            }
+            hostLabel={appStore.nodeLabel(defaultNodeIp)}
             onAfterSelect={onAfterSelect}
           />
         ) : (

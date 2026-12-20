@@ -172,8 +172,22 @@ export function FilesView({
     }
   }
 
-  const breadcrumbs = currentPath.split('/').filter(Boolean).map((seg, i, arr) => ({ name: seg, path: '/' + arr.slice(0, i + 1).join('/') }))
-  const parentPath = currentPath.includes('/') && currentPath !== '/' ? currentPath.replace(/\/[^/]+\/?$/, '') || '/' : '/'
+  const isTilde = currentPath === '~' || currentPath.startsWith('~/')
+  const breadcrumbs = isTilde
+    ? currentPath
+        .split('/')
+        .filter(Boolean)
+        .map((seg, i, arr) => ({ name: seg, path: i === 0 ? '~' : arr.slice(0, i + 1).join('/') }))
+    : currentPath
+        .split('/')
+        .filter(Boolean)
+        .map((seg, i, arr) => ({ name: seg, path: '/' + arr.slice(0, i + 1).join('/') }))
+  const parentPath =
+    currentPath === '~'
+      ? '~'
+      : currentPath.includes('/') && currentPath !== '/'
+        ? currentPath.replace(/\/[^/]+\/?$/, '') || (isTilde ? '~' : '/')
+        : '/'
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-card text-foreground md:flex-row">
@@ -256,7 +270,10 @@ export function FilesView({
                 autoFocus
                 value={mkdirName}
                 onChange={(e) => setMkdirName(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void handleMkdir()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleMkdir()
+                  else if (e.key === 'Escape') { setMkdirOpen(false); setMkdirName('') }
+                }}
                 placeholder="新文件夹名称"
                 className="h-7 flex-1 rounded-lg border border-foreground/30 bg-card px-2 text-xs text-foreground outline-none"
               />

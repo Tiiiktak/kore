@@ -190,7 +190,7 @@ export function PaneLeaf({
 
   const isTerminal = tab.kind === 'terminal'
   const nodeIp = 'node_ip' in tab ? tab.node_ip || '' : ''
-  const nodeLabel = remoteHostLabel || (nodeIp ? appStore.nodeLabel(nodeIp) : '')
+  const nodeLabel = remoteHostLabel || (isTerminal || nodeIp ? appStore.nodeLabel(nodeIp) : '')
   const liveCwd = isTerminal
     ? blockMeta?.pwd || session?.live_cwd || session?.cwd || tab.cwd || '~'
     : tab.kind === 'files'
@@ -500,7 +500,7 @@ export function PaneLeaf({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation()
-                    if (nodeIp) appStore.openFiles(nodeIp, liveCwd, { split: 'right' })
+                    appStore.openFiles(nodeIp, liveCwd, { split: 'right' })
                   }}
                   title={`浏览项目文件 · ${liveCwd}`}
                   className="text-muted-foreground/80 hover:bg-foreground/[0.06] hover:text-foreground inline-flex min-w-0 max-w-[130px] shrink items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[12px] transition-colors"

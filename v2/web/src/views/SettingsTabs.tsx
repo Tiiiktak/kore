@@ -154,7 +154,9 @@ export function SettingsTabContent({
     activeSessionView?.revision ??
     Object.values(model.views).reduce((max, v) => Math.max(max, v.revision || 0), 0)
   const wsLastSeq = koreWs.lastSeq()
-  const serverVersion = model.serverStatus?.version || roster?.version || '2.1'
+  const serverVersion = model.serverStatus?.version || roster?.version || '2.1.0'
+  const selfNodeIp = nodes.find((n) => n.self)?.node_ip || ''
+  const friendlySelfHost = appStore.nodeLabel(selfNodeIp)
 
   async function handleManualSync() {
     setSyncing(true)
@@ -380,9 +382,7 @@ export function SettingsTabContent({
               label="会话视图与事件流状态"
               desc={
                 activeProfile
-                  ? `当前节点：${activeProfile.name || activeProfile.baseUrl}${
-                      model.serverStatus?.host_id ? ` · ${model.serverStatus.host_id}` : ''
-                    } · kore v${serverVersion.replace(/^v/, '')}`
+                  ? `当前节点：${friendlySelfHost || activeProfile.name || activeProfile.baseUrl} · kore v${serverVersion.replace(/^v/, '')}`
                   : 'v2.1 WebSocket 控制流与会话对象模型实时同步。'
               }
             >

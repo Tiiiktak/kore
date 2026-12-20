@@ -40,9 +40,10 @@ export function SettingsModal({
   onInstallPwa: () => void
   onOpenPair?: () => void
 }) {
-  const { roster } = useAppStore()
+  const { roster, model } = useAppStore()
   const mobile = useMobileQuery()
   const [tab, setTab] = useState<SettingsTabId>('appearance')
+  const ver = (model.serverStatus?.version || roster?.version || '2.1.0').replace(/^v/, '')
 
   useEffect(() => {
     if (!open) return
@@ -166,7 +167,7 @@ export function SettingsModal({
             })}
           </nav>
           <div className="mt-auto px-2.5 pb-1 font-mono text-[11px] text-muted-foreground/70">
-            kore {roster?.version ? `v${roster.version.replace(/^v/, '')}` : 'v2'}
+            kore v{ver}
           </div>
         </div>
 

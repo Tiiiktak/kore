@@ -119,6 +119,7 @@ export function SettingsHostsTab({ onOpenPair }: { onOpenPair?: () => void }) {
     try {
       await koreRpc.hostsRemove(id)
       toast.success(`已从联邦移除 ${label}`)
+      void appStore.syncNow()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '移除联邦主机失败')
     } finally {
@@ -349,9 +350,11 @@ export function SettingsHostsTab({ onOpenPair }: { onOpenPair?: () => void }) {
             {model.hosts.map((h) => {
               const key = h.id || h.host_id || h.node_id || h.label
               const online =
-                (h.node_id && key in model.hostReachability
+                (h.node_id && h.node_id in model.hostReachability
                   ? model.hostReachability[h.node_id]
-                  : h.online) !== false
+                  : h.host_id && h.host_id in model.hostReachability
+                    ? model.hostReachability[h.host_id]
+                    : h.online) !== false
               return (
                 <div key={key} className="flex items-center gap-2.5 py-2.5 text-xs">
                   <span

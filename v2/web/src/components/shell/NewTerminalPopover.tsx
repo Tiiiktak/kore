@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronRight, Folder, FolderOpen, Globe, LayoutGrid, Loader2, Search, Server, SlidersHorizontal, Terminal } from 'lucide-react'
+import { Bot, ChevronRight, Folder, FolderOpen, Globe, LayoutGrid, Loader2, Search, Server, SlidersHorizontal, Terminal } from 'lucide-react'
 import { toast } from 'sonner'
+import { ACP_QUICK_AGENTS, buildAcpBridgeCommand, inferAcpProvider, splitShellTokens } from '@/core/acp'
 import { appStore, useAppStore } from '@/core/store'
 import { cn, normalizePath } from '@/core/utils'
 import { BrandIcon, ProgramIcon } from '@/components/icons/ProgramIcon'
@@ -11,11 +12,12 @@ const QUICK_PORTS = ['3000', '5173', '8000', '8080', '8427']
 
 const PRESETS = [
   { id: 'shell', label: 'Shell', driver: 'shell' },
-  { id: 'claude', label: 'Claude', driver: 'claude', command: ['claude'] },
-  { id: 'codex', label: 'Codex', driver: 'codex', command: ['codex'] },
-  { id: 'agy', label: 'AGY', driver: 'antigravity', command: ['agy'] },
-  { id: 'gemini', label: 'Gemini', driver: 'gemini', command: ['gemini'] },
-  { id: 'opencode', label: 'OpenCode', driver: 'opencode', command: ['opencode'] },
+  { id: 'claude', label: 'Claude', driver: 'claude', command: ['claude'], acpCmd: 'claude-code-acp' },
+  { id: 'codex', label: 'Codex', driver: 'codex', command: ['codex'], acpCmd: 'codex-acp' },
+  { id: 'agy', label: 'AGY', driver: 'antigravity', command: ['agy'], acpCmd: 'agy' },
+  { id: 'gemini', label: 'Gemini', driver: 'gemini', command: ['gemini'], acpCmd: 'gemini --experimental-acp' },
+  { id: 'opencode', label: 'OpenCode', driver: 'opencode', command: ['opencode'], acpCmd: 'opencode acp' },
+  { id: 'acp', label: 'ACP Bridge', driver: 'acp', acpCmd: 'claude-code-acp' },
 ] as const
 
 function normalizePreviewUrl(raw: string): string {
@@ -63,6 +65,8 @@ export function NewTerminalPopover({
   const [cwd, setCwd] = useState(defaultCwd || snap.prefs.defaultCwd || '~')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [presetId, setPresetId] = useState<string>('shell')
+  const [acpBridge, setAcpBridge] = useState(false)
+  const [acpCmd, setAcpCmd] = useState('claude-code-acp')
   const [customCmd, setCustomCmd] = useState('')
   const [customName, setCustomName] = useState('')
   const [browserMode, setBrowserMode] = useState(false)
@@ -71,6 +75,7 @@ export function NewTerminalPopover({
   const [launching, setLaunching] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const cwdRef = useRef<HTMLInputElement>(null)
+  const acpInputRef = useRef<HTMLInputElement>(null)
   const urlRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -79,6 +84,8 @@ export function NewTerminalPopover({
     setCwd(defaultCwd || snap.prefs.defaultCwd || '~')
     setAdvancedOpen(false)
     setPresetId('shell')
+    setAcpBridge(false)
+    setAcpCmd('claude-code-acp')
     setCustomCmd('')
     setCustomName('')
     setBrowserMode(false)
@@ -135,12 +142,55 @@ export function NewTerminalPopover({
   if (!open) return null
 
   const activePreset = PRESETS.find((p) => p.id === presetId) ?? PRESETS[0]
-  const submitLabel =
-    advancedOpen && activePreset.driver !== 'shell' && !customCmd.trim()
+  const resolvedAcpArgv = acpBridge
+    ? buildAcpBridgeCommand(acpCmd.trim() || customCmd.trim(), activePreset.id)
+    : null
+  const submitLabel = acpBridge
+    ? activePreset.id !== 'shell' && activePreset.id !== 'acp'
+      ? `ACP · ${activePreset.label}`
+      : '启动 ACP'
+    : activePreset.driver !== 'shell' && !customCmd.trim()
       ? `启动 ${activePreset.label}`
       : '新建终端'
 
   const finish = () => { onClose(); onAfterAction?.() }
+
+  const selectPreset = (p: (typeof PRESETS)[number]) => {
+    setPresetId(p.id)
+    setCustomCmd('')
+    if (p.id === 'acp') {
+      setAcpBridge(true)
+      if (!acpCmd.trim()) setAcpCmd(p.acpCmd)
+      requestAnimationFrame(() => acpInputRef.current?.focus())
+      return
+    }
+    if (p.id === 'shell') {
+      setAcpBridge(false)
+      return
+    }
+    if ('acpCmd' in p && p.acpCmd) {
+      setAcpCmd(p.acpCmd)
+    }
+  }
+
+  const toggleAcpBridge = () => {
+    setAcpBridge((prev) => {
+      const next = !prev
+      if (next) {
+        if ('acpCmd' in activePreset && activePreset.acpCmd) {
+          setAcpCmd(activePreset.acpCmd)
+        } else if (customCmd.trim()) {
+          setAcpCmd(customCmd.trim())
+        } else if (!acpCmd.trim()) {
+          setAcpCmd('claude-code-acp')
+        }
+        requestAnimationFrame(() => acpInputRef.current?.focus())
+      } else if (presetId === 'acp') {
+        setPresetId('shell')
+      }
+      return next
+    })
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -148,17 +198,28 @@ export function NewTerminalPopover({
     setLaunching(true)
     try {
       const trimmed = customCmd.trim()
-      const usePreset = advancedOpen && activePreset.id !== 'shell' && !trimmed
-      const command = trimmed
-        ? trimmed.split(/\s+/).filter(Boolean)
-        : usePreset && 'command' in activePreset
-          ? [...activePreset.command]
-          : undefined
+      let command: string[] | undefined
+      let provider: string | undefined
+
+      if (acpBridge) {
+        const argv = buildAcpBridgeCommand(acpCmd.trim() || trimmed, activePreset.id)
+        command = argv
+        provider = inferAcpProvider(argv, activePreset.driver)
+      } else {
+        const usePreset = activePreset.id !== 'shell' && !trimmed
+        command = trimmed
+          ? splitShellTokens(trimmed)
+          : usePreset && 'command' in activePreset
+            ? [...activePreset.command]
+            : undefined
+        provider = usePreset ? activePreset.driver : undefined
+      }
+
       const ok = await appStore.launchTerminal({
         node_ip: nodeIp || undefined,
         cwd: cwd.trim() || '~',
-        name: advancedOpen && customName.trim() ? customName.trim() : undefined,
-        provider: usePreset ? activePreset.driver : undefined,
+        name: customName.trim() || undefined,
+        provider,
         command,
         split,
       })
@@ -292,56 +353,133 @@ export function NewTerminalPopover({
               </div>
             )}
 
+            {/* Agent & ACP Agent Bridge quick-launch presets */}
+            <div className="border-border/50 flex flex-col gap-2 border-t pt-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground text-[11px] font-medium">快速启动</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={acpBridge}
+                  onClick={toggleAcpBridge}
+                  title="通过 kore acp -- <cmd> 桥接任意 ACP Agent（自动注入上下文 + OSC 7501/9;4/7577 遥测）"
+                  className={cn(
+                    'inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[10.5px] font-medium transition-colors cursor-pointer',
+                    acpBridge
+                      ? 'border-[var(--brand)]/50 bg-[var(--brand-bg)] text-[var(--brand)]'
+                      : 'border-border/70 bg-card/80 text-muted-foreground hover:bg-accent hover:text-foreground',
+                  )}
+                >
+                  <Bot className="size-3 shrink-0" />
+                  <span>ACP Bridge</span>
+                  <span
+                    className={cn(
+                      'inline-block size-1.5 rounded-full transition-colors',
+                      acpBridge ? 'bg-[var(--brand)]' : 'bg-muted-foreground/45',
+                    )}
+                    aria-hidden
+                  />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {PRESETS.map((p) => {
+                  const active =
+                    p.id === 'acp'
+                      ? acpBridge && presetId === 'acp'
+                      : presetId === p.id && !customCmd.trim()
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => selectPreset(p)}
+                      className={cn(
+                        'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors cursor-pointer',
+                        active
+                          ? 'border-foreground/30 bg-foreground text-background font-medium shadow-2xs'
+                          : 'border-border/65 bg-card text-foreground hover:bg-accent',
+                      )}
+                    >
+                      <BrandIcon name={p.driver} size={13} colored={!active} />
+                      <span className="max-w-[96px] truncate">{p.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              {acpBridge && (
+                <div className="bg-card/85 border-[var(--brand)]/35 flex flex-col gap-1.5 rounded-lg border p-2">
+                  <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                    <span className="font-medium text-foreground">ACP Agent 命令</span>
+                    <span className="font-mono text-[10px] text-[var(--brand)]">kore acp -- &lt;cmd&gt;</span>
+                  </div>
+                  <input
+                    ref={acpInputRef}
+                    value={acpCmd}
+                    onChange={(e) => setAcpCmd(e.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    placeholder="claude-code-acp / codex-acp / opencode acp …"
+                    aria-label="ACP Agent 命令"
+                    className="bg-background border-border/75 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-7 rounded-md border px-2 font-mono text-[11px] outline-none"
+                  />
+                  <div className="flex flex-wrap items-center gap-1">
+                    {ACP_QUICK_AGENTS.map((ag) => {
+                      const selected = acpCmd.trim() === ag.command
+                      return (
+                        <button
+                          key={ag.id}
+                          type="button"
+                          onClick={() => setAcpCmd(ag.command)}
+                          className={cn(
+                            'rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors cursor-pointer',
+                            selected
+                              ? 'border-[var(--brand)]/50 bg-[var(--brand-bg)] text-[var(--brand)] font-medium'
+                              : 'border-border/65 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground',
+                          )}
+                        >
+                          {ag.command}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {resolvedAcpArgv && (
+                    <div className="bg-muted/50 text-muted-foreground truncate rounded px-1.5 py-0.5 font-mono text-[10px]">
+                      $ {resolvedAcpArgv.join(' ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div className="border-border/50 border-t pt-1.5">
               <button
                 type="button"
                 aria-expanded={advancedOpen}
                 onClick={() => setAdvancedOpen((v) => !v)}
-                className="text-muted-foreground hover:text-foreground flex w-full items-center gap-1 text-[11px] transition-colors"
+                className="text-muted-foreground hover:text-foreground flex w-full items-center gap-1 text-[11px] transition-colors cursor-pointer"
               >
                 <ChevronRight className={cn('size-3 transition-transform duration-150', advancedOpen && 'rotate-90')} />
                 <SlidersHorizontal className="size-3 opacity-75" />
-                <span>高级选项（Agent / 会话名 / 命令）</span>
+                <span>高级选项（会话名 / 自定义命令）</span>
               </button>
               {advancedOpen && (
-                <div className="mt-2 flex flex-col gap-2">
-                  <div className="flex flex-wrap gap-1">
-                    {PRESETS.map((p) => {
-                      const active = presetId === p.id && !customCmd.trim()
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => { setPresetId(p.id); setCustomCmd('') }}
-                          className={cn(
-                            'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-xs transition-colors',
-                            active
-                              ? 'border-foreground/30 bg-foreground text-background font-medium shadow-2xs'
-                              : 'border-border/65 bg-card text-foreground hover:bg-accent',
-                          )}
-                        >
-                          <BrandIcon name={p.driver} size={13} colored={!active} />
-                          <span className="max-w-[96px] truncate">{p.label}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <input
-                      value={customName}
-                      onChange={(e) => setCustomName(e.target.value)}
-                      placeholder="会话名（可选）"
-                      aria-label="自定义会话名"
-                      className="bg-card border-border/70 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-7 rounded-md border px-2 text-[11.5px] outline-none"
-                    />
-                    <input
-                      value={customCmd}
-                      onChange={(e) => setCustomCmd(e.target.value)}
-                      placeholder="自定义命令（可选）"
-                      aria-label="自定义命令"
-                      className="bg-card border-border/70 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-7 rounded-md border px-2 font-mono text-[11px] outline-none"
-                    />
-                  </div>
+                <div className="mt-2 grid grid-cols-2 gap-1.5">
+                  <input
+                    value={customName}
+                    onChange={(e) => setCustomName(e.target.value)}
+                    placeholder="会话名（可选）"
+                    aria-label="自定义会话名"
+                    className="bg-card border-border/70 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-7 rounded-md border px-2 text-[11.5px] outline-none"
+                  />
+                  <input
+                    value={customCmd}
+                    onChange={(e) => setCustomCmd(e.target.value)}
+                    placeholder={acpBridge ? '已在上方配置 ACP 命令' : '自定义命令（可选）'}
+                    aria-label="自定义命令"
+                    disabled={acpBridge}
+                    className="bg-card border-border/70 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-7 rounded-md border px-2 font-mono text-[11px] outline-none disabled:opacity-50"
+                  />
                 </div>
               )}
             </div>

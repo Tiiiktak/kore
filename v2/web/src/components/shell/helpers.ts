@@ -65,11 +65,13 @@ export function providerDisplayLabel(provider?: string | null): string {
   if (!raw || raw === 'shell' || raw === 'bash' || raw === 'zsh' || raw === 'fish' || raw === 'sh') {
     return 'Shell'
   }
+  if (raw === 'acp' || raw.includes('acp')) return 'ACP Bridge'
   if (raw.includes('claude')) return 'Claude'
   if (raw.includes('codex')) return 'Codex'
   if (raw.includes('gemini')) return 'Gemini'
   if (raw.includes('antigravity') || raw === 'agy') return 'Antigravity'
   if (raw.includes('opencode')) return 'OpenCode'
+  if (raw.includes('goose')) return 'Goose'
   if (raw.includes('aider')) return 'Aider'
   if (raw.includes('cursor')) return 'Cursor'
   return raw.charAt(0).toUpperCase() + raw.slice(1)
@@ -139,7 +141,7 @@ export function wsHealthMeta(
   rttMs: number | null,
   version?: string,
 ): { dotClass: string; label: string; title: string } {
-  const fullVer = version ? (version.startsWith('v') ? version : `v${version}`) : 'v2'
+  const fullVer = version ? (version.startsWith('v') ? version : `v${version}`) : 'v2.1'
   const shortVer = fullVer.replace(/^v(\d+\.\d+).*$/, 'v$1')
   const rttStr = rttMs != null ? `${Math.round(rttMs)}ms` : ''
   if (wsState === 'open') {
