@@ -424,7 +424,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     // P0-8: Full scrollback capture (> 200 lines!), trailing newline, html, vt, trim, unwrap
     let (rc, cap_text, err) = s_out(
         &env.cmd()
-            .args(["capture", "-b", &blk_id, "--trim"])
+            .args(["capture", "-s", "capblk", "-b", &blk_id, "--trim"])
             .output()
             .unwrap(),
     );
@@ -435,7 +435,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
 
     let (rc, cap_html, err) = s_out(
         &env.cmd()
-            .args(["capture", "-b", &blk_id, "--format", "html"])
+            .args(["capture", "-s", "capblk", "-b", &blk_id, "--format", "html"])
             .output()
             .unwrap(),
     );
@@ -445,7 +445,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
 
     let (rc, cap_vt, err) = s_out(
         &env.cmd()
-            .args(["capture", "-b", &blk_id, "--format", "vt", "--unwrap"])
+            .args(["capture", "-s", "capblk", "-b", &blk_id, "--format", "vt", "--unwrap"])
             .output()
             .unwrap(),
     );
@@ -471,7 +471,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
 
     let (rc, out, err) = s_out(
         &env.cmd()
-            .args(["send-key", "-b", &key_blk_id, "G", "shift+g", "[KeyQ]", "enter"])
+            .args(["send-key", "-s", "keyblk", "-b", &key_blk_id, "G", "shift+g", "[KeyQ]", "enter"])
             .output()
             .unwrap(),
     );
@@ -480,26 +480,31 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
 
     let (rc, _, err) = s_out(
         &env.cmd()
-            .args(["send-key", "-b", &key_blk_id, "--action", "release", "ctrl+c"])
+            .args(["send-key", "-s", "keyblk", "-b", &key_blk_id, "--action", "release", "ctrl+c"])
             .output()
             .unwrap(),
     );
     assert_eq!(rc, 0, "send-key --action release failed: stderr={err}");
     std::thread::sleep(Duration::from_millis(200));
 
-    let (rc, key_cap, _) = s_out(&env.cmd().args(["capture", "-b", &key_blk_id]).output().unwrap());
+    let (rc, key_cap, _) = s_out(
+        &env.cmd()
+            .args(["capture", "-s", "keyblk", "-b", &key_blk_id])
+            .output()
+            .unwrap(),
+    );
     assert_eq!(rc, 0);
     assert!(key_cap.contains("gGq"), "expected gGq from G + shift+g + [KeyQ], got:\n{key_cap}");
 
     // P1-13: Target error wording for focus, wait, kill, and ambiguous targets
-    let (rc, _, err) = s_out(&env.cmd().args(["focus", "zz-missing"]).output().unwrap());
+    let (rc, _, err) = s_out(&env.cmd().args(["focus", "-s", "capblk", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
     assert!(
         err.trim().starts_with(r#"Error: block or window target "zz-missing" not found"#),
         "unexpected focus err: {err}"
     );
 
-    let (rc, _, err) = s_out(&env.cmd().args(["wait", "zz-missing"]).output().unwrap());
+    let (rc, _, err) = s_out(&env.cmd().args(["wait", "-s", "capblk", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
     assert!(
         err.trim().starts_with(r#"Error: block, window, or session target "zz-missing" not found"#),
@@ -538,7 +543,12 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
         "unexpected kill multi err: {err}"
     );
     // keyblk MUST still be alive because kill resolves all before destroying any!
-    let (rc, _, _) = s_out(&env.cmd().args(["capture", "-b", &key_blk_id]).output().unwrap());
+    let (rc, _, _) = s_out(
+        &env.cmd()
+            .args(["capture", "-s", "keyblk", "-b", &key_blk_id])
+            .output()
+            .unwrap(),
+    );
     assert_eq!(rc, 0, "atomic kill destroyed keyblk even though second target failed!");
 
     let (rc, out, err) = s_out(&env.cmd().args(["kill", &key_sess_id, &cap_sess_id]).output().unwrap());
