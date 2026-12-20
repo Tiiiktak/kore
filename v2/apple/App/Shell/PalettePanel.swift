@@ -70,7 +70,7 @@ final class PaletteState: ObservableObject {
         switch mode {
         case .commands: return "Search Commands"
         case .sessions: return "Change Session"
-        case .address: return "ssh://me@host, https://host, /sock"
+        case .address: return "ssh://me@host, https://host, kore://pair…"
         case .rename(let target):
             return PaletteContent.currentTitle(of: target)
         }
@@ -281,28 +281,20 @@ enum PaletteContent {
 
     // Address
 
-    /// Connects to a typed address with the existing connection logic.
-    /// Returns a problem to show instead, for addresses Kore can't reach.
+    /// Rex's Return in Add Remote Host: an address already saved connects
+    /// to that host; a new one opens the host sheet with it typed in, for
+    /// the token or pairing code a Kore daemon needs. A `kore://pair` link
+    /// opens the sheet ready to pair. Returns a problem to show instead.
     static func connect(address raw: String) -> String? {
-        guard !raw.isEmpty else { return "Type the address, ssh:// login, or socket path" }
-        let lower = raw.lowercased()
-        if lower.hasPrefix("ssh://") || raw.hasPrefix("/") || raw.hasPrefix("~")
-            || (!lower.contains("://") && raw.contains("@")) {
-            return "Kore connects over http:// or https:// only; SSH logins and sockets aren't supported yet."
-        }
-        var text = raw
-        if !lower.contains("://") { text = "http://" + raw }
-        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https", url.host?.isEmpty == false else {
-            return "That isn't an address Kore can connect to."
-        }
+        if case .failure(let problem) = KoreHostAddress.classify(raw) { return problem.localizedDescription }
         guard let model = WorkspaceActions.shared.model else { return nil }
+        let shell = WorkspaceActions.shared.shell
         PalettePanelController.shared.dismiss()
-        // The token of the current connection is kept; a server that needs
-        // another one answers with an error banner, and File > Connect
-        // takes a token.
-        model.address = url.absoluteString
-        Task { await model.connect() }
+        if let saved = KoreHostDirectory.match(raw, in: model.hosts) {
+            Task { await model.connect(toHost: saved.id) }
+        } else {
+            shell?.addHost(address: raw)
+        }
         return nil
     }
 }
@@ -517,7 +509,7 @@ struct PalettePanelView: View {
 
     private var hint: some View {
         let message = state.message
-        return Text(message?.text ?? "Type the address, ssh:// login, or socket path")
+        return Text(message?.text ?? "Type the address, ssh:// login, or kore://pair link")
             .font(.system(size: 13))
             .foregroundStyle(message?.isError == true ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
             .lineLimit(2)

@@ -74,6 +74,25 @@ final class WorkspaceModel: ObservableObject {
     @Published var unsafePaste: KoreUnsafePaste?
     @Published private(set) var lastOpenURL: URL?
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
+    /// Saved hosts (`KoreHostStore`; tokens in the Keychain), see
+    /// `WorkspaceModel+Hosts.swift`.
+    @Published var hosts: [KoreHostProfile] = []
+    /// The saved host the connection belongs to; nil for a typed address
+    /// or a launch-flag connection.
+    @Published var activeHostID: String?
+    /// The saved host a connection is being opened to.
+    @Published var connectingHostID: String?
+    /// Why the last connection to each saved host failed.
+    @Published var hostErrors: [String: String] = [:]
+    /// A server certificate the system doesn't trust, waiting for the
+    /// person's decision (first use of an unpinned HTTPS host).
+    @Published var trustPrompt: KoreTrustPrompt?
+    /// What the last `connect()` found about an untrusted certificate.
+    var lastUntrustedCertificate: KoreTLSPin?
+    let hostStore: KoreHostStore
+    #if os(macOS)
+    var sshTunnel: KoreSSHTunnel?
+    #endif
     private var api: KoreObjectAPI?
     private var resources: KoreResources?
     private var terminalStream: KoreTerminalStreamController?
@@ -92,7 +111,7 @@ final class WorkspaceModel: ObservableObject {
     #endif
     /// Set by a manual disconnect so launch-time auto-connect does not
     /// reconnect behind the user's back.
-    private static var autoConnectUsed = false
+    static var autoConnectUsed = false
     /// Last size each pane's view reported, kept for blocks that are not
     /// tracked yet; pruned to the blocks that exist.
     private var terminalSizes: [String: (cols: Int, rows: Int)] = [:]
@@ -111,6 +130,22 @@ final class WorkspaceModel: ObservableObject {
     /// How often views are read again when no event says so: changes made
     /// while the event stream is down still arrive.
     static let pollInterval: TimeInterval = 5
+
+    init(hostStore: KoreHostStore? = nil) {
+        let hostStore = hostStore ?? Self.makeHostStore()
+        self.hostStore = hostStore
+        hosts = hostStore.list()
+    }
+
+    /// The app's store. `-KoreHostStoreSuite NAME` keeps hosts in another
+    /// defaults suite and Keychain service, for tests.
+    nonisolated static func makeHostStore(arguments: [String] = ProcessInfo.processInfo.arguments) -> KoreHostStore {
+        if let index = arguments.firstIndex(of: "-KoreHostStoreSuite"), index + 1 < arguments.count,
+           let defaults = UserDefaults(suiteName: arguments[index + 1]) {
+            return KoreHostStore(defaults: defaults, keychainService: "com.kore.hosts.tokens." + arguments[index + 1])
+        }
+        return KoreHostStore()
+    }
 
     // MARK: Object model
 
@@ -191,16 +226,20 @@ final class WorkspaceModel: ObservableObject {
     func connect() async {
         guard !busy else { return }
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let endpoint = try? KoreEndpoint(baseURL: url, token: token, tlsPin: tlsPin) else {
-            error = "请输入有效的 HTTP 或 HTTPS 地址。"; return
+              let endpoint = try? KoreEndpoint(baseURL: url, token: token,
+                                               tlsPin: url.scheme?.lowercased() == "https" ? tlsPin : nil) else {
+            error = "Enter a valid HTTP or HTTPS address."; return
         }
-        generation += 1
-        api = nil; resources = nil; host = nil; sessionList = []; views = [:]
-        selectedSession = nil; selectedBlock = nil; connected = false
+        tearDownConnection()
         let current = generation
-        // Never send the token to a server reached via an HTTP redirect.
+        lastUntrustedCertificate = nil
+        // Never send the token to a server reached via an HTTP redirect;
+        // enforce the host's TLS pin, and note a certificate the system
+        // refuses so the person can decide to trust it.
         let config = URLSessionConfiguration.ephemeral
-        let session = URLSession(configuration: config, delegate: RedirectGuard(pin: endpoint.tlsPin), delegateQueue: nil)
+        config.timeoutIntervalForRequest = 15
+        let delegate = KoreConnectionSessionDelegate(pin: endpoint.tlsPin)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         let http = KoreHTTPClient(endpoint: endpoint, session: session)
         let client = KoreObjectAPI(http: http)
         let resources = KoreResources(http: http)
@@ -220,7 +259,12 @@ final class WorkspaceModel: ObservableObject {
             startPolling()
         } catch {
             guard generation == current else { return }
-            self.error = Self.message(error)
+            lastUntrustedCertificate = delegate.refusedCertificate
+            self.error = lastUntrustedCertificate != nil
+                ? (endpoint.tlsPin == nil
+                    ? "\(url.host ?? "The server") presented a certificate this Mac doesn't trust."
+                    : "\(url.host ?? "The server") sent a different certificate from the one you trusted.")
+                : Self.message(error)
         }
         if generation == current { busy = false }
     }
@@ -230,8 +274,17 @@ final class WorkspaceModel: ObservableObject {
     /// /path/to/token`. See `KoreAutoConnect` for what is accepted. Runs at
     /// most once per process and never after a manual disconnect.
     func autoConnectFromLaunchArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) async {
-        guard !Self.autoConnectUsed, !connected, !busy,
-              let request = KoreAutoConnect.parse(arguments: arguments) else { return }
+        guard !Self.autoConnectUsed, !connected, !busy else { return }
+        guard let request = KoreAutoConnect.parse(arguments: arguments) else {
+            // No launch flags: the Mac reopens the host used last, as Rex
+            // does. iOS keeps its own hosts (`IOSHostStore`) and reconnects
+            // them itself.
+            #if os(macOS)
+            Self.autoConnectUsed = true
+            if let host = KoreHostDirectory.launchHost(hosts) { await connect(toHost: host.id) }
+            #endif
+            return
+        }
         Self.autoConnectUsed = true
         do {
             let token = try await KoreAutoConnect.readToken(at: request.tokenFile)
@@ -240,7 +293,7 @@ final class WorkspaceModel: ObservableObject {
             tlsPin = nil
             await connect()
         } catch {
-            self.error = "自动连接失败：\(error.localizedDescription)"
+            self.error = "Couldn’t connect at launch: \(error.localizedDescription)"
         }
     }
 
@@ -260,6 +313,16 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func disconnect() {
+        tearDownConnection()
+        closeTunnel()
+        activeHostID = nil; connectingHostID = nil; tlsPin = nil
+        token = ""; error = nil
+        Self.autoConnectUsed = true
+    }
+
+    /// Drops the current connection: its reads, event stream and terminal
+    /// stream. The address, token and tunnel stay.
+    func tearDownConnection() {
         generation += 1; api = nil; resources = nil; host = nil; sessionList = []; views = [:]
         pollTask?.cancel(); pollTask = nil
         terminalStream?.stop()
@@ -277,8 +340,6 @@ final class WorkspaceModel: ObservableObject {
         lastOpenURL = nil
         terminalNotifications = []
         selectedSession = nil; selectedBlock = nil; connected = false; busy = false
-        token = ""; tlsPin = nil; error = nil
-        Self.autoConnectUsed = true
     }
 
     /// Reads `session.view` of `session`; one read per session at a time,
@@ -781,7 +842,8 @@ final class WorkspaceModel: ObservableObject {
         terminalObservers.removeAll()
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
-        let session = URLSession(configuration: config, delegate: RedirectGuard(pin: endpoint.tlsPin), delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: KoreConnectionSessionDelegate(pin: endpoint.tlsPin),
+                                 delegateQueue: nil)
         let stream = KoreTerminalStreamController(endpoint: endpoint,
                                                   identity: KoreClientIdentity.process(kind: Self.clientKind),
                                                   clientKind: Self.clientKind, session: session,
@@ -858,12 +920,13 @@ final class WorkspaceModel: ObservableObject {
         if synchronizeStream { synchronizeTerminalStream() }
     }
 
-    private static func message(_ error: Error) -> String {
+    static func message(_ error: Error) -> String {
         if let api = error as? KoreAPIError {
             switch api {
-            case .invalidResponse: return "服务器响应无效。"
-            case let .server(status, message): return "服务器错误 \(status)  \(message)"
-            case let .rejected(message): return "服务器拒绝请求  \(message)"
+            case .invalidResponse: return "The server sent a response Kore can't read."
+            case let .server(status, message):
+                return status == 401 ? "The server refused the token (HTTP 401)." : "Server error \(status): \(message)"
+            case let .rejected(message): return "The server refused the request: \(message)"
             }
         }
         return error.localizedDescription
@@ -873,23 +936,4 @@ final class WorkspaceModel: ObservableObject {
 
 private extension String {
     var nonEmptyLabel: String? { isEmpty ? nil : self }
-}
-
-/// Refuses redirects, and checks a pinned server certificate through
-/// `KoreTLSDelegate` (system trust when there is no pin).
-final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let tls: KoreTLSDelegate
-
-    init(pin: KoreTLSPin? = nil) {
-        tls = KoreTLSDelegate(pin: pin)
-    }
-
-    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        tls.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }
