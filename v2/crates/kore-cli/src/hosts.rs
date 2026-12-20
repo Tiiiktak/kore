@@ -429,6 +429,7 @@ pub fn discover_local_uds() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn verify_std_unix_peer_uid(stream: &std::os::unix::net::UnixStream, expected_uid: u32) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
     use std::os::unix::io::AsRawFd;
     #[cfg(target_os = "linux")]
     {

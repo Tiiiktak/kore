@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 fn kore_bin() -> &'static str {
@@ -30,6 +31,7 @@ impl DirGuard {
     }
 
     fn kill_daemons_in(&self, rdir: &Path) {
+        let _ = rdir;
         // Kill any daemon still holding daemon.lock or matching runtime dir via /proc
         #[cfg(target_os = "linux")]
         {
