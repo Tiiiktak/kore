@@ -158,6 +158,7 @@ async fn api_layout_split(
                 size: None,
                 env,
                 ephemeral: false,
+                ..Default::default()
             })
             .await
         {

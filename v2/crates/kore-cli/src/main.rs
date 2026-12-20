@@ -458,10 +458,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Install, inspect, or remove agent skills and SessionStart hooks
+    /// Install, inspect, or remove agent skills and lifecycle hooks
     Skill {
         #[command(subcommand)]
         action: Option<SkillAction>,
+    },
+    /// [Kore-only] Inspect, install, uninstall, or run agent lifecycle hooks (claude, codex, agy)
+    Hooks {
+        #[command(subcommand)]
+        action: Option<HooksAction>,
     },
     /// Print CLI version and supported API revision
     Version {
@@ -733,8 +738,14 @@ enum HostsAction {
 
 #[derive(Subcommand)]
 enum SkillAction {
-    /// Check SKILL.md stubs and SessionStart hooks across supported agents
+    /// Check SKILL.md stubs and lifecycle hooks across supported agents
     Status {
+        /// [Kore-only] Target agent: claude, codex, agy, generic, or all
+        #[arg(long)]
+        agent: Option<String>,
+        /// [Kore-only] Override home directory (defaults to $HOME)
+        #[arg(long)]
+        home: Option<PathBuf>,
         /// Report on the current repository instead of your account
         #[arg(long)]
         project: bool,
@@ -742,12 +753,15 @@ enum SkillAction {
         #[arg(long)]
         json: bool,
     },
-    /// Install Kore SKILL.md stubs and SessionStart hooks without clobbering user hooks
+    /// Install Kore SKILL.md stubs and lifecycle hooks without clobbering user hooks
     #[command(alias = "install")]
     Setup {
-        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `gemini`)
+        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `agy`, `generic`, `all`)
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
+        /// [Kore-only] Override home directory (defaults to $HOME)
+        #[arg(long)]
+        home: Option<PathBuf>,
         /// Set up the current repository instead of your account
         #[arg(long)]
         project: bool,
@@ -770,11 +784,15 @@ enum SkillAction {
         #[arg(long)]
         json: bool,
     },
-    /// Remove Kore-owned SKILL.md stubs and SessionStart hooks (preserves user hooks and foreign files)
+    /// Remove Kore-owned SKILL.md stubs and lifecycle hooks (preserves user hooks and foreign files)
+    #[command(alias = "uninstall")]
     Remove {
-        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `gemini`)
+        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `agy`, `generic`, `all`)
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
+        /// [Kore-only] Override home directory (defaults to $HOME)
+        #[arg(long)]
+        home: Option<PathBuf>,
         /// Remove from the current repository instead of your account
         #[arg(long)]
         project: bool,
@@ -790,6 +808,48 @@ enum SkillAction {
     /// [Kore-only] Legacy alias for `kore __internal session-start`
     #[command(name = "hook-env", hide = true)]
     HookEnv,
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    /// Inspect agent hook installation status
+    Status {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install/upgrade lifecycle hooks for claude, codex, or agy without clobbering user hooks
+    #[command(alias = "setup")]
+    Install {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Uninstall Kore-owned lifecycle hooks while keeping user hooks intact
+    #[command(alias = "remove")]
+    Uninstall {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a hook event emitter directly (pre-tool-use, post-tool-use, stop, notification, session-start)
+    Run {
+        event: String,
+        #[arg(long)]
+        agent: Option<String>,
+        /// Emit raw OSC bytes to stdout instead of /dev/tty
+        #[arg(long)]
+        stdout: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -812,6 +872,16 @@ enum InternalAction {
         /// Agent name invoking the hook
         #[arg(long)]
         agent: Option<String>,
+    },
+    /// Emit OSC 7501/7577/777 sequences for an agent lifecycle hook event
+    #[command(name = "hook-event")]
+    HookEvent {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        stdout: bool,
     },
 }
 
@@ -1693,19 +1763,61 @@ async fn run_main(cli: Cli) -> Result<()> {
         }
         Command::Skill { action } => match action {
             None => print_help_and_ok(&["skill"]),
-            Some(SkillAction::Status { project, json }) => skill::status(project, json),
-            Some(SkillAction::Setup { agents, project, dry_run, force, session_naming, json }) => {
-                skill::setup(&agents, project, dry_run, force, session_naming, json)
+            Some(SkillAction::Status { agent, home, project, json }) => {
+                let effective_home = if project {
+                    std::env::current_dir().ok()
+                } else {
+                    home
+                };
+                skill::status_with_opts(agent.as_deref(), effective_home.as_deref(), project, json)
             }
-            Some(SkillAction::Remove { agents, project, dry_run, json }) => {
-                skill::remove(&agents, project, dry_run, json)
+            Some(SkillAction::Setup { agents, home, project, dry_run, force, session_naming: _, json }) => {
+                let effective_home = if project {
+                    std::env::current_dir().ok()
+                } else {
+                    home
+                };
+                let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
+                skill::setup_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, force, json)
+            }
+            Some(SkillAction::Remove { agents, home, project, dry_run, json }) => {
+                let effective_home = if project {
+                    std::env::current_dir().ok()
+                } else {
+                    home
+                };
+                let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
+                skill::remove_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, false, json)
             }
             Some(SkillAction::Show) => {
-                skill::show(false);
+                skill::show();
                 Ok(())
             }
             Some(SkillAction::HookEnv) => {
                 hooks::session_start(None);
+                Ok(())
+            }
+        },
+        Command::Hooks { action } => match action.unwrap_or(HooksAction::Status {
+            agent: None,
+            home: None,
+            json: false,
+        }) {
+            HooksAction::Status { agent, home, json } => {
+                hooks::status(agent.as_deref(), home.as_deref(), json)
+            }
+            HooksAction::Install { agent, home, json } => {
+                hooks::install(agent.as_deref(), home.as_deref(), json)
+            }
+            HooksAction::Uninstall { agent, home, json } => {
+                hooks::uninstall(agent.as_deref(), home.as_deref(), json)
+            }
+            HooksAction::Run {
+                event,
+                agent,
+                stdout,
+            } => {
+                hooks::hook_event(agent.as_deref(), &event, stdout);
                 Ok(())
             }
         },
@@ -1758,12 +1870,20 @@ async fn run_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Internal { action } => match action {
-            InternalAction::Skill { session_naming } => {
-                skill::show(session_naming.unwrap_or(false));
+            InternalAction::Skill { session_naming: _ } => {
+                skill::show();
                 Ok(())
             }
             InternalAction::SessionStart { agent } => {
                 hooks::session_start(agent.as_deref());
+                Ok(())
+            }
+            InternalAction::HookEvent {
+                agent,
+                event,
+                stdout,
+            } => {
+                hooks::hook_event(agent.as_deref(), &event, stdout);
                 Ok(())
             }
         },
@@ -1974,5 +2094,17 @@ mod tests {
         ])
         .expect("kore daemon --tls");
         assert!(matches!(c4.cmd, Command::Daemon { tls: true, .. }));
+    }
+
+    #[test]
+    fn skill_and_hooks_cli_subcommands_parse_cleanly() {
+        assert!(Cli::try_parse_from(["kore", "skill", "install", "--agent", "all", "--home", "/tmp/h", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "skill", "status", "--agent", "claude", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "skill", "uninstall", "--agent", "agy"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "hooks", "install", "--agent", "codex", "--home", "/tmp/h", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "hooks", "status", "--agent", "all", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "hooks", "uninstall", "--agent", "claude"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "hooks", "run", "pre-tool-use", "--agent", "claude", "--stdout"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "__internal", "hook-event", "--agent", "agy", "--event", "stop", "--stdout"]).is_ok());
     }
 }

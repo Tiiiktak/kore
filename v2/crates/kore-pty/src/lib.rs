@@ -4,6 +4,7 @@
 //! native `kore-vt` emulators, CRC32 `VtStore` checkpoints, `/proc` coding-agent
 //! detection, and resize leases.
 
+pub mod agent_inject;
 pub mod binder;
 mod checkpoint;
 pub mod manager;
@@ -14,6 +15,14 @@ pub mod shim;
 pub mod store;
 mod types;
 
+pub use agent_inject::{
+    build_hook_event_osc, build_injected_env, detect_profile_from_command, format_osc7501,
+    format_osc7577_signed, format_osc777, inspect_agent_integrations, install_agent_integrations,
+    profile_by_kind, resolve_agent_profile, select_agent_profiles, uninstall_agent_integrations,
+    AgentKind, AgentProfile, EnvInjectionContext, FileInstallState, HookEventSpec,
+    IntegrationItemStatus, IntegrationReport, AGENT_PROFILES, CORE_AGENTS, KORE_SKILL_GUIDE,
+    KORE_SKILL_STUB_V2,
+};
 pub use kore_vt::{CaptureFormat, CaptureOptions};
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager, ResolveBlockError};
 pub use osc7577::{ProgramResumeRecord, ProgramResumeSummary};

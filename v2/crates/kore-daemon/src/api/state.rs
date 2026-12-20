@@ -163,6 +163,7 @@ async fn api_undo_post(
                     size: None,
                     env: Vec::new(),
                     ephemeral: false,
+                    ..Default::default()
                 })
                 .await
             {

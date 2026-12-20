@@ -3811,6 +3811,15 @@ pub struct SizeChangedPayload {
     pub principal: Option<Principal>,
 }
 
+/// The `program_resume_changed` block event's payload (OSC 7577).
+/// Carries the verified resume record summaries without `command` or `env` secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramResumeChangedPayload {
+    #[serde(default, deserialize_with = "null_default")]
+    pub records: Vec<Value>,
+    pub reason: String,
+}
+
 /// A `kore.terminal` `block_event`, typed by its `name`
 /// ([`BlockEventPayload::terminal`]). The shapes are Rex 1.0.1's, measured
 /// from live frames and the terminal creator's `api.events` schemas.
@@ -3823,6 +3832,7 @@ pub enum TerminalEvent {
     DesktopNotification(DesktopNotificationPayload),
     PortsChanged(TerminalPortsResult),
     ProcessChanged(ProcessChangedPayload),
+    ProgramResumeChanged(ProgramResumeChangedPayload),
     ProgramStatusChanged(ProgramStatusChangedPayload),
     ProgramStatusRemoved(ProgramStatusRemovedPayload),
     ProgressReport(ProgressReportPayload),
@@ -3895,6 +3905,68 @@ pub struct TerminalWakeResult {
 #[serde(deny_unknown_fields)]
 pub struct TerminalSetEphemeralArgs {
     pub ephemeral: bool,
+}
+
+/// `kore.terminal.resize` args (accepts Rex `columns`/`cell_width_px` and Kore `cols`/`pixel_w` aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalResizeArgs {
+    #[serde(alias = "cols")]
+    pub columns: u32,
+    pub rows: u32,
+    #[serde(default, alias = "pixel_w")]
+    pub cell_width_px: Option<u32>,
+    #[serde(default, alias = "pixel_h")]
+    pub cell_height_px: Option<u32>,
+}
+
+/// `kore.terminal.capture` (Kore-only) args: capture tail lines or delegate to `format`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalCaptureArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ansi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwrap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+/// `kore.terminal.send_key` (Kore-only) args: send one or more named keys (`Enter`, `C-c`, `Up`, ...).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSendKeyArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+}
+
+/// `kore.terminal.rename` (Kore-only) args: rename a terminal block label/title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalRenameArgs {
+    #[serde(alias = "title")]
+    pub label: String,
+}
+
+/// `kore.terminal.blob_read` args: read a paginated chunk from a prior `format` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalBlobReadArgs {
+    pub id: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 /// `server.version` result (rex-api/server.version.txt). Kore puts its own
@@ -5619,6 +5691,9 @@ pub const TERMINAL_METHODS: &[&str] = &[
     // Kore-only
     "wake",
     "set_ephemeral",
+    "capture",
+    "send_key",
+    "rename",
 ];
 
 /// A `block_event` name of the `kore.terminal` creator.
@@ -5645,7 +5720,7 @@ pub const TERMINAL_EVENTS: &[TerminalEventSpec] = &[
     te("desktop_notification", true, true),
     te("ports_changed", true, true),
     te("process_changed", true, true),
-    te("program_resume_changed", false, true),
+    te("program_resume_changed", true, true),
     te("program_status_changed", true, true),
     te("program_status_removed", true, true),
     te("progress_report", true, true),
@@ -6643,6 +6718,14 @@ mod tests {
         };
         let keys: Vec<String> = serde_json::to_value(&full).unwrap().as_object().unwrap().keys().cloned().collect();
         assert!(keys.iter().all(|k| rex_record_fields.contains(&k.as_str())), "{keys:?}");
+        let Ok(TerminalEvent::ProgramResumeChanged(pr)) = parse(
+            "program_resume_changed",
+            json!({"records": [{"id": "r1", "app": "claude", "trusted": true}], "reason": "report"}),
+        ) else {
+            panic!()
+        };
+        assert_eq!(pr.reason, "report");
+        assert_eq!(pr.records.len(), 1);
         // Other creators, and names Kore doesn't send, aren't typed.
         let other = BlockEventPayload { block_id: b(1), creator_name: "x.y".into(), name: "bell".into(), payload: json!({}) };
         assert!(other.terminal().is_none());

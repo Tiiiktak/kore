@@ -9,7 +9,8 @@ use bytes::Bytes;
 use kore_proto::model::{mode_bits, BlockInfo, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::terminal_event::{
-    ProgramStatusState, RexProgramStatusRecord, TerminalMetadataEvent,
+    ProcessOwner, ProgramStatusState, ProgressEvent, RexProgramStatusRecord, SemanticPromptEvent,
+    TerminalMetadataEvent,
 };
 use kore_vt::VtEngine;
 use sha2::{Digest, Sha256};
@@ -79,6 +80,32 @@ pub enum GlobalBlockEvent {
         block_name: String,
         records: Vec<ProgramResumeSummary>,
     },
+    TitleChanged {
+        block_id: String,
+        title: String,
+        owner: Option<ProcessOwner>,
+    },
+    PwdChanged {
+        block_id: String,
+        pwd: String,
+        owner: Option<ProcessOwner>,
+    },
+    Bell {
+        block_id: String,
+    },
+    ProgressReport {
+        block_id: String,
+        progress: ProgressEvent,
+    },
+    SemanticPrompt {
+        block_id: String,
+        event: SemanticPromptEvent,
+    },
+    ChildExited {
+        block_id: String,
+        exit_code: i32,
+        error: Option<String>,
+    },
 }
 
 /// Result of attaching to a block: immediate viewport-first snapshot + optional delta + live stream.
@@ -111,6 +138,10 @@ pub struct CreateBlockOpts {
     pub home_node_id: Option<String>,
     pub name: Option<String>,
     pub session_id: Option<String>,
+    /// Optional v2.1 `window:<uuid>` placed window ID injected as `KORE_WINDOW`.
+    pub window_id: Option<String>,
+    /// Optional explicit coding-agent profile (`claude`, `codex`, `agy`, `generic`).
+    pub agent_profile: Option<String>,
     pub cwd: Option<String>,
     pub command: Option<Vec<String>>,
     pub size: Option<PaneSize>,
@@ -141,6 +172,66 @@ pub(crate) struct ServerEnv {
     pub(crate) host_id: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BellScanState {
+    #[default]
+    Ground,
+    Esc,
+    StringSeq,
+    StringSeqEsc,
+}
+
+/// Minimal VT-aware scanner that detects standalone `BEL` (`0x07`) while ignoring
+/// `BEL` terminators inside OSC/DCS/APC/PM/SOS control strings.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BellScanner {
+    state: BellScanState,
+}
+
+impl BellScanner {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut saw_bell = false;
+        for &b in bytes {
+            match self.state {
+                BellScanState::Ground => {
+                    if b == 0x07 {
+                        saw_bell = true;
+                    } else if b == 0x1b {
+                        self.state = BellScanState::Esc;
+                    }
+                }
+                BellScanState::Esc => {
+                    if matches!(b, b']' | b'P' | b'_' | b'^' | b'X') {
+                        self.state = BellScanState::StringSeq;
+                    } else if b == 0x1b {
+                        self.state = BellScanState::Esc;
+                    } else {
+                        self.state = BellScanState::Ground;
+                    }
+                }
+                BellScanState::StringSeq => {
+                    if b == 0x07 {
+                        // OSC terminator, NOT a standalone bell.
+                        self.state = BellScanState::Ground;
+                    } else if b == 0x1b {
+                        self.state = BellScanState::StringSeqEsc;
+                    }
+                }
+                BellScanState::StringSeqEsc => {
+                    if b == b'\\' {
+                        self.state = BellScanState::Ground;
+                    } else if matches!(b, b']' | b'P' | b'_' | b'^' | b'X') {
+                        self.state = BellScanState::StringSeq;
+                    } else {
+                        self.state = BellScanState::Ground;
+                    }
+                }
+            }
+        }
+        saw_bell
+    }
+}
+
 pub(crate) struct ManagedBlock {
     pub(crate) info: BlockInfo,
     pub(crate) command: Vec<String>,
@@ -159,8 +250,11 @@ pub(crate) struct ManagedBlock {
     pub(crate) last_output_at: Option<Instant>,
     pub(crate) resume_token: String,
     pub(crate) home_node_id: Option<String>,
+    pub(crate) window_id: Option<String>,
+    pub(crate) agent_profile: Option<String>,
     pub(crate) program_status: ProgramStatusState,
     pub(crate) osc7577: Osc7577Scanner,
+    pub(crate) bell_scanner: BellScanner,
 }
 
 pub(crate) fn unix_now() -> u64 {

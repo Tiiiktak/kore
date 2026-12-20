@@ -312,20 +312,20 @@ fn golden_p1_10_p1_11_p1_12_p1_14_p2_22_offline_surface() {
     assert!(vj["dirty"].is_boolean());
     assert_eq!(vj["api_revision"], 31);
 
-    // P1-20: skill status human + --json + --project + setup --dry-run
+    // P1-20: skill status human + --json + setup --dry-run (unified v2.1 AgentProfile registry)
     let (rc, out, err) = s_out(&env.cmd().args(["skill", "status"]).output().unwrap());
     assert_eq!(rc, 0, "stderr={err}");
-    assert!(out.contains("Claude Code (not found)"));
-    assert!(out.contains("Codex (not found)"));
-    assert!(out.contains("OpenCode (not found)"));
-    assert!(out.contains("Pi (not found)"));
-    assert!(out.contains("hook   unsupported"));
+    assert!(out.contains("claude"), "out={out}");
+    assert!(out.contains("codex"), "out={out}");
+    assert!(out.contains("agy"), "out={out}");
 
     let (rc, out, err) = s_out(&env.cmd().args(["skill", "status", "--json"]).output().unwrap());
     assert_eq!(rc, 0, "stderr={err}");
     let sj: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(sj["ok"], true);
     assert_eq!(sj["scope"], "user");
-    assert_eq!(sj["harnesses"].as_array().unwrap().len(), 4);
+    assert!(sj["skills"].as_array().unwrap().len() >= 3);
+    assert!(sj["hooks"].as_array().unwrap().len() >= 3);
 
     let (rc, out, err) = s_out(
         &env.cmd()

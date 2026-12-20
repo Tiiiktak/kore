@@ -19,8 +19,11 @@ use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, parse_bearer};
 use kore_proto::model::{BlockInfo, BlockStatus, HostInfo};
 use kore_proto::object_model::{
-    BlockEntity, BlockId, LocalPty, SessionEntity, SessionId, StoreChange, TERMINAL_CREATOR,
-    TERMINAL_SHELL_FLAVOR,
+    BellPayload, BlockEntity, BlockEventPayload, BlockId, DesktopNotificationPayload, Event,
+    LastExit, LocalPty, ProgramOwner, ProgramResumeChangedPayload, ProgramStatusChangedPayload,
+    ProgramStatusRecord as V2ProgramStatusRecord, ProgramStatusRemovedPayload,
+    ProgressReportPayload, PwdChangedPayload, SessionEntity, SessionEvent, SessionEventEnvelope,
+    SessionId, StoreChange, TerminalTitleResult, TERMINAL_CREATOR, TERMINAL_SHELL_FLAVOR,
 };
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
@@ -219,6 +222,35 @@ pub struct DaemonConfig {
     pub tls_sans: Vec<String>,
 }
 
+/// Bounded in-memory cache of paginated `kore.terminal.format` blobs for `blob_read`.
+#[derive(Default)]
+pub struct FormatBlobCache {
+    next_id: u64,
+    entries: HashMap<u64, String>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl FormatBlobCache {
+    const MAX_ENTRIES: usize = 64;
+
+    pub fn insert(&mut self, content: String) -> u64 {
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        let id = self.next_id;
+        while self.order.len() >= Self::MAX_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+        self.order.push_back(id);
+        self.entries.insert(id, content);
+        id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&str> {
+        self.entries.get(&id).map(String::as_str)
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonState {
     pub host_id: String,
@@ -268,6 +300,8 @@ pub struct DaemonState {
     /// Daemon-scoped `(client_id, block_id)` FIFO input queues preserving order across
     /// reconnects and same-connection resubscribes (F1/F2/F3).
     pub input_queues: KeyedInputQueues,
+    /// Bounded cache for paginated `kore.terminal.format` / `kore.terminal.blob_read`.
+    pub format_blobs: Arc<Mutex<FormatBlobCache>>,
 }
 
 impl DaemonState {
@@ -397,6 +431,7 @@ impl DaemonState {
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
             input_queues: KeyedInputQueues::new(),
+            format_blobs: Arc::new(Mutex::new(FormatBlobCache::default())),
         };
         if !object_model_path(runtime_dir).exists() {
             let has_peers = !state.cluster.list_peers().is_empty();
@@ -659,11 +694,69 @@ impl DaemonState {
         }
     }
 
+    /// Publish a v2.1 `block_event` on the control `EventBus` for `block_id` if
+    /// that block belongs to a session in `object_model.json`.
+    pub fn publish_terminal_block_event(
+        &self,
+        block_id: &str,
+        name: &str,
+        payload: serde_json::Value,
+    ) {
+        let bid = BlockId::new(block_id);
+        let session_id = {
+            let snap = self.model_store.snapshot();
+            snap.block(&bid).map(|b| b.session_id.clone())
+        };
+        let Some(session_id) = session_id else {
+            return;
+        };
+        self.event_bus.publish(
+            Event::SessionEvent(SessionEventEnvelope {
+                session_id,
+                event: SessionEvent::BlockEvent(BlockEventPayload {
+                    block_id: bid,
+                    creator_name: TERMINAL_CREATOR.into(),
+                    name: name.into(),
+                    payload,
+                }),
+            }),
+            None,
+            None,
+        );
+    }
+
     /// Bridge daemon-wide `GlobalBlockEvent` emissions from `PtyManager` (OSC 7501
-    /// program status, OSC 9/777 notifications, OSC 7577 resume records) into
-    /// `WorkbenchStore`, WS broadcasts, and external notification webhooks — even
-    /// when zero clients are attached to the emitting pane.
+    /// program status, OSC 9/777 notifications, OSC 7577 resume records, title/cwd/bell/
+    /// progress/exit) into `WorkbenchStore`, v2.1 `EventBus` (`block_event`), v2.0 WS
+    /// broadcasts, and external notification webhooks — even when zero clients are
+    /// attached to the emitting pane.
     pub fn spawn_global_event_bridge(&self) -> tokio::task::JoinHandle<()> {
+        fn to_v2_owner(
+            owner: Option<kore_proto::terminal_event::ProcessOwner>,
+        ) -> Option<ProgramOwner> {
+            owner.map(|o| ProgramOwner {
+                pid: i64::from(o.pid),
+                name: o.name,
+            })
+        }
+
+        fn to_v2_program_status_record(
+            r: &kore_proto::terminal_event::RexProgramStatusRecord,
+        ) -> V2ProgramStatusRecord {
+            V2ProgramStatusRecord {
+                id: (!r.id.is_empty()).then(|| r.id.clone()),
+                state: r.state.clone(),
+                kind: r.kind.clone(),
+                progress: r.progress,
+                app: (!r.app.is_empty()).then(|| r.app.clone()),
+                effective_app: (!r.effective_app.is_empty()).then(|| r.effective_app.clone()),
+                title: (!r.title.is_empty()).then(|| r.title.clone()),
+                msg: (!r.msg.is_empty()).then(|| r.msg.clone()),
+                updated_at: r.updated_at.clone(),
+                owner: to_v2_owner(r.owner.clone()),
+            }
+        }
+
         let st = self.clone();
         let mut rx = self.pty.subscribe_global_events();
         tokio::spawn(async move {
@@ -685,6 +778,17 @@ impl DaemonState {
                         let updated = st
                             .store
                             .upsert_program_activity(&st.self_ip, &sess_name, &state);
+                        if let Ok(payload) = serde_json::to_value(ProgramStatusChangedPayload {
+                            id: id.clone(),
+                            record: to_v2_program_status_record(&record),
+                            reason: reason.to_string(),
+                        }) {
+                            st.publish_terminal_block_event(
+                                &block_id,
+                                "program_status_changed",
+                                payload,
+                            );
+                        }
                         let _ = st.broadcast_tx.send(BroadcastEvent::Activity(serde_json::json!({
                             "t": "activity",
                             "records": st.store.list_activities(),
@@ -745,6 +849,18 @@ impl DaemonState {
                         let _ = st
                             .store
                             .upsert_program_activity(&st.self_ip, &sess_name, &state);
+                        if !ids.is_empty() {
+                            if let Ok(payload) = serde_json::to_value(ProgramStatusRemovedPayload {
+                                ids: ids.clone(),
+                                reason: reason.to_string(),
+                            }) {
+                                st.publish_terminal_block_event(
+                                    &block_id,
+                                    "program_status_removed",
+                                    payload,
+                                );
+                            }
+                        }
                         let _ = st.broadcast_tx.send(BroadcastEvent::Activity(serde_json::json!({
                             "t": "activity",
                             "records": st.store.list_activities(),
@@ -769,6 +885,16 @@ impl DaemonState {
                         title,
                         body,
                     }) => {
+                        if let Ok(payload) = serde_json::to_value(DesktopNotificationPayload {
+                            title: title.clone(),
+                            body: body.clone(),
+                        }) {
+                            st.publish_terminal_block_event(
+                                &block_id,
+                                "desktop_notification",
+                                payload,
+                            );
+                        }
                         let sess_name = if block_name.starts_with(crate::api::PREFIX) {
                             block_name.clone()
                         } else {
@@ -797,6 +923,20 @@ impl DaemonState {
                         block_name,
                         records,
                     }) => {
+                        let summary_vals: Vec<serde_json::Value> = records
+                            .iter()
+                            .filter_map(|r| serde_json::to_value(r).ok())
+                            .collect();
+                        if let Ok(payload) = serde_json::to_value(ProgramResumeChangedPayload {
+                            records: summary_vals,
+                            reason: "report".into(),
+                        }) {
+                            st.publish_terminal_block_event(
+                                &block_id,
+                                "program_resume_changed",
+                                payload,
+                            );
+                        }
                         let _ = st.broadcast_tx.send(BroadcastEvent::BlockLifecycle(serde_json::json!({
                             "t": "program_resume",
                             "node_ip": st.self_ip,
@@ -804,6 +944,91 @@ impl DaemonState {
                             "name": block_name,
                             "records": records,
                         })));
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::TitleChanged {
+                        block_id,
+                        title,
+                        owner,
+                    }) => {
+                        if let Ok(payload) = serde_json::to_value(TerminalTitleResult {
+                            title,
+                            owner: to_v2_owner(owner),
+                        }) {
+                            st.publish_terminal_block_event(&block_id, "title_changed", payload);
+                        }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::PwdChanged {
+                        block_id,
+                        pwd,
+                        owner,
+                    }) => {
+                        if let Ok(payload) = serde_json::to_value(PwdChangedPayload {
+                            pwd,
+                            owner: to_v2_owner(owner),
+                        }) {
+                            st.publish_terminal_block_event(&block_id, "pwd_changed", payload);
+                        }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::Bell { block_id }) => {
+                        if let Ok(payload) = serde_json::to_value(BellPayload {}) {
+                            st.publish_terminal_block_event(&block_id, "bell", payload);
+                        }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::ProgressReport { block_id, progress }) => {
+                        let state_str = serde_json::to_value(progress.state)
+                            .ok()
+                            .and_then(|v| v.as_str().map(ToString::to_string))
+                            .unwrap_or_else(|| "remove".into());
+                        let pct = (progress.progress >= 0).then_some(progress.progress as u8);
+                        if let Ok(payload) = serde_json::to_value(ProgressReportPayload {
+                            state: state_str,
+                            progress: pct,
+                        }) {
+                            st.publish_terminal_block_event(&block_id, "progress_report", payload);
+                        }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::SemanticPrompt { block_id, event }) => {
+                        if let Ok(payload) = serde_json::to_value(&event) {
+                            st.publish_terminal_block_event(&block_id, "semantic_prompt", payload);
+                        }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::ChildExited {
+                        block_id,
+                        exit_code,
+                        error,
+                    }) => {
+                        let last_exit = LastExit {
+                            exit_code,
+                            error: error.clone(),
+                        };
+                        if let Ok(payload) = serde_json::to_value(&last_exit) {
+                            st.publish_terminal_block_event(&block_id, "child_exited", payload);
+                        }
+                        // Persist `last_exit` on exited blocks in `object_model.json` when present.
+                        let bid = BlockId::new(&block_id);
+                        let is_keep_open = st
+                            .model_store
+                            .snapshot()
+                            .block(&bid)
+                            .and_then(|b| b.options.as_ref())
+                            .and_then(|o| o.get("exit"))
+                            .and_then(|v| v.as_str())
+                            == Some("keep_open");
+                        if is_keep_open && st.model_store.path().exists() {
+                            let ms = Arc::clone(&st.model_store);
+                            let le = last_exit.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = ms.mutate_sync(StoreChange::Unrevisioned, |store| {
+                                    if let Some(b) =
+                                        store.blocks.iter_mut().find(|b| b.block_id == bid)
+                                    {
+                                        b.last_exit = Some(le);
+                                    }
+                                    Ok(())
+                                });
+                            })
+                            .await;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
