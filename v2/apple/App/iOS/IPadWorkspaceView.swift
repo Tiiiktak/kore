@@ -207,25 +207,6 @@ struct IPadWorkspaceView: View {
                     )
                     .background { LuminousGlassBackdrop(ignoresSafeArea: false) }
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                } else if shell.mainView == .files {
-                    RemoteFilesView(
-                        initialPath: shell.filesInitialPath,
-                        onOpenTerminalAtPath: { path in
-                            Task {
-                                if await model.launchTerminal(cwd: path) {
-                                    shell.mainView = .workspace
-                                }
-                            }
-                        },
-                        onClose: { shell.mainView = .workspace }
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                } else if shell.mainView == .browser {
-                    EmbeddedBrowserView(
-                        initialURL: shell.browserInitialURL,
-                        onClose: { shell.mainView = .workspace }
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 } else if let window, !window.blockIDs.isEmpty {
                     if usePager {
                         iPadCompactPager(paneIDs: window.blockIDs, detailWidth: detailSize.width)
@@ -276,9 +257,10 @@ struct IPadWorkspaceView: View {
                         .padding(.leading, 12)
 
                     if let focusedBlockID, shell.findBarBlockID == focusedBlockID {
+                        let findTopOffset: CGFloat = detailSize.width < 760 ? (headerOcclusionRect.maxY + 6) : 12
                         IOSInlineFindBar(shell: shell)
                             .frame(maxWidth: 360)
-                            .padding(.top, 12)
+                            .padding(.top, findTopOffset)
                             .padding(.trailing, 14)
                             .frame(maxWidth: .infinity, alignment: .trailing)
                             .transition(.move(edge: .top).combined(with: .opacity))
@@ -844,18 +826,60 @@ private struct IPadPaneCardView: View {
                     Color.clear.frame(height: headerClearance)
                 }
 
-                IOSTerminalPaneView(
-                    id: id,
-                    isActive: isFocused,
-                    stickyModifiers: stickyModifiers,
-                    reportsSize: reportsSize,
-                    minimumColsToReport: minimumColsToReport,
-                    onActivate: { onSelectPane(id) }
-                )
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-                .padding(.top, headerClearance > 0 ? 4 : 10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                switch block?.panelKind ?? .terminal {
+                case .terminal:
+                    IOSTerminalPaneView(
+                        id: id,
+                        isActive: isFocused,
+                        stickyModifiers: stickyModifiers,
+                        reportsSize: reportsSize,
+                        minimumColsToReport: minimumColsToReport,
+                        onActivate: { onSelectPane(id) }
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                    .padding(.top, headerClearance > 0 ? 4 : 10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .file:
+                    RemoteFilesView(
+                        initialPath: block?.panelFilePath ?? "~",
+                        embeddedInPane: true,
+                        onOpenTerminalAtPath: { path in
+                            Task {
+                                _ = await model.splitBlock(
+                                    id,
+                                    direction: .horizontal,
+                                    side: .after,
+                                    flavor: .terminal,
+                                    panelConfig: ["cwd": .string(path)]
+                                )
+                            }
+                        },
+                        onPathChanged: { newPath in
+                            Task { await model.updateBlockConfig(id, config: ["path": .string(newPath)]) }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .browser:
+                    EmbeddedBrowserView(
+                        initialURL: block?.panelBrowserURL ?? "",
+                        embeddedInPane: true,
+                        onURLChanged: { newURL in
+                            Task { await model.updateBlockConfig(id, config: ["url": .string(newURL)]) }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .custom(let flavor):
+                    VStack(spacing: 8) {
+                        Image(systemName: "puzzlepiece.extension")
+                            .font(.system(size: 26, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text(flavor)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
 
             if showPaneMenu {
@@ -869,7 +893,18 @@ private struct IPadPaneCardView: View {
                     Button {
                         Task { await model.split(block: id, direction: "down") }
                     } label: {
-                        Label("Split Down", systemImage: "rectangle.split.1x2")
+                        Label(ShellL10n.tr("panel.context.split_down"), systemImage: "rectangle.split.1x2")
+                    }
+                    Button {
+                        let cwd = block?.cwd.isEmpty == false ? block!.cwd : "~"
+                        Task { _ = await model.splitBlock(id, direction: .horizontal, side: .after, flavor: .file, panelConfig: ["path": .string(cwd)]) }
+                    } label: {
+                        Label(ShellL10n.tr("panel.action.split_right_file"), systemImage: "folder")
+                    }
+                    Button {
+                        Task { _ = await model.splitBlock(id, direction: .horizontal, side: .after, flavor: .browser) }
+                    } label: {
+                        Label(ShellL10n.tr("panel.action.split_right_browser"), systemImage: "globe")
                     }
                     Button {
                         Task { await model.zoom(block: id) }

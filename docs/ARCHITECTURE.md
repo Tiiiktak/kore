@@ -1,6 +1,30 @@
 # <img src="assets/kore-logo.svg" alt="kore" width="28" align="absmiddle" /> Kore Architecture
 
-This document describes Kore's runtime architecture as of **v0.8.1**: the 3-layer Immortal Native-PTY stack, multi-node federation, WebSocket v3 control/data transport, live workbench layout RPC, and defense-in-depth security model.
+## Kore 2.1.0 Unified Architecture (`v2/`)
+
+Kore 2.1.0 unifies the Rust daemon (`v2/crates/`), CLI (`kore-cli`), Web Onyx workbench (`v2/web/`), and native Apple macOS/iPad/iOS apps (`v2/apple/`) around one authoritative object model and wire protocol ([v2/PROTOCOL_V2.md](../v2/PROTOCOL_V2.md)):
+
+### Canonical 4-Level Hierarchy: `Host Node → Session → Tab → Polymorphic Panel`
+- **Host Node (节点)**: Local `0600` UDS daemon or remote federated/TLS/SSH/Relay host managed in `~/.config/kore/hosts.json`.
+- **Session (项目)**: Named project/workspace container (`session:<uuid>`) grouped under its Host Node.
+- **Tab (标签页 / Window)**: A tab (`window:<uuid>`) owning an authoritative tiled binary `SplitTree` plus z-ordered `Floating` layers. Multi-panel tabs display stacked overlapping flavor icons with dynamic focus/hover z-order.
+- **Polymorphic Panel (面板 / Block)**: Any leaf (`block:<uuid>`) inside a Tab's tiled split tree or floating layer, dispatched by `flavor` + optional persisted `panel_config`:
+  - `terminal` (`kore.terminal.shell`) — PTY-backed shell or AI coding agent (`libghostty-vt` + immortal C99 PTY shim).
+  - `file` (`kore.file`, zero-PTY) — embedded remote file browser/preview/editor (`panel_config.path`).
+  - `browser` (`kore.browser`, zero-PTY) — embedded web browser / dev-server preview (`panel_config.url`).
+  - Custom virtual panels (`kore.panel.<name>` / `custom:<name>`, zero-PTY).
+- Live config changes use `session.set_block_config`, persisting atomically to `object_model.json` and broadcasting ordered `block_config_changed` + `session_view_changed` events to every connected client.
+
+### Platform Standards
+- **Zero-Keychain `0600` macOS Auth**: macOS clients authenticate locally via `0600` private files synced with `~/.config/kore/hosts.json` and zero-token peer-UID UDS—never triggering macOS Keychain prompts.
+- **100% Bilingual i18n (`zh-Hans` + `en`)**: Complete Simplified Chinese and English parity across Apple `.lproj/*.strings` and Web Onyx.
+- **Rex-Grade UI Craft & HIG Motion**: `<16ms` optimistic local updates, smooth spring/shared-element transitions, and polymorphic split/float/zoom controls across Desktop, iPad, iPhone, and Web.
+
+---
+
+## Legacy Runtime Architecture (v0.8.1 Python Reference)
+
+This section describes Kore's original **v0.8.1** runtime architecture: the 3-layer Immortal Native-PTY stack, multi-node federation, WebSocket v3 control/data transport, live workbench layout RPC, and defense-in-depth security model.
 
 All backend components run on **100% Python standard library** (Python ≥ 3.9) plus an optional, auto-compiled pure C99 PTY shim (`kore_pty_shim.c`) with a transparent pure-Python fallback.
 

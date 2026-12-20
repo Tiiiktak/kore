@@ -5,8 +5,10 @@ import {
   type ActivityGroupItem,
   type ObjectModelState,
 } from '@/core/objectModel'
+import type { I18nKey } from '@/core/i18n'
 import type { ProgramStatusStateKind } from '@/core/protocol'
 import { appStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import { cn } from '@/core/utils'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
 import { ProgressPie } from '@/components/icons/ProgressPie'
@@ -14,37 +16,37 @@ import { StatusDot } from '@/components/icons/StatusDot'
 
 const GROUP_META: Array<{
   state: ProgramStatusStateKind
-  label: string
+  labelKey: I18nKey
   dotState: string
   pillClass: string
 }> = [
   {
     state: 'blocked',
-    label: 'Blocked · 等待处理',
+    labelKey: 'activity.blocked',
     dotState: 'waiting',
     pillClass: 'bg-[var(--st-waiting-bg)] text-[var(--st-waiting)]',
   },
   {
     state: 'error',
-    label: 'Error · 异常',
+    labelKey: 'activity.error',
     dotState: 'error',
     pillClass: 'bg-[var(--st-dead-bg)] text-[var(--st-dead)]',
   },
   {
     state: 'done',
-    label: 'Done · 已完成',
+    labelKey: 'activity.done',
     dotState: 'done',
     pillClass: 'bg-[var(--st-done-bg)] text-[var(--st-done)]',
   },
   {
     state: 'working',
-    label: 'Working · 运行中',
+    labelKey: 'activity.working',
     dotState: 'busy',
     pillClass: 'bg-[var(--st-busy-bg)] text-[var(--st-busy)]',
   },
   {
     state: 'idle',
-    label: 'Idle · 空闲',
+    labelKey: 'activity.idle',
     dotState: 'idle',
     pillClass: 'bg-foreground/[0.06] text-muted-foreground',
   },
@@ -59,6 +61,7 @@ export function SidebarActivityList({
   searchQuery: string
   onAfterSelect?: () => void
 }) {
+  const { t } = useI18n()
   const grouped = useMemo(() => groupBlocksByActivity(model), [model])
   const q = searchQuery.trim().toLowerCase()
 
@@ -92,7 +95,7 @@ export function SidebarActivityList({
       <div className="flex flex-col items-center gap-2 px-3 py-10 text-center">
         <Activity className="text-muted-foreground/50 size-5" />
         <div className="text-muted-foreground text-xs">
-          {q ? '没有匹配的活动记录' : '暂无活跃终端状态'}
+          {q ? t('activity.noMatch') : t('activity.empty')}
         </div>
       </div>
     )
@@ -117,7 +120,7 @@ export function SidebarActivityList({
               )}
             >
               <StatusDot state={meta.dotState} className="size-1.5" />
-              <span>{meta.label}</span>
+              <span>{t(meta.labelKey)}</span>
             </span>
             <span className="text-muted-foreground/60 font-mono text-[10.5px] tabular-nums">
               {items.length}
@@ -167,14 +170,14 @@ export function SidebarActivityList({
                     {recentBell && (
                       <Bell
                         className="kore-bell-pulse size-2.5 shrink-0 text-[var(--warn)]"
-                        aria-label="终端响铃"
+                        aria-label={t('activity.bell')}
                       />
                     )}
                     {item.unread && !isActive && (
                       <span
                         className="size-1.5 shrink-0 rounded-full bg-[var(--st-done)]"
-                        title="未读"
-                        aria-label="未读"
+                        title={t('sidebar.unread')}
+                        aria-label={t('sidebar.unread')}
                       />
                     )}
                     {hasProgress && (

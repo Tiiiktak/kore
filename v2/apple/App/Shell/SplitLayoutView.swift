@@ -13,6 +13,7 @@ import KoreProtocol
 struct WindowLayoutView: View {
     @EnvironmentObject private var model: WorkspaceModel
     @Environment(\.korePaneDensity) private var density
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
     let window: KoreWindowView
     /// A divider being dragged: its split and the ratio shown meanwhile.
@@ -87,10 +88,24 @@ struct WindowLayoutView: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .animation(
+                (drag == nil && floatingPreview == nil && !reduceMotion)
+                    ? .spring(response: 0.28, dampingFraction: 0.86)
+                    : nil,
+                value: window.zoomedBlockID
+            )
+            .animation(
+                (drag == nil && floatingPreview == nil && !reduceMotion)
+                    ? .spring(response: 0.28, dampingFraction: 0.86)
+                    : nil,
+                value: window.layers.map { "\($0.layerID):\($0.kind):\($0.state)" }
+            )
             .overlay(alignment: .bottomTrailing) {
                 if !minimizedLayers.isEmpty {
                     MinimizedFloatingDockTray(layers: minimizedLayers)
-                        .padding(12)
+                        .padding(.trailing, 12)
+                        .padding(.bottom, model.undoBanner != nil ? 58 : 12)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.undoBanner != nil)
                 }
             }
             .coordinateSpace(name: PaneMoveDrop.space)
@@ -387,33 +402,36 @@ private struct FloatingResizeOverlay: View {
     let onChange: (FloatingResizeEdge, CGSize) -> Void
     let onEnd: (FloatingResizeEdge, CGSize) -> Void
 
-    private let edgeThickness: CGFloat = 7
-    private let cornerSize: CGFloat = 14
+    private let edgeThickness: CGFloat = 6
+    private let cornerSize: CGFloat = 12
+    /// Keep corner hit targets <= 3 pt inside the card so northEast never overlaps the pane Close (×) button.
+    private let cornerInward: CGFloat = 3
 
     var body: some View {
         GeometryReader { proxy in
             let w = proxy.size.width
             let h = proxy.size.height
+            let outward = cornerSize - cornerInward
             ZStack(alignment: .topLeading) {
-                // Edges (leave corners clear for corner handles)
-                handle(.north).frame(width: max(0, w - cornerSize * 2), height: edgeThickness)
-                    .offset(x: cornerSize, y: -edgeThickness / 2)
-                handle(.south).frame(width: max(0, w - cornerSize * 2), height: edgeThickness)
-                    .offset(x: cornerSize, y: h - edgeThickness / 2)
-                handle(.west).frame(width: edgeThickness, height: max(0, h - cornerSize * 2))
-                    .offset(x: -edgeThickness / 2, y: cornerSize)
-                handle(.east).frame(width: edgeThickness, height: max(0, h - cornerSize * 2))
-                    .offset(x: w - edgeThickness / 2, y: cornerSize)
+                // Edges (leave corners clear for corner handles; extend mostly outside the border)
+                handle(.north).frame(width: max(0, w - cornerInward * 2), height: edgeThickness)
+                    .offset(x: cornerInward, y: -(edgeThickness - 2))
+                handle(.south).frame(width: max(0, w - cornerInward * 2), height: edgeThickness)
+                    .offset(x: cornerInward, y: h - 2)
+                handle(.west).frame(width: edgeThickness, height: max(0, h - cornerInward * 2))
+                    .offset(x: -(edgeThickness - 2), y: cornerInward)
+                handle(.east).frame(width: edgeThickness, height: max(0, h - cornerInward * 2))
+                    .offset(x: w - 2, y: cornerInward)
 
-                // Corners
+                // Corners (3 pt inward, 9 pt outward)
                 handle(.northWest).frame(width: cornerSize, height: cornerSize)
-                    .offset(x: -cornerSize / 3, y: -cornerSize / 3)
+                    .offset(x: -outward, y: -outward)
                 handle(.northEast).frame(width: cornerSize, height: cornerSize)
-                    .offset(x: w - cornerSize * 2 / 3, y: -cornerSize / 3)
+                    .offset(x: w - cornerInward, y: -outward)
                 handle(.southWest).frame(width: cornerSize, height: cornerSize)
-                    .offset(x: -cornerSize / 3, y: h - cornerSize * 2 / 3)
+                    .offset(x: -outward, y: h - cornerInward)
                 handle(.southEast).frame(width: cornerSize, height: cornerSize)
-                    .offset(x: w - cornerSize * 2 / 3, y: h - cornerSize * 2 / 3)
+                    .offset(x: w - cornerInward, y: h - cornerInward)
             }
         }
     }

@@ -30,6 +30,9 @@ struct OverviewDashboardView: View {
     @State private var hostFilterID: String? = nil
     @State private var refreshing = false
     @State private var spawning = false
+    @State private var contentWidth: CGFloat = 900
+    @Namespace private var filterNS
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct OverviewItem: Identifiable {
         let id: String
@@ -161,6 +164,8 @@ struct OverviewDashboardView: View {
     }
 
     var body: some View {
+        let horizontalPad: CGFloat = contentWidth < 520 ? 12 : 20
+        let gridMinWidth: CGFloat = min(240, max(160, contentWidth - horizontalPad * 2))
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 // Header toolbar
@@ -168,7 +173,7 @@ struct OverviewDashboardView: View {
 
                 // Live `/api/v2/sysinfo` Host Telemetry Card (calm non-glass content surface)
                 LiveWorkspaceTelemetryCard(
-                    layoutMode: .wide,
+                    layoutMode: .automatic,
                     onNewTerminal: {
                         shell.newTerminalDefaultCwd = nil
                         shell.showNewTerminalPopover = true
@@ -194,19 +199,27 @@ struct OverviewDashboardView: View {
                                     Text(group.hostLabel)
                                         .font(.system(size: 13.5, weight: .semibold))
                                         .foregroundStyle(theme.primaryText)
-                                    Text("\(group.items.count) 个标签")
+                                    Text(ShellL10n.tr("overview.tabs_count", group.items.count))
                                         .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundStyle(theme.secondaryText)
+                                        .monospacedDigit()
+                                        .contentTransition(.numericText(value: Double(group.items.count)))
                                     Spacer()
                                 }
                                 .padding(.horizontal, 4)
 
                                 LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 12)],
+                                    columns: [GridItem(.adaptive(minimum: gridMinWidth, maximum: 420), spacing: 12)],
                                     spacing: 12
                                 ) {
-                                    ForEach(group.items) { item in
+                                    ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
                                         sessionCard(item)
+                                            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                                            .animation(
+                                                reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)
+                                                    .delay(Double(min(idx, 8)) * 0.025),
+                                                value: group.items.count
+                                            )
                                     }
                                 }
                             }
@@ -214,131 +227,183 @@ struct OverviewDashboardView: View {
                     }
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, horizontalPad)
             .padding(.top, titlebarReserve > 0 ? 48 : 16)
             .padding(.bottom, 24)
             .frame(maxWidth: 1280, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
         .koreScrollEdgeSoft(.vertical)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+            if w > 0 { contentWidth = w }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Header Bar
 
+    @ViewBuilder
     private var headerBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                Text("总览")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(theme.primaryText)
+        if contentWidth < 640 {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    overviewTitleView
+                    Spacer(minLength: 4)
+                    overviewTrailingActions
+                }
+                overviewFilterPills
             }
+        } else {
+            HStack(spacing: 10) {
+                overviewTitleView
+                overviewFilterPills
+                Spacer(minLength: 4)
+                overviewTrailingActions
+            }
+        }
+    }
 
-            // Calm neutral status filter capsules (zero clear-glass over text)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(StatusFilter.allCases) { filter in
-                        let active = statusFilter == filter
-                        let cnt = count(for: filter)
-                        Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                statusFilter = active && filter != .all ? .all : filter
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                if let dot = filterDotColor(filter), cnt > 0 {
-                                    Circle().fill(dot).frame(width: 6, height: 6)
-                                }
-                                Text(filter.rawValue)
-                                    .font(.system(size: 12, weight: active ? .semibold : .medium))
-                                Text("\(cnt)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(active ? theme.primaryText : theme.tertiaryText)
-                                    .monospacedDigit()
-                            }
-                            .padding(.horizontal, 11)
-                            .frame(height: 27)
-                            .background(
-                                Capsule().fill(
-                                    active
-                                        ? Color.accentColor.opacity(scheme == .dark ? 0.20 : 0.14)
-                                        : ShellColors.chromeControl(scheme)
-                                )
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    active ? Color.accentColor.opacity(0.35) : ShellColors.cardBorder(scheme).opacity(0.75),
-                                    lineWidth: 0.5
-                                )
-                            )
-                            .contentShape(Capsule())
+    private var overviewTitleView: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.grid.2x2")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Text(ShellL10n.tr("overview.title"))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func localizedFilterLabel(_ filter: StatusFilter) -> String {
+        switch filter {
+        case .all: return ShellL10n.tr("overview.filter.all")
+        case .attention: return ShellL10n.tr("overview.filter.attention")
+        case .working: return ShellL10n.tr("overview.filter.working")
+        case .done: return ShellL10n.tr("overview.filter.done")
+        case .idle: return ShellL10n.tr("overview.filter.idle")
+        }
+    }
+
+    private var overviewFilterPills: some View {
+        // Calm neutral status filter capsules with shared-element gliding selection highlight
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(StatusFilter.allCases) { filter in
+                    let active = statusFilter == filter
+                    let cnt = count(for: filter)
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) {
+                            statusFilter = active && filter != .all ? .all : filter
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if let dot = filterDotColor(filter), cnt > 0 {
+                                Circle().fill(dot).frame(width: 6, height: 6)
+                            }
+                            Text(localizedFilterLabel(filter))
+                                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                            Text("\(cnt)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(active ? theme.primaryText : theme.tertiaryText)
+                                .monospacedDigit()
+                                .contentTransition(.numericText(value: Double(cnt)))
+                        }
+                        .padding(.horizontal, 11)
+                        .frame(height: 27)
+                        .background {
+                            if active {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(scheme == .dark ? 0.20 : 0.14))
+                                    .overlay(
+                                        Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.5)
+                                    )
+                                    .matchedGeometryEffect(id: "overview-filter-pill", in: filterNS)
+                            } else {
+                                Capsule()
+                                    .fill(ShellColors.chromeControl(scheme))
+                                    .overlay(
+                                        Capsule().strokeBorder(ShellColors.cardBorder(scheme).opacity(0.75), lineWidth: 0.5)
+                                    )
+                            }
+                        }
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
                 }
             }
+        }
+    }
 
-            Spacer(minLength: 4)
-
-            // Trailing CTAs in GlassEffectContainer
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    if statusFilter != .all || hostFilterID != nil {
-                        Button {
+    private var overviewTrailingActions: some View {
+        // Trailing CTAs in GlassEffectContainer
+        KoreGlassContainer(spacing: 6) {
+            HStack(spacing: 6) {
+                if statusFilter != .all || hostFilterID != nil {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) {
                             statusFilter = .all
                             hostFilterID = nil
-                        } label: {
-                            Label("清除筛选", systemImage: "xmark")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .padding(.horizontal, 10)
-                                .frame(height: 30)
-                        }
-                        .koreGlassButton()
-                    }
-
-                    Button {
-                        Task {
-                            refreshing = true
-                            await model.refresh()
-                            refreshing = false
                         }
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11.5, weight: .medium))
-                            Text("刷新")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
+                        Label(ShellL10n.tr("overview.clear_filters"), systemImage: "xmark")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
                     }
                     .koreGlassButton()
-                    .disabled(refreshing)
-
-                    Button {
-                        shell.newTerminalDefaultCwd = nil
-                        shell.showNewTerminalPopover = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            if spawning {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            Text("新建终端")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                    }
-                    .koreGlassButton(prominent: true)
-                    .disabled(spawning || !model.connected)
                 }
+
+                Button {
+                    Task {
+                        refreshing = true
+                        await model.refresh()
+                        refreshing = false
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                        if contentWidth >= 420 {
+                            Text(ShellL10n.tr("overview.refresh"))
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                }
+                .koreGlassButton()
+                .disabled(refreshing)
+                .help(ShellL10n.tr("overview.refresh.help"))
+
+                Button {
+                    shell.newTerminalDefaultCwd = nil
+                    shell.showNewTerminalPopover = true
+                } label: {
+                    HStack(spacing: 5) {
+                        if spawning {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        Text(ShellL10n.tr("overview.new_terminal"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                }
+                .koreGlassButton(prominent: true)
+                .disabled(spawning || !model.connected)
             }
         }
     }

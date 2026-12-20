@@ -414,6 +414,7 @@ struct ConnectEmptyState: View {
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.shellTitlebarReserve) private var titlebarReserve
 
     @State private var pairURI = ""
     @State private var serverURL = "http://127.0.0.1:8198"
@@ -446,9 +447,11 @@ struct ConnectEmptyState: View {
             }
             .frame(maxWidth: 444)
             .padding(.horizontal, 20)
-            .padding(.vertical, 32)
-            .frame(maxWidth: .infinity, minHeight: 520)
+            .padding(.top, titlebarReserve > 0 ? 52 : 28)
+            .padding(.bottom, 32)
+            .frame(maxWidth: .infinity, minHeight: 360)
         }
+        .koreScrollEdgeSoft(.vertical)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -825,6 +828,7 @@ struct HostsManagerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.shellTitlebarReserve) private var titlebarReserve
 
     @State private var pairInput = ""
     @State private var pairError: String?

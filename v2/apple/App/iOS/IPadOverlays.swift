@@ -156,9 +156,9 @@ struct IPadCommandPaletteOverlay: View {
             shell.mainView = shell.mainView == .overview ? .workspace : .overview
         case "kore.files.open":
             let cwd = (shell.activeBlockID ?? model.selectedBlock).flatMap { IOSBlockPresentation.abbreviatedCwd(model.block($0)) }
-            shell.openFiles(path: cwd)
+            shell.openFiles(path: cwd, in: model)
         case "kore.browser.open":
-            shell.openBrowser()
+            shell.openBrowser(in: model)
         case "kore.hosts.center":
             shell.openHostsCenter()
         case "kore.session.share":

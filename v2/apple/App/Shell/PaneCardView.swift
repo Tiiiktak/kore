@@ -17,6 +17,7 @@ import KoreTerminalCore
 /// on unfocused cards.
 struct PaneCardView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
     @ObservedObject private var themes = KoreThemeSelectionStore.shared
     @Environment(\.korePaneDensity) private var density
     @Environment(\.korePaneHeaderVisibility) private var headerVisibility
@@ -44,16 +45,22 @@ struct PaneCardView: View {
                     .overlay(alignment: .bottom) {
                         PaneHeaderProgressBar(progress: model.terminalPanes[id]?.progress)
                     }
+            } else if leadingReserve > 0 {
+                // Keep top lines of terminal output clear of macOS traffic lights & collapsed capsule.
+                Color.clear
+                    .frame(height: max(0, ShellMetrics.titlebarRowHeight - ShellMetrics.cardInset))
+                    .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
             }
-            terminal
+            panelBody
                 .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
         }
         .overlay(alignment: .top) {
             if headerVisibility == .onHover, hovering {
-                PaneHeaderView(id: id, isFocused: isFocused, hovering: true, floating: true, leadingReserve: leadingReserve)
+                PaneHeaderView(id: id, isFocused: isFocused, hovering: true, floating: true, leadingReserve: 0)
                     .frame(height: density.floatingHeaderHeight)
                     .koreGlassSurface(.regular, in: Capsule())
-                    .padding(.horizontal, 8)
+                    .padding(.leading, leadingReserve > 0 ? leadingReserve + 8 : 8)
+                    .padding(.trailing, 8)
                     .padding(.top, 6)
                     .transition(.opacity)
             }
@@ -63,10 +70,78 @@ struct PaneCardView: View {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(PaneTheme.border(scheme, focused: isFocused), lineWidth: isFocused ? 1.0 : 0.5)
         )
-        .onHover { hovering = $0 }
+        .onHover { inside in
+            hovering = inside
+            if inside {
+                if shell.hoveredPaneID != id { shell.hoveredPaneID = id }
+            } else if shell.hoveredPaneID == id {
+                shell.hoveredPaneID = nil
+            }
+        }
+        .onDisappear {
+            if shell.hoveredPaneID == id { shell.hoveredPaneID = nil }
+        }
         .animation(.easeOut(duration: 0.12), value: hovering)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(PaneTitle.headerTitle(block, fallback: id)))
+    }
+
+    @ViewBuilder private var panelBody: some View {
+        switch block?.panelKind ?? .terminal {
+        case .terminal:
+            terminal
+        case .file:
+            RemoteFilesView(
+                initialPath: block?.panelFilePath ?? "~",
+                embeddedInPane: true,
+                onOpenTerminalAtPath: { path in
+                    Task {
+                        _ = await model.splitBlock(
+                            id,
+                            direction: .horizontal,
+                            side: .after,
+                            flavor: .terminal,
+                            panelConfig: ["cwd": .string(path)]
+                        )
+                    }
+                },
+                onPathChanged: { newPath in
+                    Task { await model.updateBlockConfig(id, config: ["path": .string(newPath)]) }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .simultaneousGesture(TapGesture().onEnded {
+                model.select(block: id)
+                if let found = model.floatingLayer(containing: id) {
+                    Task { await model.raiseLayer(session: found.sessionID, layer: found.layer.layerID) }
+                }
+            })
+        case .browser:
+            EmbeddedBrowserView(
+                initialURL: block?.panelBrowserURL ?? "",
+                embeddedInPane: true,
+                onURLChanged: { newURL in
+                    Task { await model.updateBlockConfig(id, config: ["url": .string(newURL)]) }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .simultaneousGesture(TapGesture().onEnded {
+                model.select(block: id)
+                if let found = model.floatingLayer(containing: id) {
+                    Task { await model.raiseLayer(session: found.sessionID, layer: found.layer.layerID) }
+                }
+            })
+        case .custom(let customFlavor):
+            VStack(spacing: 8) {
+                Image(systemName: "puzzlepiece.extension")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(.secondary)
+                Text(customFlavor)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     @ViewBuilder private var terminal: some View {
@@ -166,6 +241,7 @@ struct PaneHeaderView: View {
     var hovering = false
     var floating = false
     var leadingReserve: CGFloat = 0
+    @State private var headerWidth: CGFloat = 600
 
     private var statusDotColor: Color? {
         guard let state = ActivityState(block: model.block(id)) else { return nil }
@@ -180,11 +256,15 @@ struct PaneHeaderView: View {
 
     var body: some View {
         let showButtons = isFocused || hovering
+        let effectiveReserve = floating ? 0 : leadingReserve
+        let availableAfterReserve = max(0, headerWidth - effectiveReserve)
+        let compactButtons = availableAfterReserve < 210
         HStack(spacing: 0) {
-            if leadingReserve > 0 {
-                Color.clear.frame(width: leadingReserve, height: 1)
+            if effectiveReserve > 0 {
+                Color.clear.frame(width: effectiveReserve, height: 1)
             }
             PaneMoveHandle(id: id)
+                .frame(minWidth: 0)
                 .layoutPriority(1)
             if let dotColor = statusDotColor {
                 Circle()
@@ -192,7 +272,7 @@ struct PaneHeaderView: View {
                     .frame(width: 6, height: 6)
                     .padding(.leading, 4)
             }
-            if let badge = model.remoteHostBadge(for: id) {
+            if !compactButtons, let badge = model.remoteHostBadge(for: id) {
                 HStack(spacing: 3) {
                     Image(systemName: "globe")
                         .font(.system(size: 9, weight: .semibold))
@@ -208,10 +288,11 @@ struct PaneHeaderView: View {
                 .layoutPriority(0.5)
             }
             PaneHeaderDragArea(blockID: id)
-                .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             if showButtons {
-                PaneHeaderButtons(id: id)
+                PaneHeaderButtons(id: id, compact: compactButtons)
                     .fixedSize()
+                    .layoutPriority(2)
                     .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
                     .transition(.opacity)
             }
@@ -221,6 +302,9 @@ struct PaneHeaderView: View {
         .padding(.bottom, floating ? 0 : PaneHeaderMetrics.contentLift)
         .opacity(isFocused ? 1 : 0.62)
         .animation(.easeOut(duration: 0.12), value: showButtons)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+            if w > 0 { headerWidth = w }
+        }
         .clipped()
         .contentShape(Rectangle())
         .contextMenu { PaneHeaderMenu(id: id) }
@@ -259,12 +343,14 @@ struct PaneMoveHandle: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .layoutPriority(1)
                 if let cwd = parts.secondary {
                     Text(cwd)
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .layoutPriority(0)
                 }
             }
             .frame(height: 18)
@@ -275,7 +361,11 @@ struct PaneMoveHandle: View {
         .background(Capsule().fill(Color.primary.opacity(hovering || dragging ? 0.07 : 0)))
         .contentShape(Capsule())
         .onHover { hovering = $0 }
-        .paneTooltip(title)
+        .paneHeaderInfoTooltip(
+            title: title,
+            status: ActivityState(block: block)?.localizedTitle ?? ShellL10n.tr("activity.idle"),
+            cwd: PaneTitle.cwd(block)
+        )
         // The handle sits in the title bar's band, where SwiftUI's hosting
         // view answers `mouseDownCanMoveWindow` with `true`: a SwiftUI
         // DragGesture here moved the window, not the pane. Rex backs its
@@ -544,6 +634,7 @@ struct PaneHeaderButtons: View {
     @AppStorage(PaneButtonVisibility.minimizeKey) private var showMinimize = true
     @AppStorage(PaneButtonVisibility.closeKey) private var showClose = true
     let id: String
+    var compact: Bool = false
 
     var body: some View {
         let zoomed = model.effectiveZoomedBlock == id
@@ -551,13 +642,13 @@ struct PaneHeaderButtons: View {
         let findOpen = shell.findBarBlockID == id
         HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
             if !zoomed {
-                if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
-                if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
-                if showFloat {
+                if !compact && showSplitRight { button(.splitRight, "rectangle.split.2x1") }
+                if !compact && showSplitDown { button(.splitDown, "rectangle.split.1x2") }
+                if !compact && showFloat {
                     button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
                            floating: floating, selected: floating)
                 }
-                if floating && showMinimize {
+                if !compact && floating && showMinimize {
                     PaneHeaderButton(
                         command: .float,
                         symbol: "minus",

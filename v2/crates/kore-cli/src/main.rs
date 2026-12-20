@@ -234,11 +234,13 @@ enum Command {
         action: Option<v21_cmds::SessionAction>,
     },
     /// Manage windows/tabs (`new`, `ls`, `inspect`, `focus`, `move`, `rename`, `close`)
+    #[command(visible_alias = "tab")]
     Window {
         #[command(subcommand)]
         action: Option<v21_cmds::WindowAction>,
     },
-    /// Manage terminal and floating blocks (`ls`, `inspect`, `rename`, `close`, `float`, `unfloat`, `detach`, `attach`, `call`, ...)
+    /// Manage polymorphic panels/blocks (`new`, `ls`, `inspect`, `set-config`, `rename`, `close`, `float`, `unfloat`, ...)
+    #[command(visible_alias = "panel")]
     Block {
         #[command(subcommand)]
         action: Option<v21_cmds::BlockAction>,
@@ -261,6 +263,8 @@ enum Command {
     /// List sessions on the server (alias of `session ls`)
     #[command(visible_alias = "list")]
     Ls(v21_cmds::SessionLsArgs),
+    /// [Kore-only] Show the Host Node -> Session -> Tab -> Panel hierarchy with flavors & panel_config
+    View(v21_cmds::ViewArgs),
     /// Run a command in a new window or split (`--wait` exits with child status)
     Run(v21_cmds::RunArgs),
     /// [Kore-only] Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)
@@ -324,12 +328,8 @@ enum Command {
         #[command(subcommand)]
         action: Option<forward_v21::ForwardAction>,
     },
-    /// Open one or more URLs or local files on the connected client app
-    Open {
-        /// URLs or local file paths to open
-        #[arg(required = true, value_name = "URL|FILE")]
-        targets: Vec<String>,
-    },
+    /// Open URLs/files on the connected app, OR open a polymorphic panel tab/layer (`--flavor terminal|file|browser`)
+    Open(v21_cmds::OpenPanelArgs),
     /// Stream live v2.1 control events (`-s`, `--all`, `--json`) until Ctrl-C
     Events(v21_cmds::EventsArgs),
     /// Wait for a terminal block, window, or session to exit/close
@@ -1355,6 +1355,11 @@ async fn run_main(cli: Cli) -> Result<()> {
             let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
             v21_cmds::cmd_session_ls(&v21, args).await
         }
+        Command::View(args) => {
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_view(&v21, args).await
+        }
         Command::Run(args) => {
             let (c, resolved) =
                 make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
@@ -1518,9 +1523,22 @@ async fn run_main(cli: Cli) -> Result<()> {
                 forward_v21::dispatch_forward(&v21, act).await
             }
         },
-        Command::Open { targets } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            net_cmds::cmd_open(&c, &targets, verbose).await
+        Command::Open(args) => {
+            if args.is_panel_mode() {
+                let (c, resolved) =
+                    make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                v21_cmds::cmd_open_panel(&v21, args).await
+            } else {
+                if args.targets.is_empty() {
+                    return Err(CliExitError::usage(
+                        "requires at least 1 arg(s), only received 0",
+                    )
+                    .into());
+                }
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                net_cmds::cmd_open(&c, &args.targets, verbose).await
+            }
         }
         Command::Events(args) => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
@@ -2108,8 +2126,9 @@ mod tests {
         assert_eq!(rewritten, vec!["kore", "open", "https://example.com", "README.md"]);
         let parsed = Cli::try_parse_from(&rewritten).expect("kore-open parse");
         match parsed.cmd {
-            Command::Open { targets } => {
-                assert_eq!(targets, vec!["https://example.com", "README.md"]);
+            Command::Open(args) => {
+                assert_eq!(args.targets, vec!["https://example.com", "README.md"]);
+                assert!(!args.is_panel_mode());
             }
             _ => panic!("expected Command::Open"),
         }

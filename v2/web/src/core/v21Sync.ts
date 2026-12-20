@@ -14,10 +14,12 @@ import {
 import type {
   DesktopNotificationPayload,
   LayerState,
+  PanelConfig,
+  PanelFlavorInput,
   Rect,
   SplitDirection,
 } from './protocol'
-import { koreRpc, shellLayoutSpec } from './rpc'
+import { koreRpc, panelLayoutSpec } from './rpc'
 
 export interface SyncCallbacks {
   getModel: () => ObjectModelState
@@ -130,6 +132,8 @@ export async function v21SplitBlock(
   opts: {
     direction: SplitDirection
     anchorBlockId?: string
+    flavor?: PanelFlavorInput
+    panelConfig?: PanelConfig
     cwd?: string
     host?: string
     provider?: string
@@ -145,7 +149,9 @@ export async function v21SplitBlock(
     ? activeSv.windows.find((w) => w.window_id === loc.windowId) ?? null
     : getActiveWindowView(model)
   const anchorId = opts.anchorBlockId ?? activeWin?.focused_block_id ?? undefined
-  const layout = shellLayoutSpec({
+  const layout = panelLayoutSpec({
+    flavor: opts.flavor,
+    panel_config: opts.panelConfig,
     cwd: opts.cwd,
     host: opts.host,
     provider: opts.provider,

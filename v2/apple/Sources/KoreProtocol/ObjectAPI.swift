@@ -22,12 +22,79 @@ extension KoreJSONValue: ExpressibleByStringLiteral, ExpressibleByBooleanLiteral
 /// A layout of new blocks, as `session.new_window`, `session.new_split`,
 /// `session.new_layer` and `session.create` take it (`LayoutSpec`).
 public indirect enum KoreLayoutSpec: Equatable, Sendable {
-    case block(flavor: String = KoreLayoutSpec.shellFlavor, label: String? = nil, host: String? = nil, options: [String: KoreJSONValue]? = nil)
+    case block(flavor: String = KoreLayoutSpec.shellFlavor, label: String? = nil, host: String? = nil, options: [String: KoreJSONValue]? = nil, panelConfig: [String: KoreJSONValue]? = nil)
     case split(direction: KoreSplitDirection, before: KoreLayoutSpec, after: KoreLayoutSpec, ratio: Double? = nil)
 
     public static let shellFlavor = "kore.terminal.shell"
+    public static let fileFlavor = "file"
+    public static let browserFlavor = "browser"
     /// One new shell block.
     public static let shell = KoreLayoutSpec.block()
+
+    /// Builds a remote file browser panel specification.
+    public static func filePanel(
+        path: String = "~",
+        label: String? = nil,
+        host: String? = nil
+    ) -> KoreLayoutSpec {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfg: [String: KoreJSONValue] = ["path": .string(trimmed.isEmpty ? "~" : trimmed)]
+        return .block(
+            flavor: fileFlavor,
+            label: label?.isEmpty == false ? label : nil,
+            host: host?.isEmpty == false ? host : nil,
+            options: nil,
+            panelConfig: cfg
+        )
+    }
+
+    /// Builds an embedded preview browser panel specification.
+    public static func browserPanel(
+        url: String = "",
+        label: String? = nil,
+        host: String? = nil
+    ) -> KoreLayoutSpec {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cfg: [String: KoreJSONValue]? = trimmed.isEmpty ? nil : ["url": .string(trimmed)]
+        return .block(
+            flavor: browserFlavor,
+            label: label?.isEmpty == false ? label : nil,
+            host: host?.isEmpty == false ? host : nil,
+            options: nil,
+            panelConfig: cfg
+        )
+    }
+
+    /// Builds a polymorphic panel spec for any `KorePanelKind`.
+    public static func panel(
+        kind: KorePanelKind,
+        label: String? = nil,
+        host: String? = nil,
+        panelConfig: [String: KoreJSONValue]? = nil
+    ) -> KoreLayoutSpec {
+        switch kind {
+        case .terminal:
+            let cwd: String? = {
+                if case .string(let s) = panelConfig?["cwd"] { return s }
+                return nil
+            }()
+            return .shell(label: label, cwd: cwd, host: host)
+        case .file:
+            let path: String = {
+                if case .string(let s) = panelConfig?["path"], !s.isEmpty { return s }
+                return "~"
+            }()
+            return .filePanel(path: path, label: label, host: host)
+        case .browser:
+            let url: String = {
+                if case .string(let s) = panelConfig?["url"] { return s }
+                return ""
+            }()
+            return .browserPanel(url: url, label: label, host: host)
+        case .custom(let raw):
+            return .block(flavor: raw, label: label, host: host, options: nil, panelConfig: panelConfig)
+        }
+    }
 
     /// Builds a terminal shell block specification carrying optional launch metadata
     /// (`cwd`, `command`, `provider`, `host`, `label`) matching Web `shellLayoutSpec`.
@@ -47,17 +114,19 @@ public indirect enum KoreLayoutSpec: Equatable, Sendable {
             flavor: flavor,
             label: label?.isEmpty == false ? label : nil,
             host: host?.isEmpty == false ? host : nil,
-            options: opts.isEmpty ? nil : opts
+            options: opts.isEmpty ? nil : opts,
+            panelConfig: nil
         )
     }
 
     public var json: KoreJSONValue {
         switch self {
-        case let .block(flavor, label, host, options):
+        case let .block(flavor, label, host, options, panelConfig):
             var block: [String: KoreJSONValue] = ["flavor": .string(flavor)]
             if let label { block["label"] = .string(label) }
             if let host { block["host"] = .string(host) }
             if let options, !options.isEmpty { block["options"] = .object(options) }
+            if let panelConfig, !panelConfig.isEmpty { block["panel_config"] = .object(panelConfig) }
             return ["block": .object(block)]
         case let .split(direction, before, after, ratio):
             var split: [String: KoreJSONValue] = ["direction": .string(direction.rawValue), "before": before.json, "after": after.json]
@@ -126,6 +195,17 @@ public struct KoreObjectAPI: Sendable {
         var payload: [String: KoreJSONValue] = ["session_id": .string(session), "block_id": .string(block)]
         if undoable { payload["undoable"] = .bool(true) }
         try await call("block.close", payload)
+    }
+
+    /// Updates a polymorphic panel block's `panel_config` (e.g. `{"path": "..."}` or `{"url": "..."}`)
+    /// and emits an ordered session event so all connected clients stay in sync.
+    public func setBlockConfig(session: String, block: String, config: [String: KoreJSONValue], merge: Bool = true) async throws {
+        try await call("session.set_block_config", [
+            "session_id": .string(session),
+            "block_id": .string(block),
+            "panel_config": .object(config),
+            "merge": .bool(merge)
+        ])
     }
 
     public func closeWindow(session: String, window: String, undoable: Bool = true) async throws {

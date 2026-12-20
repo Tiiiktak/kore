@@ -1,6 +1,18 @@
 # Kore Client Wire Protocol & Native Client / Relay Architecture
 
-This document defines Kore's **transport-agnostic client protocol (`PROTOCOL_VERSION = 3`)** and the modular **Relay Gateway** seam so Web Workbench, `kore` CLI, and future **native clients (iOS / macOS / Android)** share one exact wire contract—following the same architectural separation pioneered by REX.
+This document defines Kore's **transport-agnostic client protocol** (see **[v2/PROTOCOL_V2.md](../v2/PROTOCOL_V2.md)** for the authoritative v2.1 `kore.control.v2` wire schema) so Web Onyx (`v2/web/`), `kore` CLI (`v2/crates/kore-cli/`), and **native Apple clients (macOS / iPad / iPhone in `v2/apple/`)** share one exact wire contract—following the same architectural separation pioneered by Rex.
+
+---
+
+## 0. Kore 2.1.0 Client & Panel Contract (`Host Node → Session → Tab → Panel`)
+
+- **Polymorphic Panels (`BlockView`)**:
+  - `flavor`: `"kore.terminal.shell"` (aliases `"terminal"`/`"shell"`), `"file"`, `"browser"`, or extensible `"kore.panel.<name>"` / `"custom:<name>"`.
+  - `panel_config?: object`: Optional JSON object omitted when unset (`skip_serializing_if = "Option::is_none"`), e.g. `{"path": "/workspace"}` for `file` panels and `{"url": "http://localhost:3000"}` for `browser` panels.
+  - **Live sync RPC**: `session.set_block_config` (`{session_id, block_id, panel_config, merge?}`) → `{revision}`, emitting ordered `block_config_changed` + `session_view_changed` events to all attached Apple, Web, and CLI clients.
+  - **Zero-PTY virtual blocks**: Non-terminal panels never spawn PTYs, survive daemon restarts (`reconcile_boot`), and guard terminal-only RPCs (`write`/`capture`/`data.connect` → `bad_request`; `resize` → safe no-op `{}`).
+- **Zero-Keychain Local Auth (macOS)**: macOS clients persist credentials strictly in `0600` private files synced with `~/.config/kore/hosts.json` and connect locally over zero-token `0600` UDS—zero macOS Keychain prompts.
+- **100% Bilingual i18n (`zh-Hans` + `en`) & Rex-Grade Craft**: All Apple and Web UI surfaces maintain 100% Simplified Chinese and English parity, `<16ms` optimistic local updates, stacked overlapping multi-panel Tab icons with dynamic focus/hover z-order, and Apple HIG spring motion.
 
 ---
 

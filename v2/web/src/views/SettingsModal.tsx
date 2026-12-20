@@ -1,16 +1,18 @@
 import { useEffect, useState } from 'react'
 import { Cloud, Keyboard, Palette, Server, Terminal, X } from 'lucide-react'
+import type { I18nKey } from '@/core/i18n'
 import { useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import { cn } from '@/core/utils'
 import { SettingsTabContent, type SettingsTabId } from '@/views/SettingsTabs'
 import type { BeforeInstallPromptEvent } from '@/views/viewUtils'
 
-const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
-  { id: 'appearance', label: '外观', icon: Palette },
-  { id: 'terminal', label: '终端', icon: Terminal },
-  { id: 'hosts', label: '主机', icon: Server },
-  { id: 'sync', label: '同步与状态', icon: Cloud },
-  { id: 'shortcuts', label: '快捷键', icon: Keyboard },
+const TABS: Array<{ id: SettingsTabId; labelKey: I18nKey; icon: typeof Palette }> = [
+  { id: 'appearance', labelKey: 'settings.tabAppearance', icon: Palette },
+  { id: 'terminal', labelKey: 'settings.tabTerminal', icon: Terminal },
+  { id: 'hosts', labelKey: 'settings.tabHosts', icon: Server },
+  { id: 'sync', labelKey: 'settings.tabSync', icon: Cloud },
+  { id: 'shortcuts', labelKey: 'settings.tabShortcuts', icon: Keyboard },
 ]
 
 function useMobileQuery(): boolean {
@@ -41,6 +43,7 @@ export function SettingsModal({
   onOpenPair?: () => void
 }) {
   const { roster, model } = useAppStore()
+  const { t } = useI18n()
   const mobile = useMobileQuery()
   const [tab, setTab] = useState<SettingsTabId>('appearance')
   const ver = (model.serverStatus?.version || roster?.version || '2.1.0').replace(/^v/, '')
@@ -59,10 +62,10 @@ export function SettingsModal({
   const compactCategoryBar = (
     <div
       role="tablist"
-      aria-label="设置分类"
+      aria-label={t('settings.categories')}
       className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 bg-muted/25 px-4 py-2 [scrollbar-width:none] md:hidden"
     >
-      {TABS.map(({ id, label, icon: Icon }) => {
+      {TABS.map(({ id, labelKey, icon: Icon }) => {
         const active = tab === id
         return (
           <button
@@ -79,7 +82,7 @@ export function SettingsModal({
             )}
           >
             <Icon className="size-3.5 shrink-0" />
-            <span>{label}</span>
+            <span>{t(labelKey)}</span>
           </button>
         )
       })}
@@ -97,18 +100,18 @@ export function SettingsModal({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="设置"
+          aria-label={t('settings.title')}
           className="sheet-slide-up safe-bottom flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[24px] border-t border-border/80 bg-popover text-popover-foreground shadow-2xl"
         >
           <div className="flex shrink-0 justify-center pt-2.5 pb-1">
             <span className="h-1 w-10 rounded-full bg-muted-foreground/30" aria-hidden />
           </div>
           <div className="flex shrink-0 items-center justify-between border-b border-border/50 px-5 py-2">
-            <span className="text-[16px] font-semibold text-foreground">设置</span>
+            <span className="text-[16px] font-semibold text-foreground">{t('settings.title')}</span>
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭设置"
+              aria-label={t('settings.close')}
               className="flex size-9 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
             >
               <X className="size-4.5" />
@@ -128,6 +131,8 @@ export function SettingsModal({
     )
   }
 
+  const activeTabMeta = TABS.find((tb) => tb.id === tab)
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 backdrop-blur-[2px]"
@@ -138,13 +143,13 @@ export function SettingsModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="设置"
+        aria-label={t('settings.title')}
         className="flex h-[min(620px,90dvh)] w-[min(780px,calc(100vw-16px))] overflow-hidden rounded-[20px] border border-border bg-popover text-popover-foreground shadow-2xl"
       >
         <div className="hidden w-44 shrink-0 flex-col border-r border-border/60 bg-muted/35 p-3 md:flex">
-          <div className="mb-2 px-2.5 pt-1 text-[13px] font-semibold text-foreground">设置</div>
-          <nav role="tablist" aria-label="设置分类" className="flex flex-col gap-0.5">
-            {TABS.map(({ id, label, icon: Icon }) => {
+          <div className="mb-2 px-2.5 pt-1 text-[13px] font-semibold text-foreground">{t('settings.title')}</div>
+          <nav role="tablist" aria-label={t('settings.categories')} className="flex flex-col gap-0.5">
+            {TABS.map(({ id, labelKey, icon: Icon }) => {
               const active = tab === id
               return (
                 <button
@@ -161,7 +166,7 @@ export function SettingsModal({
                   )}
                 >
                   <Icon className="size-4 shrink-0" />
-                  <span>{label}</span>
+                  <span>{t(labelKey)}</span>
                 </button>
               )
             })}
@@ -174,12 +179,12 @@ export function SettingsModal({
         <div className="flex min-w-0 flex-1 flex-col">
           <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-5">
             <span className="text-[14px] font-semibold text-foreground">
-              {TABS.find((t) => t.id === tab)?.label}
+              {activeTabMeta ? t(activeTabMeta.labelKey) : ''}
             </span>
             <button
               type="button"
               onClick={onClose}
-              aria-label="关闭设置"
+              aria-label={t('settings.close')}
               className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground cursor-pointer"
             >
               <X className="size-4" />

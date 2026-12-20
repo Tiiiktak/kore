@@ -24,35 +24,37 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use kore_proto::model::{mode_bits, BlockStatus, PaneSize};
 use kore_proto::object_model::{
-    canonical_terminal_name, is_terminal_creator, method as lookup_method, parse_payload,
-    resolve_block_host, ClientActionInfo, Attach, AttachAllRequest, AttachedSession, BlockCloseRequest,
-    BlockCreatorListResponse, BlockEntity, BlockEventRequest, BlockId, BlockListing,
-    BlockMethodRequest, BlockOwnersResponse, BlockRequest, BlockView, BootstrapRequest,
-    BootstrapResponse, CallerKind, ClientId, ClientInspectRequest, ClientInspectResponse,
-    ClientListRequest, ClientPerformRequest, ClientPerformResponse, ClientPerformRequestedPayload,
-    ClientPerformedPayload, ClientReplyRequest, ClientSetLabelRequest, CloseWindowRequest,
-    ConfigReloadResponse, ConfigStatus, DataConnectRequest, DataConnectResponse, DataTicket,
-    DescribeBlockResponse, DisownBlockRequest, Empty, ErrorCode, Event, FloatBlockRequest,
-    FocusDirectionRequest, FocusHistoryReverseRequest, FocusHistoryReverseResponse, FocusPlace,
-    FocusWindowRequest, HostCandidate, HostId, HostsChangedPayload, HostsPutRequest,
-    HostsRemoveRequest, InputDedupKey, InputEvent, InputVerdict, KeymapChangedPayload,
-    LayerRequest, ListBlocksResponse, ListClientsResponse, Listener, LocalPty, MethodSpec,
-    MoveBlockRequest, MoveWindowRequest, NamedBlockMethodRequest, NewBlockRequest,
-    NewLayerRequest, NewSplitRequest, NewWindowRequest, NodeId, ObjectModelStore, OwnBlockRequest,
-    OwnMode, Placement, PrincipalIdentity, ResizeLayerRequest, ResizePaneRequest,
-    RestackLayerRequest, RpcError, ServerStatus, ServerStopRequest, ServerVersion, ServerWhoami,
-    SessionAttachResponse, SessionCreateRequest, SessionDestroyRequest, SessionId,
-    SessionListResponse, SessionMoveRequest, SessionRequest, SessionSetLabelRequest,
-    SessionSummary, SetBlockLabelRequest, SetLayerStateRequest, SetWindowLabelRequest,
+    canonical_terminal_name, is_terminal_block, is_terminal_creator, method as lookup_method,
+    parse_payload, resolve_block_host, validate_panel_config, Attach, AttachAllRequest,
+    AttachedSession, BlockCloseRequest, BlockCreatorListResponse, BlockEntity, BlockEventRequest,
+    BlockId, BlockListing, BlockMethodRequest, BlockOwnersResponse, BlockRequest, BlockView,
+    BootstrapRequest, BootstrapResponse, CallerKind, ClientActionInfo, ClientId,
+    ClientInspectRequest, ClientInspectResponse, ClientListRequest, ClientPerformRequest,
+    ClientPerformRequestedPayload, ClientPerformResponse, ClientPerformedPayload,
+    ClientReplyRequest, ClientSetLabelRequest, CloseWindowRequest, ConfigReloadResponse,
+    ConfigStatus, DataConnectRequest, DataConnectResponse, DataTicket, DescribeBlockResponse,
+    DisownBlockRequest, Empty, ErrorCode, Event, FloatBlockRequest, FocusDirectionRequest,
+    FocusHistoryReverseRequest, FocusHistoryReverseResponse, FocusPlace, FocusWindowRequest,
+    HostCandidate, HostId, HostsChangedPayload, HostsPutRequest, HostsRemoveRequest,
+    InputDedupKey, InputEvent, InputVerdict, KeymapChangedPayload, LayerRequest,
+    ListBlocksResponse, ListClientsResponse, Listener, LocalPty, MethodSpec, MoveBlockRequest,
+    MoveWindowRequest, NamedBlockMethodRequest, NewBlockRequest, NewLayerRequest, NewSplitRequest,
+    NewWindowRequest, NodeId, ObjectModelStore, OwnBlockRequest, OwnMode, Placement,
+    PrincipalIdentity, ResizeLayerRequest, ResizePaneRequest, RestackLayerRequest, RpcError,
+    ServerStatus, ServerStopRequest, ServerVersion, ServerWhoami, SessionAttachResponse,
+    SessionCreateRequest, SessionDestroyRequest, SessionId, SessionListResponse,
+    SessionMoveRequest, SessionRequest, SessionSetLabelRequest, SessionSummary,
+    SetBlockConfigRequest, SetBlockLabelRequest, SetLayerStateRequest, SetWindowLabelRequest,
     SizeChangedPayload, StoreChange, Surface, SwapBlocksRequest, TargetCompleteRequest,
     TargetResolveRequest, TerminalBlobReadArgs, TerminalCaptureArgs, TerminalFormatArgs,
     TerminalFormatResult, TerminalProcessResult, TerminalPwdResult, TerminalRenameArgs,
     TerminalResizeArgs, TerminalSendKeyArgs, TerminalSetEphemeralArgs, TerminalSizeResult,
     TerminalTitleResult, TerminalWakeResult, TerminalWriteArgs, TerminalWriteResult,
     TransferWindowRequest, UndoCloseResponse, WrapRequest, ZoomBlockRequest,
-    BOOTSTRAP_DATA_TICKET_KINDS_MAX, CLIENT_LABEL_MAX_BYTES, FORMAT_MAX_BYTES,
-    IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_TTL_SECS, KORE_API_MIN_REVISION, KORE_API_REVISION,
-    MAX_MESSAGE_BYTES, SHARE_TERMINAL_METHODS, TERMINAL_CREATOR, TERMINAL_METHODS,
+    BOOTSTRAP_DATA_TICKET_KINDS_MAX, BROWSER_CREATOR, CLIENT_LABEL_MAX_BYTES, FILE_CREATOR,
+    FORMAT_MAX_BYTES, IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_TTL_SECS, KORE_API_MIN_REVISION,
+    KORE_API_REVISION, MAX_MESSAGE_BYTES, SHARE_TERMINAL_METHODS, TERMINAL_CREATOR,
+    TERMINAL_METHODS,
 };
 use kore_proto::{
     platform_string, rfc3339_from_unix, APP_VERSION, BUILD_COMMIT, BUILD_DIRTY, BUILD_TIME,
@@ -62,8 +64,9 @@ use serde_json::{json, Value};
 
 use crate::api::net::default_daemon_addrs;
 use crate::api::schema::{
-    all_block_creators, build_help_all, server_block_action_infos, terminal_block_api,
-    tunnel_block_creator, TUNNEL_CREATOR, TUNNEL_LISTEN_FLAVOR,
+    all_block_creators, browser_block_creator, build_help_all, file_block_creator,
+    server_block_action_infos, terminal_block_api, tunnel_block_creator, TUNNEL_CREATOR,
+    TUNNEL_LISTEN_FLAVOR,
 };
 use crate::api::TokenQ;
 use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
@@ -77,7 +80,8 @@ use crate::object_ops::{
     op_focus_step_pane, op_focus_step_window, op_focus_window, op_move_block, op_move_window,
     op_new_block, op_new_layer, op_new_split, op_new_window, op_resize_layer, op_resize_pane,
     op_restack_layer, op_session_create, op_session_destroy, op_session_move,
-    op_session_set_label, op_set_block_label, op_set_layer_state, op_set_window_label,
+    op_session_set_label, op_set_block_config, op_set_block_label, op_set_layer_state,
+    op_set_window_label,
     op_swap_blocks, op_transfer_window, op_undo_restore_block, op_undo_restore_session,
     op_undo_restore_window, op_zoom_block, prepare_layout_blocks, validate_entity_label,
     validate_flavor, validate_new_layer_target, validate_new_split_anchor, PreparedBlock,
@@ -799,6 +803,9 @@ async fn spawn_remote_block_on_peer(
     if let Some(ref opts) = pb.options {
         create_req["options"] = opts.clone();
     }
+    if let Some(ref cfg) = pb.panel_config {
+        create_req["panel_config"] = cfg.clone();
+    }
     let created_blk = forward_rpc_to_peer(
         st,
         &peer.base_url,
@@ -837,8 +844,8 @@ async fn spawn_prepared_blocks(
     for (pb, target) in prepared.iter_mut().zip(targets.iter()) {
         match target {
             ResolvedTargetHost::Local => {
-                if pb.creator_name == TUNNEL_CREATOR {
-                    if pb.flavor == TUNNEL_LISTEN_FLAVOR {
+                if !is_terminal_block(&pb.creator_name, &pb.flavor) {
+                    if pb.creator_name == TUNNEL_CREATOR && pb.flavor == TUNNEL_LISTEN_FLAVOR {
                         let listen_res = if let Some(sock) = pb
                             .options
                             .as_ref()
@@ -884,6 +891,8 @@ async fn spawn_prepared_blocks(
                             }
                         }
                     }
+                    // Virtual / non-PTY panels (`file`, `browser`, `kore.panel.*`, tunnels)
+                    // NEVER spawn a shell PTY!
                     continue;
                 }
                 let opts = parse_pty_opts_from_prepared(st, session_id, pb);
@@ -1144,6 +1153,7 @@ fn block_entity_to_view(
         owner: st.runtime.block_owner(&b.block_id),
         reachable: if is_local { None } else { Some(true) },
         node_id: if is_local { None } else { b.node_id.clone() },
+        panel_config: b.panel_config.clone(),
     }
 }
 
@@ -1173,6 +1183,7 @@ fn block_entity_to_listing(
         owner: st.runtime.block_owner(&b.block_id),
         reachable: if is_local { None } else { Some(true) },
         node_id: if is_local { None } else { b.node_id.clone() },
+        panel_config: b.panel_config.clone(),
     }
 }
 
@@ -1920,10 +1931,16 @@ async fn handle_terminal_method(
                 format!("no block {block_id} in session {session_id}"),
             ));
         };
-        if !is_terminal_creator(&blk.creator_name) {
+        if !is_terminal_block(&blk.creator_name, &blk.flavor) {
+            if method_name == "resize" {
+                return Ok((true, blk.clone()));
+            }
             return Err(RpcError::new(
                 ErrorCode::BadRequest,
-                format!("block {block_id} is not a terminal block"),
+                format!(
+                    "block {block_id} (flavor {:?}) is not a terminal block",
+                    blk.flavor
+                ),
             ));
         }
         Ok((store.is_local(blk), blk.clone()))
@@ -1937,6 +1954,12 @@ async fn handle_terminal_method(
             return Err(e);
         }
     };
+    if !is_terminal_block(&blk_entity.creator_name, &blk_entity.flavor) && method_name == "resize" {
+        let ok = Ok(json!({}));
+        st.model_store
+            .read_locked(|_| origin.send_ws_response(st, ok.clone()));
+        return ok;
+    }
     let last_exit = blk_entity.last_exit.clone();
 
     if !is_local {
@@ -3235,6 +3258,43 @@ async fn dispatch_control_method(
                 .and_then(|op| to_json(op.value));
         }
 
+        "session.set_block_config" => {
+            let is_detached_hint = st.model_store.read_locked(|store| {
+                payload
+                    .and_then(|v| serde_json::from_value::<SetBlockConfigRequest>(v.clone()).ok())
+                    .and_then(|req| {
+                        store
+                            .sessions
+                            .iter()
+                            .find(|s| s.session_id == req.session_id)
+                            .map(|s| s.detached_block_ids.contains(&req.block_id))
+                    })
+                    .unwrap_or(false)
+            });
+            let change = if is_detached_hint {
+                StoreChange::Unrevisioned
+            } else {
+                StoreChange::SyncRevision
+            };
+            return st
+                .model_store
+                .mutate_and_commit(
+                    change,
+                    |store| {
+                        let req: SetBlockConfigRequest = parse_payload(payload)?;
+                        check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
+                        let (op, _) = op_set_block_config(store, &req)?;
+                        Ok(op)
+                    },
+                    |_store, op| {
+                        st.event_bus.publish_batch(op.events.clone());
+                        origin.send_ws_response(st, to_json(op.value));
+                    },
+                    |err| origin.send_ws_response(st, Err(err.clone())),
+                )
+                .and_then(|op| to_json(op.value));
+        }
+
         "session.focus_block" => {
             return run_revision_op(st, auth, origin, |store| {
                 let req: BlockRequest = parse_payload(payload)?;
@@ -3660,7 +3720,7 @@ async fn handle_new_window(
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
         }
-        let layout = req.layout.as_ref().ok_or_else(|| {
+        let layout = req.resolved_layout().ok_or_else(|| {
             RpcError::new(ErrorCode::BadRequest, "session.new_window requires layout")
         })?;
         if let Some(ref wl) = req.window_label {
@@ -3670,7 +3730,7 @@ async fn handle_new_window(
         for b in layout.blocks() {
             targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
         }
-        let mut prepared = prepare_layout_blocks(layout, &st.identity.host_id, &st.identity.node_id)?;
+        let mut prepared = prepare_layout_blocks(&layout, &st.identity.host_id, &st.identity.node_id)?;
         let pre_wid = mint_window_id();
         for pb in &mut prepared {
             pb.window_id = Some(pre_wid.clone());
@@ -3779,11 +3839,14 @@ async fn handle_new_split(
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
         }
+        let layout = req.resolved_layout().ok_or_else(|| {
+            RpcError::new(ErrorCode::BadRequest, "session.new_split requires layout")
+        })?;
         let mut targets = Vec::new();
-        for b in req.layout.blocks() {
+        for b in layout.blocks() {
             targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
         }
-        let mut prepared = prepare_layout_blocks(&req.layout, &st.identity.host_id, &st.identity.node_id)?;
+        let mut prepared = prepare_layout_blocks(&layout, &st.identity.host_id, &st.identity.node_id)?;
         let held = st.runtime.held_block_count();
         let target_wid = st.model_store.read_locked(|store| {
             check_session_and_attach(st, store, origin, spec.name, spec.attach, Some(&req.session_id))?;
@@ -3878,11 +3941,14 @@ async fn handle_new_layer(
         if let Some(ref k) = req.idempotency_key {
             RpcIdempotencyCache::validate_key(k)?;
         }
+        let layout = req.resolved_layout().ok_or_else(|| {
+            RpcError::new(ErrorCode::BadRequest, "session.new_layer requires layout")
+        })?;
         let mut targets = Vec::new();
-        for b in req.layout.blocks() {
+        for b in layout.blocks() {
             targets.push(resolve_target_host_for_create(st, b.host.as_deref())?);
         }
-        let mut prepared = prepare_layout_blocks(&req.layout, &st.identity.host_id, &st.identity.node_id)?;
+        let mut prepared = prepare_layout_blocks(&layout, &st.identity.host_id, &st.identity.node_id)?;
         let held = st.runtime.held_block_count();
         let target_wid = st.model_store.read_locked(|store| {
             check_session_and_attach(st, store, origin, spec.name, spec.attach, Some(&req.session_id))?;
@@ -3985,6 +4051,8 @@ async fn handle_new_block(
         }
         let target = resolve_target_host_for_create(st, req.host.as_deref())?;
         let (creator_name, flavor, default_short) = validate_flavor(&req.flavor)?;
+        let panel_config = validate_panel_config(req.panel_config.as_ref())
+            .map_err(|msg| RpcError::new(ErrorCode::BadRequest, msg))?;
         let label = match req.label.as_deref() {
             Some(l) => {
                 let clean = validate_entity_label(l)?;
@@ -4005,6 +4073,7 @@ async fn handle_new_block(
             node_id: st.identity.node_id.clone(),
             window_id: None,
             options: req.options.clone(),
+            panel_config,
             created_at_ms: now_ms(),
         };
         let held = st.runtime.held_block_count();
@@ -4893,6 +4962,18 @@ async fn handle_block_event(
                 format!("no block {} in session {}", req.block_id, req.session_id),
             ));
         };
+        if !is_terminal_block(&blk.creator_name, &blk.flavor) {
+            if req.event.kind == "focus" {
+                return Ok((req, blk.clone(), true, Vec::new()));
+            }
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "block {} (flavor {:?}) is not a terminal block",
+                    req.block_id, blk.flavor
+                ),
+            ));
+        }
         let is_local = store.is_local(blk);
         let vt_modes = if is_local {
             st.pty.terminal_modes(req.block_id.as_str()).unwrap_or(0)
@@ -4911,6 +4992,12 @@ async fn handle_block_event(
             return Err(e);
         }
     };
+    if !is_terminal_block(&blk_entity.creator_name, &blk_entity.flavor) {
+        let ok = Ok(json!({}));
+        st.model_store
+            .read_locked(|_| origin.send_ws_response(st, ok.clone()));
+        return ok;
+    }
     let is_exited = blk_entity.last_exit.is_some();
 
     if !is_local {
@@ -5274,6 +5361,10 @@ fn dispatch_readonly_or_runtime(
                 Some(terminal_block_api())
             } else if b.creator_name == TUNNEL_CREATOR {
                 Some(tunnel_block_creator(st.identity.host_id.clone()).api)
+            } else if b.creator_name == FILE_CREATOR {
+                Some(file_block_creator(st.identity.host_id.clone()).api)
+            } else if b.creator_name == BROWSER_CREATOR {
+                Some(browser_block_creator(st.identity.host_id.clone()).api)
             } else {
                 None
             };
@@ -5845,6 +5936,14 @@ fn dispatch_readonly_or_runtime(
                         ));
                     }
                 }
+            } else if !is_terminal_block(&blk.creator_name, &blk.flavor) {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "block {} (flavor {:?}) does not support data streams",
+                        req.block_id, blk.flavor
+                    ),
+                ));
             } else {
                 DataTicketKind::BlockBytes {
                     session_id: req.session_id,

@@ -34,6 +34,18 @@ use thiserror::Error;
 pub const TERMINAL_CREATOR: &str = "kore.terminal";
 /// The default terminal flavor (Rex: `com.superlogical.terminal.shell`).
 pub const TERMINAL_SHELL_FLAVOR: &str = "kore.terminal.shell";
+/// Creator name of Kore's virtual file-browser panel blocks (zero-PTY).
+pub const FILE_CREATOR: &str = "kore.file";
+/// Canonical flavor of Kore's file-browser panel blocks.
+pub const FILE_FLAVOR: &str = "file";
+/// Creator name of Kore's virtual embedded-browser panel blocks (zero-PTY).
+pub const BROWSER_CREATOR: &str = "kore.browser";
+/// Canonical flavor of Kore's embedded-browser panel blocks.
+pub const BROWSER_FLAVOR: &str = "browser";
+/// Creator name for extensible custom virtual panel blocks (`kore.panel.<name>` / `custom:<name>`).
+pub const PANEL_CREATOR: &str = "kore.panel";
+/// Maximum serialized byte size of a block's `panel_config` JSON object.
+pub const PANEL_CONFIG_MAX_BYTES: usize = 64 * 1024;
 /// Rex's terminal creator. Kore accepts it, and every
 /// `com.superlogical.terminal.*` name, as an alias of [`TERMINAL_CREATOR`]
 /// (open question 11, resolved): requests may use either, and Kore always
@@ -43,6 +55,49 @@ pub const REX_TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 /// Whether `name` is the terminal creator, by Kore's name or Rex's alias.
 pub fn is_terminal_creator(name: &str) -> bool {
     name == TERMINAL_CREATOR || name == REX_TERMINAL_CREATOR
+}
+
+/// Whether a block with `(creator_name, flavor)` is a PTY-backed terminal block.
+/// Non-terminal panels (`file`, `browser`, `kore.panel.*`, `com.superlogical.tunnel`, etc.)
+/// are lightweight virtual blocks that never spawn shell PTYs and survive daemon restarts.
+pub fn is_terminal_block(creator_name: &str, flavor: &str) -> bool {
+    if !creator_name.is_empty() {
+        return is_terminal_creator(creator_name);
+    }
+    matches!(
+        flavor,
+        "" | "terminal" | "shell" | TERMINAL_SHELL_FLAVOR | "com.superlogical.terminal.shell"
+    )
+}
+
+fn default_terminal_flavor() -> String {
+    TERMINAL_SHELL_FLAVOR.to_string()
+}
+
+/// Validates and normalizes a `panel_config` payload:
+/// - `None` or `Some(Value::Null)` -> `Ok(None)`
+/// - `Some(Value::Object(m))` -> `Ok(None)` if empty, otherwise `Ok(Some(Object))` if <= 64 KiB
+/// - any non-object JSON value -> `Err(...)`
+pub fn validate_panel_config(cfg: Option<&Value>) -> Result<Option<Value>, String> {
+    let Some(v) = cfg else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = v.as_object() else {
+        return Err("panel_config must be a JSON object or null".into());
+    };
+    if map.is_empty() {
+        return Ok(None);
+    }
+    let encoded = serde_json::to_vec(v).map_err(|e| format!("invalid panel_config: {e}"))?;
+    if encoded.len() > PANEL_CONFIG_MAX_BYTES {
+        return Err(format!(
+            "panel_config exceeds maximum size of {PANEL_CONFIG_MAX_BYTES} bytes"
+        ));
+    }
+    Ok(Some(v.clone()))
 }
 
 /// Maps Rex's terminal names (the creator, `com.superlogical.terminal.shell`,
@@ -655,11 +710,16 @@ pub enum LayoutSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlockSpec {
+    #[serde(default = "default_terminal_flavor")]
     pub flavor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
+    /// Kore-only: polymorphic panel configuration (e.g. `{"path": "/dir"}` for `file`,
+    /// `{"url": "http://localhost:3000"}` for `browser`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
     /// Kore-only: the federated node to run the block on, by `node_id`,
     /// host-list label, node address, v2.0 host name, or a `host_id` exactly
     /// one node has, tried in that order ([`resolve_block_host`]). Left out
@@ -731,7 +791,13 @@ pub struct SplitSpec {
 impl LayoutSpec {
     /// A one-block layout of the given flavor.
     pub fn block(flavor: impl Into<String>) -> Self {
-        LayoutSpec::Block(BlockSpec { flavor: flavor.into(), label: None, options: None, host: None })
+        LayoutSpec::Block(BlockSpec {
+            flavor: flavor.into(),
+            label: None,
+            options: None,
+            panel_config: None,
+            host: None,
+        })
     }
 
     /// The block specs in layout order: each split's `before` ahead of its `after`.
@@ -760,6 +826,7 @@ impl LayoutSpec {
                 if let Some(l) = &b.label {
                     validate_label(l, LABEL_MAX_CHARS)?;
                 }
+                validate_panel_config(b.panel_config.as_ref())?;
                 Ok(())
             }
             LayoutSpec::Split(s) => {
@@ -1008,6 +1075,9 @@ pub struct BlockEntity {
     pub legacy_node_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
+    /// Kore-only: persisted polymorphic panel configuration (`path`, `url`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
     #[serde(default)]
     pub created_at_ms: u64,
     /// Set once the block's program exited and the block was kept open
@@ -1464,13 +1534,16 @@ impl ObjectModelStore {
     /// it with the plan ([`UnappliedBoot`]), the only way to a [`BootedStore`].
     pub fn reconcile_boot(mut self, local: &BTreeMap<BlockId, LocalPty>) -> UnappliedBoot {
         let mut out = BootReconciliation::empty();
-        let ours: Vec<(BlockId, bool)> = self
+        let ours: Vec<(BlockId, bool, bool)> = self
             .blocks
             .iter()
             .filter(|b| self.is_local(b))
-            .map(|b| (b.block_id.clone(), b.last_exit.is_some()))
+            .map(|b| (b.block_id.clone(), b.last_exit.is_some(), is_terminal_block(&b.creator_name, &b.flavor)))
             .collect();
-        for (id, exited) in &ours {
+        for (id, exited, is_pty) in &ours {
+            if !*is_pty {
+                continue;
+            }
             match local.get(id) {
                 _ if *exited => out.exited.push(id.clone()),
                 Some(LocalPty::Live { .. }) => {}
@@ -1997,6 +2070,10 @@ pub struct BlockView {
     /// daemon serving the view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
+    /// Kore-only: polymorphic panel configuration (e.g. `{"path": "..."}` for `file`,
+    /// `{"url": "..."}` for `browser`). Omitted when unset for Rex backward-compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2032,6 +2109,9 @@ pub struct BlockListing {
     /// Kore-only, as in [`BlockView::node_id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
+    /// Kore-only, as in [`BlockView::panel_config`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
 }
 
 /// A block and its owner after an ownership call.
@@ -2732,11 +2812,67 @@ pub struct NewWindowRequest {
     pub focus: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    /// Required; a missing layout fails with `bad_request`.
-    #[serde(default)]
+    /// Layout to create. May be omitted only when `flavor` or `panel_config` shorthand is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_label: Option<String>,
+    /// Kore-only shorthand: panel flavor when `layout` is omitted (e.g. `"terminal"`, `"file"`, `"browser"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
+    /// Kore-only shorthand: panel configuration for single-block creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
+    /// Kore-only shorthand: block label when `layout` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl NewWindowRequest {
+    /// Resolves `layout`, synthesizing a single-block layout from top-level `flavor`/`panel_config`
+    /// shorthand when `layout` is omitted, or filling missing `panel_config` on a single-block layout.
+    pub fn resolved_layout(&self) -> Option<LayoutSpec> {
+        resolve_layout_shorthand(
+            self.layout.as_ref(),
+            self.flavor.as_deref(),
+            self.panel_config.as_ref(),
+            self.label.as_deref(),
+        )
+    }
+}
+
+fn resolve_layout_shorthand(
+    layout: Option<&LayoutSpec>,
+    flavor: Option<&str>,
+    panel_config: Option<&Value>,
+    label: Option<&str>,
+) -> Option<LayoutSpec> {
+    match layout {
+        Some(LayoutSpec::Block(b)) => {
+            let mut merged = b.clone();
+            if merged.panel_config.is_none() {
+                merged.panel_config = panel_config.cloned();
+            }
+            if merged.label.is_none() {
+                merged.label = label.map(ToString::to_string);
+            }
+            Some(LayoutSpec::Block(merged))
+        }
+        Some(other) => Some(other.clone()),
+        None => {
+            if flavor.is_some() || panel_config.is_some() {
+                Some(LayoutSpec::Block(BlockSpec {
+                    flavor: flavor.unwrap_or(TERMINAL_SHELL_FLAVOR).to_string(),
+                    label: label.map(ToString::to_string),
+                    options: None,
+                    panel_config: panel_config.cloned(),
+                    host: None,
+                }))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// The result of creating blocks in a new window.
@@ -2813,7 +2949,8 @@ pub struct NewSplitRequest {
     pub anchor_id: Option<AnyId>,
     pub direction: SplitDirection,
     pub side: Side,
-    pub layout: LayoutSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratio: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2822,6 +2959,26 @@ pub struct NewSplitRequest {
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<WindowId>,
+    /// Kore-only shorthand: panel flavor when `layout` is omitted (e.g. `"terminal"`, `"file"`, `"browser"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
+    /// Kore-only shorthand: panel configuration for single-block split creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
+    /// Kore-only shorthand: block label when `layout` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl NewSplitRequest {
+    pub fn resolved_layout(&self) -> Option<LayoutSpec> {
+        resolve_layout_shorthand(
+            self.layout.as_ref(),
+            self.flavor.as_deref(),
+            self.panel_config.as_ref(),
+            self.label.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2839,6 +2996,7 @@ pub struct NewSplitResponse {
 #[serde(deny_unknown_fields)]
 pub struct NewBlockRequest {
     pub session_id: SessionId,
+    #[serde(default = "default_terminal_flavor")]
     pub flavor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
@@ -2846,6 +3004,9 @@ pub struct NewBlockRequest {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Value>,
+    /// Kore-only: polymorphic panel configuration (`path`, `url`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
     /// Kore-only, as in [`BlockSpec::host`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -2943,6 +3104,20 @@ pub struct SetBlockLabelRequest {
     pub label: Option<String>,
 }
 
+/// Kore-only: `session.set_block_config` request to update a panel's `panel_config`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetBlockConfigRequest {
+    pub session_id: SessionId,
+    pub block_id: BlockId,
+    /// JSON object to set, or `null`/omitted to clear `panel_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
+    /// When `true`, shallow-merge object keys into existing `panel_config` instead of replacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnBlockRequest {
@@ -2975,13 +3150,34 @@ pub struct BlockOwnersResponse {
 pub struct NewLayerRequest {
     pub session_id: SessionId,
     pub bounds: BoundsInput,
-    pub layout: LayoutSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<WindowId>,
+    /// Kore-only shorthand: panel flavor when `layout` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
+    /// Kore-only shorthand: panel configuration for single-block floating layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
+    /// Kore-only shorthand: block label when `layout` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl NewLayerRequest {
+    pub fn resolved_layout(&self) -> Option<LayoutSpec> {
+        resolve_layout_shorthand(
+            self.layout.as_ref(),
+            self.flavor.as_deref(),
+            self.panel_config.as_ref(),
+            self.label.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4075,6 +4271,8 @@ pub enum SessionEvent {
     /// `session.list_blocks` or `session.describe_block`.
     BlockCreated(BlockRef),
     BlockClosed(BlockRef),
+    /// Kore-only: emitted when `session.set_block_config` updates a block's `panel_config`.
+    BlockConfigChanged(BlockConfigChangedPayload),
     BlockOwnerChanged(BlockOwnerChangedPayload),
     /// An event a block emitted, such as `kore.terminal` `title_changed`.
     /// Sent only with `event_scope: all` or a `session.attach` attachment.
@@ -4117,6 +4315,7 @@ pub const SESSION_EVENT_TYPES: &[&str] = &[
     "active_window_changed",
     "block_created",
     "block_closed",
+    "block_config_changed",
     "block_owner_changed",
     "block_event",
     "client_connected",
@@ -4179,6 +4378,14 @@ pub struct SessionRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCreatedPayload {
     pub session: SessionSummary,
+}
+
+/// `block_config_changed` (Kore-only): emitted on `session.set_block_config`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockConfigChangedPayload {
+    pub block_id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_config: Option<Value>,
 }
 
 /// `block_owner_changed` (measured). `owner` is left out when the block
@@ -5619,6 +5826,7 @@ pub const METHODS: &[MethodSpec] = &[
     m("session.resize_pane", true, A, B, true),
     m("session.zoom_block", true, A, B, true),
     m("session.set_block_label", false, A, B, true),
+    m("session.set_block_config", false, A, B, false),
     m("session.own_block", true, J, W, true),
     m("session.disown_block", true, J, W, true),
     // focus
@@ -5962,6 +6170,7 @@ pub fn migrate_layout_tree(
         node_id: b.map(|b| b.node_id.clone()).or_else(|| remote_node(id).cloned()),
         legacy_node_ip: if b.is_none() && remote_node(id).is_none() { remote_ip.get(id).cloned() } else { None },
         options: None,
+        panel_config: None,
         created_at_ms: b.map_or(0, |b| b.created_at_ms),
         last_exit: None,
     };
@@ -8072,6 +8281,7 @@ mod tests {
             node_id: Some(if host == "h-local" { "n-local" } else { "n-gpu" }.into()),
             legacy_node_ip: None,
             options: None,
+            panel_config: None,
             created_at_ms: n as u64,
             last_exit: None,
         };
@@ -8471,6 +8681,7 @@ mod tests {
                 owner: None,
                 reachable: None,
                 node_id: None,
+                panel_config: e.panel_config.clone(),
             }
         });
         roundtrip(&view);

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { appStore, useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import { cn } from '@/core/utils'
 import { BrandMark } from '@/components/icons/BrandMark'
 
@@ -11,6 +12,7 @@ function cleanHostUrl(url: string): string {
 
 export function ServerProfileMenu() {
   const snap = useAppStore()
+  const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [adding, setAdding] = useState(false)
   const [url, setUrl] = useState(() => (typeof window !== 'undefined' ? window.location.origin : ''))
@@ -49,7 +51,7 @@ export function ServerProfileMenu() {
     setAdding(false)
     if (id === snap.activeProfileId) return
     const ok = await appStore.switchProfile(id)
-    if (!ok) toast.error('切换服务器失败')
+    if (!ok) toast.error(t('serverMenu.switchFailed'))
   }
 
   const handleConnect = async (e: React.FormEvent) => {
@@ -59,13 +61,13 @@ export function ServerProfileMenu() {
     try {
       const ok = await appStore.connectProfile(url.trim(), token.trim(), name.trim() || undefined)
       if (ok) {
-        toast.success('已连接并保存服务器')
+        toast.success(t('serverMenu.connectedToast'))
         setToken('')
         setName('')
         setAdding(false)
         setOpen(false)
       } else {
-        toast.error('连接失败，请检查地址和 Token')
+        toast.error(t('serverMenu.connectFailed'))
       }
     } finally {
       setConnecting(false)
@@ -80,10 +82,10 @@ export function ServerProfileMenu() {
           setOpen((v) => !v)
           setAdding(false)
         }}
-        title={`服务器配置${activeProfile ? ` · ${activeProfile.name}` : ''}`}
-        aria-label="切换服务器配置"
+        title={`${t('serverMenu.title')}${activeProfile ? ` · ${activeProfile.name}` : ''}`}
+        aria-label={t('serverMenu.switchAria')}
         aria-expanded={open}
-        className="group -ml-1.5 flex h-7 max-w-full items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--worktree-sidebar-accent)]"
+        className="group -ml-1.5 flex h-7 max-w-full items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--worktree-sidebar-accent)] cursor-pointer"
       >
         <BrandMark animate="hover" className="size-4 shrink-0 text-[var(--claude)]" />
         <span className="text-foreground font-mono text-[14px] font-semibold tracking-tight">kore</span>
@@ -103,13 +105,13 @@ export function ServerProfileMenu() {
       {open && (
         <div className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+6px)] left-0 z-50 w-[280px] overflow-hidden rounded-xl border shadow-lg">
           <div className="border-border/70 text-muted-foreground flex items-center justify-between border-b px-3 py-2 text-[11.5px] font-medium">
-            <span>服务器配置</span>
+            <span>{t('serverMenu.title')}</span>
             {adding && (
               <button
                 type="button"
                 onClick={() => setAdding(false)}
-                aria-label="返回列表"
-                className="text-muted-foreground hover:bg-accent hover:text-foreground rounded p-0.5 transition-colors"
+                aria-label={t('serverMenu.backToList')}
+                className="text-muted-foreground hover:bg-accent hover:text-foreground rounded p-0.5 transition-colors cursor-pointer"
               >
                 <X className="size-3.5" />
               </button>
@@ -121,7 +123,7 @@ export function ServerProfileMenu() {
               <div className="scrollbar-sleek max-h-[220px] overflow-y-auto p-1.5">
                 {snap.profiles.length === 0 ? (
                   <div className="text-muted-foreground px-2.5 py-3 text-center text-xs">
-                    暂无已保存服务器
+                    {t('serverMenu.empty')}
                   </div>
                 ) : (
                   snap.profiles.map((p) => {
@@ -132,7 +134,7 @@ export function ServerProfileMenu() {
                         type="button"
                         onClick={() => void handleSwitch(p.id)}
                         className={cn(
-                          'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors',
+                          'flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer',
                           isCur
                             ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
                             : 'text-foreground/80 hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
@@ -154,10 +156,10 @@ export function ServerProfileMenu() {
                 <button
                   type="button"
                   onClick={() => setAdding(true)}
-                  className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors"
+                  className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors cursor-pointer"
                 >
                   <Plus className="size-3.5" />
-                  <span>连接其他服务器…</span>
+                  <span>{t('serverMenu.connectOther')}</span>
                 </button>
               </div>
             </>
@@ -167,7 +169,7 @@ export function ServerProfileMenu() {
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="名称（可选，如 GPU 集群）"
+                placeholder={t('serverMenu.namePlaceholder')}
                 className="bg-card border-border/75 text-foreground placeholder:text-muted-foreground/65 focus:border-ring h-8 w-full rounded-lg border px-2.5 text-xs outline-none"
               />
               <input
@@ -189,9 +191,9 @@ export function ServerProfileMenu() {
               <button
                 type="submit"
                 disabled={connecting}
-                className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 w-full rounded-lg text-xs font-medium shadow-xs transition-colors disabled:opacity-50"
+                className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 w-full rounded-lg text-xs font-medium shadow-xs transition-colors disabled:opacity-50 cursor-pointer"
               >
-                {connecting ? '连接中…' : '连接并保存'}
+                {connecting ? t('sidebar.connecting') : t('serverMenu.connectAndSave')}
               </button>
             </form>
           )}

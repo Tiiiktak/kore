@@ -34,14 +34,23 @@ func koreHighlightedText(_ text: String, query: String) -> AttributedString {
     return attributed
 }
 
-/// Renders one setting row generated from `KoreSettingDescriptor`.
+/// Renders one localized setting row generated from `KoreSettingDescriptor`.
 struct KoreSettingRowView: View {
     let descriptor: KoreSettingDescriptor
     @ObservedObject var store: KoreSettingsStore
+    @ObservedObject private var lang = SettingsLanguageStore.shared
     let highlightQuery: String
     let isSpotlighted: Bool
 
     @State private var statusExpanded = false
+
+    private var localizedTitle: String {
+        SettingsL10n.settingTitle(for: descriptor)
+    }
+
+    private var localizedDescription: String {
+        SettingsL10n.settingDescription(for: descriptor)
+    }
 
     var body: some View {
         rowContent
@@ -79,11 +88,11 @@ struct KoreSettingRowView: View {
 
     private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(koreHighlightedText(descriptor.title, query: highlightQuery))
-                .font(.body)
-            if !descriptor.description.isEmpty {
-                Text(koreHighlightedText(descriptor.description, query: highlightQuery))
-                    .font(.caption)
+            Text(koreHighlightedText(localizedTitle, query: highlightQuery))
+                .font(.system(size: 13))
+            if !localizedDescription.isEmpty {
+                Text(koreHighlightedText(localizedDescription, query: highlightQuery))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -100,7 +109,7 @@ struct KoreSettingRowView: View {
             Spacer(minLength: 12)
             Picker("", selection: binding) {
                 ForEach(values, id: \.self) { choice in
-                    Text(KoreSettingsSchema.choiceLabel(forKey: descriptor.key, choice: choice))
+                    Text(SettingsL10n.choiceLabel(forKey: descriptor.key, choice: choice))
                         .tag(choice)
                 }
             }
@@ -136,15 +145,21 @@ struct KoreSettingRowView: View {
                 if spec.usesSlider {
                     Slider(value: binding, in: spec.min...spec.max, step: spec.step)
                         .frame(width: 132)
-                    Text(formattedNumber(current, spec: spec))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .trailing)
+                    SettingsNumericText(
+                        text: formattedNumber(current, spec: spec),
+                        value: current,
+                        font: .callout.monospacedDigit(),
+                        color: .secondary
+                    )
+                    .frame(width: 48, alignment: .trailing)
                 } else {
-                    Text(formattedNumber(current, spec: spec))
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .frame(minWidth: 48, alignment: .trailing)
+                    SettingsNumericText(
+                        text: formattedNumber(current, spec: spec),
+                        value: current,
+                        font: .callout.monospacedDigit(),
+                        color: .primary
+                    )
+                    .frame(minWidth: 48, alignment: .trailing)
                     Stepper("", value: binding, in: spec.min...spec.max, step: spec.step)
                         .labelsHidden()
                 }
@@ -157,8 +172,8 @@ struct KoreSettingRowView: View {
                 .buttonStyle(.borderless)
                 .disabled(!modified)
                 .opacity(modified ? 1 : 0.35)
-                .help("Reset to Default")
-                .accessibilityLabel("Reset \(descriptor.title) to Default")
+                .help(SettingsL10n.tr("settings.reset.item"))
+                .accessibilityLabel(SettingsL10n.tr("settings.reset.item_a11y", localizedTitle))
             }
         }
     }
@@ -174,9 +189,9 @@ struct KoreSettingRowView: View {
             titleBlock
             Spacer(minLength: 12)
             HStack(spacing: 6) {
-                TextField(descriptor.title, text: binding)
+                TextField(localizedTitle, text: binding)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 200)
+                    .frame(width: 190)
                 if modified {
                     Button {
                         store.reset(key: descriptor.key)
@@ -185,7 +200,7 @@ struct KoreSettingRowView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
-                    .help("Reset to Default")
+                    .help(SettingsL10n.tr("settings.reset.item"))
                 }
             }
         }
@@ -219,7 +234,7 @@ struct KoreSettingRowView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
-                    .help("Reset to Default")
+                    .help(SettingsL10n.tr("settings.reset.item"))
                 }
             }
         }
@@ -242,11 +257,11 @@ struct KoreSettingRowView: View {
 
         return DisclosureGroup(isExpanded: $statusExpanded) {
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Show in Tabs", isOn: activityChannelBinding(\.tabs))
-                Toggle("Send System Notifications", isOn: activityChannelBinding(\.notifications))
-                Toggle("Count Toward Dock Badge", isOn: activityChannelBinding(\.dockBadge))
-                Toggle("Play Sound", isOn: activityChannelBinding(\.sound))
-                Picker("Sound", selection: Binding<String>(
+                Toggle(SettingsL10n.tr("settings.notifications.status.toggle_tabs"), isOn: activityChannelBinding(\.tabs))
+                Toggle(SettingsL10n.tr("settings.notifications.status.toggle_notifications"), isOn: activityChannelBinding(\.notifications))
+                Toggle(SettingsL10n.tr("settings.notifications.status.toggle_badge"), isOn: activityChannelBinding(\.dockBadge))
+                Toggle(SettingsL10n.tr("settings.notifications.status.toggle_sound"), isOn: activityChannelBinding(\.sound))
+                Picker(SettingsL10n.tr("settings.notifications.status.sound_picker"), selection: Binding<String>(
                     get: { store.activityStatus(forKey: descriptor.key).soundName },
                     set: { name in
                         var updated = store.activityStatus(forKey: descriptor.key)
@@ -255,7 +270,7 @@ struct KoreSettingRowView: View {
                     }
                 )) {
                     ForEach(soundNames, id: \.self) { name in
-                        Text(KoreSettingsSchema.choiceLabel(forKey: descriptor.key, choice: name))
+                        Text(SettingsL10n.choiceLabel(forKey: descriptor.key, choice: name))
                             .tag(name)
                     }
                 }

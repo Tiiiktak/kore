@@ -12,10 +12,15 @@ struct ShellSidebar: View {
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var isRightDocked: Bool = false
 
     @State private var showServerMenu = false
     @State private var showPinProjectPopover = false
     @State private var pinProjectPath = "~"
+    @Namespace private var modePillNS
+    @Namespace private var activeTabNS
 
     private var needsYou: Bool {
         model.tabOrder.contains { tab in
@@ -40,31 +45,22 @@ struct ShellSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Unobstructed top traffic-lights titlebar drag band: nothing ever collides with window buttons!
-            WindowDragArea()
-                .frame(height: ShellMetrics.titlebarRowHeight)
+            // 1. Single-row Rex/Antigravity top bar aligned directly beside macOS traffic lights (zero wasted top band!)
+            topBarRow
+                .frame(height: 44)
+                .background(WindowDragArea())
 
-            // 1. Header Row: ServerProfileMenu + Collapse Sidebar button
-            headerRow
+            // 2. Compact Host Switcher + Search Row
+            hostAndSearchRow
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
 
-            // 2. Search + Quick Launch Row
-            searchAndLaunchRow
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-
-            // 3. Compact Top Navigation Strip: 总览 · 文件 · 浏览器
-            topNavigationStrip
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-
-            // 4. Filter & Grouping Bar (工作区 | 活动 | 项目 + Host filter + Pin Project)
+            // 3. Filter & Grouping Bar (工作区 | 活动 | 项目 + Quick Files/Browser/Host/Pin icons)
             filterControlsRow
                 .padding(.horizontal, 10)
-                .padding(.bottom, 4)
+                .padding(.bottom, 5)
 
-            // 5. Main Scrollable List
+            // 4. Main Scrollable List
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     if !model.connected {
@@ -74,7 +70,7 @@ struct ShellSidebar: View {
                         case .workspace:
                             workspaceTreeList
                         case .activity:
-                            ActivityList(query: shell.filterText)
+                            ActivityList(query: shell.filterText, activeTabNS: activeTabNS)
                         case .project:
                             ProjectGroupedList(query: shell.filterText)
                         }
@@ -85,90 +81,131 @@ struct ShellSidebar: View {
             }
             .koreScrollEdgeSoft(.vertical)
             .contextMenu { SidebarMenus.EmptySidebar(session: model.selectedSession) }
-            .accessibilityLabel(Text("工作区与项目列表"))
+            .accessibilityLabel(Text(ShellL10n.tr("shell.sidebar.a11y.list")))
 
-            // 6. Bottom Footer Bar: 设置 + 主机 + Live Health Capsule
+            // 5. Bottom Footer Bar: 设置 + 主机 + Live Health Capsule
             WebStyleSidebarFooter()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
         }
         .frame(maxHeight: .infinity)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Sidebar Tabs"))
+        .accessibilityLabel(Text(ShellL10n.tr("shell.sidebar.a11y.tabs")))
     }
 
-    // MARK: - 1. Header Row (ServerProfileMenu + Collapse)
+    // MARK: - 1. Single-Row Top Bar (Traffic Lights + ◫   ⊞ ⌘ +)
 
-    private var headerRow: some View {
+    private var topBarRow: some View {
+        HStack(spacing: 2) {
+            if !isRightDocked {
+                // Exact clearance for macOS traffic lights (`x: 18..80`, center `y = 26`).
+                Color.clear.frame(width: 82, height: 1)
+            } else {
+                Color.clear.frame(width: 10, height: 1)
+            }
+
+            SidebarTopIconButton(
+                symbol: "sidebar.leading",
+                active: false,
+                tooltip: ShellL10n.tr("shell.sidebar.a11y.hide"),
+                shortcut: "⌘B"
+            ) {
+                WorkspaceActions.shared.perform("client.sidebar.toggle")
+            }
+
+            Spacer(minLength: 4)
+
+            SidebarTopIconButton(
+                symbol: "square.grid.2x2",
+                active: shell.mainView == .overview,
+                badgeDot: needsYou ? Color.orange : (doneSomewhere ? Color.green : nil),
+                tooltip: ShellL10n.tr("shell.toolbar.overview")
+            ) {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) {
+                    shell.mainView = shell.mainView == .overview ? .workspace : .overview
+                }
+            }
+
+            SidebarTopIconButton(
+                symbol: "command",
+                active: shell.paletteVisible,
+                tooltip: ShellL10n.tr("shell.toolbar.palette"),
+                shortcut: "⌘K"
+            ) {
+                WorkspaceActions.shared.perform("client.palette.toggle")
+            }
+
+            SidebarTopIconButton(
+                symbol: "plus",
+                active: shell.showNewTerminalPopover,
+                tooltip: ShellL10n.tr("shell.toolbar.new_terminal"),
+                shortcut: "⌘N",
+                disabled: !model.connected
+            ) {
+                shell.newTerminalDefaultCwd = nil
+                shell.showNewTerminalPopover.toggle()
+            }
+            .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: .bottom) {
+                NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
+                    shell.showNewTerminalPopover = false
+                }
+                .environment(\.koreInsideGlassSurface, true)
+                .environmentObject(model)
+                .environmentObject(shell)
+            }
+        }
+        .padding(.trailing, 8)
+        .padding(.top, 6)
+    }
+
+    // MARK: - 2. Compact Host Switcher + Search Row
+
+    private var hostAndSearchRow: some View {
         HStack(spacing: 6) {
             Button {
                 showServerMenu.toggle()
             } label: {
-                HStack(spacing: 6) {
-                    KoreLogoMark(size: 16)
-                    Text("kore")
-                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(theme.primaryText)
+                HStack(spacing: 5) {
+                    KoreLogoMark(size: 15)
                     if let activeName = activeHostLabel {
                         Text(activeName)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(theme.secondaryText)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.primaryText)
                             .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(ShellColors.chromeHover(scheme), in: Capsule())
+                            .truncationMode(.tail)
+                    } else {
+                        Text("kore")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.primaryText)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(theme.tertiaryText)
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 28)
+                .frame(height: 27)
                 .background(ShellColors.chromeControl(scheme), in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SidebarPressableButtonStyle())
+            .layoutPriority(1)
             .popover(isPresented: $showServerMenu, arrowEdge: .bottom) {
                 ServerProfileMenuPopover(isPresented: $showServerMenu)
                     .environment(\.koreInsideGlassSurface, true)
                     .environmentObject(model)
                     .environmentObject(shell)
             }
-            .help("切换服务器配置")
+            .help(ShellL10n.tr("sidebar.server.switch"))
 
-            Spacer(minLength: 4)
-
-            Button {
-                WorkspaceActions.shared.perform("client.sidebar.toggle")
-            } label: {
-                Image(systemName: "sidebar.leading")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(theme.secondaryText)
-                    .frame(width: 26, height: 26)
-                    .background(ShellColors.chromeControl(scheme), in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("收起工作区栏 (⌘B)")
-            .accessibilityLabel(Text("收起侧边栏"))
-        }
-    }
-
-    private var activeHostLabel: String? {
-        model.friendlyHostLabel(for: nil)
-    }
-
-    // MARK: - 2. Search + Quick Launch Row
-
-    private var searchAndLaunchRow: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.tertiaryText)
-                TextField("搜索项目或工作区…", text: $shell.filterText)
+                TextField(ShellL10n.tr("sidebar.search.placeholder"), text: $shell.filterText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(theme.primaryText)
                 if !shell.filterText.isEmpty {
                     Button {
@@ -179,159 +216,32 @@ struct ShellSidebar: View {
                             .foregroundStyle(theme.tertiaryText)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text("清除搜索"))
-                } else {
-                    Button {
-                        WorkspaceActions.shared.perform("client.palette.toggle")
-                    } label: {
-                        Text("⌘K")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(theme.secondaryText)
-                            .padding(.horizontal, 5.5)
-                            .frame(height: 17)
-                            .background(ShellColors.chromeHover(scheme), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help("命令面板 (⌘K)")
+                    .accessibilityLabel(Text(ShellL10n.tr("sidebar.search.clear")))
                 }
             }
-            .padding(.horizontal, 9)
-            .frame(height: 28)
-            .background(ShellColors.fieldSurface(scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(ShellColors.cardBorder(scheme).opacity(0.65), lineWidth: 0.5)
-            )
-
-            Button {
-                shell.newTerminalDefaultCwd = nil
-                shell.showNewTerminalPopover.toggle()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(theme.primaryText)
-                    .frame(width: 28, height: 28)
-                    .background(ShellColors.chromeHover(scheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(!model.connected)
-            .help("新建终端 / 启动 Agent")
-            .accessibilityLabel(Text("新建终端"))
-            .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: .trailing) {
-                NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
-                    shell.showNewTerminalPopover = false
-                }
-                .environment(\.koreInsideGlassSurface, true)
-                .environmentObject(model)
-                .environmentObject(shell)
-            }
-        }
-    }
-
-    // MARK: - 3. Compact Top Navigation Strip (总览 · 文件 · 浏览器)
-
-    private var topNavigationStrip: some View {
-        HStack(spacing: 4) {
-            navStripButton(
-                title: "总览",
-                symbol: "square.grid.2x2",
-                active: shell.mainView == .overview,
-                badgeCount: model.tabOrder.count,
-                alertDot: needsYou ? Color.orange : (doneSomewhere ? Color.green : nil),
-                help: "主机与会话总览"
-            ) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    shell.mainView = shell.mainView == .overview ? .workspace : .overview
-                }
-            }
-
-            navStripButton(
-                title: "文件",
-                symbol: "folder",
-                active: shell.mainView == .files,
-                badgeCount: nil,
-                alertDot: nil,
-                help: "远端文件浏览器"
-            ) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    if shell.mainView == .files {
-                        shell.mainView = .workspace
-                    } else {
-                        let cwd = model.selectedBlock.flatMap { PaneTitle.cwd(model.block($0)) }
-                        shell.openFiles(path: cwd)
-                    }
-                }
-            }
-            .disabled(!model.connected)
-
-            navStripButton(
-                title: "浏览器",
-                symbol: "globe",
-                active: shell.mainView == .browser,
-                badgeCount: nil,
-                alertDot: nil,
-                help: "嵌入式预览浏览器"
-            ) {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    shell.mainView = shell.mainView == .browser ? .workspace : .browser
-                }
-            }
-            .disabled(!model.connected)
-        }
-    }
-
-    private func navStripButton(
-        title: String,
-        symbol: String,
-        active: Bool,
-        badgeCount: Int?,
-        alertDot: Color?,
-        help: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? Color.accentColor : theme.secondaryText)
-                Text(title)
-                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
-                    .lineLimit(1)
-                if let alertDot {
-                    Circle().fill(alertDot).frame(width: 5, height: 5)
-                } else if let badgeCount, badgeCount > 0 {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(theme.tertiaryText)
-                        .monospacedDigit()
-                }
-            }
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
             .frame(height: 27)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(active ? ShellColors.selectedRow(scheme) : ShellColors.chromeControl(scheme))
-            )
+            .frame(minWidth: 68, maxWidth: .infinity)
+            .background(ShellColors.fieldSurface(scheme), in: Capsule())
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(active ? ShellColors.selectedRowBorder(scheme) : Color.clear, lineWidth: 0.5)
+                Capsule()
+                    .strokeBorder(ShellColors.cardBorder(scheme).opacity(0.6), lineWidth: 0.5)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .help(help)
     }
 
-    // MARK: - 4. Filter & Grouping Bar
+    private var activeHostLabel: String? {
+        model.friendlyHostLabel(for: nil)
+    }
+
+    // MARK: - 3. Filter, Grouping & Quick Tools Bar
 
     private var filterControlsRow: some View {
-        HStack(spacing: 5) {
-            HStack(spacing: 2) {
-                modeSegment(.workspace, title: "工作区", badge: false)
-                modeSegment(.activity, title: "活动", badge: activityAttentionCount > 0)
-                modeSegment(.project, title: "项目", badge: false)
+        HStack(spacing: 4) {
+            HStack(spacing: 1) {
+                modeSegment(.workspace, title: ShellL10n.tr("sidebar.mode.workspace"), badge: false)
+                modeSegment(.activity, title: ShellL10n.tr("sidebar.mode.activity"), badge: activityAttentionCount > 0)
+                modeSegment(.project, title: ShellL10n.tr("sidebar.mode.project"), badge: false)
             }
             .padding(2)
             .background(
@@ -341,13 +251,84 @@ struct ShellSidebar: View {
 
             Spacer(minLength: 2)
 
+            // Quick polymorphic panel launcher menu (split right/down, new tab, or floating File / Browser / Terminal)
+            Menu {
+                let cwd = model.selectedBlock.flatMap { PaneTitle.cwd(model.block($0)) } ?? "~"
+                Button {
+                    shell.openFiles(path: cwd, in: model, asNewTab: false)
+                } label: {
+                    Label(ShellL10n.tr("panel.action.split_right_file"), systemImage: "folder")
+                }
+                Button {
+                    shell.openBrowser(in: model, asNewTab: false)
+                } label: {
+                    Label(ShellL10n.tr("panel.action.split_right_browser"), systemImage: "globe")
+                }
+                Divider()
+                Button {
+                    Task {
+                        shell.mainView = .workspace
+                        _ = await model.splitBlock(nil, direction: .vertical, side: .after, flavor: .file, panelConfig: ["path": .string(cwd)])
+                    }
+                } label: {
+                    Label(ShellL10n.tr("panel.action.split_down_file"), systemImage: "rectangle.split.1x2")
+                }
+                Button {
+                    Task {
+                        shell.mainView = .workspace
+                        _ = await model.splitBlock(nil, direction: .vertical, side: .after, flavor: .browser)
+                    }
+                } label: {
+                    Label(ShellL10n.tr("panel.action.split_down_browser"), systemImage: "rectangle.split.1x2")
+                }
+                Divider()
+                Button {
+                    shell.openFiles(path: cwd, in: model, asNewTab: true)
+                } label: {
+                    Label(ShellL10n.tr("panel.action.new_tab_file"), systemImage: "folder.badge.plus")
+                }
+                Button {
+                    shell.openBrowser(in: model, asNewTab: true)
+                } label: {
+                    Label(ShellL10n.tr("panel.action.new_tab_browser"), systemImage: "globe.badge.chevron.backward")
+                }
+                Divider()
+                Button {
+                    Task {
+                        shell.mainView = .workspace
+                        _ = await model.createFloatingPanel(flavor: .file, panelConfig: ["path": .string(cwd)])
+                    }
+                } label: {
+                    Label(ShellL10n.tr("panel.action.float_file"), systemImage: "macwindow.on.rectangle")
+                }
+                Button {
+                    Task {
+                        shell.mainView = .workspace
+                        _ = await model.createFloatingPanel(flavor: .browser)
+                    }
+                } label: {
+                    Label(ShellL10n.tr("panel.action.float_browser"), systemImage: "macwindow.on.rectangle")
+                }
+            } label: {
+                Image(systemName: "plus.rectangle.on.rectangle")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(model.connected ? theme.secondaryText : theme.tertiaryText.opacity(0.45))
+                    .frame(width: 24, height: 24)
+                    .background(ShellColors.chromeControl(scheme), in: Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(!model.connected)
+            .help(ShellL10n.tr("panel.menu.add_panel"))
+
             if model.hosts.count > 1 {
                 Menu {
                     Button {
                         shell.selectedHostFilter = nil
                     } label: {
                         HStack {
-                            Text("全部机器 (\(model.tabOrder.count))")
+                            Text(ShellL10n.tr("sidebar.filter.all_hosts", model.tabOrder.count))
                             if shell.selectedHostFilter == nil { Image(systemName: "checkmark") }
                         }
                     }
@@ -371,31 +352,27 @@ struct ShellSidebar: View {
                         .foregroundStyle(shell.selectedHostFilter != nil ? Color.accentColor : theme.secondaryText)
                         .frame(width: 24, height: 24)
                         .background(
-                            Color.primary.opacity(shell.selectedHostFilter != nil ? 0.10 : 0.05),
+                            Color.primary.opacity(shell.selectedHostFilter != nil ? 0.10 : 0.04),
                             in: Circle()
                         )
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("按机器筛选")
+                .help(ShellL10n.tr("sidebar.filter.by_host"))
             }
 
-            Button {
+            SidebarCompactToolButton(
+                symbol: "folder.badge.plus",
+                active: showPinProjectPopover,
+                help: ShellL10n.tr("sidebar.pin.title")
+            ) {
                 pinProjectPath = "~"
                 showPinProjectPopover.toggle()
-            } label: {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(theme.secondaryText)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .help("置顶项目目录")
             .popover(isPresented: $showPinProjectPopover, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("置顶项目目录")
+                    Text(ShellL10n.tr("sidebar.pin.title"))
                         .font(.system(size: 12, weight: .semibold))
                     HStack(spacing: 6) {
                         TextField("/path/to/project", text: $pinProjectPath)
@@ -405,7 +382,7 @@ struct ShellSidebar: View {
                             .frame(height: 28)
                             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .onSubmit { submitPinProject() }
-                        Button("添加") { submitPinProject() }
+                        Button(ShellL10n.tr("sidebar.pin.add")) { submitPinProject() }
                             .koreGlassButton(prominent: true)
                             .controlSize(.small)
                     }
@@ -419,31 +396,35 @@ struct ShellSidebar: View {
     private func modeSegment(_ mode: ShellState.SidebarMode, title: String, badge: Bool) -> some View {
         let active = shell.sidebarMode == mode
         return Button {
-            withAnimation(.easeOut(duration: 0.16)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84)) {
                 shell.sidebarMode = mode
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3.5) {
                 Text(title)
                     .font(.system(size: 11, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if badge {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 5, height: 5)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7.5)
             .frame(height: 22)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
-            .background(
-                Capsule().fill(active ? ShellColors.selectedRow(scheme) : Color.clear)
-            )
-            .overlay(
-                Capsule().strokeBorder(active ? ShellColors.selectedRowBorder(scheme) : Color.clear, lineWidth: 0.5)
-            )
+            .background {
+                if active {
+                    Capsule()
+                        .fill(ShellColors.selectedRow(scheme))
+                        .overlay(Capsule().strokeBorder(ShellColors.selectedRowBorder(scheme), lineWidth: 0.5))
+                        .matchedGeometryEffect(id: "sidebar-mode-pill", in: modePillNS)
+                }
+            }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SidebarPressableButtonStyle())
     }
 
     private func submitPinProject() {
@@ -454,35 +435,83 @@ struct ShellSidebar: View {
         showPinProjectPopover = false
     }
 
-    // MARK: - 5. Workspace Tree List
+    // MARK: - 5. Unified 4-Level Workspace Tree (Host Node → Session → Tab → Panel)
 
     @ViewBuilder
     private var workspaceTreeList: some View {
         let sessions = visibleSessions
-        ForEach(Array(sessions.enumerated()), id: \.element) { index, session in
-            SessionHeaderRow(session: session, first: index == 0)
-            if !shell.collapsedSessions.contains(session) {
-                ForEach(visibleTabs(in: session), id: \.self) { tab in
-                    TabRow(tab: tab)
+        let activeNodeID = model.activeHostID ?? model.host?.hostID ?? "local"
+        let activeNodeKey = "node:\(activeNodeID)"
+        let activeNodeLabel = activeHostLabel ?? ShellL10n.tr("hierarchy.node.local")
+        let activeNodeCollapsed = shell.collapsedSessions.contains(activeNodeKey)
+
+        // Level 1: Active Host Node
+        HostNodeHeaderRow(
+            nodeKey: activeNodeKey,
+            label: activeNodeLabel,
+            sessionCount: sessions.count,
+            online: model.connected,
+            isActive: true,
+            collapsed: activeNodeCollapsed,
+            onToggle: { shell.toggleCollapsed(activeNodeKey) },
+            onNewSession: { Task { await model.newSession() } }
+        )
+
+        if !activeNodeCollapsed {
+            // Level 2: Sessions (Projects) under active Host Node
+            ForEach(Array(sessions.enumerated()), id: \.element) { index, session in
+                SessionHeaderRow(session: session, first: index == 0)
+                    .padding(.leading, 6)
+                if !shell.collapsedSessions.contains(session) {
+                    // Level 3: Tabs (Windows) with Stacked Multi-Panel Icons (Level 4)
+                    ForEach(visibleTabs(in: session), id: \.self) { tab in
+                        TabRow(tab: tab, activeTabNS: activeTabNS)
+                            .padding(.leading, 6)
+                    }
                 }
+            }
+            if sessions.isEmpty {
+                VStack(spacing: 8) {
+                    Text(shell.filterText.isEmpty ? ShellL10n.tr("sidebar.empty.sessions") : ShellL10n.tr("sidebar.empty.matches"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.tertiaryText)
+                    if shell.filterText.isEmpty {
+                        Button(ShellL10n.tr("workspace.empty.sessions.action")) {
+                            shell.newTerminalDefaultCwd = nil
+                            shell.showNewTerminalPopover = true
+                        }
+                        .koreGlassButton()
+                        .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 18)
             }
         }
-        if sessions.isEmpty {
-            VStack(spacing: 8) {
-                Text(shell.filterText.isEmpty ? "暂无会话" : "没有匹配的工作区")
-                    .font(.system(size: 12))
-                    .foregroundStyle(theme.tertiaryText)
-                if shell.filterText.isEmpty {
-                    Button("新建终端") {
-                        shell.newTerminalDefaultCwd = nil
-                        shell.showNewTerminalPopover = true
-                    }
-                    .koreGlassButton()
-                    .controlSize(.small)
-                }
+
+        // Other configured Host Nodes (1-click switch right inside the unified node tree)
+        let otherHosts = KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)
+            .filter { $0.id != model.activeHostID }
+        if !otherHosts.isEmpty {
+            Divider()
+                .opacity(0.35)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            ForEach(otherHosts) { host in
+                let isOnline = model.hostPool.state(for: host.id) == .connected
+                HostNodeHeaderRow(
+                    nodeKey: "node:\(host.id)",
+                    label: host.label,
+                    sessionCount: nil,
+                    online: isOnline,
+                    isActive: false,
+                    collapsed: true,
+                    onToggle: {
+                        Task { await model.connect(toHost: host.id) }
+                    },
+                    onNewSession: nil
+                )
             }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 24)
         }
     }
 
@@ -722,26 +751,29 @@ private struct WebStyleSidebarFooter: View {
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var scheme
 
-    private var healthInfo: (color: Color, label: String) {
+    @State private var footerWidth: CGFloat = 244
+
+    private var healthInfo: (color: Color, label: String, compactLabel: String) {
         if !model.connected {
-            return (.red, "未连接")
+            return (.red, "未连接", "未连")
         }
         switch model.terminalState {
         case .open:
             if let rtt = model.terminalRTTms {
-                return (.green, "已连接 · \(rtt)ms")
+                return (.green, "已连接 · \(rtt)ms", "\(rtt)ms")
             }
-            return (.green, "已连接")
+            return (.green, "已连接", "在线")
         case .connecting, .reconnecting:
-            return (.orange, "重连中…")
+            return (.orange, "重连中…", "重连")
         case .failed:
-            return (.red, "流已断开")
+            return (.red, "流已断开", "断开")
         case .idle:
-            return (.green, "已连接")
+            return (.green, "已连接", "在线")
         }
     }
 
     var body: some View {
+        let compactFooter = footerWidth < 232
         HStack(spacing: 6) {
             Button {
                 WorkspaceActions.shared.perform("client.settings")
@@ -751,6 +783,8 @@ private struct WebStyleSidebarFooter: View {
                         .font(.system(size: 12))
                     Text("设置")
                         .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .foregroundStyle(theme.secondaryText)
                 .padding(.horizontal, 9)
@@ -759,6 +793,7 @@ private struct WebStyleSidebarFooter: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             .help("设置 (⌘,)")
 
             Button {
@@ -783,11 +818,13 @@ private struct WebStyleSidebarFooter: View {
                     Circle()
                         .fill(healthInfo.color)
                         .frame(width: 6, height: 6)
-                    Text(healthInfo.label)
+                    Text(compactFooter ? healthInfo.compactLabel : healthInfo.label)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(theme.secondaryText)
                         .lineLimit(1)
                         .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 8)
                 .frame(height: 26)
@@ -795,7 +832,10 @@ private struct WebStyleSidebarFooter: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help("主机状态与连接诊断")
+            .help("主机状态：\(healthInfo.label)")
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+            if w > 0 { footerWidth = w }
         }
     }
 }
@@ -1126,14 +1166,27 @@ struct TabRow: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let tab: KoreTabRef
     var twoLine = false
+    var activeTabNS: Namespace.ID? = nil
     @State private var hovering = false
     @State private var isDropTargeted = false
 
     var body: some View {
         let window = model.window(tab)
-        let focused = (window?.focusedBlockID ?? window?.blockIDs.first).flatMap(model.block)
+        let blockIDs = window?.blockIDs ?? []
+        let frontBlockID: String? = {
+            if let hovered = shell.hoveredPaneID, blockIDs.contains(hovered) {
+                return hovered
+            }
+            if let sel = model.selectedBlock, blockIDs.contains(sel) {
+                return sel
+            }
+            return window?.focusedBlockID ?? blockIDs.first
+        }()
+        let focused = frontBlockID.flatMap(model.block)
         let selected = shell.mainView == .workspace && model.selectedTab == tab
         let title = window.map { SidebarText.tabTitle($0, in: model) } ?? tab.windowID
         let state = ActivityState(window: window, in: model)
@@ -1144,13 +1197,11 @@ struct TabRow: View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 ZStack(alignment: .topTrailing) {
-                    let brand = KoreAgentBrand(block: focused)
-                    KoreAgentBrandIcon(
-                        brand: brand,
-                        size: 14,
-                        monochromeColor: brand == .shell ? (stateDotColor(state) ?? theme.secondaryText) : nil
+                    StackedPaneIconsView(
+                        blockIDs: blockIDs,
+                        frontBlockID: frontBlockID,
+                        fallbackStateColor: stateDotColor(state)
                     )
-                    .frame(width: 16, height: 16)
                     if isUnread {
                         Circle()
                             .fill(Color.accentColor)
@@ -1166,7 +1217,7 @@ struct TabRow: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         let cwd = PaneTitle.cwd(focused) ?? ""
-                        let sub = [model.sessionLabel(tab.sessionID), state?.chineseTitle ?? "", cwd]
+                        let sub = [model.sessionLabel(tab.sessionID), state?.localizedTitle ?? "", cwd]
                             .filter { !$0.isEmpty }
                             .joined(separator: " · ")
                         Text(sub)
@@ -1180,12 +1231,14 @@ struct TabRow: View {
                                 .font(.system(size: 12.5, weight: (isUnread || selected) ? .semibold : .regular))
                                 .foregroundStyle(theme.primaryText)
                                 .lineLimit(1)
+                                .layoutPriority(1)
                             if let cwd = parts.secondary {
                                 Text(cwd)
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(theme.tertiaryText)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .layoutPriority(0)
                             }
                         }
                     } else {
@@ -1198,8 +1251,8 @@ struct TabRow: View {
                 }
                 Spacer(minLength: 2)
                 if hovering {
-                    ToolbarIconButton(symbol: "xmark", title: "关闭标签页",
-                                      tooltip: "关闭标签页", width: 16, height: 16, symbolSize: 9) {
+                    ToolbarIconButton(symbol: "xmark", title: ShellL10n.tr("sidebar.tab.close"),
+                                      tooltip: ShellL10n.tr("sidebar.tab.close"), width: 16, height: 16, symbolSize: 9) {
                         Task { await model.closeTab(tab) }
                     }
                 } else {
@@ -1232,7 +1285,7 @@ struct TabRow: View {
         .padding(.trailing, 7)
         .frame(height: twoLine ? SidebarMetrics.activityRowHeight : SidebarMetrics.rowHeight)
         .background {
-            RowCapsule(selected: selected, hovering: hovering, cardStyle: twoLine)
+            RowCapsule(selected: selected, hovering: hovering, cardStyle: twoLine, activeTabNS: activeTabNS)
                 .padding(.vertical, -1)
         }
         .overlay(
@@ -1241,15 +1294,23 @@ struct TabRow: View {
         )
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            model.select(tab: tab)
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.85)) {
+                model.select(tab: tab)
+            }
             WorkspaceActions.shared.perform("client.tab.rename")
         }
         .onTapGesture {
-            model.select(tab: tab)
-            shell.mainView = .workspace
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.85)) {
+                model.select(tab: tab)
+                shell.mainView = .workspace
+            }
         }
         .rexPreview(title)
-        .onHover { hovering = $0 }
+        .onHover { inside in
+            withAnimation(.easeOut(duration: 0.10)) {
+                hovering = inside
+            }
+        }
         .draggable(tab.transferPayload)
         .dropDestination(for: String.self) { items, _ in
             guard let payload = items.first, let source = KoreTabRef.fromTransferPayload(payload),
@@ -1259,7 +1320,7 @@ struct TabRow: View {
         } isTargeted: { isDropTargeted = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(title))
-        .accessibilityValue(Text(state?.title ?? ""))
+        .accessibilityValue(Text(state?.localizedTitle ?? ""))
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .padding(.horizontal, SidebarMetrics.capsuleInset)
         .padding(.bottom, twoLine ? 4 : (SidebarMetrics.rowPitch - SidebarMetrics.rowHeight))
@@ -1274,6 +1335,254 @@ struct TabRow: View {
         case .done: return .green
         default: return nil
         }
+    }
+}
+
+/// Signature Rex stacked overlapping multi-pane icons:
+/// When a workspace tab has >=2 split panes (e.g. Claude Code + zsh), both icons render
+/// diagonally overlapped; hovering or focusing either pane smoothly springs its icon to the front!
+private struct StackedPaneIconsView: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let blockIDs: [String]
+    let frontBlockID: String?
+    let fallbackStateColor: Color?
+
+    private var orderedIDs: [String] {
+        guard !blockIDs.isEmpty else { return [] }
+        let front = frontBlockID.flatMap { blockIDs.contains($0) ? $0 : nil } ?? blockIDs[0]
+        let others = blockIDs.filter { $0 != front }
+        if let secondary = others.first {
+            return [secondary, front]
+        }
+        return [front]
+    }
+
+    var body: some View {
+        let items = orderedIDs
+        if items.count <= 1 {
+            let block = items.first.flatMap(model.block)
+            let brand = KoreAgentBrand(block: block)
+            KoreAgentBrandIcon(
+                brand: brand,
+                size: 15,
+                monochromeColor: brand == .shell ? (fallbackStateColor ?? theme.secondaryText) : nil
+            )
+            .frame(width: 18, height: 18)
+        } else {
+            let backID = items[0]
+            let frontID = items[1]
+            let backBlock = model.block(backID)
+            let frontBlock = model.block(frontID)
+            let backBrand = KoreAgentBrand(block: backBlock)
+            let frontBrand = KoreAgentBrand(block: frontBlock)
+            let haloColor = scheme == .dark ? Color(koreHex: 0x1A1B20) : Color(koreHex: 0xF2F2F5)
+
+            ZStack(alignment: .leading) {
+                KoreAgentBrandIcon(
+                    brand: backBrand,
+                    size: 13.5,
+                    monochromeColor: backBrand == .shell ? theme.secondaryText : nil
+                )
+                .frame(width: 14, height: 14)
+                .scaleEffect(0.88)
+                .opacity(0.86)
+                .offset(x: 7, y: 0.5)
+                .zIndex(0)
+                .id("stack-icon-\(backID)")
+
+                KoreAgentBrandIcon(
+                    brand: frontBrand,
+                    size: 15,
+                    monochromeColor: frontBrand == .shell ? (fallbackStateColor ?? theme.primaryText) : nil
+                )
+                .frame(width: 16, height: 16)
+                .background(
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .fill(haloColor)
+                        .padding(-1.2)
+                )
+                .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.14), radius: 2, y: 0.8)
+                .offset(x: 0, y: 0)
+                .zIndex(1)
+                .id("stack-icon-\(frontID)")
+            }
+            .frame(width: 22, height: 18, alignment: .leading)
+            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.80), value: frontID)
+        }
+    }
+}
+
+/// Quiet Rex-style top bar icon button with instant hover + press tactile feedback.
+private struct SidebarTopIconButton: View {
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    let symbol: String
+    let active: Bool
+    var badgeDot: Color? = nil
+    let tooltip: String
+    var shortcut: String? = nil
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13, weight: active ? .semibold : .medium))
+                    .foregroundStyle(
+                        disabled ? theme.tertiaryText.opacity(0.45)
+                            : (active ? Color.accentColor : (hovering ? theme.primaryText : theme.secondaryText))
+                    )
+                    .frame(width: 28, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                active ? Color.accentColor.opacity(scheme == .dark ? 0.18 : 0.12)
+                                    : (hovering && !disabled ? ShellColors.chromeHover(scheme) : Color.clear)
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                if let badgeDot {
+                    Circle()
+                        .fill(badgeDot)
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: -4, y: 4)
+                }
+            }
+        }
+        .buttonStyle(SidebarPressableButtonStyle())
+        .disabled(disabled)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.11), value: hovering)
+        .paneTooltip(tooltip, shortcut: shortcut)
+        .accessibilityLabel(Text(tooltip))
+    }
+}
+
+/// Compact secondary sidebar tool icon button (Files, Browser, Pin).
+private struct SidebarCompactToolButton: View {
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    let symbol: String
+    let active: Bool
+    let help: String
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(
+                    disabled ? theme.tertiaryText.opacity(0.45)
+                        : (active ? Color.accentColor : (hovering ? theme.primaryText : theme.secondaryText))
+                )
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle().fill(
+                        active ? Color.accentColor.opacity(scheme == .dark ? 0.18 : 0.12)
+                            : (hovering && !disabled ? ShellColors.chromeHover(scheme) : Color.clear)
+                    )
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(SidebarPressableButtonStyle())
+        .disabled(disabled)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.10), value: hovering)
+        .help(help)
+    }
+}
+
+/// Level-1 Host Node header inside the unified `Host Node -> Session -> Tab -> Panel` sidebar tree.
+private struct HostNodeHeaderRow: View {
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+
+    let nodeKey: String
+    let label: String
+    let sessionCount: Int?
+    let online: Bool
+    let isActive: Bool
+    let collapsed: Bool
+    let onToggle: () -> Void
+    let onNewSession: (() -> Void)?
+
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(theme.tertiaryText)
+                .rotationEffect(.degrees(collapsed ? 0 : 90))
+                .frame(width: 10)
+            Circle()
+                .fill(online ? Color.green : Color.secondary.opacity(0.45))
+                .frame(width: 6.5, height: 6.5)
+            Text(label)
+                .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? theme.primaryText : theme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if let sessionCount {
+                Text("\(sessionCount)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(theme.tertiaryText)
+                    .monospacedDigit()
+                    .contentTransition(.numericText(value: Double(sessionCount)))
+            }
+            Spacer(minLength: 4)
+            if let onNewSession, hovering {
+                ToolbarIconButton(
+                    symbol: "plus",
+                    title: ShellL10n.tr("hierarchy.node.new_session"),
+                    tooltip: ShellL10n.tr("hierarchy.node.new_session"),
+                    width: 18,
+                    height: 18,
+                    symbolSize: 10,
+                    action: onNewSession
+                )
+            } else if !isActive {
+                Image(systemName: "arrow.right.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(hovering ? Color.accentColor : theme.tertiaryText.opacity(0.7))
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(hovering ? ShellColors.chromeHover(scheme) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggle)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .animation(.spring(response: 0.22, dampingFraction: 0.85), value: collapsed)
+        .padding(.horizontal, 6)
+        .padding(.top, 2)
+        .help(isActive ? label : ShellL10n.tr("hierarchy.node.switch"))
+    }
+}
+
+/// Instant tactile scale feedback on press for sidebar chrome controls.
+private struct SidebarPressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
 
@@ -1358,14 +1667,21 @@ private struct RowCapsule: View {
     let selected: Bool
     let hovering: Bool
     var cardStyle: Bool = false
+    var activeTabNS: Namespace.ID? = nil
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: SidebarMetrics.capsuleRadius, style: .continuous)
         if selected {
-            // Crisp non-glass Rex lift inside glass sidebar (no nested glass-on-glass).
-            shape
-                .fill(ShellColors.selectedRow(scheme))
-                .overlay(shape.strokeBorder(ShellColors.selectedRowBorder(scheme), lineWidth: 0.5))
+            if let ns = activeTabNS {
+                shape
+                    .fill(ShellColors.selectedRow(scheme))
+                    .overlay(shape.strokeBorder(ShellColors.selectedRowBorder(scheme), lineWidth: 0.5))
+                    .matchedGeometryEffect(id: "sidebar-active-tab", in: ns)
+            } else {
+                shape
+                    .fill(ShellColors.selectedRow(scheme))
+                    .overlay(shape.strokeBorder(ShellColors.selectedRowBorder(scheme), lineWidth: 0.5))
+            }
         } else if cardStyle {
             shape.fill(hovering ? ShellColors.chromeHover(scheme) : ShellColors.chromeControl(scheme))
         } else if hovering {
@@ -1416,6 +1732,16 @@ enum ActivityState: Int, Comparable, CaseIterable {
         case .idle: return "空闲"
         }
     }
+
+    @MainActor var localizedTitle: String {
+        switch self {
+        case .blocked: return ShellL10n.tr("activity.blocked")
+        case .error: return ShellL10n.tr("activity.error")
+        case .working: return ShellL10n.tr("activity.working")
+        case .done: return ShellL10n.tr("activity.done")
+        case .idle: return ShellL10n.tr("activity.idle")
+        }
+    }
 }
 
 struct ActivityBadge: View {
@@ -1423,11 +1749,11 @@ struct ActivityBadge: View {
     var body: some View {
         switch state {
         case .working:
-            ProgressView().controlSize(.mini).help("运行中")
+            ProgressView().controlSize(.mini).help(ShellL10n.tr("activity.working"))
         case .done:
-            Circle().fill(Color.green).frame(width: 7, height: 7).help("已完成")
+            Circle().fill(Color.green).frame(width: 7, height: 7).help(ShellL10n.tr("activity.done"))
         default:
-            Text(state.chineseTitle)
+            Text(state.localizedTitle)
                 .font(.system(size: 10, weight: .semibold))
                 .padding(.horizontal, 6).padding(.vertical, 1)
                 .background(state == .blocked ? Color.orange.opacity(0.2) : Color.red.opacity(0.18), in: Capsule())
@@ -1436,18 +1762,28 @@ struct ActivityBadge: View {
     }
 }
 
-/// Activity mode list grouped into 需要处理 (blocked/error) → 运行中 (working) → 已完成 (done) → 空闲 (idle).
+/// Activity mode list grouped into Needs Attention → Working → Done → Idle.
 private struct ActivityList: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
     let query: String
+    var activeTabNS: Namespace.ID? = nil
 
     private enum Bucket: String, CaseIterable {
-        case attention = "需要处理"
-        case working = "运行中"
-        case done = "已完成"
-        case idle = "空闲"
+        case attention
+        case working
+        case done
+        case idle
+
+        @MainActor var localizedTitle: String {
+            switch self {
+            case .attention: return ShellL10n.tr("activity.bucket.attention")
+            case .working: return ShellL10n.tr("activity.working")
+            case .done: return ShellL10n.tr("activity.done")
+            case .idle: return ShellL10n.tr("activity.idle")
+            }
+        }
 
         var tint: Color {
             switch self {
@@ -1482,17 +1818,17 @@ private struct ActivityList: View {
         }
         let populated = Bucket.allCases.filter { b in items.contains { $0.1 == b } }
         if items.isEmpty {
-            Text(q.isEmpty ? "暂无活动会话" : "没有匹配的活动")
+            Text(q.isEmpty ? ShellL10n.tr("sidebar.empty.activity") : ShellL10n.tr("sidebar.empty.activity_matches"))
                 .font(.system(size: 12)).foregroundStyle(theme.tertiaryText)
                 .padding(.leading, 18).padding(.top, 14)
         }
         ForEach(Array(populated.enumerated()), id: \.element) { index, b in
             let key = "activity:\(b.rawValue)"
             let rows = items.filter { $0.1 == b }.map(\.0)
-            ActivityGroupHeader(title: b.rawValue, count: rows.count, tint: b.tint, key: key, first: index == 0)
+            ActivityGroupHeader(title: b.localizedTitle, count: rows.count, tint: b.tint, key: key, first: index == 0)
             if !shell.collapsedSessions.contains(key) {
                 ForEach(rows, id: \.self) { tab in
-                    TabRow(tab: tab, twoLine: true)
+                    TabRow(tab: tab, twoLine: true, activeTabNS: activeTabNS)
                 }
             }
         }
@@ -1523,6 +1859,8 @@ private struct ActivityGroupHeader: View {
             Text("\(count)")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(theme.tertiaryText)
+                .monospacedDigit()
+                .contentTransition(.numericText(value: Double(count)))
             Spacer(minLength: 0)
             ToolbarIconButton(symbol: "chevron.down", title: help, width: 22, height: 20, symbolSize: 10) {
                 shell.toggleCollapsed(key)

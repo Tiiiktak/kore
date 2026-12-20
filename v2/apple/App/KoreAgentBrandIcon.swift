@@ -7,6 +7,8 @@ enum KoreAgentBrand: String, CaseIterable, Hashable, Sendable {
     case antigravity
     case gemini
     case opencode
+    case file
+    case browser
     case shell
 
     /// Resolves a provider / driver / executable token string into a canonical brand.
@@ -18,7 +20,11 @@ enum KoreAgentBrand: String, CaseIterable, Hashable, Sendable {
             self = .shell
             return
         }
-        if token.contains("claude") || token.contains("anthropic") {
+        if token == "file" || token == "files" || token == "kore.panel.file" {
+            self = .file
+        } else if token == "browser" || token == "web" || token == "kore.panel.browser" {
+            self = .browser
+        } else if token.contains("claude") || token.contains("anthropic") {
             self = .claude
         } else if token.contains("codex") || token.contains("openai") {
             self = .codex
@@ -33,13 +39,22 @@ enum KoreAgentBrand: String, CaseIterable, Hashable, Sendable {
         }
     }
 
-    /// Infers brand from a `KorePaneInfo` (flavor, OSC title, or label).
+    /// Infers brand from a `KorePaneInfo` (polymorphic panel kind first, then OSC title/label/flavor).
     init(block: KorePaneInfo?) {
         guard let block else {
             self = .shell
             return
         }
-        // Check title first word (foreground executable like "claude", "codex", "agy", "gemini", "opencode")
+        switch block.panelKind {
+        case .file:
+            self = .file
+            return
+        case .browser:
+            self = .browser
+            return
+        case .terminal, .custom:
+            break
+        }
         let candidates = [
             block.title.split(whereSeparator: \.isWhitespace).first.map { ($0 as NSString).lastPathComponent },
             block.label,
@@ -71,6 +86,10 @@ enum KoreAgentBrand: String, CaseIterable, Hashable, Sendable {
             return Color(red: 0x42 / 255.0, green: 0x85 / 255.0, blue: 0xF4 / 255.0) // #4285F4
         case .opencode:
             return Color(red: 0xF5 / 255.0, green: 0x9E / 255.0, blue: 0x0B / 255.0) // #F59E0B
+        case .file:
+            return Color(red: 0x3B / 255.0, green: 0x82 / 255.0, blue: 0xF6 / 255.0) // #3B82F6 (macOS Finder Blue)
+        case .browser:
+            return Color(red: 0x0E / 255.0, green: 0xA5 / 255.0, blue: 0xE9 / 255.0) // #0EA5E9 (Safari Sky)
         case .shell:
             return .secondary
         }
@@ -83,6 +102,8 @@ enum KoreAgentBrand: String, CaseIterable, Hashable, Sendable {
         case .antigravity: return "AGY"
         case .gemini: return "Gemini"
         case .opencode: return "OpenCode"
+        case .file: return "Files"
+        case .browser: return "Browser"
         case .shell: return "Shell"
         }
     }
@@ -150,6 +171,14 @@ struct KoreAgentBrandIcon: View {
             case .opencode:
                 OpenCodeBracketsShape()
                     .stroke(activeFill, style: StrokeStyle(lineWidth: max(1.25, size * 0.12), lineCap: .round, lineJoin: .round))
+            case .file:
+                Image(systemName: "folder.fill")
+                    .font(.system(size: size * 0.84, weight: .semibold))
+                    .foregroundStyle(activeFill)
+            case .browser:
+                Image(systemName: "globe")
+                    .font(.system(size: size * 0.86, weight: .semibold))
+                    .foregroundStyle(activeFill)
             case .shell:
                 ShellPromptShape()
                     .stroke(activeFill, style: StrokeStyle(lineWidth: max(1.25, size * 0.115), lineCap: .round, lineJoin: .round))

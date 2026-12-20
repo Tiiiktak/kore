@@ -57,14 +57,14 @@ struct NewTerminalPopoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Header
+        VStack(alignment: .leading, spacing: 10) {
+            // Fixed Header
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "terminal.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                    Text(split != nil ? "新建分屏终端" : "新建终端 / 启动 Agent")
+                    Text(split != nil ? ShellL10n.tr("new_terminal.title.split") : ShellL10n.tr("new_terminal.title.new"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.primaryText)
                 }
@@ -79,17 +79,20 @@ struct NewTerminalPopoverView: View {
                 .buttonStyle(.plain)
             }
 
-            // Target Host selector
-            if !model.hosts.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 10))
-                            .foregroundStyle(theme.secondaryText)
-                        Text("目标主机")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.secondaryText)
-                    }
+            // Scrollable form body so NSPopover never clips on shorter windows
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // Target Host selector
+                    if !model.hosts.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "server.rack")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(theme.secondaryText)
+                                Text(ShellL10n.tr("new_terminal.target_host"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(theme.secondaryText)
+                            }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)) { host in
@@ -260,17 +263,19 @@ struct NewTerminalPopoverView: View {
                     .onSubmit { Task { await launch() } }
             }
 
-            // Quick Utility Launchers (Files Explorer & Preview Browser)
+            // Quick Polymorphic Panel Launchers (Files Panel & Browser Panel inside unified Tab/Split layout)
             HStack(spacing: 6) {
                 Button {
-                    shell.openFiles(path: cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "~" : cwd)
+                    let targetPath = cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "~" : cwd
+                    shell.openFiles(path: targetPath, in: model, asNewTab: split == nil)
                     onDismiss()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "folder")
                             .font(.system(size: 11, weight: .medium))
-                        Text("打开文件浏览器")
+                        Text(ShellL10n.tr("panel.action.new_tab_file"))
                             .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(theme.primaryText)
                     .frame(maxWidth: .infinity)
@@ -283,14 +288,15 @@ struct NewTerminalPopoverView: View {
                 .disabled(!model.connected)
 
                 Button {
-                    shell.openBrowser()
+                    shell.openBrowser(in: model, asNewTab: split == nil)
                     onDismiss()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "globe")
                             .font(.system(size: 11, weight: .medium))
-                        Text("打开预览浏览器")
+                        Text(ShellL10n.tr("panel.action.new_tab_browser"))
                             .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(theme.primaryText)
                     .frame(maxWidth: .infinity)
@@ -355,9 +361,13 @@ struct NewTerminalPopoverView: View {
                     .frame(maxHeight: 132)
                 }
             }
+                }
+            }
+            .frame(maxHeight: 468)
         }
         .padding(14)
         .frame(width: 392)
+        .frame(maxHeight: 520)
         .onAppear {
             selectedHostID = model.activeHostID ?? model.hosts.first?.id ?? ""
             cwd = defaultCwd?.isEmpty == false ? defaultCwd! : "~"

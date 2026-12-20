@@ -691,11 +691,27 @@ impl SessionCtx {
         }
 
         let Some(block_id) = self.st.pty.resolve_block_id(&name) else {
-            self.send_err(
-                &id,
-                format!("session not found: {name}"),
-                Some(ErrorCode::NotFound),
-            );
+            let non_terminal_flavor = self.st.model_store.read_locked(|store| {
+                store
+                    .blocks
+                    .iter()
+                    .find(|b| b.block_id.as_str() == name)
+                    .filter(|b| !kore_proto::object_model::is_terminal_block(&b.creator_name, &b.flavor))
+                    .map(|b| b.flavor.clone())
+            });
+            if let Some(flavor) = non_terminal_flavor {
+                self.send_err(
+                    &id,
+                    format!("block {name} (flavor {flavor:?}) is not a terminal panel"),
+                    Some(ErrorCode::BadRequest),
+                );
+            } else {
+                self.send_err(
+                    &id,
+                    format!("session not found: {name}"),
+                    Some(ErrorCode::NotFound),
+                );
+            }
             return;
         };
         let attach = match self.st.pty.attach_for_sub(&block_id, since_seq, prefer_ghostsnp) {

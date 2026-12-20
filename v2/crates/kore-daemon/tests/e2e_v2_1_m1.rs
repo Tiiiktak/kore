@@ -162,6 +162,7 @@ async fn e2e_m1_cold_boot_identity_env_and_restart_revision_jump() {
                 node_id: Some(boot1.identity.node_id.clone()),
                 legacy_node_ip: None,
                 options: None,
+                panel_config: None,
                 created_at_ms: 1000,
                 last_exit: None,
             });
@@ -502,6 +503,7 @@ async fn e2e_m1_orphan_reap_foreign_preservation_rewrite_home_and_reap_home() {
                 node_id: Some(my_node.clone()),
                 legacy_node_ip: None,
                 options: None,
+                panel_config: None,
                 created_at_ms: 1000,
                 last_exit: None,
             });
@@ -973,6 +975,7 @@ async fn e2e_m1_reap_home_rejects_self_invalid_uuid_and_protects_store_blocks() 
                 node_id: Some(s.node_id.clone()),
                 legacy_node_ip: None,
                 options: None,
+                panel_config: None,
                 created_at_ms: 1,
                 last_exit: None,
             });

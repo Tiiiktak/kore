@@ -1,8 +1,30 @@
 # <img src="assets/kore-logo.svg" alt="kore" width="28" align="absmiddle" /> Kore CLI Reference
 
-The `kore` CLI is a zero-dependency multi-node terminal multiplexer, live workbench layout controller, and AI agent toolkit. Every subcommand speaks to the Kore server over HTTP/WebSocket using only Python's standard library.
+The native Rust `kore` v2.1 CLI is a multi-node workspace multiplexer, live polymorphic panel layout controller, and AI agent toolkit speaking the unified v2.1 control & data protocol (`kore.control.v2`) over local `0600` UDS, HTTPS/WSS, SSH, Mosh, and Relay transports.
 
-Running `kore` with no arguments starts the local Kore server in the background (equivalent to `kore server`).
+---
+
+## Unified 4-Level Hierarchy & Polymorphic Panels (v2.1)
+
+Kore exposes the canonical `Host Node → Session (Project) → Tab (Window) → Panel (Block)` model directly in the CLI (`kore tab` aliases `kore window`; `kore panel` aliases `kore block`):
+
+| Command | Synopsis & Polymorphic Panel Options |
+|---|---|
+| `kore view` | `kore view [SESSION] [--all] [--json]` — Print the `Host Node → Session → Tab → Panel` hierarchy with each panel's `flavor` and `panel_config`. |
+| `kore open` | `kore open --flavor <terminal\|file\|browser> [--path DIR] [--url URL] [--floating] [--bounds x,y,w,h] [-s SESSION] [--label L] [--json]` — Open a polymorphic panel as a new Tab or floating layer (zero PTYs for `file`/`browser`). Without `--flavor`/`--path`/`--url`, retains Rex parity `kore open URL\|FILE...`. |
+| `kore split` | `kore split [--direction\|--split left\|right\|up\|down\|above\|below] [--flavor <terminal\|file\|browser>] [--path DIR] [--url URL] [--ratio PCT] [-b BLOCK] [-s SESSION] [--json]` — Split any pane horizontally or vertically into a `terminal`, `file`, `browser`, or custom panel. |
+| `kore block set-config` | `kore block\|panel set-config [BLOCK] [--path DIR] [--url URL] [--config JSON] [--json ['{...}']] [--merge] [--clear]` — Update a panel's persisted `panel_config` via `session.set_block_config` and sync all connected clients. |
+| `kore window\|tab new` | `kore window\|tab new [LABEL] [--flavor <terminal\|file\|browser>] [--path DIR] [--url URL] [-s SESSION]` — Create a new Tab with any panel flavor. |
+| `kore block\|panel new` | `kore block\|panel new [FLAVOR] [--path DIR] [--url URL] [-s SESSION] [--label L]` — Create a detached polymorphic panel (defaults to `terminal`). |
+
+```bash
+# Open a File panel tab, split right with a Browser panel, split down with a Terminal
+kore open --flavor file --path /workspace
+kore split --direction right --flavor browser --url http://localhost:3000
+kore split --direction down --flavor terminal
+kore block set-config <browser_block_id> --url http://localhost:5173
+kore view --all
+```
 
 ---
 

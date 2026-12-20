@@ -5,212 +5,22 @@ import KoreDesign
 import KoreProtocol
 import KoreWorkbench
 
-// MARK: - Remote Hosts (wired to WorkspaceModel & KoreHostStore)
-
-struct RemoteHostsSettingsSection: View {
-    @ObservedObject private var actions = WorkspaceActions.shared
-    @State private var hosts: [KoreHostProfile] = []
-    @State private var defaultHostID: String?
-    @State private var showAddSheet = false
-    @State private var editingDraft: KoreHostDraft?
-    @State private var removingHost: KoreHostProfile?
-
-    private var model: WorkspaceModel? { actions.model }
-
-    var body: some View {
-        Section {
-            if displayedHosts.isEmpty {
-                HStack(spacing: 10) {
-                    Image(systemName: "server.rack")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("No Saved Remote Hosts")
-                            .font(.subheadline.weight(.medium))
-                        Text("Add an HTTPS, SSH, Relay, or pairing link to connect to a remote Kore daemon.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 6)
-            } else {
-                ForEach(displayedHosts) { profile in
-                    hostRow(profile)
-                }
-            }
-
-            HStack {
-                Button {
-                    if let shell = actions.shell {
-                        shell.addHost()
-                    } else {
-                        editingDraft = KoreHostDraft()
-                    }
-                } label: {
-                    Label("Add / Pair Remote Host…", systemImage: "plus")
-                }
-                .koreGlassButton(prominent: true)
-                Spacer()
-                if let model, model.connected {
-                    Button("Disconnect Active") {
-                        model.disconnect()
-                    }
-                    .controlSize(.small)
-                }
-            }
-            .padding(.top, 4)
-        } header: {
-            Text("Saved Remote Hosts")
-        } footer: {
-            Text("Credentials are stored securely in your macOS Keychain. The default host reconnects automatically at launch.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .onAppear { reloadHosts() }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            reloadHosts()
-        }
-        .sheet(item: Binding(
-            get: { editingDraft.map { HostSheetRequest(draft: $0) } },
-            set: { if $0 == nil { editingDraft = nil; reloadHosts() } }
-        )) { req in
-            if let model {
-                HostEditorSheet(draft: req.draft)
-                    .environmentObject(model)
-                    .environmentObject(actions.shell ?? ShellState())
-            }
-        }
-        .alert("Remove “\(removingHost?.label ?? "Host")”?", isPresented: Binding(
-            get: { removingHost != nil },
-            set: { if !$0 { removingHost = nil } }
-        )) {
-            Button("Cancel", role: .cancel) {}
-            Button("Remove Host", role: .destructive) {
-                if let target = removingHost {
-                    if let model {
-                        model.removeHost(target.id)
-                    } else {
-                        try? WorkspaceModel.makeHostStore().remove(id: target.id)
-                    }
-                    reloadHosts()
-                }
-            }
-        } message: {
-            Text("Sessions running on the remote server stay alive; only the saved profile and Keychain token are removed from this Mac.")
-        }
-    }
-
-    private var displayedHosts: [KoreHostProfile] {
-        model?.hosts ?? hosts
-    }
-
-    private func reloadHosts() {
-        let store = model?.hostStore ?? WorkspaceModel.makeHostStore()
-        hosts = store.list()
-        defaultHostID = KoreHostDirectory.launchHost(displayedHosts)?.id
-    }
-
-    @ViewBuilder
-    private func hostRow(_ profile: KoreHostProfile) -> some View {
-        let isActive = model?.connected == true && model?.activeHostID == profile.id
-        let isConnecting = model?.connectingHostID == profile.id
-        let isDefault = profile.id == defaultHostID
-        let err = model?.hostErrors[profile.id]
-
-        HStack(spacing: 10) {
-            Circle()
-                .fill(isActive ? Color.green : (isConnecting ? Color.orange : (err != nil ? Color.red : Color.secondary.opacity(0.45))))
-                .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(profile.label)
-                        .font(.body.weight(.medium))
-                    if isActive {
-                        badge("Connected", color: .green)
-                    } else if isConnecting {
-                        badge("Connecting…", color: .orange)
-                    }
-                    if isDefault {
-                        badge("Default", color: .accentColor)
-                    }
-                }
-                Text(profile.primaryEndpoint ?? "")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if let err {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 8)
-            if isActive {
-                Button("Disconnect") { model?.disconnect() }
-                    .controlSize(.small)
-            } else {
-                Button("Connect") {
-                    guard let model else { return }
-                    Task { await model.connect(toHost: profile.id) }
-                }
-                .controlSize(.small)
-                .disabled(model == nil || isConnecting)
-            }
-            if !isDefault {
-                Button("Set Default") {
-                    setDefault(profile)
-                }
-                .controlSize(.small)
-            }
-            Button("Edit") {
-                if let model, let shell = actions.shell {
-                    shell.editHost(profile.id, in: model)
-                } else if let model {
-                    editingDraft = KoreHostDraft(editing: profile, hasSavedToken: model.hasSavedToken(profile.id))
-                }
-            }
-            .controlSize(.small)
-            Button(role: .destructive) {
-                removingHost = profile
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .help("Remove Host")
-        }
-        .padding(.vertical, 3)
-    }
-
-    private func setDefault(_ profile: KoreHostProfile) {
-        let store = model?.hostStore ?? WorkspaceModel.makeHostStore()
-        try? store.setDefault(id: profile.id)
-        if let model {
-            model.hosts = store.list()
-        }
-        reloadHosts()
-    }
-
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1)
-            .background(color.opacity(0.16), in: Capsule())
-            .foregroundStyle(color)
-    }
-}
-
-// MARK: - Shortcuts / Keybindings (wired to KoreKeymap + live key recorder)
+// MARK: - Shortcuts / Keybindings (100% Bilingual, Live Key Recorder & Hover Craft)
 
 struct ShortcutsSettingsSection: View {
     @ObservedObject private var actions = WorkspaceActions.shared
+    @ObservedObject private var lang = SettingsLanguageStore.shared
     @Binding var spotlightActionID: String?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var filter = ""
     @State private var recordingActionID: String?
     @State private var recorderMonitor: Any?
     @State private var lastRecorderError: String?
+    @State private var copiedLua = false
+    @State private var hoveredActionID: String?
 
     private struct ShortcutRowItem: Identifiable {
         let id: String
@@ -222,12 +32,13 @@ struct ShortcutsSettingsSection: View {
 
     private var items: [ShortcutRowItem] {
         let q = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackCategory = SettingsL10n.tr("settings.shortcuts.category.general")
         let list = actions.catalog.actions.compactMap { info -> ShortcutRowItem? in
             guard let title = info.title, !info.name.hasPrefix("client.setting."),
                   info.args?.required.isEmpty ?? true else { return nil }
             let label = actions.shortcutLabel(info.name)
             let isCustom = actions.userOverrides[info.name] != nil
-            let category = info.category ?? "General"
+            let category = info.category ?? fallbackCategory
             if !q.isEmpty {
                 let hay = "\(title) \(info.name) \(category) \(info.keywords) \(label ?? "")".lowercased()
                 guard hay.contains(q) else { return nil }
@@ -247,56 +58,90 @@ struct ShortcutsSettingsSection: View {
     }
 
     var body: some View {
-        Section {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Filter shortcuts by command or key…", text: $filter)
-                    .textFieldStyle(.plain)
-                if !filter.isEmpty {
-                    Button { filter = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(SettingsL10n.tr("settings.shortcuts.header", items.count))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(items.count)))
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: items.count)
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+
+                SettingsGroupedCard {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            TextField(SettingsL10n.tr("settings.shortcuts.filter_placeholder"), text: $filter)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5))
+                            if !filter.isEmpty {
+                                Button { filter = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05))
+                        )
+
+                        Button(copiedLua ? SettingsL10n.tr("settings.shortcuts.copied_lua") : SettingsL10n.tr("settings.shortcuts.copy_lua")) {
+                            copyLuaExport()
+                        }
+                        .controlSize(.small)
+
+                        if !actions.userOverrides.isEmpty {
+                            Button(SettingsL10n.tr("settings.shortcuts.reset_all")) {
+                                stopRecording()
+                                actions.resetAllUserShortcuts()
+                            }
+                            .controlSize(.small)
+                        }
                     }
-                    .buttonStyle(.borderless)
-                }
-                Spacer()
-                Button("Copy as Lua") {
-                    copyLuaExport()
-                }
-                .controlSize(.small)
-                if !actions.userOverrides.isEmpty {
-                    Button("Reset All") {
-                        stopRecording()
-                        actions.resetAllUserShortcuts()
+
+                    if let error = lastRecorderError {
+                        SettingsCardDivider(verticalPadding: 8)
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                     }
-                    .controlSize(.small)
+
+                    if !actions.diagnostics.isEmpty {
+                        SettingsCardDivider(verticalPadding: 8)
+                        ForEach(Array(actions.diagnostics.prefix(3).enumerated()), id: \.offset) { _, diag in
+                            Label(diag.message, systemImage: "exclamationmark.circle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+
+                    SettingsCardDivider(verticalPadding: 10)
+
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        if idx > 0 {
+                            SettingsCardDivider(verticalPadding: 7)
+                        }
+                        shortcutRow(item)
+                            .id("shortcut.\(item.id)")
+                    }
                 }
-            }
 
-            if let error = lastRecorderError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                Text(SettingsL10n.tr("settings.shortcuts.footer"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
             }
-
-            if !actions.diagnostics.isEmpty {
-                ForEach(Array(actions.diagnostics.prefix(3).enumerated()), id: \.offset) { _, diag in
-                    Label(diag.message, systemImage: "exclamationmark.circle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            ForEach(items) { item in
-                shortcutRow(item)
-                    .id("shortcut.\(item.id)")
-            }
-        } header: {
-            Text("Keyboard Shortcuts (\(items.count))")
-        } footer: {
-            Text("Click any shortcut pill to record a new key combination. Press Escape to cancel recording.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            .settingsStaggeredCard(index: 0)
         }
+        .id("shortcuts-lang-\(lang.resolvedLanguageCode)")
         .onAppear {
             if let target = spotlightActionID {
                 filter = ""
@@ -316,15 +161,16 @@ struct ShortcutsSettingsSection: View {
     @ViewBuilder
     private func shortcutRow(_ item: ShortcutRowItem) -> some View {
         let isRecording = recordingActionID == item.id
+        let isHovered = hoveredActionID == item.id
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(item.title)
-                        .font(.body)
+                        .font(.system(size: 13))
                     if item.isCustom {
-                        Text("Custom")
+                        Text(SettingsL10n.tr("settings.shortcuts.custom_badge"))
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.accentColor.opacity(0.16), in: Capsule())
                             .foregroundStyle(Color.accentColor)
@@ -342,32 +188,43 @@ struct ShortcutsSettingsSection: View {
                     beginRecording(for: item.id)
                 }
             } label: {
-                Text(isRecording ? "Press Shortcut…" : (item.shortcutLabel ?? "Record…"))
+                Text(isRecording
+                     ? SettingsL10n.tr("settings.shortcuts.press_shortcut")
+                     : (item.shortcutLabel ?? SettingsL10n.tr("settings.shortcuts.record")))
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(isRecording ? Color.accentColor : .primary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isRecording ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.08))
+                            .fill(
+                                isRecording
+                                    ? Color.accentColor.opacity(0.20)
+                                    : (isHovered ? Color.primary.opacity(0.12) : Color.primary.opacity(0.07))
+                            )
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(isRecording ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: 1)
+                            .strokeBorder(isRecording ? Color.accentColor : Color.primary.opacity(0.13), lineWidth: 1)
                     )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.96))
+            .onHover { hovering in
+                hoveredActionID = hovering ? item.id : (hoveredActionID == item.id ? nil : hoveredActionID)
+            }
+
             if item.isCustom {
                 Button {
                     if isRecording { stopRecording() }
                     actions.resetUserShortcut(forAction: item.id)
                 } label: {
                     Image(systemName: "arrow.uturn.backward")
+                        .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .help("Restore Default Shortcut")
+                .help(SettingsL10n.tr("settings.shortcuts.restore_help"))
             }
         }
-        .padding(.vertical, 2)
     }
 
     private func beginRecording(for actionID: String) {
@@ -378,13 +235,12 @@ struct ShortcutsSettingsSection: View {
             MainActor.assumeIsolated {
                 guard let current = recordingActionID else { return }
                 if event.keyCode == 53 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
-                    // Escape cancels recording
                     stopRecording()
                     return
                 }
                 guard let press = KoreMacKeyChord.press(for: event) else { return }
                 if KoreKeymap.neverBindKeys.contains(press.chord) {
-                    lastRecorderError = "\(KoreMacKeyChord.glyphs(press.chord)) is reserved by macOS."
+                    lastRecorderError = SettingsL10n.tr("settings.shortcuts.reserved_error", KoreMacKeyChord.glyphs(press.chord))
                     stopRecording()
                     return
                 }
@@ -410,149 +266,143 @@ struct ShortcutsSettingsSection: View {
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        copiedLua = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedLua = false }
     }
 }
 
-// MARK: - Advanced Appearance (wired live to WindowBackdrop & PaneFill)
-
-struct AdvancedAppearanceSettingsSection: View {
-    @ObservedObject private var advanced = KoreAdvancedAppearanceStore.shared
-
-    var body: some View {
-        Section {
-            sliderRow(
-                title: "Window Transparency",
-                detail: "\(Int((advanced.windowTransparency * 100).rounded()))%",
-                value: $advanced.windowTransparency,
-                range: 0...0.85
-            )
-            sliderRow(
-                title: "Background Blur",
-                detail: "\(Int((advanced.backgroundBlur * 100).rounded()))%",
-                value: $advanced.backgroundBlur,
-                range: 0...1.0
-            )
-            sliderRow(
-                title: "Glass Corner Radius",
-                detail: "\(Int(advanced.glassCornerRadius.rounded())) pt",
-                value: $advanced.glassCornerRadius,
-                range: 6...24
-            )
-            sliderRow(
-                title: "Theme Tint Strength",
-                detail: "\(Int((advanced.tintStrength * 100).rounded()))%",
-                value: $advanced.tintStrength,
-                range: 0...1.0
-            )
-            HStack {
-                Spacer()
-                Button("Reset Material Sliders") {
-                    advanced.reset()
-                }
-                .controlSize(.small)
-            }
-        } header: {
-            Text("Advanced Appearance")
-        } footer: {
-            Text("Adjustments apply live to Liquid Glass window backdrops and pane cards.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func sliderRow(title: String, detail: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                Spacer()
-                Text(detail)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            Slider(value: value, in: range)
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-// MARK: - Terminal Themes Gallery (wired live to PaneTheme & Metal)
+// MARK: - Terminal Themes Gallery (100% Bilingual, Sliding Mode Switcher & Hover Lift)
 
 struct ThemesGallerySettingsSection: View {
+    @ObservedObject var store: KoreSettingsStore
     @ObservedObject private var themes = KoreThemeSelectionStore.shared
+    @ObservedObject private var lang = SettingsLanguageStore.shared
+    let highlightQuery: String
+    let spotlightID: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editingMode: Int = 0 // 0 = Dark, 1 = Light
+    @State private var hoveredThemeID: String?
 
     private var selectedID: String {
         editingMode == 0 ? themes.darkThemeID : themes.lightThemeID
     }
 
-    var body: some View {
-        Section {
-            Picker("Appearance Mode", selection: $editingMode) {
-                Text("Dark Theme").tag(0)
-                Text("Light Theme").tag(1)
-            }
-            .pickerStyle(.segmented)
-            .padding(.bottom, 6)
+    private var themeGroups: [KoreSettingGroupSection] {
+        KoreSettingsSchema.groups(in: .themes)
+    }
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-                ForEach(KoreTerminalThemePreset.all) { preset in
-                    themeCard(preset, isSelected: preset.id == selectedID)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsSectionHeader(
+                    title: SettingsL10n.tr("settings.themes.gallery.section"),
+                    subtitle: SettingsL10n.tr("settings.themes.gallery.footer")
+                )
+                SettingsGroupedCard(padding: 16) {
+                    HStack {
+                        SettingsSlidingSegmentedPicker(
+                            options: [
+                                SettingsSegmentOption(value: 0, title: SettingsL10n.tr("settings.themes.gallery.mode_dark"), systemImage: "moon.fill"),
+                                SettingsSegmentOption(value: 1, title: SettingsL10n.tr("settings.themes.gallery.mode_light"), systemImage: "sun.max.fill"),
+                            ],
+                            selection: $editingMode,
+                            namespaceID: "theme-mode-seg"
+                        )
+                        Spacer()
+                    }
+                    .padding(.bottom, 14)
+
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 148), spacing: 12)], spacing: 12) {
+                        ForEach(KoreTerminalThemePreset.all) { preset in
+                            themeCard(preset, isSelected: preset.id == selectedID)
+                        }
+                    }
                 }
             }
-            .padding(.vertical, 4)
-        } header: {
-            Text("Theme Gallery")
-        } footer: {
-            Text("Selecting a theme immediately updates terminal cards, cursor accents, and ANSI palettes.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            .settingsStaggeredCard(index: 0)
+
+            ForEach(Array(themeGroups.enumerated()), id: \.element.id) { idx, group in
+                VStack(alignment: .leading, spacing: 8) {
+                    SettingsSectionHeader(title: SettingsL10n.groupTitle(tab: .themes, group: group.group))
+                    SettingsGroupedCard {
+                        ForEach(Array(group.settings.enumerated()), id: \.element.id) { rowIdx, descriptor in
+                            if rowIdx > 0 {
+                                SettingsCardDivider()
+                            }
+                            KoreSettingRowView(
+                                descriptor: descriptor,
+                                store: store,
+                                highlightQuery: highlightQuery,
+                                isSpotlighted: spotlightID == descriptor.key
+                            )
+                            .id(descriptor.key)
+                        }
+                    }
+                }
+                .settingsStaggeredCard(index: idx + 1)
+            }
         }
+        .id("themes-lang-\(lang.resolvedLanguageCode)")
     }
 
     private func themeCard(_ preset: KoreTerminalThemePreset, isSelected: Bool) -> some View {
         let bg = PaneTheme.color(preset.vtTheme.background)
         let fg = PaneTheme.color(preset.vtTheme.foreground)
         let swatches = Array(preset.vtTheme.palette.prefix(8))
+        let isHovered = hoveredThemeID == preset.id
+
         return Button {
-            if editingMode == 0 {
-                themes.darkThemeID = preset.id
-            } else {
-                themes.lightThemeID = preset.id
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                if editingMode == 0 {
+                    themes.darkThemeID = preset.id
+                    store.setString(preset.name, forKey: "themes.dark.palette")
+                } else {
+                    themes.lightThemeID = preset.id
+                    store.setString(preset.name, forKey: "themes.light.palette")
+                }
             }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("$ kore status")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(fg)
                     HStack(spacing: 4) {
                         Text("ok")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(PaneTheme.color(preset.vtTheme.palette.count > 2 ? preset.vtTheme.palette[2] : preset.vtTheme.foreground))
                         Text("~/dev/kore")
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(PaneTheme.color(preset.vtTheme.palette.count > 4 ? preset.vtTheme.palette[4] : preset.vtTheme.foreground))
                     }
-                    HStack(spacing: 3) {
+                    HStack(spacing: 3.5) {
                         ForEach(Array(swatches.enumerated()), id: \.offset) { _, color in
                             Circle()
                                 .fill(PaneTheme.color(color))
                                 .frame(width: 7, height: 7)
                         }
                     }
-                    .padding(.top, 2)
+                    .padding(.top, 3)
                 }
-                .padding(8)
+                .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(bg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: isSelected ? 2 : 1)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(
+                            isSelected
+                                ? Color.accentColor
+                                : (isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.14)),
+                            lineWidth: isSelected ? 2.2 : 1
+                        )
                 )
+                .scaleEffect(isHovered && !isSelected && !reduceMotion ? 1.02 : 1.0)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isHovered)
 
                 HStack {
                     Text(preset.name)
-                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer()
@@ -563,8 +413,12 @@ struct ThemesGallerySettingsSection: View {
                     }
                 }
             }
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
+        .onHover { hovering in
+            hoveredThemeID = hovering ? preset.id : (hoveredThemeID == preset.id ? nil : hoveredThemeID)
+        }
     }
 }
 #endif

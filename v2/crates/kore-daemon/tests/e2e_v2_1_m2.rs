@@ -157,6 +157,7 @@ fn seed_session_with_block(
                 node_id: Some(node_id),
                 legacy_node_ip: None,
                 options: None,
+                panel_config: None,
                 created_at_ms: 1,
                 last_exit: None,
             });

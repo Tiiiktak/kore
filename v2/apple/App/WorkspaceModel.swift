@@ -34,6 +34,8 @@ struct KorePaneInfo: Equatable {
     let label: String
     let isCustomLabel: Bool
     let flavor: String
+    /// Polymorphic panel configuration (`{"path": "..."}` for `file`, `{"url": "..."}` for `browser`).
+    let panelConfig: [String: KoreJSONValue]?
     /// OSC 0/2 title and OSC 7 directory from the terminal stream.
     let title: String
     let cwd: String
@@ -42,6 +44,18 @@ struct KorePaneInfo: Equatable {
     let reachable: Bool
     /// Owning daemon `host_id` when the block is federated from a specific host.
     let hostID: String?
+
+    var panelKind: KorePanelKind { KorePanelKind(flavor: flavor) }
+
+    var panelFilePath: String? {
+        if case .string(let s) = panelConfig?["path"], !s.isEmpty { return s }
+        return nil
+    }
+
+    var panelBrowserURL: String? {
+        if case .string(let s) = panelConfig?["url"], !s.isEmpty { return s }
+        return nil
+    }
 }
 
 /// A tab row: one window of a session (Rex: Session → Tab).
@@ -115,15 +129,22 @@ final class WorkspaceModel: ObservableObject {
     @Published var error: String?
     @Published var busy = false
     @Published var connected = false
-    @Published private(set) var terminalState: KoreTerminalStreamController.State = .idle
-    @Published private(set) var terminalPanes: [String: KoreTerminalPaneState] = [:]
-    @Published private(set) var terminalRTTms: Int?
-    @Published private(set) var terminalShouldRetry = false
+    /// Fine-grained `@Observable` store for live per-pane state & terminal stream status.
+    /// Kept out of `WorkspaceModel.objectWillChange` so terminal output/keystroke acks
+    /// never invalidate the sidebar, top bar, window backdrop, or sibling panes.
+    let livePanes = PaneLiveStateStore()
+    /// Fine-grained `@Observable` store for live RTT & host telemetry.
+    let telemetry = HostTelemetryStore()
+
+    var terminalState: KoreTerminalStreamController.State { livePanes.terminalState }
+    var terminalPanes: [String: KoreTerminalPaneState] { livePanes.panes }
+    var terminalRTTms: Int? { telemetry.terminalRTTms }
+    var terminalShouldRetry: Bool { livePanes.terminalShouldRetry }
+    var terminalNotifications: [KoreTerminalNotification] { livePanes.terminalNotifications }
     @Published var pendingPrompt: KoreUIPrompt?
     /// A paste waiting for the person's go-ahead ("Paste Unsafe Text?").
     @Published var unsafePaste: KoreUnsafePaste?
     @Published private(set) var lastOpenURL: URL?
-    @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
     /// Tabs muted by the user (suppresses notification toasts & unread badges).
     @Published var mutedTabs: Set<KoreTabRef> = []
     /// Tabs marked unread manually or by background notifications.
@@ -139,7 +160,7 @@ final class WorkspaceModel: ObservableObject {
     @Published var pinnedProjects: [KorePinnedProject] = []
     /// Recent working directories keyed by host ID (or `"local"`).
     @Published private(set) var recentDirsByHost: [String: [String]] = [:]
-    /// Saved hosts (`KoreHostStore`; tokens in the Keychain), see
+    /// Saved hosts (`KoreHostStore`; local `0600` JSON on macOS, Keychain on iOS), see
     /// `WorkspaceModel+Hosts.swift`.
     @Published var hosts: [KoreHostProfile] = []
     /// The saved host the connection belongs to; nil for a typed address
@@ -209,9 +230,10 @@ final class WorkspaceModel: ObservableObject {
     private var focusForwardStack: [FocusPlace] = []
     private var focusReverseCursor: UInt64?
     private var isNavigatingFocusHistory = false
-    /// How often views are read again when no event says so: changes made
-    /// while the event stream is down still arrive.
+    /// How often views are read again when no event says so: 5s when the
+    /// WebSocket event stream is not open, 30s fallback while live.
     static let pollInterval: TimeInterval = 5
+    static let healthyPollInterval: TimeInterval = 30
 
     init(hostStore: KoreHostStore? = nil) {
         let hostStore = hostStore ?? Self.makeHostStore()
@@ -308,12 +330,12 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func info(_ block: KoreBlockView, session: String, window: String, layer: KoreLayerKind) -> KorePaneInfo {
-        let pane = terminalPanes[block.blockID]
-        let activity = pane?.programStatus.records.isEmpty == false ? pane?.programStatus.activity : nil
+        let entry = livePanes.entry(for: block.blockID)
         return KorePaneInfo(id: block.blockID, sessionID: session, windowID: window, layerKind: layer,
                             label: block.label, isCustomLabel: !Self.isDefaultBlockLabel(block),
-                            flavor: block.flavor, title: pane?.viewport.title ?? "", cwd: pane?.viewport.cwd ?? "",
-                            activity: activity, reachable: block.isReachable,
+                            flavor: block.flavor, panelConfig: block.panelConfig,
+                            title: entry.title, cwd: entry.cwd,
+                            activity: entry.activity, reachable: block.isReachable,
                             hostID: block.hostID.isEmpty ? nil : block.hostID)
     }
 
@@ -490,15 +512,32 @@ final class WorkspaceModel: ObservableObject {
         let resources = KoreResources(http: http)
         busy = true; error = nil
         do {
-            let list = try await client.sessions()
-            var read: [String: KoreSessionView] = [:]
-            for summary in list {
-                if let view = try? await client.view(session: summary.sessionID) { read[summary.sessionID] = view }
+            // Fetch session list and host metadata concurrently so connection startup
+            // completes in ~1 RTT instead of 5+ sequential round trips.
+            async let listTask = client.sessions()
+            async let hostTask: KoreHost? = try? await resources.host()
+            async let statusTask: KoreServerStatus? = try? await client.serverStatus()
+            async let versionTask: KoreServerVersion? = try? await client.serverVersion()
+            async let rosterTask: KoreRosterSnapshot? = try? await client.roster()
+
+            let list = try await listTask
+            let read: [String: KoreSessionView] = await withTaskGroup(of: (String, KoreSessionView?).self) { group in
+                for summary in list {
+                    group.addTask {
+                        let view = try? await client.view(session: summary.sessionID)
+                        return (summary.sessionID, view)
+                    }
+                }
+                var dict: [String: KoreSessionView] = [:]
+                for await (sid, view) in group {
+                    if let view { dict[sid] = view }
+                }
+                return dict
             }
-            let newHost = try? await resources.host()
-            let newStatus = try? await client.serverStatus()
-            let newVersion = try? await client.serverVersion()
-            let newRoster = try? await client.roster()
+            let newHost = await hostTask
+            let newStatus = await statusTask
+            let newVersion = await versionTask
+            let newRoster = await rosterTask
             guard generation == current else { return }
             host = newHost
             serverStatus = newStatus
@@ -607,17 +646,14 @@ final class WorkspaceModel: ObservableObject {
         terminalStream?.stop()
         terminalStream = nil
         terminalObservers.removeAll()
-        terminalState = .idle
-        terminalPanes = [:]
+        livePanes.reset()
+        telemetry.reset()
         terminalSizes = [:]
         #if os(iOS)
         visibleSizeReporters = [:]
         #endif
-        terminalRTTms = nil
-        terminalShouldRetry = false
         pendingPrompt = nil
         lastOpenURL = nil
-        terminalNotifications = []
         mutedTabs.removeAll()
         unreadTabs.removeAll()
         focusBackStack.removeAll()
@@ -703,10 +739,12 @@ final class WorkspaceModel: ObservableObject {
 
     private func startPolling() {
         pollTask?.cancel()
-        let interval = Self.pollInterval
+        let fallbackInterval = Self.pollInterval
+        let healthyInterval = Self.healthyPollInterval
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                let delay = (self?.livePanes.terminalState == .open) ? healthyInterval : fallbackInterval
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.connected else { return }
                 await self.refresh()
             }
@@ -742,9 +780,11 @@ final class WorkspaceModel: ObservableObject {
 
     /// Shows `session` in the window, at its active window.
     func select(session: String) {
+        let targetBlock = view(session)?.activeWindow?.focusedBlockID ?? view(session)?.activeWindow?.blockIDs.first
+        guard selectedSession != session || selectedBlock != targetBlock else { return }
         let previous = currentFocusPlace
         selectedSession = session
-        selectedBlock = view(session)?.activeWindow?.focusedBlockID
+        selectedBlock = targetBlock
         recordFocusTransition(from: previous)
         synchronizeTerminalStream()
     }
@@ -752,6 +792,12 @@ final class WorkspaceModel: ObservableObject {
     /// Shows tab `tab` and makes it the session's active window
     /// (`session.focus_window`: focus is shared session state).
     func select(tab: KoreTabRef) {
+        let targetBlock = window(tab)?.focusedBlockID ?? window(tab)?.blockIDs.first
+        let alreadyActive = selectedSession == tab.sessionID
+            && views[tab.sessionID]?.activeWindowID == tab.windowID
+            && selectedBlock == targetBlock
+            && !unreadTabs.contains(tab)
+        guard !alreadyActive else { return }
         let previous = currentFocusPlace
         unreadTabs.remove(tab)
         selectedSession = tab.sessionID
@@ -760,7 +806,7 @@ final class WorkspaceModel: ObservableObject {
             views[tab.sessionID] = view
             mutate(tab.sessionID) { try await $0.focus(session: tab.sessionID, window: tab.windowID) }
         }
-        selectedBlock = window(tab)?.focusedBlockID
+        selectedBlock = targetBlock
         recordFocusTransition(from: previous)
         synchronizeTerminalStream()
     }
@@ -888,50 +934,417 @@ final class WorkspaceModel: ObservableObject {
 
     /// `pane.split`: a new shell beside `id`; Rex's right/left/down/up.
     func split(block id: String, direction: String) async {
-        guard let api, let info = block(id) else { return }
         let (axis, side): (KoreSplitDirection, KoreSplitSide) = switch direction {
         case "left": (.horizontal, .before)
         case "down": (.vertical, .after)
         case "up": (.vertical, .before)
         default: (.horizontal, .after)
         }
-        do {
-            let created = try await api.newSplit(session: info.sessionID, anchor: id, direction: axis, side: side)
-            await readView(info.sessionID)
-            if let created { selectedBlock = created; synchronizeTerminalStream() }
-        } catch {
-            self.error = Self.message(error)
+        _ = await splitBlock(id, direction: axis, side: side, flavor: .terminal)
+    }
+
+    /// Creates a new Tab (Window) containing a single polymorphic panel (`terminal`, `file`, `browser`, extensible).
+    @discardableResult
+    func createTab(
+        in sessionID: String? = nil,
+        flavor: KorePanelKind,
+        panelConfig: [String: KoreJSONValue]? = nil,
+        label: String? = nil
+    ) async -> Bool {
+        guard let api else { return false }
+        let targetSession: String
+        if let explicit = sessionID ?? selectedSession ?? sessions.first {
+            targetSession = explicit
+        } else {
+            let spec = KoreLayoutSpec.panel(kind: flavor, label: label, panelConfig: panelConfig)
+            do {
+                let id = try await api.createSession(layout: spec)
+                if let list = try? await api.sessions() { applySessionList(list) }
+                await readView(id)
+                select(session: id)
+                return true
+            } catch {
+                await newSession()
+                guard let fallbackSession = selectedSession ?? sessions.first else { return false }
+                targetSession = fallbackSession
+            }
         }
+
+        let spec = KoreLayoutSpec.panel(kind: flavor, label: label, panelConfig: panelConfig)
+        do {
+            try await api.newWindow(session: targetSession, layout: spec, label: label)
+            await readView(targetSession)
+            selectedSession = targetSession
+            selectedBlock = selectedWindow?.focusedBlockID ?? selectedWindow?.blockIDs.first
+            synchronizeTerminalStream()
+            return true
+        } catch {
+            if flavor != .terminal {
+                return insertLocalFallbackTab(in: targetSession, flavor: flavor, panelConfig: panelConfig, label: label)
+            }
+            self.error = Self.message(error)
+            return false
+        }
+    }
+
+    /// Splits `anchorID` (or the focused pane) into a polymorphic panel (`terminal`, `file`, `browser`, extensible).
+    @discardableResult
+    func splitBlock(
+        _ anchorID: String? = nil,
+        direction: KoreSplitDirection,
+        side: KoreSplitSide = .after,
+        flavor: KorePanelKind,
+        panelConfig: [String: KoreJSONValue]? = nil,
+        label: String? = nil
+    ) async -> Bool {
+        guard let api else { return false }
+        guard let targetID = anchorID ?? selectedBlock ?? selectedWindow?.blockIDs.first,
+              let info = block(targetID) else {
+            return await createTab(flavor: flavor, panelConfig: panelConfig, label: label)
+        }
+        let spec = KoreLayoutSpec.panel(kind: flavor, label: label, panelConfig: panelConfig)
+        // If anchor itself is a client-local fallback panel, split locally.
+        if targetID.hasPrefix("local-panel-") {
+            return insertLocalFallbackSplit(
+                sessionID: info.sessionID,
+                windowID: info.windowID,
+                anchorID: targetID,
+                direction: direction,
+                side: side,
+                flavor: flavor,
+                panelConfig: panelConfig,
+                label: label
+            )
+        }
+        do {
+            let created = try await api.newSplit(
+                session: info.sessionID,
+                anchor: targetID,
+                direction: direction,
+                side: side,
+                layout: spec
+            )
+            await readView(info.sessionID)
+            if let created {
+                selectedSession = info.sessionID
+                selectedBlock = created
+                synchronizeTerminalStream()
+            }
+            return true
+        } catch {
+            if flavor != .terminal {
+                return insertLocalFallbackSplit(
+                    sessionID: info.sessionID,
+                    windowID: info.windowID,
+                    anchorID: targetID,
+                    direction: direction,
+                    side: side,
+                    flavor: flavor,
+                    panelConfig: panelConfig,
+                    label: label
+                )
+            }
+            self.error = Self.message(error)
+            return false
+        }
+    }
+
+    /// Creates a floating layer panel of any polymorphic flavor (`terminal`, `file`, `browser`, extensible).
+    @discardableResult
+    func createFloatingPanel(
+        flavor: KorePanelKind,
+        panelConfig: [String: KoreJSONValue]? = nil,
+        label: String? = nil
+    ) async -> Bool {
+        guard let api, let session = selectedSession ?? sessions.first else {
+            return await createTab(flavor: flavor, panelConfig: panelConfig, label: label)
+        }
+        let spec = KoreLayoutSpec.panel(kind: flavor, label: label, panelConfig: panelConfig)
+        let bounds = KoreRect(x: 0.14, y: 0.12, w: 0.72, h: 0.74)
+        do {
+            let result = try await api.newLayer(
+                session: session,
+                bounds: bounds,
+                layout: spec,
+                focus: true,
+                window: selectedWindow?.windowID
+            )
+            await readView(session)
+            if let first = result.blockIDs.first {
+                selectedBlock = first
+                synchronizeTerminalStream()
+            }
+            return true
+        } catch {
+            if flavor != .terminal, let winID = selectedWindow?.windowID {
+                return insertLocalFallbackFloating(
+                    sessionID: session,
+                    windowID: winID,
+                    bounds: bounds,
+                    flavor: flavor,
+                    panelConfig: panelConfig,
+                    label: label
+                )
+            }
+            self.error = Self.message(error)
+            return false
+        }
+    }
+
+    /// Optimistically updates a panel block's `panel_config` (`<16ms` local update) and syncs via `session.set_block_config`.
+    func updateBlockConfig(_ blockID: String, config: [String: KoreJSONValue]) async {
+        guard let info = block(blockID) else { return }
+        if var view = views[info.sessionID],
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == info.windowID }) {
+            for lIdx in view.windows[wIdx].layers.indices {
+                if let bIdx = view.windows[wIdx].layers[lIdx].blocks.firstIndex(where: { $0.blockID == blockID }) {
+                    var merged = view.windows[wIdx].layers[lIdx].blocks[bIdx].panelConfig ?? [:]
+                    for (k, v) in config { merged[k] = v }
+                    view.windows[wIdx].layers[lIdx].blocks[bIdx].panelConfig = merged
+                }
+            }
+            views[info.sessionID] = view
+        }
+        guard !blockID.hasPrefix("local-panel-"), let api else { return }
+        try? await api.setBlockConfig(session: info.sessionID, block: blockID, config: config)
+    }
+
+    private func defaultPanelLabel(for flavor: KorePanelKind, config: [String: KoreJSONValue]?) -> String {
+        switch flavor {
+        case .file:
+            if case .string(let path) = config?["path"], !path.isEmpty {
+                return path == "~" ? "Files ~" : (path as NSString).lastPathComponent
+            }
+            return "Files"
+        case .browser:
+            if case .string(let url) = config?["url"], !url.isEmpty {
+                return URL(string: url)?.host ?? url
+            }
+            return "Browser"
+        case .terminal:
+            return "Terminal"
+        case .custom(let raw):
+            return raw
+        }
+    }
+
+    private func insertLocalFallbackTab(
+        in sessionID: String,
+        flavor: KorePanelKind,
+        panelConfig: [String: KoreJSONValue]?,
+        label: String?
+    ) -> Bool {
+        guard var view = views[sessionID] else { return false }
+        let bid = "local-panel-\(UUID().uuidString.prefix(8))"
+        let wid = "local-win-\(UUID().uuidString.prefix(8))"
+        let lid = "local-layer-\(UUID().uuidString.prefix(8))"
+        let resolvedLabel = label?.isEmpty == false ? label! : defaultPanelLabel(for: flavor, config: panelConfig)
+        let blockView = KoreBlockView(
+            blockID: bid,
+            label: resolvedLabel,
+            flavor: flavor.flavorString,
+            hostID: host?.hostID ?? "",
+            panelConfig: panelConfig
+        )
+        let unit = KoreRect(x: 0, y: 0, w: 1, h: 1)
+        let layer = KoreLayerView(
+            layerID: lid,
+            kind: .tiled,
+            bounds: unit,
+            layout: KoreViewLayoutNode(rect: unit, blockID: bid),
+            blocks: [blockView],
+            state: nil
+        )
+        let win = KoreWindowView(windowID: wid, label: resolvedLabel, focusedBlockID: bid, layers: [layer])
+        view.windows.append(win)
+        view.activeWindowID = wid
+        views[sessionID] = view
+        selectedSession = sessionID
+        selectedBlock = bid
+        return true
+    }
+
+    private func insertLocalFallbackSplit(
+        sessionID: String,
+        windowID: String,
+        anchorID: String,
+        direction: KoreSplitDirection,
+        side: KoreSplitSide,
+        flavor: KorePanelKind,
+        panelConfig: [String: KoreJSONValue]?,
+        label: String?
+    ) -> Bool {
+        guard var view = views[sessionID],
+              let wIdx = view.windows.firstIndex(where: { $0.windowID == windowID }),
+              let lIdx = view.windows[wIdx].layers.firstIndex(where: { $0.blocks.contains(where: { $0.blockID == anchorID }) }),
+              let existingLayout = view.windows[wIdx].layers[lIdx].layout else {
+            return insertLocalFallbackTab(in: sessionID, flavor: flavor, panelConfig: panelConfig, label: label)
+        }
+        let bid = "local-panel-\(UUID().uuidString.prefix(8))"
+        let resolvedLabel = label?.isEmpty == false ? label! : defaultPanelLabel(for: flavor, config: panelConfig)
+        let blockView = KoreBlockView(
+            blockID: bid,
+            label: resolvedLabel,
+            flavor: flavor.flavorString,
+            hostID: host?.hostID ?? "",
+            panelConfig: panelConfig
+        )
+        let newLeaf = KoreViewLayoutNode(rect: KoreRect(x: 0, y: 0, w: 1, h: 1), blockID: bid)
+        let splitID = "local-split-\(UUID().uuidString.prefix(8))"
+        let updated = Self.insertingLeaf(
+            newLeaf,
+            beside: anchorID,
+            direction: direction,
+            side: side,
+            splitID: splitID,
+            in: existingLayout
+        )
+        let bounds = view.windows[wIdx].layers[lIdx].bounds
+        view.windows[wIdx].layers[lIdx].layout = Self.reboundLayout(updated, to: bounds)
+        view.windows[wIdx].layers[lIdx].blocks.append(blockView)
+        view.windows[wIdx].focusedBlockID = bid
+        views[sessionID] = view
+        selectedSession = sessionID
+        selectedBlock = bid
+        return true
+    }
+
+    private func insertLocalFallbackFloating(
+        sessionID: String,
+        windowID: String,
+        bounds: KoreRect,
+        flavor: KorePanelKind,
+        panelConfig: [String: KoreJSONValue]?,
+        label: String?
+    ) -> Bool {
+        guard var view = views[sessionID],
+              let wIdx = view.windows.firstIndex(where: { $0.windowID == windowID }) else { return false }
+        let bid = "local-panel-\(UUID().uuidString.prefix(8))"
+        let lid = "local-layer-\(UUID().uuidString.prefix(8))"
+        let resolvedLabel = label?.isEmpty == false ? label! : defaultPanelLabel(for: flavor, config: panelConfig)
+        let blockView = KoreBlockView(
+            blockID: bid,
+            label: resolvedLabel,
+            flavor: flavor.flavorString,
+            hostID: host?.hostID ?? "",
+            panelConfig: panelConfig
+        )
+        let layer = KoreLayerView(
+            layerID: lid,
+            kind: .floating,
+            bounds: bounds,
+            layout: KoreViewLayoutNode(rect: bounds, blockID: bid),
+            blocks: [blockView],
+            state: nil
+        )
+        view.windows[wIdx].layers.append(layer)
+        view.windows[wIdx].focusedBlockID = bid
+        views[sessionID] = view
+        selectedSession = sessionID
+        selectedBlock = bid
+        return true
+    }
+
+    private static func insertingLeaf(
+        _ leaf: KoreViewLayoutNode,
+        beside anchorID: String,
+        direction: KoreSplitDirection,
+        side: KoreSplitSide,
+        splitID: String,
+        in node: KoreViewLayoutNode
+    ) -> KoreViewLayoutNode {
+        if node.blockID == anchorID {
+            let before = side == .before ? leaf : node
+            let after = side == .before ? node : leaf
+            return KoreViewLayoutNode(
+                rect: node.rect,
+                split: KoreViewSplit(splitID: splitID, direction: direction, ratio: 0.5, before: before, after: after)
+            )
+        }
+        guard var split = node.split else { return node }
+        split.before = insertingLeaf(leaf, beside: anchorID, direction: direction, side: side, splitID: splitID, in: split.before)
+        split.after = insertingLeaf(leaf, beside: anchorID, direction: direction, side: side, splitID: splitID, in: split.after)
+        return KoreViewLayoutNode(rect: node.rect, split: split)
     }
 
     func closeBlock(_ id: String) async {
         guard let api, let info = block(id) else { return }
         let closedLabel = !info.title.isEmpty ? info.title : (!info.label.isEmpty ? info.label : id)
+        // Optimistically remove block locally (<16ms UI feedback) with rollback on RPC error.
+        let snapshotView = views[info.sessionID]
+        let snapshotSelectedBlock = selectedBlock
+        if var view = snapshotView,
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == info.windowID }) {
+            for lIdx in view.windows[wIdx].layers.indices {
+                view.windows[wIdx].layers[lIdx].blocks.removeAll { $0.blockID == id }
+                if let layout = view.windows[wIdx].layers[lIdx].layout {
+                    let bounds = view.windows[wIdx].layers[lIdx].bounds
+                    view.windows[wIdx].layers[lIdx].layout = Self.removingBlock(id, from: layout).map {
+                        Self.reboundLayout($0, to: bounds)
+                    }
+                }
+            }
+            view.windows[wIdx].layers.removeAll { $0.kind == .floating && $0.blocks.isEmpty }
+            if view.windows[wIdx].zoomedBlockID == id { view.windows[wIdx].zoomedBlockID = nil }
+            if view.windows[wIdx].tiledZoomedBlockID == id { view.windows[wIdx].tiledZoomedBlockID = nil }
+            if view.windows[wIdx].focusedBlockID == id {
+                view.windows[wIdx].focusedBlockID = view.windows[wIdx].blockIDs.first
+            }
+            views[info.sessionID] = view
+            if selectedBlock == id {
+                selectedBlock = view.windows[wIdx].focusedBlockID ?? view.windows[wIdx].blockIDs.first
+            }
+            synchronizeTerminalStream()
+        }
+        undoCloseCount += 1
+        showUndoBanner(label: closedLabel)
+
+        if id.hasPrefix("local-panel-") {
+            return
+        }
         do {
             if let stream = terminalStream,
                (try? await stream.callControl(method: "block.close",
                                               payload: ["session_id": .string(info.sessionID),
                                                         "block_id": .string(id),
                                                         "undoable": .bool(true)])) != nil {
-                undoCloseCount += 1
-                showUndoBanner(label: closedLabel)
+                // Confirmed via WS control plane
             } else {
                 try await api.closeBlock(session: info.sessionID, block: id, undoable: true)
-                undoCloseCount += 1
-                showUndoBanner(label: closedLabel)
             }
         } catch {
+            // Rollback optimistic removal on error.
+            if let snapshotView { views[info.sessionID] = snapshotView }
+            selectedBlock = snapshotSelectedBlock
+            undoCloseCount = max(0, undoCloseCount - 1)
+            dismissUndoBanner()
             self.error = Self.message(error)
         }
         await readView(info.sessionID)
     }
 
-    /// `session.zoom_block`, toggling the pane's zoom.
+    /// `session.zoom_block`, toggling the pane's zoom optimistically (<16ms).
     func zoom(block id: String?) async {
         guard let api, let id, let info = block(id) else { return }
+        let snapshotView = views[info.sessionID]
+        if var view = snapshotView,
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == info.windowID }) {
+            let currentlyZoomed = (view.windows[wIdx].zoomedBlockID == id || view.windows[wIdx].tiledZoomedBlockID == id)
+            if currentlyZoomed {
+                if view.windows[wIdx].zoomedBlockID == id { view.windows[wIdx].zoomedBlockID = nil }
+                if view.windows[wIdx].tiledZoomedBlockID == id { view.windows[wIdx].tiledZoomedBlockID = nil }
+            } else {
+                view.windows[wIdx].zoomedBlockID = id
+                if info.layerKind == .tiled {
+                    view.windows[wIdx].tiledZoomedBlockID = id
+                }
+            }
+            views[info.sessionID] = view
+        }
         do {
             try await api.zoom(session: info.sessionID, block: id)
         } catch {
+            if let snapshotView { views[info.sessionID] = snapshotView }
             self.error = Self.message(error)
         }
         await readView(info.sessionID)
@@ -949,35 +1362,88 @@ final class WorkspaceModel: ObservableObject {
         return nil
     }
 
-    /// `session.float_block`: Rex floats a pane in a centred layer.
+    /// `session.float_block`: Rex floats a pane in a centred layer (optimistic <16ms).
     func float(block id: String) async {
         guard let api, let info = block(id) else { return }
+        let floatBounds = KoreRect(x: 0.2, y: 0.15, w: 0.6, h: 0.65)
+        let snapshotView = views[info.sessionID]
+        if var view = snapshotView,
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == info.windowID }),
+           let srcLIdx = view.windows[wIdx].layers.firstIndex(where: { $0.blocks.contains(where: { $0.blockID == id }) }),
+           let blockObj = view.windows[wIdx].layers[srcLIdx].blocks.first(where: { $0.blockID == id }) {
+            view.windows[wIdx].layers[srcLIdx].blocks.removeAll { $0.blockID == id }
+            if let layout = view.windows[wIdx].layers[srcLIdx].layout {
+                let bounds = view.windows[wIdx].layers[srcLIdx].bounds
+                view.windows[wIdx].layers[srcLIdx].layout = Self.removingBlock(id, from: layout).map {
+                    Self.reboundLayout($0, to: bounds)
+                }
+            }
+            let newLayer = KoreLayerView(
+                layerID: "optimistic-float-\(id)",
+                kind: .floating,
+                bounds: floatBounds,
+                layout: KoreViewLayoutNode(rect: floatBounds, blockID: id),
+                blocks: [blockObj],
+                state: nil
+            )
+            view.windows[wIdx].layers.append(newLayer)
+            view.windows[wIdx].focusedBlockID = id
+            views[info.sessionID] = view
+        }
         do {
-            try await api.floatBlock(session: info.sessionID, block: id, bounds: KoreRect(x: 0.2, y: 0.15, w: 0.6, h: 0.65))
+            try await api.floatBlock(session: info.sessionID, block: id, bounds: floatBounds)
         } catch {
+            if let snapshotView { views[info.sessionID] = snapshotView }
             self.error = Self.message(error)
         }
         await readView(info.sessionID)
     }
 
-    /// `session.unfloat_block`: docks a floating pane back into the tiled layout
-    /// (falls back to `session.move_block` onto a tiled anchor on daemons without
-    /// a dedicated `session.unfloat_block` method).
+    /// `session.unfloat_block`: docks a floating pane back into the tiled layout (optimistic <16ms).
     func unfloat(block id: String) async {
         guard let api, let info = block(id) else { return }
+        let snapshotView = views[info.sessionID]
+        if var view = snapshotView,
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == info.windowID }),
+           let floatIdx = view.windows[wIdx].layers.firstIndex(where: { $0.kind == .floating && $0.blocks.contains(where: { $0.blockID == id }) }),
+           let blockObj = view.windows[wIdx].layers[floatIdx].blocks.first(where: { $0.blockID == id }) {
+            view.windows[wIdx].layers[floatIdx].blocks.removeAll { $0.blockID == id }
+            if view.windows[wIdx].layers[floatIdx].blocks.isEmpty {
+                view.windows[wIdx].layers.remove(at: floatIdx)
+            } else if let layout = view.windows[wIdx].layers[floatIdx].layout {
+                let b = view.windows[wIdx].layers[floatIdx].bounds
+                view.windows[wIdx].layers[floatIdx].layout = Self.removingBlock(id, from: layout).map { Self.reboundLayout($0, to: b) }
+            }
+            if let tiledIdx = view.windows[wIdx].layers.firstIndex(where: { $0.kind == .tiled }) {
+                view.windows[wIdx].layers[tiledIdx].blocks.append(blockObj)
+                let newLeaf = KoreViewLayoutNode(rect: .full, blockID: id)
+                if let existing = view.windows[wIdx].layers[tiledIdx].layout {
+                    let combined = KoreViewLayoutNode(
+                        rect: .full,
+                        split: KoreViewSplit(splitID: "optimistic-dock-\(id)", direction: .horizontal, ratio: 0.5, before: existing, after: newLeaf)
+                    )
+                    view.windows[wIdx].layers[tiledIdx].layout = Self.reboundLayout(combined, to: .full)
+                } else {
+                    view.windows[wIdx].layers[tiledIdx].layout = newLeaf
+                }
+            }
+            views[info.sessionID] = view
+        }
         do {
             try await api.unfloatBlock(session: info.sessionID, block: id)
         } catch KoreAPIError.server(status: 404, _), KoreAPIError.server(status: 400, _) {
-            let window = views[info.sessionID]?.windows.first { $0.windowID == info.windowID }
+            let window = snapshotView?.windows.first { $0.windowID == info.windowID }
             if let tiledAnchor = window?.layers.first(where: { $0.kind == .tiled })?.layout?.blockIDs.first {
                 do {
                     try await api.moveBlock(session: info.sessionID, block: id, anchor: tiledAnchor,
                                             direction: .horizontal, side: .after)
                 } catch {
+                    if let snapshotView { views[info.sessionID] = snapshotView }
                     self.error = Self.message(error)
                 }
             }
         } catch {
+            if let snapshotView { views[info.sessionID] = snapshotView }
             self.error = Self.message(error)
         }
         await readView(info.sessionID)
@@ -1048,34 +1514,104 @@ final class WorkspaceModel: ObservableObject {
         return node
     }
 
-    /// `session.raise_layer`: brings a floating layer to the front.
+    /// Optimistically removes `blockID` from a layout tree, collapsing its parent split.
+    nonisolated static func removingBlock(_ blockID: String, from node: KoreViewLayoutNode) -> KoreViewLayoutNode? {
+        if node.blockID == blockID { return nil }
+        guard var split = node.split else { return node }
+        let before = removingBlock(blockID, from: split.before)
+        let after = removingBlock(blockID, from: split.after)
+        switch (before, after) {
+        case (nil, nil): return nil
+        case (let b?, nil): return b
+        case (nil, let a?): return a
+        case (let b?, let a?):
+            var copy = node
+            split.before = b
+            split.after = a
+            copy.split = split
+            return copy
+        }
+    }
+
+    /// Optimistically updates split `splitID`'s ratio inside a layout tree.
+    nonisolated static func updatingSplitRatio(_ splitID: String, ratio: Double, in node: KoreViewLayoutNode) -> KoreViewLayoutNode {
+        guard var split = node.split else { return node }
+        var copy = node
+        if split.splitID == splitID {
+            split.ratio = ratio
+        } else {
+            split.before = updatingSplitRatio(splitID, ratio: ratio, in: split.before)
+            split.after = updatingSplitRatio(splitID, ratio: ratio, in: split.after)
+        }
+        copy.split = split
+        return copy
+    }
+
+    /// `session.raise_layer`: brings a floating layer to the front (optimistic <16ms).
     func raiseLayer(session: String, layer layerID: String) async {
         guard let api else { return }
+        let snapshotView = views[session]
+        if var view = snapshotView {
+            for wIdx in view.windows.indices {
+                if let lIdx = view.windows[wIdx].layers.firstIndex(where: { $0.layerID == layerID }) {
+                    let layer = view.windows[wIdx].layers.remove(at: lIdx)
+                    view.windows[wIdx].layers.append(layer)
+                }
+            }
+            views[session] = view
+        }
         do {
             try await api.raiseLayer(session: session, layer: layerID)
         } catch {
+            if let snapshotView { views[session] = snapshotView }
             self.error = Self.message(error)
         }
         await readView(session)
     }
 
-    /// `session.lower_layer`: sends a floating layer behind other floating layers.
+    /// `session.lower_layer`: sends a floating layer behind other floating layers (optimistic <16ms).
     func lowerLayer(session: String, layer layerID: String) async {
         guard let api else { return }
+        let snapshotView = views[session]
+        if var view = snapshotView {
+            for wIdx in view.windows.indices {
+                if let lIdx = view.windows[wIdx].layers.firstIndex(where: { $0.layerID == layerID }) {
+                    let layer = view.windows[wIdx].layers.remove(at: lIdx)
+                    let insertIdx = view.windows[wIdx].layers.firstIndex(where: { $0.kind == .floating }) ?? view.windows[wIdx].layers.count
+                    view.windows[wIdx].layers.insert(layer, at: insertIdx)
+                }
+            }
+            views[session] = view
+        }
         do {
             try await api.lowerLayer(session: session, layer: layerID)
         } catch {
+            if let snapshotView { views[session] = snapshotView }
             self.error = Self.message(error)
         }
         await readView(session)
     }
 
-    /// `session.set_layer_state`: minimizes or restores a floating layer.
+    /// `session.set_layer_state`: minimizes or restores a floating layer (optimistic <16ms).
     func setLayerState(session: String, layer layerID: String, state: KoreLayerState, focus: Bool = false) async {
         guard let api else { return }
+        let snapshotView = views[session]
+        if var view = snapshotView {
+            for wIdx in view.windows.indices {
+                if let lIdx = view.windows[wIdx].layers.firstIndex(where: { $0.layerID == layerID }) {
+                    view.windows[wIdx].layers[lIdx].state = (state == .minimized) ? .minimized : nil
+                    if focus, let firstBlock = view.windows[wIdx].layers[lIdx].blocks.first?.blockID {
+                        view.windows[wIdx].focusedBlockID = firstBlock
+                        selectedBlock = firstBlock
+                    }
+                }
+            }
+            views[session] = view
+        }
         do {
             try await api.setLayerState(session: session, layer: layerID, state: state, focus: focus)
         } catch {
+            if let snapshotView { views[session] = snapshotView }
             self.error = Self.message(error)
         }
         await readView(session)
@@ -1352,18 +1888,28 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Moves the divider of split `id` to `ratio` (the share of its first
-    /// child) with `session.resize_pane`, naming a block on each side.
+    /// child) with `session.resize_pane`, naming a block on each side (optimistic <16ms).
     @discardableResult
     func resizeSplit(id: String, ratio: Double) async -> Bool {
         guard let api, let session = selectedSession, let window = selectedWindow else { return false }
-        for layer in window.layers {
+        for (lIdx, layer) in window.layers.enumerated() {
             guard let root = layer.layout, let split = Self.split(id, in: root),
                   let before = split.before.blockIDs.last, let after = split.after.blockIDs.first else { continue }
+            let snapshotView = views[session]
+            if var view = snapshotView,
+               let wIdx = view.windows.firstIndex(where: { $0.windowID == window.windowID }),
+               lIdx < view.windows[wIdx].layers.count,
+               let currentLayout = view.windows[wIdx].layers[lIdx].layout {
+                let updated = Self.updatingSplitRatio(id, ratio: ratio, in: currentLayout)
+                view.windows[wIdx].layers[lIdx].layout = Self.reboundLayout(updated, to: view.windows[wIdx].layers[lIdx].bounds)
+                views[session] = view
+            }
             do {
                 try await api.resizePane(session: session, direction: split.direction, before: before, after: after, ratio: ratio)
                 await readView(session)
                 return true
             } catch {
+                if let snapshotView { views[session] = snapshotView }
                 self.error = Self.message(error)
                 return false
             }
@@ -1434,20 +1980,36 @@ final class WorkspaceModel: ObservableObject {
             }
             return win?.label ?? "标签页"
         }()
+        let snapshotView = views[tab.sessionID]
+        let snapshotSelectedBlock = selectedBlock
+        if var view = snapshotView,
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == tab.windowID }) {
+            view.windows.remove(at: wIdx)
+            if view.activeWindowID == tab.windowID {
+                let nextWin = view.windows.indices.contains(wIdx) ? view.windows[wIdx] : view.windows.last
+                view.activeWindowID = nextWin?.windowID
+            }
+            views[tab.sessionID] = view
+            reconcileSelection()
+        }
+        undoCloseCount += 1
+        showUndoBanner(label: closedLabel)
+
         do {
             if let stream = terminalStream,
                (try? await stream.callControl(method: "session.close_window",
                                               payload: ["session_id": .string(tab.sessionID),
                                                         "window_id": .string(tab.windowID),
                                                         "undoable": .bool(true)])) != nil {
-                undoCloseCount += 1
-                showUndoBanner(label: closedLabel)
+                // Confirmed via WS control plane
             } else {
                 try await api.closeWindow(session: tab.sessionID, window: tab.windowID, undoable: true)
-                undoCloseCount += 1
-                showUndoBanner(label: closedLabel)
             }
         } catch {
+            if let snapshotView { views[tab.sessionID] = snapshotView }
+            selectedBlock = snapshotSelectedBlock
+            undoCloseCount = max(0, undoCloseCount - 1)
+            dismissUndoBanner()
             self.error = Self.message(error)
         }
         await readView(tab.sessionID)
@@ -1456,25 +2018,38 @@ final class WorkspaceModel: ObservableObject {
     func closeSession(_ session: String) async {
         guard let api else { return }
         let closedLabel = sessionLabel(session)
+        let snapshotList = sessionList
+        let snapshotViews = views
+        let snapshotSelectedSession = selectedSession
+        let snapshotSelectedBlock = selectedBlock
+        sessionList.removeAll { $0.sessionID == session }
+        views.removeValue(forKey: session)
+        reconcileSelection()
+        undoCloseCount += 1
+        showUndoBanner(label: closedLabel)
+
         do {
             if let stream = terminalStream,
                (try? await stream.callControl(method: "session.destroy",
                                               payload: ["session_id": .string(session),
                                                         "undoable": .bool(true)])) != nil {
-                undoCloseCount += 1
-                showUndoBanner(label: closedLabel)
+                // Confirmed via WS control plane
             } else {
                 try await api.destroySession(session, undoable: true)
-                undoCloseCount += 1
-                showUndoBanner(label: closedLabel)
             }
         } catch {
+            sessionList = snapshotList
+            views = snapshotViews
+            selectedSession = snapshotSelectedSession
+            selectedBlock = snapshotSelectedBlock
+            undoCloseCount = max(0, undoCloseCount - 1)
+            dismissUndoBanner()
             self.error = Self.message(error)
         }
         if let list = try? await api.sessions() { applySessionList(list) }
     }
 
-    /// Move Tab Up/Down: `session.move_window` one step.
+    /// Move Tab Up/Down: `session.move_window` one step (optimistic <16ms).
     func moveTab(_ tab: KoreTabRef, by step: Int) {
         let ids = windows(in: tab.sessionID).map(\.windowID)
         guard let index = ids.firstIndex(of: tab.windowID) else { return }
@@ -1482,14 +2057,28 @@ final class WorkspaceModel: ObservableObject {
         guard ids.indices.contains(target) else { return }
         // Before the window that will follow it; nil puts it last.
         let before: String? = step < 0 ? ids[target] : (target + 1 < ids.count ? ids[target + 1] : nil)
+        if var view = views[tab.sessionID],
+           let fromIdx = view.windows.firstIndex(where: { $0.windowID == tab.windowID }) {
+            let item = view.windows.remove(at: fromIdx)
+            view.windows.insert(item, at: min(max(0, target), view.windows.count))
+            views[tab.sessionID] = view
+        }
         mutate(tab.sessionID) { try await $0.moveWindow(session: tab.sessionID, window: tab.windowID, before: before) }
     }
 
     /// Reorders `tab` before `target` (same session) or transfers it into `target.sessionID`
-    /// and places it before `target.windowID` (cross-session drag & drop).
+    /// and places it before `target.windowID` (cross-session drag & drop, optimistic <16ms).
     func dropTab(_ source: KoreTabRef, onto target: KoreTabRef) {
         guard source != target else { return }
         if source.sessionID == target.sessionID {
+            if var view = views[source.sessionID],
+               let fromIdx = view.windows.firstIndex(where: { $0.windowID == source.windowID }),
+               let toIdx = view.windows.firstIndex(where: { $0.windowID == target.windowID }) {
+                let item = view.windows.remove(at: fromIdx)
+                let adjusted = fromIdx < toIdx ? max(0, toIdx - 1) : toIdx
+                view.windows.insert(item, at: min(adjusted, view.windows.count))
+                views[source.sessionID] = view
+            }
             mutate(source.sessionID) { try await $0.moveWindow(session: source.sessionID, window: source.windowID, before: target.windowID) }
         } else {
             mutate(source.sessionID) { [weak self] api in
@@ -1547,7 +2136,8 @@ final class WorkspaceModel: ObservableObject {
     func tabProgress(for tab: KoreTabRef) -> KoreTerminalProgressState? {
         guard let win = window(tab) else { return nil }
         for bid in win.blockIDs {
-            if let prog = terminalPanes[bid]?.progress, let state = prog.state, state != .remove {
+            let prog = livePanes.entry(for: bid).progress
+            if let state = prog.state, state != .remove {
                 return prog
             }
         }
@@ -1558,7 +2148,7 @@ final class WorkspaceModel: ObservableObject {
     func tabExitCode(for tab: KoreTabRef) -> Int32? {
         guard let win = window(tab) else { return nil }
         for bid in win.blockIDs {
-            if let prompt = terminalPanes[bid]?.lastSemanticPrompt,
+            if let prompt = livePanes.entry(for: bid).lastSemanticPrompt,
                prompt.kind == .commandEnd, prompt.hasExitCode {
                 return prompt.exitCode
             }
@@ -1571,31 +2161,54 @@ final class WorkspaceModel: ObservableObject {
         if mutedTabs.contains(tab) { return false }
         if unreadTabs.contains(tab) { return true }
         guard selectedTab != tab, let win = window(tab) else { return false }
-        return win.blockIDs.contains { terminalPanes[$0]?.notifications.isEmpty == false }
+        return win.blockIDs.contains { livePanes.entry(for: $0).hasNotifications }
     }
 
-    /// Move Session Up/Down: `session.move` one step.
+    /// Move Session Up/Down: `session.move` one step (optimistic <16ms).
     func moveSession(_ session: String, by step: Int) {
         let ids = sessions
         guard let index = ids.firstIndex(of: session), ids.indices.contains(index + step) else { return }
         let target = index + step
         let before: String? = step < 0 ? ids[target] : (target + 1 < ids.count ? ids[target + 1] : nil)
+        let moved = sessionList.remove(at: index)
+        sessionList.insert(moved, at: min(max(0, target), sessionList.count))
         mutate(nil, refreshList: true) { try await $0.moveSession(session, before: before) }
     }
 
-    /// Rename Pane: `session.set_block_label`; empty restores the default.
+    /// Rename Pane: `session.set_block_label`; empty restores the default (optimistic <16ms).
     func renameBlock(_ id: String, title: String) async {
         guard let info = block(id) else { return }
+        if var view = views[info.sessionID],
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == info.windowID }) {
+            for lIdx in view.windows[wIdx].layers.indices {
+                if let bIdx = view.windows[wIdx].layers[lIdx].blocks.firstIndex(where: { $0.blockID == id }) {
+                    view.windows[wIdx].layers[lIdx].blocks[bIdx].label = title
+                }
+            }
+            views[info.sessionID] = view
+        }
         mutate(info.sessionID) { try await $0.setLabel(session: info.sessionID, block: id, label: title) }
     }
 
-    /// Rename Tab: `session.set_window_label`; empty restores the default.
+    /// Rename Tab: `session.set_window_label`; empty restores the default (optimistic <16ms).
     func renameTab(_ tab: KoreTabRef, title: String) {
+        if var view = views[tab.sessionID],
+           let wIdx = view.windows.firstIndex(where: { $0.windowID == tab.windowID }) {
+            view.windows[wIdx].label = title
+            views[tab.sessionID] = view
+        }
         mutate(tab.sessionID) { try await $0.setLabel(session: tab.sessionID, window: tab.windowID, label: title) }
     }
 
-    /// Rename Session: `session.set_label`; empty restores the server's.
+    /// Rename Session: `session.set_label`; empty restores the server's (optimistic <16ms).
     func renameSession(_ session: String, title: String) {
+        if let idx = sessionList.firstIndex(where: { $0.sessionID == session }) {
+            sessionList[idx].label = title
+        }
+        if var view = views[session] {
+            view.label = title
+            views[session] = view
+        }
         mutate(session, refreshList: true) { try await $0.setLabel(session: session, label: title) }
     }
 
@@ -1792,11 +2405,11 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func dismissNotification(_ notification: KoreTerminalNotification) {
-        terminalNotifications.removeAll { $0.id == notification.id }
+        livePanes.dismissNotification(notification)
     }
 
     func terminalPane(for blockID: String) -> KoreTerminalPaneState? {
-        terminalPanes[blockID]
+        livePanes.paneState(for: blockID)
     }
 
     /// The per-frame state (grid, selection) of a tracked engine pane. Not
@@ -1824,27 +2437,16 @@ final class WorkspaceModel: ObservableObject {
         }
         terminalObservers = [
             stream.$state.sink { [weak self, weak stream] state in
-                guard self?.terminalStream === stream else { return }
-                self?.terminalState = state
-                if case .failed = state {
-                    self?.terminalShouldRetry = true
-                } else if case .open = state {
-                    self?.terminalShouldRetry = false
-                }
+                guard let self, self.terminalStream === stream else { return }
+                self.livePanes.updateStreamState(state)
             },
             stream.$panes.sink { [weak self, weak stream] panes in
                 guard let self, self.terminalStream === stream else { return }
-                // Assigning a @Published value fires even when it is equal.
-                if self.terminalPanes != panes { self.terminalPanes = panes }
-                let merged = Array(panes.values
-                    .flatMap(\.notifications)
-                    .sorted { $0.date > $1.date }
-                    .prefix(32))
-                if self.terminalNotifications != merged { self.terminalNotifications = merged }
+                self.livePanes.syncPanes(panes)
             },
             stream.$lastRTTms.sink { [weak self, weak stream] rtt in
-                guard self?.terminalStream === stream else { return }
-                self?.terminalRTTms = rtt
+                guard let self, self.terminalStream === stream else { return }
+                self.telemetry.updateRTT(rtt)
             }
         ]
         synchronizeTerminalStream()
@@ -1857,7 +2459,9 @@ final class WorkspaceModel: ObservableObject {
     /// selected pane gets the daemon's priority tier.
     private func synchronizeTerminalStream() {
         guard connected, let terminalStream else { return }
-        let tracked = selectedWindow?.blockIDs ?? []
+        // Only track `.terminal` blocks on the VT/PTY stream; non-terminal panels (`file`, `browser`)
+        // have zero PTYs and must never open terminal streams.
+        let tracked = (selectedWindow?.blockIDs ?? []).filter { block($0)?.panelKind == .terminal }
         let known = Set(views.values.flatMap { $0.windows.flatMap(\.blockIDs) })
         terminalSizes = terminalSizes.filter { known.contains($0.key) }
         #if os(iOS)
@@ -1867,7 +2471,8 @@ final class WorkspaceModel: ObservableObject {
         for id in tracked {
             if let size = terminalSizes[id] { terminalStream.reportViewportSize(blockID: id, cols: size.cols, rows: size.rows) }
         }
-        terminalStream.select(block: selectedBlock)
+        let activeTerminalBlock = selectedBlock.flatMap { block($0)?.panelKind == .terminal ? $0 : nil }
+        terminalStream.select(block: activeTerminalBlock)
     }
 
     /// Keeps the selection on something that exists: the selected session,

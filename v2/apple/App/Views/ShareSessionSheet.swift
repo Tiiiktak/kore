@@ -47,10 +47,11 @@ enum KoreShareMode: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    @MainActor
     var title: String {
         switch self {
-        case .readOnly: return "只读观看"
-        case .collaborate: return "协作控制"
+        case .readOnly: return SettingsL10n.tr("share.mode.readonly")
+        case .collaborate: return SettingsL10n.tr("share.mode.collab")
         }
     }
 
@@ -61,10 +62,11 @@ enum KoreShareMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    @MainActor
     var subtitle: String {
         switch self {
-        case .readOnly: return "访问者仅可实时查看终端输出与导出记录"
-        case .collaborate: return "请求协作控制权限（受限于守护进程策略）"
+        case .readOnly: return SettingsL10n.tr("share.mode.readonly_desc")
+        case .collaborate: return SettingsL10n.tr("share.mode.collab_desc")
         }
     }
 }
@@ -77,12 +79,13 @@ enum KoreShareTTL: UInt64, CaseIterable, Identifiable, Sendable {
 
     var id: UInt64 { rawValue }
 
+    @MainActor
     var title: String {
         switch self {
-        case .fifteenMinutes: return "15 分钟"
-        case .oneHour: return "1 小时"
-        case .twentyFourHours: return "24 小时"
-        case .sevenDays: return "7 天"
+        case .fifteenMinutes: return SettingsL10n.tr("share.ttl.15m")
+        case .oneHour: return SettingsL10n.tr("share.ttl.1h")
+        case .twentyFourHours: return SettingsL10n.tr("share.ttl.24h")
+        case .sevenDays: return SettingsL10n.tr("share.ttl.7d")
         }
     }
 }
@@ -133,7 +136,7 @@ private actor KoreShareAPIClient {
         let data = try await http.send(path: path)
         let resp = try JSONDecoder().decode(Resp.self, from: data)
         guard resp.ok else {
-            throw KoreAPIError.rejected(message: resp.error ?? "获取分享列表失败")
+            throw KoreAPIError.rejected(message: resp.error ?? "")
         }
         return resp.shares ?? []
     }
@@ -159,7 +162,7 @@ private actor KoreShareAPIClient {
             "scope": scope,
             "mode": "terminal",
             "ttl_s": ttlSeconds,
-            "label": label
+            "label": label,
         ]
         if let sessionID, !sessionID.isEmpty { payload["session_id"] = sessionID }
         if let blockID, !blockID.isEmpty { payload["block_id"] = blockID }
@@ -168,7 +171,7 @@ private actor KoreShareAPIClient {
         let data = try await http.send(path: "/api/v2/shares", method: "POST", body: body)
         let resp = try JSONDecoder().decode(Resp.self, from: data)
         guard resp.ok, let record = resp.share, let token = record.token, !token.isEmpty else {
-            throw KoreAPIError.rejected(message: resp.error ?? "生成分享链接失败")
+            throw KoreAPIError.rejected(message: resp.error ?? "")
         }
 
         let shareURL: String
@@ -191,24 +194,29 @@ private actor KoreShareAPIClient {
         let data = try await http.send(path: "/api/v2/shares/revoke", method: "POST", body: body)
         let resp = try JSONDecoder().decode(Resp.self, from: data)
         guard resp.ok else {
-            throw KoreAPIError.rejected(message: resp.error ?? "吊销分享链接失败")
+            throw KoreAPIError.rejected(message: resp.error ?? "")
         }
     }
 }
 
-// MARK: - Share Session Sheet (macOS 15+ & iOS 26+ Liquid Glass)
+// MARK: - Share Session Sheet (100% Bilingual, Sliding Pickers & Compact Window Fit)
 
 struct ShareSessionSheet: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject private var lang = SettingsLanguageStore.shared
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var sessionID: String? = nil
     var blockID: String? = nil
     var sessionTitle: String? = nil
     var nodeIP: String = ""
     var onClose: (() -> Void)? = nil
+
+    @Namespace private var modeNamespace
+    @Namespace private var ttlNamespace
 
     @State private var selectedMode: KoreShareMode = .readOnly
     @State private var selectedTTL: KoreShareTTL = .oneHour
@@ -249,7 +257,7 @@ struct ShareSessionSheet: View {
         if let sid = resolvedSessionID {
             return model.sessionLabel(sid)
         }
-        return "当前会话"
+        return SettingsL10n.tr("share.current_session")
     }
 
     private var activeEndpoint: KoreEndpoint? {
@@ -295,8 +303,9 @@ struct ShareSessionSheet: View {
             }
             .koreScrollEdgeSoft(.vertical)
         }
+        .id("share-sheet-lang-\(lang.resolvedLanguageCode)")
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 500, minHeight: 520, idealHeight: 620)
+        .frame(minWidth: 440, idealWidth: 500, minHeight: 420, idealHeight: 580)
         #endif
         .background(theme.canvasBackground)
         .onAppear {
@@ -315,7 +324,7 @@ struct ShareSessionSheet: View {
                 .background(Color.accentColor.opacity(0.12), in: Circle())
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("分享会话链接")
+                Text(SettingsL10n.tr("share.title"))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
                 Text(resolvedTitle)
@@ -332,18 +341,18 @@ struct ShareSessionSheet: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .rotationEffect(.degrees(loadingShares ? 360 : 0))
+                        .rotationEffect(.degrees(loadingShares && !reduceMotion ? 360 : 0))
                         .animation(
-                            loadingShares ? .linear(duration: 0.85).repeatForever(autoreverses: false) : .default,
+                            loadingShares && !reduceMotion ? .linear(duration: 0.85).repeatForever(autoreverses: false) : .default,
                             value: loadingShares
                         )
                         .frame(width: 28, height: 28)
                         .background(ShellColors.chromeControl(colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                 .foregroundStyle(theme.primaryText)
-                .help("刷新分享列表")
+                .help(SettingsL10n.tr("share.refresh"))
 
                 Button {
                     if let onClose {
@@ -358,9 +367,9 @@ struct ShareSessionSheet: View {
                         .background(ShellColors.chromeControl(colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
                 .foregroundStyle(theme.secondaryText)
-                .help("关闭")
+                .help(SettingsL10n.tr("share.close"))
             }
         }
     }
@@ -369,9 +378,8 @@ struct ShareSessionSheet: View {
 
     private var createShareSection: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Mode Picker (calm non-glass segmented capsule track inside native sheet)
             VStack(alignment: .leading, spacing: 6) {
-                Text("访问权限")
+                Text(SettingsL10n.tr("share.access_level"))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
 
@@ -379,7 +387,7 @@ struct ShareSessionSheet: View {
                     ForEach(KoreShareMode.allCases) { mode in
                         let selected = selectedMode == mode
                         Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.04)) {
                                 selectedMode = mode
                             }
                         } label: {
@@ -392,12 +400,16 @@ struct ShareSessionSheet: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 32)
                             .foregroundStyle(selected ? Color.white : theme.primaryText)
-                            .background(
-                                Capsule().fill(selected ? Color.accentColor : Color.clear)
-                            )
+                            .background {
+                                if selected {
+                                    Capsule()
+                                        .fill(Color.accentColor)
+                                        .matchedGeometryEffect(id: "share-mode-pill", in: modeNamespace)
+                                }
+                            }
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
                     }
                 }
                 .padding(3)
@@ -409,9 +421,8 @@ struct ShareSessionSheet: View {
                     .foregroundStyle(theme.tertiaryText)
             }
 
-            // Expiry TTL Picker
             VStack(alignment: .leading, spacing: 6) {
-                Text("有效期")
+                Text(SettingsL10n.tr("share.expiry"))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
 
@@ -419,7 +430,7 @@ struct ShareSessionSheet: View {
                     ForEach(KoreShareTTL.allCases) { ttl in
                         let selected = selectedTTL == ttl
                         Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.04)) {
                                 selectedTTL = ttl
                             }
                         } label: {
@@ -428,12 +439,16 @@ struct ShareSessionSheet: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 28)
                                 .foregroundStyle(selected ? Color.white : theme.primaryText)
-                                .background(
-                                    Capsule().fill(selected ? Color.accentColor : Color.clear)
-                                )
+                                .background {
+                                    if selected {
+                                        Capsule()
+                                            .fill(Color.accentColor)
+                                            .matchedGeometryEffect(id: "share-ttl-pill", in: ttlNamespace)
+                                    }
+                                }
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.97))
                     }
                 }
                 .padding(3)
@@ -441,9 +456,8 @@ struct ShareSessionSheet: View {
                 .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
             }
 
-            // Optional label
             VStack(alignment: .leading, spacing: 6) {
-                Text("备注标签（可选）")
+                Text(SettingsL10n.tr("share.label_title"))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
 
@@ -451,7 +465,7 @@ struct ShareSessionSheet: View {
                     Image(systemName: "tag")
                         .font(.system(size: 11.5))
                         .foregroundStyle(theme.tertiaryText)
-                    TextField("例如：PR 联调观察、日志排查…", text: $labelInput)
+                    TextField(SettingsL10n.tr("share.label_placeholder"), text: $labelInput)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.primaryText)
@@ -468,7 +482,6 @@ struct ShareSessionSheet: View {
                 )
             }
 
-            // Generate CTA Button (solid accent Capsule — always visible inside native sheet)
             Button {
                 Task { await createShareLink() }
             } label: {
@@ -481,7 +494,7 @@ struct ShareSessionSheet: View {
                         Image(systemName: "link")
                             .font(.system(size: 13, weight: .semibold))
                     }
-                    Text(creatingShare ? "正在生成…" : "生成分享链接")
+                    Text(creatingShare ? SettingsL10n.tr("share.generating") : SettingsL10n.tr("share.generate"))
                         .font(.system(size: 13.5, weight: .semibold))
                 }
                 .foregroundStyle(Color.white)
@@ -490,7 +503,7 @@ struct ShareSessionSheet: View {
                 .background(Color.accentColor, in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.98))
             .opacity((creatingShare || activeEndpoint == nil || resolvedBlockID == nil) ? 0.5 : 1)
             .disabled(creatingShare || activeEndpoint == nil || resolvedBlockID == nil)
         }
@@ -513,7 +526,7 @@ struct ShareSessionSheet: View {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(.green)
-                Text("分享链接已生成")
+                Text(SettingsL10n.tr("share.generated_title"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
                 Spacer()
@@ -528,7 +541,6 @@ struct ShareSessionSheet: View {
             }
 
             HStack(alignment: .center, spacing: 14) {
-                // Cached CoreImage CIQRCodeGenerator QR code (computed once on create, never in body)
                 if let qrImage = generatedQRImage {
                     qrImage
                         .interpolation(.none)
@@ -570,7 +582,7 @@ struct ShareSessionSheet: View {
                             HStack(spacing: 5) {
                                 Image(systemName: copiedGeneratedURL ? "checkmark" : "doc.on.doc")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                Text(copiedGeneratedURL ? "已复制" : "复制链接")
+                                Text(copiedGeneratedURL ? SettingsL10n.tr("share.copied") : SettingsL10n.tr("share.copy_link"))
                                     .font(.system(size: 12, weight: .semibold))
                             }
                             .foregroundStyle(Color.white)
@@ -579,14 +591,14 @@ struct ShareSessionSheet: View {
                             .background(copiedGeneratedURL ? Color.green : Color.accentColor, in: Capsule())
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.96))
 
                         if let shareURLObj = URL(string: url) {
                             ShareLink(item: shareURLObj) {
                                 HStack(spacing: 4) {
                                     Image(systemName: "square.and.arrow.up")
                                         .font(.system(size: 11.5, weight: .semibold))
-                                    Text("系统分享")
+                                    Text(SettingsL10n.tr("share.system_share"))
                                         .font(.system(size: 12, weight: .medium))
                                 }
                                 .foregroundStyle(theme.primaryText)
@@ -596,7 +608,7 @@ struct ShareSessionSheet: View {
                                 .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
                                 .contentShape(Capsule())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.96))
                         }
                     }
                 }
@@ -613,14 +625,16 @@ struct ShareSessionSheet: View {
         )
     }
 
-    // MARK: - Active Shares List with Live Expiry & 1-Click Revoke
+    // MARK: - Active Shares List
 
     private var activeSharesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("当前有效分享 (\(activeShares.count))")
+                Text(SettingsL10n.tr("share.active_title", activeShares.count))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: Double(activeShares.count)))
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: activeShares.count)
                 Spacer()
                 if loadingShares {
                     ProgressView()
@@ -633,12 +647,12 @@ struct ShareSessionSheet: View {
                     Image(systemName: "link")
                         .font(.system(size: 20))
                         .foregroundStyle(theme.tertiaryText.opacity(0.6))
-                    Text("暂无有效分享链接")
+                    Text(SettingsL10n.tr("share.active_empty"))
                         .font(.system(size: 12))
                         .foregroundStyle(theme.tertiaryText)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
+                .padding(.vertical, 22)
                 .background(
                     theme.cardBackground.opacity(colorScheme == .dark ? 0.45 : 0.7),
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -679,7 +693,7 @@ struct ShareSessionSheet: View {
                         .foregroundStyle(theme.primaryText)
                         .lineLimit(1)
 
-                    Text(share.isWriteScope ? "协作" : "只读")
+                    Text(share.isWriteScope ? SettingsL10n.tr("share.badge.collab") : SettingsL10n.tr("share.badge.readonly"))
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(share.isWriteScope ? Color.orange : theme.accent)
                         .padding(.horizontal, 6)
@@ -713,7 +727,7 @@ struct ShareSessionSheet: View {
                         Image(systemName: "trash")
                             .font(.system(size: 11, weight: .semibold))
                     }
-                    Text("吊销")
+                    Text(SettingsL10n.tr("share.revoke"))
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(Color.red)
@@ -723,7 +737,7 @@ struct ShareSessionSheet: View {
                 .overlay(Capsule().strokeBorder(Color.red.opacity(0.28), lineWidth: 0.5))
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.95))
             .disabled(isRevoking)
         }
         .padding(.horizontal, 12)
@@ -764,7 +778,7 @@ struct ShareSessionSheet: View {
 
     private func reloadShares() async {
         guard let endpoint = activeEndpoint else {
-            errorMessage = "尚未连接到 Kore 守护进程"
+            errorMessage = SettingsL10n.tr("share.err.not_connected")
             return
         }
         loadingShares = true
@@ -775,17 +789,17 @@ struct ShareSessionSheet: View {
             activeShares = list
             errorMessage = nil
         } catch {
-            errorMessage = Self.describeError(error)
+            errorMessage = Self.describeError(error, fallbackKey: "share.err.list_failed")
         }
     }
 
     private func createShareLink() async {
         guard let endpoint = activeEndpoint else {
-            errorMessage = "尚未连接到 Kore 守护进程"
+            errorMessage = SettingsL10n.tr("share.err.not_connected")
             return
         }
         guard let targetBlock = resolvedBlockID else {
-            errorMessage = "当前没有可分享的活跃终端区块"
+            errorMessage = SettingsL10n.tr("share.err.no_block")
             return
         }
         creatingShare = true
@@ -805,10 +819,12 @@ struct ShareSessionSheet: View {
                 label: finalLabel
             )
             let qr = Self.generateQRCodeImage(for: result.shareURL)
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) {
                 generatedURL = result.shareURL
                 generatedQRImage = qr
-                generatedScopeNote = result.record.isWriteScope ? "协作控制" : "只读观看"
+                generatedScopeNote = result.record.isWriteScope
+                    ? SettingsL10n.tr("share.mode.collab")
+                    : SettingsL10n.tr("share.mode.readonly")
             }
             labelInput = ""
             Self.copyToPasteboard(result.shareURL)
@@ -819,7 +835,7 @@ struct ShareSessionSheet: View {
             }
             await reloadShares()
         } catch {
-            errorMessage = Self.describeError(error)
+            errorMessage = Self.describeError(error, fallbackKey: "share.err.create_failed")
         }
     }
 
@@ -830,11 +846,11 @@ struct ShareSessionSheet: View {
         let api = KoreShareAPIClient(endpoint: endpoint)
         do {
             try await api.revokeShare(id: id)
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
                 activeShares.removeAll { $0.id == id }
             }
         } catch {
-            errorMessage = Self.describeError(error)
+            errorMessage = Self.describeError(error, fallbackKey: "share.err.revoke_failed")
         }
     }
 
@@ -862,35 +878,37 @@ struct ShareSessionSheet: View {
         #endif
     }
 
+    @MainActor
     private static func formatExpiry(_ expiresAt: UInt64, relativeTo now: Date) -> (text: String, expired: Bool) {
         let nowSec = Int64(now.timeIntervalSince1970)
         let rem = Int64(expiresAt) - nowSec
         if rem <= 0 {
-            return ("已过期", true)
+            return (SettingsL10n.tr("share.expiry.expired"), true)
         }
         if rem < 60 {
-            return ("剩余不足 1 分钟", false)
+            return (SettingsL10n.tr("share.expiry.less_than_min"), false)
         }
         if rem < 3600 {
-            return ("剩余 \(rem / 60) 分钟", false)
+            return (SettingsL10n.tr("share.expiry.mins", rem / 60), false)
         }
         if rem < 86400 {
             let h = rem / 3600
             let m = (rem % 3600) / 60
-            return (m > 0 ? "剩余 \(h) 小时 \(m) 分钟" : "剩余 \(h) 小时", false)
+            return (m > 0 ? SettingsL10n.tr("share.expiry.hours_mins", h, m) : SettingsL10n.tr("share.expiry.hours", h), false)
         }
         let d = rem / 86400
         let h = (rem % 86400) / 3600
-        return (h > 0 ? "剩余 \(d) 天 \(h) 小时" : "剩余 \(d) 天", false)
+        return (h > 0 ? SettingsL10n.tr("share.expiry.days_hours", d, h) : SettingsL10n.tr("share.expiry.days", d), false)
     }
 
-    private static func describeError(_ error: Error) -> String {
+    @MainActor
+    private static func describeError(_ error: Error, fallbackKey: String) -> String {
         if let apiError = error as? KoreAPIError {
             switch apiError {
             case .invalidResponse:
-                return "守护进程返回了无效响应"
+                return SettingsL10n.tr("share.err.invalid_response")
             case .server(_, let message), .rejected(let message):
-                return message
+                return message.isEmpty ? SettingsL10n.tr(fallbackKey) : message
             }
         }
         return error.localizedDescription

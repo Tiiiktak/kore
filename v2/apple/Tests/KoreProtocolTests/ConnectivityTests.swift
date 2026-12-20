@@ -284,6 +284,102 @@ final class ConnectivityTests: XCTestCase {
         XCTAssertEqual(keychain.count, 0)
     }
 
+    func testLocalFileHostStoreEnforces0600PermissionsAndMigratesCLIProfiles() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kore-hoststore-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let storeDir = tmpDir.appendingPathComponent("AppSupport/Kore", isDirectory: true)
+        let storeFile = storeDir.appendingPathComponent("hosts.json", isDirectory: false)
+        let cliFile = tmpDir.appendingPathComponent("cli/hosts.json", isDirectory: false)
+        try FileManager.default.createDirectory(at: cliFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // Seed a CLI hosts.json matching ~/.config/kore/hosts.json schema.
+        let cliJSON = """
+        {
+          "hosts": [
+            {
+              "id": "host:cli-node-1",
+              "alias": "dev-node-v2",
+              "url": "http://198.51.100.205:8298",
+              "endpoints": ["http://198.51.100.205:8298"],
+              "updated_at": "2026-12-20T07:25:05Z",
+              "token": "kore_cli_secret_token",
+              "default": true
+            }
+          ]
+        }
+        """
+        try Data(cliJSON.utf8).write(to: cliFile)
+
+        // Seed a legacy UserDefaults profile matching the same endpoint (without Keychain!).
+        let suiteName = "com.kore.tests.legacy.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { legacyDefaults.removePersistentDomain(forName: suiteName) }
+        let legacyProfile = KoreHostProfile(
+            id: "host:legacy-1",
+            label: "LegacyBox",
+            endpoints: ["http://198.51.100.205:8298"],
+            isDefault: true
+        )
+        let encodedLegacy = try JSONEncoder().encode([legacyProfile])
+        legacyDefaults.set(encodedLegacy, forKey: KoreHostStore.defaultStorageKey)
+
+        // Initialize file-backed store: migrates legacy profile + hydrates token from CLI JSON.
+        let store = KoreHostStore(
+            fileURL: storeFile,
+            cliHostsURL: cliFile,
+            legacyDefaults: legacyDefaults
+        )
+        XCTAssertEqual(store.storageFileURL, storeFile)
+        XCTAssertEqual(store.list().count, 1)
+        XCTAssertEqual(store.host(id: "host:legacy-1")?.label, "LegacyBox")
+        XCTAssertEqual(try store.token(forHostID: "host:legacy-1"), "kore_cli_secret_token")
+
+        // Verify strict POSIX 0600 file permissions and 0700 directory permissions.
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: storeFile.path)
+        let filePerms = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(filePerms, 0o600, "hosts.json must be 0600 owner-only")
+
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: storeDir.path)
+        let dirPerms = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(dirPerms, 0o700, "Application Support/Kore directory must be 0700")
+
+        // Upsert an additional host and verify persistence across reload.
+        let added = try store.upsert(
+            KoreHostProfile(label: "Prod", endpoints: ["https://192.0.2.50:8443"]),
+            token: "kore_prod_tok"
+        )
+        let reloaded = KoreHostStore(fileURL: storeFile, cliHostsURL: cliFile, legacyDefaults: legacyDefaults)
+        XCTAssertEqual(reloaded.list().count, 2)
+        XCTAssertEqual(try reloaded.token(forHostID: added.id), "kore_prod_tok")
+
+        // Deleting a CLI-imported host must not resurrect it on the next launch.
+        try reloaded.remove(id: "host:legacy-1")
+        let afterDelete = KoreHostStore(fileURL: storeFile, cliHostsURL: cliFile, legacyDefaults: legacyDefaults)
+        XCTAssertEqual(afterDelete.list().map(\.id), [added.id])
+    }
+
+    #if os(macOS)
+    func testMacOSDefaultHostStoreUsesLocalFileInsteadOfKeychain() throws {
+        let suite = "com.kore.tests.macfile.\(UUID().uuidString)"
+        let store = KoreHostStore(keychainService: suite)
+        defer {
+            if let url = store.storageFileURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let url = try XCTUnwrap(store.storageFileURL)
+        let saved = try store.upsert(
+            KoreHostProfile(label: "LocalNoKeychain", endpoints: ["http://127.0.0.1:8198"]),
+            token: "tok_no_keychain"
+        )
+        XCTAssertEqual(try store.token(forHostID: saved.id), "tok_no_keychain")
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+    #endif
+
     // MARK: - macOS SSH Tunnel Arguments
 
     #if os(macOS)

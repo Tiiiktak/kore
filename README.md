@@ -3,15 +3,15 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v2.0.0--alpha.1-6366F1?style=flat-square" alt="Version v2.0.0-alpha.1" />
+  <img src="https://img.shields.io/badge/version-v2.1.0-6366F1?style=flat-square" alt="Version v2.1.0" />
   <img src="https://img.shields.io/badge/rust-1.78%2B%20%7C%20static%20musl-F97316?style=flat-square" alt="Rust Static musl" />
-  <img src="https://img.shields.io/badge/binary-13%20MB%20single%20binary-10B981?style=flat-square" alt="13 MB Single Binary" />
+  <img src="https://img.shields.io/badge/clients-macOS%20%7C%20iOS%20%7C%20Web%20%7C%20CLI-10B981?style=flat-square" alt="macOS iOS Web CLI" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <strong>The native Rust multi-node multiplexer for AI agents and engineers.</strong><br />
-  One 13 MB static binary delivering immortal C99 PTY sessions, an authoritative server-side split tree, sub-millisecond local I/O, multi-host federation, and zero-noise agent hooks.
+  <strong>The native Rust multi-node workspace multiplexer for AI agents and engineers.</strong><br />
+  Unified <code>Host Node → Session → Tab → Polymorphic Panel (terminal / file / browser)</code> architecture across Rust daemon, CLI, Web Onyx, and native macOS/iPad/iOS apps with immortal C99 PTYs, zero-PTY virtual panels, and bilingual <code>zh-Hans</code>/<code>en</code> craft.
 </p>
 
 ---
@@ -49,10 +49,10 @@ flowchart LR
     Shim <--> Child
 ```
 
-- **4-Tier Priority Outbox (`ws/outbox.rs`)**: Strictly drains `Tier 0` (keystroke ACKs, `pong`, errors) → `Tier 1` (active focused pane) → `Tier 2` (background panes, roster, authoritative `layout_tree` broadcasts) → `Tier 3` (lazy scrollback chunks) so noisy background builds never stall interactive typing.
-- **Authoritative Server-Side `LayoutTree`**: Splits, focus moves, zooms, swaps, and resizes execute on the daemon (`/api/v2/layout/*`) and broadcast live `layout_tree` updates to every connected CLI and Web client.
-- **Immortal C99 PTY Shims**: Each block runs behind a crash-isolated C99 shim with host-local `VtStore` checkpoints. Restarting `kore-daemon` preserves every live shell and agent with zero dropped bytes.
-- **Zero-Token Local UDS**: Local CLI calls automatically discover `<runtime_dir>/daemon.sock` (`0600` OS permission auth), while remote TCP/Relay traffic enforces constant-time Bearer token validation.
+- **Unified 4-Level Polymorphic Object Model (`Host Node → Session → Tab → Panel`)**: Every Tab (Window) holds an authoritative tiled `SplitTree` plus floating layers whose Panels (Blocks) can be `terminal` (PTY-backed), `file` (zero-PTY remote file browser/editor), `browser` (zero-PTY embedded preview), or custom `kore.panel.*` panels—all sharing split, float/dock, zoom, undo-close, focus history, and live `session.set_block_config` sync across macOS, iOS, Web, and CLI.
+- **4-Tier Priority Outbox (`ws/outbox.rs`)**: Strictly drains `Tier 0` (keystroke ACKs, `pong`, errors) → `Tier 1` (active focused pane) → `Tier 2` (background panes, control events, view updates) → `Tier 3` (lazy scrollback chunks) so noisy background builds never stall interactive typing.
+- **Immortal C99 PTY Shims**: Each terminal block runs behind a crash-isolated C99 shim with host-local `VtStore` checkpoints. Restarting `kore-daemon` preserves every live shell, agent, and virtual panel (`file`/`browser`) with zero dropped bytes.
+- **Zero-Token Local UDS & Zero-Keychain macOS Auth**: Local CLI and macOS apps discover `<runtime_dir>/daemon.sock` (`0600` OS peer-UID auth) and sync remote tokens via `0600` files in `~/.config/kore/hosts.json` without macOS Keychain prompts.
 
 See **[v2/PROTOCOL_V2.md](v2/PROTOCOL_V2.md)** for the full binary WebSocket (`!BBHQ` + `KORESNP1`) and `/api/v2/*` REST contract.
 
@@ -166,6 +166,10 @@ Global flags: `-S, --server <alias|url|unix://...>`, `-T, --token <KORE_TOKEN>` 
 | | `kore send-key <target> <keys...> [--node IP]` | Send named keys (`Enter`, `Esc`, `Tab`, `Up`/`Down`, `C-c`, `M-x`) |
 | | `kore capture <target> [--lines 200] [--ansi] [--screen] [--node IP]` | Capture rendered screen or scrollback buffer |
 | | `kore wake <target> [--node IP]` / `kore kill <target> [--node IP]` | Wake a dormant checkpointed block or terminate a block |
+| **Polymorphic Panels** | `kore open --flavor <terminal\|file\|browser> [--path DIR] [--url URL] [--floating]` | Open a polymorphic panel Tab or floating layer (zero PTYs for `file`/`browser`) |
+| | `kore split [--direction left\|right\|up\|down] [--flavor <terminal\|file\|browser>] [--path DIR] [--url URL]` | Split any pane horizontally or vertically with any panel flavor |
+| | `kore block\|panel set-config [BLOCK] [--path DIR] [--url URL] [--config JSON] [--merge]` | Update a panel's persisted `panel_config` via `session.set_block_config` |
+| | `kore view [SESSION] [--all] [--json]` | Inspect the `Host Node → Session → Tab → Panel` hierarchy with flavors & config |
 | **Layout Tree** | `kore layout [--json]` | Print the authoritative server-side split tree |
 | | `kore split [--dir right\|down\|left\|up] [--ratio 0.5] [--target B] [--new-block B] [--cwd DIR] [--name N] [--node IP]` | Split a pane in the authoritative tree (auto-spawns a block unless `--new-block` is given) |
 | | `kore focus <target>` | Focus a `block_id` or directional/cycle target (`left\|right\|up\|down\|next\|prev`) |

@@ -7,8 +7,10 @@ import { Sidebar } from '@/components/shell/Sidebar'
 import { wsHealthMeta } from '@/components/shell/helpers'
 import { SplitStage } from '@/components/stage/SplitStage'
 import { getActiveSessionView, getActiveWindowView } from '@/core/objectModel'
+import type { PanelConfig } from '@/core/protocol'
 import { koreRpc } from '@/core/rpc'
 import { appStore, useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { PaneTab, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
 import { BrowserView } from '@/views/BrowserView'
@@ -59,6 +61,7 @@ export function App() {
 
 function WorkbenchApp() {
   const state = useAppStore()
+  const { t, lang } = useI18n()
   const mobile = useIsMobile()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [hostsOpen, setHostsOpen] = useState(false)
@@ -125,7 +128,7 @@ function WorkbenchApp() {
       setUiPromptValue(defaultValue)
       setUiPrompt({
         id: detail.id,
-        title: typeof detail.title === 'string' && detail.title ? detail.title : 'Kore 提示',
+        title: typeof detail.title === 'string' && detail.title ? detail.title : t('app.promptTitle'),
         message: typeof detail.message === 'string' ? detail.message : '',
         kind,
         placeholder: typeof detail.placeholder === 'string' ? detail.placeholder : undefined,
@@ -139,7 +142,7 @@ function WorkbenchApp() {
     const onDesktopNote = (ev: Event) => {
       const detail = (ev as CustomEvent<{ title?: string; body?: string }>).detail
       if (!detail) return
-      const heading = detail.title?.trim() || '终端通知'
+      const heading = detail.title?.trim() || t('app.terminalNotification')
       const body = detail.body?.trim() || ''
       toast(heading, body ? { description: body } : undefined)
     }
@@ -151,7 +154,7 @@ function WorkbenchApp() {
       window.removeEventListener('kore:ui-prompt-ended', onPromptEnded)
       window.removeEventListener('kore:desktop-notification', onDesktopNote)
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     if (!state.authenticated) return
@@ -247,28 +250,51 @@ function WorkbenchApp() {
       await installPrompt.prompt()
       if ((await installPrompt.userChoice).outcome === 'accepted') {
         setInstallPrompt(null)
-        toast.success('已开始安装 Kore 应用')
+        toast.success(t('app.pwaInstallStarted'))
       }
     } catch {
       /* ignored */
     }
-  }, [installPrompt])
+  }, [installPrompt, t])
 
   const renderFiles = useCallback(
-    (tab: Extract<PaneTab, { kind: 'files' }>) => (
+    (tab: Extract<PaneTab, { kind: 'files' }>, onConfigChange?: (cfg: PanelConfig) => void) => (
       <FilesView
-        key={`${tab.id}:${tab.node_ip}:${tab.path}`}
+        key={tab.id}
         nodeIp={tab.node_ip}
         initialPath={tab.path || tab.root || '~'}
         initialSelectedFile={tab.selectedFile}
+        onPathChange={
+          onConfigChange
+            ? (path, selectedFile) =>
+                onConfigChange({
+                  path,
+                  selected_file: selectedFile,
+                  ...(tab.node_ip ? { node_ip: tab.node_ip } : {}),
+                })
+            : undefined
+        }
       />
     ),
     [],
   )
 
   const renderBrowser = useCallback(
-    (tab: Extract<PaneTab, { kind: 'browser' }>) => (
-      <BrowserView key={`${tab.id}:${tab.url}`} initialUrl={tab.url} nodeIp={tab.node_ip} />
+    (tab: Extract<PaneTab, { kind: 'browser' }>, onConfigChange?: (cfg: PanelConfig) => void) => (
+      <BrowserView
+        key={tab.id}
+        initialUrl={tab.url}
+        nodeIp={tab.node_ip}
+        onUrlChange={
+          onConfigChange
+            ? (url) =>
+                onConfigChange({
+                  url,
+                  ...(tab.node_ip ? { node_ip: tab.node_ip } : {}),
+                })
+            : undefined
+        }
+      />
     ),
     [],
   )
@@ -281,13 +307,18 @@ function WorkbenchApp() {
     [sessions, state.activities],
   )
   const doneSomewhere = useMemo(() => sessions.some((s) => s.state === 'done'), [sessions])
-  const health = wsHealthMeta(state.wsState, state.rttMs, state.model.serverStatus?.version || state.roster?.version)
+  const health = wsHealthMeta(
+    state.wsState,
+    state.rttMs,
+    state.model.serverStatus?.version || state.roster?.version,
+    lang,
+  )
 
   if (!state.ready) {
     return (
       <div className="bg-[var(--app-canvas)] text-foreground flex h-dvh w-full flex-col items-center justify-center gap-3">
         <BrandMark animate="loop" className="size-9 text-[var(--claude)]" />
-        <span className="text-muted-foreground text-xs tracking-wide">正在唤醒 Kore…</span>
+        <span className="text-muted-foreground text-xs tracking-wide">{t('app.waking')}</span>
       </div>
     )
   }
@@ -362,7 +393,7 @@ function WorkbenchApp() {
                   void koreRpc.clientReply(uiPrompt.id, { ok: false }).catch(() => undefined)
                   setUiPrompt(null)
                 }}
-                aria-label="关闭"
+                aria-label={t('app.close')}
                 className="text-muted-foreground hover:text-foreground rounded p-1 transition-colors cursor-pointer"
               >
                 <X className="size-4" />
@@ -379,7 +410,7 @@ function WorkbenchApp() {
                 autoFocus
                 value={uiPromptValue}
                 onChange={(e) => setUiPromptValue(e.target.value)}
-                placeholder={uiPrompt.placeholder || '请输入内容…'}
+                placeholder={uiPrompt.placeholder || t('app.inputPlaceholder')}
                 aria-label={uiPrompt.title}
                 className="border-border bg-background text-foreground placeholder:text-muted-foreground/65 focus:border-foreground/30 h-9 w-full rounded-lg border px-3 text-xs outline-none transition-colors"
               />
@@ -394,7 +425,7 @@ function WorkbenchApp() {
                   }}
                   className="border-border hover:bg-accent h-8 rounded-lg border px-3 text-xs transition-colors cursor-pointer"
                 >
-                  取消
+                  {t('app.cancel')}
                 </button>
               )}
               <button
@@ -402,7 +433,7 @@ function WorkbenchApp() {
                 autoFocus={uiPrompt.kind !== 'input'}
                 className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 rounded-lg px-3.5 text-xs font-medium transition-colors cursor-pointer"
               >
-                确定
+                {t('app.confirm')}
               </button>
             </div>
           </form>
@@ -466,7 +497,7 @@ function WorkbenchApp() {
               <div
                 role="dialog"
                 aria-modal="true"
-                aria-label="工作区导航菜单"
+                aria-label={t('app.navMenu')}
                 className="relative flex h-full w-[min(304px,calc(100vw-52px))] shadow-2xl"
               >
                 <Sidebar
@@ -497,7 +528,7 @@ function WorkbenchApp() {
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
-                  aria-label="关闭菜单"
+                  aria-label={t('app.closeMenu')}
                   className="bg-popover/95 text-foreground border-border absolute top-[calc(env(safe-area-inset-top,0px)+12px)] -right-11 flex size-9 items-center justify-center rounded-full border shadow-lg"
                 >
                   <X className="size-4" />
@@ -532,9 +563,9 @@ function WorkbenchApp() {
             <button
               type="button"
               onClick={() => appStore.toggleSidebar()}
-              title="展开工作区栏 (⌘B)"
-              aria-label="展开工作区栏"
-              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors"
+              title={t('app.expandSidebar')}
+              aria-label={t('app.expandSidebar')}
+              className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 items-center justify-center rounded-lg transition-colors cursor-pointer"
             >
               <PanelLeft className="size-4" />
             </button>
@@ -542,9 +573,9 @@ function WorkbenchApp() {
               <button
                 type="button"
                 onClick={() => appStore.setMainView('overview')}
-                title="总览"
-                aria-label="总览"
-                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-8 items-center justify-center rounded-lg transition-colors"
+                title={t('app.overview')}
+                aria-label={t('app.overview')}
+                className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground relative flex size-8 items-center justify-center rounded-lg transition-colors cursor-pointer"
               >
                 <LayoutGrid className="size-4" />
                 {(needsYou || doneSomewhere) && (
@@ -570,15 +601,15 @@ function WorkbenchApp() {
               >
                 <div className="flex items-center gap-2">
                   <BrandMark className="size-4 shrink-0 text-[var(--claude)]" />
-                  <span className="text-foreground text-[13.5px] font-medium">集群总览</span>
+                  <span className="text-foreground text-[13.5px] font-medium">{t('app.clusterOverview')}</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setPaletteOpen(true)}
-                    title="命令面板 (⌘K)"
-                    aria-label="打开命令面板"
-                    className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors"
+                    title={t('app.commandPalette')}
+                    aria-label={t('app.openCommandPalette')}
+                    className="text-muted-foreground hover:bg-accent hover:text-foreground border-border/60 inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors cursor-pointer"
                   >
                     <Search className="size-3.5" />
                     <span className="font-mono text-[11px]">⌘K</span>

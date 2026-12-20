@@ -32,16 +32,14 @@ struct IOSShareSheetTarget: Identifiable, Equatable {
 
 @MainActor
 final class IOSSceneShellState: ObservableObject {
-    enum MainView: Hashable { case workspace, overview, files, browser }
-    enum HomeTab: Hashable { case projects, overview, files, browser }
+    enum MainView: Hashable { case workspace, overview }
+    enum HomeTab: Hashable { case projects, overview }
     enum SidebarMode: String, CaseIterable, Hashable { case workspace, activity, project }
 
     @Published var sidebarVisible = false
     @Published var mainView: MainView = .workspace
     @Published var mobileHomeTab: HomeTab = .projects
     @Published var sidebarMode: SidebarMode = .workspace
-    @Published var filesInitialPath: String = "~"
-    @Published var browserInitialURL: String = ""
     @Published var showConnectSheet = false
     @Published var showHostsCenterSheet = false
     @Published var hostsCenterInitialTab: HostCommandCenterTab = .hosts
@@ -87,25 +85,56 @@ final class IOSSceneShellState: ObservableObject {
         showConnectSheet || showHostsCenterSheet || shareSheetTarget != nil || showSettingsSheet || showCommandPalette || showSessionSwitcher || showNewTerminalSheet || showMobileDrawer
     }
 
-    func openFiles(path: String? = nil) {
-        if let path, !path.isEmpty { filesInitialPath = path }
-        if supportsSidebar {
-            mainView = .files
-        } else {
-            mobileHomeTab = .files
-            navigationPath.removeAll()
-            showMobileDrawer = false
+    /// Opens a first-class polymorphic File panel inside the active Tab (split right on iPad,
+    /// new tab/panel pushed onto the active stack on iPhone).
+    func openFiles(path: String? = nil, in model: WorkspaceModel? = nil, asNewTab: Bool = false) {
+        mainView = .workspace
+        showMobileDrawer = false
+        guard let targetModel = model else { return }
+        let resolvedPath = (path?.isEmpty == false ? path! : "~")
+        let cfg: [String: KoreProtocol.KoreJSONValue] = ["path": .string(resolvedPath)]
+        Task {
+            let ok: Bool
+            if asNewTab || targetModel.selectedWindow == nil || !supportsSidebar {
+                ok = await targetModel.createTab(flavor: .file, panelConfig: cfg)
+            } else {
+                ok = await targetModel.splitBlock(nil, direction: .horizontal, side: .after, flavor: .file, panelConfig: cfg)
+            }
+            if ok, let bid = targetModel.selectedBlock {
+                activeBlockID = bid
+                if !supportsSidebar {
+                    mobileHomeTab = .projects
+                    if navigationPath.last != bid {
+                        navigationPath = [bid]
+                    }
+                }
+            }
         }
     }
 
-    func openBrowser(url: String? = nil) {
-        if let url, !url.isEmpty { browserInitialURL = url }
-        if supportsSidebar {
-            mainView = .browser
-        } else {
-            mobileHomeTab = .browser
-            navigationPath.removeAll()
-            showMobileDrawer = false
+    /// Opens a first-class polymorphic Browser panel inside the active Tab (split right on iPad,
+    /// new tab/panel pushed onto the active stack on iPhone).
+    func openBrowser(url: String? = nil, in model: WorkspaceModel? = nil, asNewTab: Bool = false) {
+        mainView = .workspace
+        showMobileDrawer = false
+        guard let targetModel = model else { return }
+        let cfg: [String: KoreProtocol.KoreJSONValue]? = (url?.isEmpty == false) ? ["url": .string(url!)] : nil
+        Task {
+            let ok: Bool
+            if asNewTab || targetModel.selectedWindow == nil || !supportsSidebar {
+                ok = await targetModel.createTab(flavor: .browser, panelConfig: cfg)
+            } else {
+                ok = await targetModel.splitBlock(nil, direction: .horizontal, side: .after, flavor: .browser, panelConfig: cfg)
+            }
+            if ok, let bid = targetModel.selectedBlock {
+                activeBlockID = bid
+                if !supportsSidebar {
+                    mobileHomeTab = .projects
+                    if navigationPath.last != bid {
+                        navigationPath = [bid]
+                    }
+                }
+            }
         }
     }
 

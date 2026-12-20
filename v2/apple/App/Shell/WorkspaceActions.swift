@@ -461,9 +461,9 @@ final class WorkspaceActions: ObservableObject {
             }
         case "kore.files.open":
             let cwd = selected.flatMap { PaneTitle.cwd(model.block($0)) }
-            shell?.openFiles(path: cwd)
+            shell?.openFiles(path: cwd, in: model)
         case "kore.browser.open":
-            shell?.openBrowser()
+            shell?.openBrowser(in: model)
         case "kore.hosts.center":
             shell?.openHostsCenter(tab: .hosts)
         case "kore.session.share":

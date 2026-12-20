@@ -7,7 +7,9 @@ import {
   Columns2,
   Eraser,
   FolderOpen,
+  Globe,
   History,
+  Languages,
   LayoutGrid,
   Link2,
   Maximize2,
@@ -35,6 +37,7 @@ import {
   getWindowBlockIds,
 } from '@/core/objectModel'
 import { appStore, useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import { cn } from '@/core/utils'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
 import { StatusDot, isSignalState } from '@/components/icons/StatusDot'
@@ -48,7 +51,7 @@ import {
 
 interface PaletteItem {
   id: string
-  group: '窗口' | '会话' | '操作' | '服务器'
+  group: string
   title: string
   subtitle?: string
   keywords: string
@@ -80,6 +83,7 @@ export function CommandPalette({
   onOpenSettings: () => void
 }) {
   const snap = useAppStore()
+  const { t, lang, setLanguage } = useI18n()
   const [query, setQuery] = useState('')
   const [selectedIdx, setSelectedIdx] = useState(0)
   const [renameMode, setRenameMode] = useState<RenameMode | null>(null)
@@ -91,17 +95,17 @@ export function CommandPalette({
     setQuery('')
     setSelectedIdx(0)
     setRenameMode(null)
-    const t = window.setTimeout(() => inputRef.current?.focus(), 10)
-    return () => window.clearTimeout(t)
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 10)
+    return () => window.clearTimeout(timer)
   }, [open])
 
   useEffect(() => {
     if (!renameMode) return
-    const t = window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
       inputRef.current?.focus()
       inputRef.current?.select()
     }, 10)
-    return () => window.clearTimeout(t)
+    return () => window.clearTimeout(timer)
   }, [renameMode?.target])
 
   const activeWs = snap.workspaces.find((w) => w.id === snap.activeWorkspaceId)
@@ -137,18 +141,24 @@ export function CommandPalette({
         ? activeWindowBlocks[(activeWindowBlocks.indexOf(activeV21BlockId) + 1) % activeWindowBlocks.length]
         : null
 
-    // v2.1 Windows (Tabs) across sessions
+    const groupTab = t('palette.groupTab')
+    const groupSession = t('palette.groupSession')
+    const groupAction = t('palette.groupAction')
+    const groupServer = t('palette.groupServer')
+
+    // v2.1 Tabs (Windows) across Sessions
     for (const summary of snap.model.sessions) {
       const view = snap.model.views[summary.session_id]
       if (!view) continue
       view.windows.forEach((win, idx) => {
-        const label = win.label?.trim() || `窗口 ${idx + 1}`
+        const label = win.label?.trim() || t('sidebar.tabFallback', { index: idx + 1 })
+        const count = win.layers.reduce((n, l) => n + l.blocks.length, 0)
         items.push({
           id: `win:${summary.session_id}:${win.window_id}`,
-          group: '窗口',
+          group: groupTab,
           title: label,
-          subtitle: `${summary.label || 'default'} · ${win.layers.reduce((n, l) => n + l.blocks.length, 0)} 面板`,
-          keywords: `window tab 窗口 ${label} ${summary.label} ${win.window_id}`,
+          subtitle: `${summary.label || 'default'} · ${t('sidebar.panelCount', { count })}`,
+          keywords: `window tab 标签页 窗口 ${label} ${summary.label} ${win.window_id}`,
           icon: <AppWindow className="size-4 text-[var(--claude)]" />,
           run: after(() => void appStore.focusWindow(summary.session_id, win.window_id)),
         })
@@ -162,7 +172,7 @@ export function CommandPalette({
       const effSt = effectiveSessionState(s)
       items.push({
         id: `s:${s.node_ip}/${s.name}`,
-        group: '会话',
+        group: groupSession,
         title,
         subtitle: `${host} · ${shortCwd(s.live_cwd || s.cwd)}`,
         keywords: `${title} ${s.name} ${host} ${s.node_ip} ${s.cwd} ${s.live_cwd || ''} ${prov} ${s.summary || ''}`,
@@ -187,66 +197,53 @@ export function CommandPalette({
       const host = appStore.nodeLabel(n.node_ip)
       items.push({
         id: `new:${n.node_ip}`,
-        group: '操作',
-        title: `新建终端 · ${host}`,
+        group: groupAction,
+        title: t('palette.newTerminalOn', { host }),
         subtitle: n.node_ip,
         keywords: `new terminal spawn 新建终端 ${host} ${n.node_ip}`,
         icon: <Plus className="size-4 text-[var(--claude)]" />,
         run: after(() => void appStore.launchTerminal({ node_ip: n.node_ip, cwd: snap.prefs.defaultCwd || '~' })),
       })
     }
-    if (nodes.length === 0) {
-      items.push({
-        id: 'new:default',
-        group: '操作',
-        title: '新建终端',
-        keywords: 'new terminal spawn 新建终端',
-        icon: <Terminal className="size-4 text-[var(--claude)]" />,
-        run: after(() => void appStore.launchTerminal({ cwd: snap.prefs.defaultCwd || '~' })),
-      })
-    }
 
     const actions: Array<Omit<PaletteItem, 'group'>> = [
       {
-        id: 'new-window',
-        title: '新建窗口 (Tab)',
-        subtitle: '在当前会话创建新窗口',
-        keywords: 'new window tab 新建窗口',
+        id: 'new-tab-terminal',
+        title: t('palette.newTabTerminal'),
+        subtitle: t('palette.newTabTerminalSub'),
+        keywords: 'new window tab terminal 新建标签页 终端',
         shortcut: '⌘T',
-        icon: <AppWindow className="size-4 text-[var(--claude)]" />,
+        icon: <Terminal className="size-4 text-[var(--claude)]" />,
         run: after(() => void appStore.createWindow({ cwd: activeCwd })),
       },
       {
+        id: 'new-tab-file',
+        title: t('palette.newTabFile'),
+        subtitle: t('palette.newTabFileSub'),
+        keywords: 'new window tab file files explorer 新建标签页 文件',
+        icon: <FolderOpen className="size-4 text-[var(--claude)]" />,
+        run: after(() => appStore.openFiles(activeNodeIp, activeCwd)),
+      },
+      {
+        id: 'new-tab-browser',
+        title: t('palette.newTabBrowser'),
+        subtitle: t('palette.newTabBrowserSub'),
+        keywords: 'new window tab browser preview web 新建标签页 浏览器',
+        icon: <Globe className="size-4 text-[var(--info)]" />,
+        run: after(() => appStore.openBrowser('', { node_ip: activeNodeIp || undefined })),
+      },
+      {
         id: 'new-session',
-        title: '新建会话 (Session)',
-        subtitle: '创建新的独立工作会话',
-        keywords: 'new session workspace 新建会话',
+        title: t('palette.newSession'),
+        subtitle: t('palette.newSessionSub'),
+        keywords: 'new session project workspace 新建项目 会话',
         icon: <Plus className="size-4 text-[var(--claude)]" />,
         run: after(() => void appStore.createSession({ cwd: activeCwd })),
       },
-      ...(activeV21Session
-        ? [
-            {
-              id: 'new-floating',
-              title: '新建浮动终端面板 (Floating Layer)',
-              subtitle: '在当前窗口上方创建可拖拽浮动窗',
-              keywords: 'new floating layer pane 新建 浮动',
-              icon: <PlusSquare className="size-4 text-[var(--info)]" />,
-              run: after(() =>
-                void appStore.createFloatingLayer({
-                  sessionId: activeV21Session.session_id,
-                  windowId: activeV21Window?.window_id,
-                  cwd: activeCwd,
-                }),
-              ),
-            },
-          ]
-        : []),
       {
-        id: 'split-r',
-        title: '向右分屏',
-        subtitle: '在当前目录新建右侧终端',
-        keywords: 'split right horizontal 向右分屏',
+        id: 'split-r-terminal',
+        title: t('palette.splitRightTerminal'),
+        keywords: 'split right horizontal terminal 向右分屏 终端',
         shortcut: '⌘D',
         icon: <Columns2 className="size-4 text-muted-foreground" />,
         run: after(() =>
@@ -256,10 +253,36 @@ export function CommandPalette({
         ),
       },
       {
-        id: 'split-d',
-        title: '向下分屏',
-        subtitle: '在当前目录新建下方终端',
-        keywords: 'split down vertical 向下分屏',
+        id: 'split-r-file',
+        title: t('palette.splitRightFile'),
+        keywords: 'split right horizontal file files 向右分屏 文件',
+        icon: <FolderOpen className="size-4 text-[var(--claude)]" />,
+        run: after(() =>
+          appStore.openFiles(activeNodeIp, activeCwd, {
+            split: 'right',
+            sessionId: activeV21Session?.session_id,
+            anchorBlockId: activeV21BlockId ?? undefined,
+          }),
+        ),
+      },
+      {
+        id: 'split-r-browser',
+        title: t('palette.splitRightBrowser'),
+        keywords: 'split right horizontal browser web preview 向右分屏 浏览器',
+        icon: <Globe className="size-4 text-[var(--info)]" />,
+        run: after(() =>
+          appStore.openBrowser('', {
+            node_ip: activeNodeIp || undefined,
+            split: 'right',
+            sessionId: activeV21Session?.session_id,
+            anchorBlockId: activeV21BlockId ?? undefined,
+          }),
+        ),
+      },
+      {
+        id: 'split-d-terminal',
+        title: t('palette.splitDownTerminal'),
+        keywords: 'split down vertical terminal 向下分屏 终端',
         shortcut: '⇧⌘D',
         icon: <Rows2 className="size-4 text-muted-foreground" />,
         run: after(() =>
@@ -268,34 +291,106 @@ export function CommandPalette({
             : void appStore.launchTerminal({ node_ip: activeNodeIp || undefined, cwd: activeCwd, split: 'down' }),
         ),
       },
+      {
+        id: 'split-d-file',
+        title: t('palette.splitDownFile'),
+        keywords: 'split down vertical file files 向下分屏 文件',
+        icon: <FolderOpen className="size-4 text-[var(--claude)]" />,
+        run: after(() =>
+          appStore.openFiles(activeNodeIp, activeCwd, {
+            split: 'down',
+            sessionId: activeV21Session?.session_id,
+            anchorBlockId: activeV21BlockId ?? undefined,
+          }),
+        ),
+      },
+      {
+        id: 'split-d-browser',
+        title: t('palette.splitDownBrowser'),
+        keywords: 'split down vertical browser web preview 向下分屏 浏览器',
+        icon: <Globe className="size-4 text-[var(--info)]" />,
+        run: after(() =>
+          appStore.openBrowser('', {
+            node_ip: activeNodeIp || undefined,
+            split: 'down',
+            sessionId: activeV21Session?.session_id,
+            anchorBlockId: activeV21BlockId ?? undefined,
+          }),
+        ),
+      },
+      ...(activeV21Session
+        ? [
+            {
+              id: 'new-floating-terminal',
+              title: t('palette.newFloatingTerminal'),
+              subtitle: t('palette.newFloatingSub'),
+              keywords: 'new floating layer pane terminal 新建 浮动 终端',
+              icon: <PlusSquare className="size-4 text-[var(--info)]" />,
+              run: after(() =>
+                void appStore.createFloatingLayer({
+                  sessionId: activeV21Session.session_id,
+                  windowId: activeV21Window?.window_id,
+                  cwd: activeCwd,
+                }),
+              ),
+            },
+            {
+              id: 'new-floating-file',
+              title: t('palette.newFloatingFile'),
+              subtitle: t('palette.newFloatingSub'),
+              keywords: 'new floating layer pane file files 新建 浮动 文件',
+              icon: <FolderOpen className="size-4 text-[var(--claude)]" />,
+              run: after(() =>
+                appStore.openFiles(activeNodeIp, activeCwd, {
+                  floating: true,
+                  sessionId: activeV21Session.session_id,
+                }),
+              ),
+            },
+            {
+              id: 'new-floating-browser',
+              title: t('palette.newFloatingBrowser'),
+              subtitle: t('palette.newFloatingSub'),
+              keywords: 'new floating layer pane browser web 新建 浮动 浏览器',
+              icon: <Globe className="size-4 text-[var(--info)]" />,
+              run: after(() =>
+                appStore.openBrowser('', {
+                  node_ip: activeNodeIp || undefined,
+                  floating: true,
+                  sessionId: activeV21Session.session_id,
+                }),
+              ),
+            },
+          ]
+        : []),
       ...(activeV21Session && activeV21BlockId
         ? [
             {
               id: 'clear-term',
-              title: '清空当前终端 (Clear Terminal)',
+              title: t('pane.clearTerminal'),
               keywords: 'clear terminal screen 清空 清屏',
               icon: <Eraser className="size-4 text-muted-foreground" />,
               run: after(() => void appStore.clearTerminal(activeV21Session.session_id, activeV21BlockId)),
             },
             {
               id: 'reset-term',
-              title: '重置当前终端 (Reset Terminal)',
+              title: t('pane.resetTerminal'),
               keywords: 'reset terminal pty 重置 终端',
               icon: <RotateCcw className="size-4 text-muted-foreground" />,
               run: after(() => {
                 void appStore.resetTerminal(activeV21Session.session_id, activeV21BlockId)
-                toast.success('终端已重置')
+                toast.success(t('pane.terminalResetToast'))
               }),
             },
             {
               id: 'rename-pane',
-              title: '重命名当前面板 (Rename Pane)',
+              title: t('palette.renamePane'),
               keywords: 'rename pane block label 重命名 面板',
               icon: <Pencil className="size-4 text-muted-foreground" />,
               run: () =>
                 setRenameMode({
                   target: 'block',
-                  title: '重命名当前面板',
+                  title: t('palette.renamePane'),
                   sessionId: activeV21Session.session_id,
                   blockId: activeV21BlockId,
                   value: activeBlockLoc?.block.label || '',
@@ -303,7 +398,7 @@ export function CommandPalette({
             },
             {
               id: 'float-toggle',
-              title: activeBlockLoc?.layerKind === 'floating' ? '停靠当前浮动面板' : '将当前面板设为浮动窗',
+              title: activeBlockLoc?.layerKind === 'floating' ? t('pane.unfloatPanel') : t('pane.floatPanel'),
               keywords: 'float unfloat layer 浮动 停靠',
               icon: <PictureInPicture2 className="size-4 text-muted-foreground" />,
               run: after(() =>
@@ -316,7 +411,7 @@ export function CommandPalette({
               ? [
                   {
                     id: 'swap-pane',
-                    title: '与相邻面板交换位置 (Swap Panes)',
+                    title: t('palette.swapPane'),
                     keywords: 'swap blocks panes 交换 面板',
                     icon: <ArrowLeftRight className="size-4 text-muted-foreground" />,
                     run: after(() =>
@@ -327,14 +422,14 @@ export function CommandPalette({
               : []),
             {
               id: 'detach-pane',
-              title: '分离当前面板 (Detach Pane)',
+              title: t('pane.detachPanel'),
               keywords: 'detach block pane 分离 面板',
               icon: <Unplug className="size-4 text-muted-foreground" />,
               run: after(() => void appStore.detachBlock(activeV21Session.session_id, activeV21BlockId)),
             },
             {
               id: 'close-pane',
-              title: '关闭当前面板（可撤销）',
+              title: t('pane.closePanelAria'),
               keywords: 'close pane block 关闭面板',
               shortcut: '⌘W',
               icon: <X className="size-4 text-muted-foreground" />,
@@ -346,13 +441,13 @@ export function CommandPalette({
         ? [
             {
               id: 'rename-window',
-              title: '重命名当前窗口 (Rename Window)',
-              keywords: 'rename window tab 重命名 窗口',
+              title: t('palette.renameTab'),
+              keywords: 'rename window tab 重命名 标签页 窗口',
               icon: <Pencil className="size-4 text-muted-foreground" />,
               run: () =>
                 setRenameMode({
                   target: 'window',
-                  title: '重命名当前窗口',
+                  title: t('palette.renameTab'),
                   sessionId: activeV21Session.session_id,
                   windowId: activeV21Window.window_id,
                   value: activeV21Window.label || '',
@@ -364,13 +459,13 @@ export function CommandPalette({
         ? [
             {
               id: 'rename-session',
-              title: '重命名当前会话 (Rename Session)',
-              keywords: 'rename session workspace 重命名 会话',
+              title: t('palette.renameSession'),
+              keywords: 'rename session project workspace 重命名 项目 会话',
               icon: <Pencil className="size-4 text-muted-foreground" />,
               run: () =>
                 setRenameMode({
                   target: 'session',
-                  title: '重命名当前会话',
+                  title: t('palette.renameSession'),
                   sessionId: activeV21Session.session_id,
                   value: activeV21Session.label || '',
                 }),
@@ -379,7 +474,7 @@ export function CommandPalette({
         : []),
       {
         id: 'zoom',
-        title: '切换面板最大化',
+        title: t('pane.zoomPanel'),
         keywords: 'zoom maximize 最大化',
         shortcut: '⇧⌘↩',
         icon: <Maximize2 className="size-4 text-muted-foreground" />,
@@ -387,8 +482,8 @@ export function CommandPalette({
       },
       {
         id: 'undo-close',
-        title: '撤销上次关闭',
-        subtitle: '恢复最近关闭的面板、窗口或会话',
+        title: t('palette.undoClose'),
+        subtitle: t('palette.undoCloseSub'),
         keywords: 'undo close restore 撤销关闭',
         shortcut: '⇧⌘Z',
         icon: <RotateCcw className="size-4 text-[var(--claude)]" />,
@@ -396,7 +491,7 @@ export function CommandPalette({
       },
       {
         id: 'focus-next-pane',
-        title: '切换到下一个面板',
+        title: t('palette.focusNextPane'),
         keywords: 'focus next pane 切换 下一个 面板',
         shortcut: '⌘]',
         icon: <ArrowRight className="size-4 text-muted-foreground" />,
@@ -404,7 +499,7 @@ export function CommandPalette({
       },
       {
         id: 'focus-prev-pane',
-        title: '切换到上一个面板',
+        title: t('palette.focusPrevPane'),
         keywords: 'focus previous pane 切换 上一个 面板',
         shortcut: '⌘[',
         icon: <ArrowLeft className="size-4 text-muted-foreground" />,
@@ -412,23 +507,23 @@ export function CommandPalette({
       },
       {
         id: 'focus-next-win',
-        title: '切换到下一个窗口 (Tab)',
-        keywords: 'focus next window tab 切换 下一个 窗口',
+        title: t('palette.focusNextTab'),
+        keywords: 'focus next window tab 切换 下一个 标签页 窗口',
         shortcut: '⇧⌘]',
         icon: <ArrowRight className="size-4 text-muted-foreground" />,
         run: after(() => void appStore.focusNextWindow()),
       },
       {
         id: 'focus-prev-win',
-        title: '切换到上一个窗口 (Tab)',
-        keywords: 'focus previous window tab 切换 上一个 窗口',
+        title: t('palette.focusPrevTab'),
+        keywords: 'focus previous window tab 切换 上一个 标签页 窗口',
         shortcut: '⇧⌘[',
         icon: <ArrowLeft className="size-4 text-muted-foreground" />,
         run: after(() => void appStore.focusPreviousWindow()),
       },
       {
         id: 'focus-prev',
-        title: '返回上一个聚焦面板',
+        title: t('palette.focusBack'),
         keywords: 'focus history back previous 返回',
         shortcut: '⌥←',
         icon: <History className="size-4 text-muted-foreground" />,
@@ -436,7 +531,7 @@ export function CommandPalette({
       },
       {
         id: 'focus-forward',
-        title: '前进到下一个聚焦面板',
+        title: t('palette.focusForward'),
         keywords: 'focus history forward next 前进',
         shortcut: '⌥→',
         icon: <History className="size-4 text-muted-foreground" />,
@@ -444,33 +539,25 @@ export function CommandPalette({
       },
       {
         id: 'balance',
-        title: '均分所有分屏',
+        title: t('pane.balanceSplits'),
         keywords: 'balance splits reset 均分分屏',
         icon: <Scale className="size-4 text-muted-foreground" />,
         run: after(() => void appStore.balanceSplits()),
       },
       {
         id: 'overview',
-        title: '打开集群总览',
+        title: t('palette.openOverview'),
         keywords: 'overview cluster 总览',
         icon: <LayoutGrid className="size-4 text-muted-foreground" />,
         run: after(() => appStore.setMainView('overview')),
-      },
-      {
-        id: 'files',
-        title: '打开文件浏览器',
-        subtitle: activeNodeIp ? `${appStore.nodeLabel(activeNodeIp)} · ${shortCwd(activeCwd)}` : undefined,
-        keywords: 'files fs 文件',
-        icon: <FolderOpen className="size-4 text-muted-foreground" />,
-        run: after(() => appStore.openFiles(activeNodeIp, activeCwd)),
       },
       ...(onOpenPair
         ? [
             {
               id: 'pair-host',
-              title: '通过 kore://pair 配对新主机',
-              subtitle: '粘贴配对 URI 快速接入服务器',
-              keywords: 'pair uri connect host 配对 主机',
+              title: t('palette.pairHost'),
+              subtitle: t('palette.pairHostSub'),
+              keywords: 'pair uri connect host node 配对 节点 主机',
               icon: <Link2 className="size-4 text-[var(--claude)]" />,
               run: () => {
                 onClose()
@@ -481,8 +568,8 @@ export function CommandPalette({
         : []),
       {
         id: 'hosts',
-        title: '管理节点与端口转发',
-        subtitle: 'Peers / Tunnels / Relay / 通知',
+        title: t('palette.manageHosts'),
+        subtitle: t('palette.manageHostsSub'),
         keywords: 'hosts peers tunnels relay 节点 端口转发',
         icon: <Server className="size-4 text-muted-foreground" />,
         run: () => {
@@ -492,7 +579,7 @@ export function CommandPalette({
       },
       {
         id: 'settings',
-        title: '打开设置',
+        title: t('palette.openSettings'),
         keywords: 'settings config 设置',
         icon: <Settings className="size-4 text-muted-foreground" />,
         run: () => {
@@ -502,7 +589,7 @@ export function CommandPalette({
       },
       {
         id: 'theme',
-        title: snap.prefs.theme === 'dark' ? '切换为浅色主题' : '切换为深色主题',
+        title: snap.prefs.theme === 'dark' ? t('palette.switchToLight') : t('palette.switchToDark'),
         keywords: 'theme dark light 主题 浅色 深色',
         icon:
           snap.prefs.theme === 'dark' ? (
@@ -512,17 +599,24 @@ export function CommandPalette({
           ),
         run: after(() => appStore.setPrefs({ theme: snap.prefs.theme === 'dark' ? 'light' : 'dark' })),
       },
+      {
+        id: 'language',
+        title: t('palette.switchLanguage'),
+        keywords: 'language locale english chinese i18n 语言 中文 英文',
+        icon: <Languages className="size-4 text-[var(--claude)]" />,
+        run: after(() => setLanguage(lang === 'zh-Hans' ? 'en' : 'zh-Hans')),
+      },
     ]
-    for (const a of actions) items.push({ ...a, group: '操作' })
+    for (const a of actions) items.push({ ...a, group: groupAction })
 
     for (const p of snap.profiles) {
       const isCur = p.id === snap.activeProfileId
       items.push({
         id: `p:${p.id}`,
-        group: '服务器',
-        title: `切换服务器 · ${p.name}`,
-        subtitle: `${p.baseUrl}${isCur ? ' (当前)' : ''}`,
-        keywords: `profile server switch 切换服务器 ${p.name} ${p.baseUrl}`,
+        group: groupServer,
+        title: t('palette.switchServer', { name: p.name }),
+        subtitle: `${p.baseUrl}${isCur ? t('palette.currentBadge') : ''}`,
+        keywords: `profile server node switch 切换服务器 节点 ${p.name} ${p.baseUrl}`,
         icon: <Server className="size-4 text-[var(--claude)]" />,
         run: after(() => {
           if (!isCur) void appStore.switchProfile(p.id)
@@ -540,6 +634,9 @@ export function CommandPalette({
     snap.prefs.theme,
     activeNodeIp,
     activeCwd,
+    lang,
+    setLanguage,
+    t,
     onClose,
     onOpenHosts,
     onOpenPair,
@@ -579,10 +676,10 @@ export function CommandPalette({
       } else if (renameMode.target === 'block' && renameMode.blockId) {
         await appStore.renameBlock(renameMode.sessionId, renameMode.blockId, next)
       }
-      toast.success(`已重命名为「${next}」`)
+      toast.success(t('palette.renamedToast', { name: next }))
       onClose()
     } catch {
-      toast.error('重命名失败')
+      toast.error(t('sidebar.renameFailed'))
     }
   }
 
@@ -635,7 +732,7 @@ export function CommandPalette({
                 onClick={() => setRenameMode(null)}
                 className="text-muted-foreground hover:text-foreground text-[11px] cursor-pointer"
               >
-                返回 (ESC)
+                {t('palette.backEsc')}
               </button>
             </div>
             <div className="flex items-center gap-2">
@@ -644,7 +741,7 @@ export function CommandPalette({
                 type="text"
                 value={renameMode.value}
                 onChange={(e) => setRenameMode({ ...renameMode, value: e.target.value })}
-                placeholder="输入新名称…"
+                placeholder={t('palette.newNamePlaceholder')}
                 className="border-border bg-background text-foreground focus:border-foreground/30 h-9 flex-1 rounded-lg border px-3 text-sm outline-none"
               />
               <button
@@ -652,7 +749,7 @@ export function CommandPalette({
                 onClick={() => void submitRename()}
                 className="bg-primary text-primary-foreground hover:opacity-90 h-9 rounded-lg px-4 text-xs font-medium cursor-pointer"
               >
-                确认
+                {t('app.confirm')}
               </button>
             </div>
           </div>
@@ -665,7 +762,7 @@ export function CommandPalette({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="跳转会话、新建终端、执行操作…"
+                placeholder={t('palette.placeholder')}
                 className="text-foreground placeholder:text-muted-foreground/70 flex-1 bg-transparent text-[13.5px] outline-none"
               />
               <kbd className="border-border bg-muted text-muted-foreground rounded border px-1.5 py-0.5 font-mono text-[10px]">
@@ -675,7 +772,7 @@ export function CommandPalette({
 
             <div ref={listRef} className="scrollbar-sleek max-h-[380px] overflow-y-auto p-1.5">
               {filtered.length === 0 ? (
-                <div className="text-muted-foreground py-10 text-center text-xs">没有找到匹配的会话或操作</div>
+                <div className="text-muted-foreground py-10 text-center text-xs">{t('palette.empty')}</div>
               ) : (
                 filtered.map((item, idx) => {
                   const showHeader = item.group !== lastGroup
@@ -723,8 +820,8 @@ export function CommandPalette({
             </div>
 
             <div className="border-border bg-muted/35 text-muted-foreground flex items-center justify-between border-t px-3 py-1.5 text-[10.5px]">
-              <span>↑↓ 选择 · Enter 执行</span>
-              <span>{filtered.length} 项结果</span>
+              <span>{t('palette.footerHint')}</span>
+              <span>{t('palette.resultCount', { count: filtered.length })}</span>
             </div>
           </>
         )}

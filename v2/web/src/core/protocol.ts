@@ -7,6 +7,11 @@ export const API_MIN_REVISION = 1
 export const TERMINAL_CREATOR = 'kore.terminal'
 export const REX_TERMINAL_CREATOR = 'com.superlogical.terminal'
 export const TERMINAL_SHELL_FLAVOR = 'kore.terminal.shell'
+export const FILE_CREATOR = 'kore.file'
+export const BROWSER_CREATOR = 'kore.browser'
+export const CUSTOM_PANEL_CREATOR = 'kore.panel'
+export const FILE_FLAVOR = 'file'
+export const BROWSER_FLAVOR = 'browser'
 export const DATA_REF_TERMINAL = 'terminal'
 export const SUBPROTOCOL_TERMINAL_WS = 'kore.data.terminal.v2'
 export const INSTANCE_ID_MAX_BYTES = 64
@@ -26,8 +31,79 @@ export type ClientKind = 'app' | 'cli' | 'agent' | 'other'
 export type Platform = 'macos' | 'ios' | 'linux' | 'windows' | 'freebsd' | 'web' | 'other'
 export type ConnectionState = 'connected' | 'lost'
 
+export type PanelKind = 'terminal' | 'file' | 'browser' | 'custom'
+export type PanelFlavorInput = 'terminal' | 'file' | 'browser' | string
+
+export interface PanelConfig extends Record<string, unknown> {
+  path?: string
+  selected_file?: string
+  url?: string
+  node_ip?: string
+}
+
 export function isTerminalCreator(name: string): boolean {
   return name === TERMINAL_CREATOR || name === REX_TERMINAL_CREATOR
+}
+
+export function canonicalPanelFlavor(input?: PanelFlavorInput | null): string {
+  const raw = (input || '').trim()
+  if (!raw) return TERMINAL_SHELL_FLAVOR
+  const lower = raw.toLowerCase()
+  if (
+    lower === 'terminal' ||
+    lower === 'shell' ||
+    lower === TERMINAL_SHELL_FLAVOR ||
+    lower === 'com.superlogical.terminal.shell'
+  ) {
+    return TERMINAL_SHELL_FLAVOR
+  }
+  if (lower === 'file' || lower === 'files' || lower === FILE_CREATOR || lower === 'kore.file.browser') {
+    return FILE_FLAVOR
+  }
+  if (lower === 'browser' || lower === BROWSER_CREATOR || lower === 'kore.browser.view') {
+    return BROWSER_FLAVOR
+  }
+  return raw
+}
+
+export function resolvePanelKind(
+  block?: { flavor?: string | null; creator_name?: string | null } | null,
+): PanelKind {
+  if (!block) return 'terminal'
+  const flavor = (block.flavor || '').trim().toLowerCase()
+  const creator = (block.creator_name || '').trim().toLowerCase()
+  if (
+    flavor === 'file' ||
+    flavor === 'files' ||
+    flavor === FILE_CREATOR ||
+    flavor === 'kore.file.browser' ||
+    creator === FILE_CREATOR
+  ) {
+    return 'file'
+  }
+  if (
+    flavor === 'browser' ||
+    flavor === BROWSER_CREATOR ||
+    flavor === 'kore.browser.view' ||
+    creator === BROWSER_CREATOR
+  ) {
+    return 'browser'
+  }
+  if (
+    !flavor ||
+    flavor === 'terminal' ||
+    flavor === 'shell' ||
+    flavor === TERMINAL_SHELL_FLAVOR ||
+    flavor === 'com.superlogical.terminal.shell' ||
+    isTerminalCreator(creator)
+  ) {
+    return 'terminal'
+  }
+  return 'custom'
+}
+
+export function isTerminalFlavor(input?: PanelFlavorInput | null): boolean {
+  return resolvePanelKind({ flavor: input }) === 'terminal'
 }
 
 export function validateInstanceId(value: string): boolean {
@@ -151,6 +227,7 @@ export interface BlockSpec {
   flavor: string
   label?: string
   options?: Record<string, unknown>
+  panel_config?: PanelConfig
   host?: string
 }
 
@@ -168,6 +245,7 @@ export interface BlockView {
   label: string
   creator_name?: string
   flavor?: string
+  panel_config?: PanelConfig | null
   host_id?: string
   owner?: string | null
   reachable?: boolean
@@ -224,6 +302,7 @@ export interface BlockListing {
   label: string
   creator_name?: string
   flavor?: string
+  panel_config?: PanelConfig | null
   host_id?: string
   placement: Placement
   window_id?: string | null
@@ -375,6 +454,7 @@ export type SessionEvent =
   | { type: 'block_created'; payload: { block_id: string } }
   | { type: 'block_closed'; payload: { block_id: string } }
   | { type: 'block_owner_changed'; payload: { block_id: string; owner?: string | null } }
+  | { type: 'block_config_changed'; payload: { block_id: string; panel_config?: PanelConfig | null } }
   | { type: 'block_event'; payload: BlockEventPayload }
   | { type: 'client_connected'; payload: { client_id: string } }
   | { type: 'client_disconnected'; payload: { client_id: string } }

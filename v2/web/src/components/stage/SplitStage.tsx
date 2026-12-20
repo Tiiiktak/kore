@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { getActiveSessionView, getActiveWindowView } from '@/core/objectModel'
+import type { PanelConfig } from '@/core/protocol'
+import { useI18n } from '@/core/useI18n'
 import { appStore, useAppStore } from '@/core/store'
 import type { ActivityRecord, PaneTab, SessionBlock, UiSplitNode, Workspace } from '@/core/types'
 import { cn, collectPaneIds } from '@/core/utils'
@@ -30,10 +32,17 @@ export function SplitStage({
   onOpenMobileMenu?: () => void
   onOpenSettings?: () => void
   onOpenShare: (s: SessionBlock) => void
-  renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
-  renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
+  renderFiles: (
+    tab: Extract<PaneTab, { kind: 'files' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
+  renderBrowser: (
+    tab: Extract<PaneTab, { kind: 'browser' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
 }) {
   const snap = useAppStore()
+  const { t } = useI18n()
   const [mountedIds, setMountedIds] = useState<string[]>([])
   const [reloadKeys, setReloadKeys] = useState<Record<string, number>>({})
   const [draggingId, setDraggingId] = useState<string | null>(null)
@@ -66,15 +75,10 @@ export function SplitStage({
 
   const multiHost = (snap.roster?.nodes ?? []).length > 1
   const activeWs = snap.workspaces.find((w) => w.id === snap.activeWorkspaceId)
-  const activeLocalFocused = activeWs ? activeWs.panes[activeWs.focusedPaneId] : null
-  const activeIsLocalUtility = Boolean(
-    activeLocalFocused && (activeLocalFocused.kind === 'files' || activeLocalFocused.kind === 'browser'),
-  )
   const activeV21Session = getActiveSessionView(snap.model)
   const activeV21Window = getActiveWindowView(snap.model)
   const useV21Stage = Boolean(
     snap.mainView === 'workspace' &&
-      !activeIsLocalUtility &&
       activeV21Session &&
       activeV21Window,
   )
@@ -164,19 +168,19 @@ export function SplitStage({
             {paneIds.length > 1 && activeWs && (
               <div className="kore-mobile-glass border-border/70 safe-bottom flex min-h-[44px] shrink-0 items-center gap-1.5 overflow-x-auto border-t px-2 pt-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden dark:border-white/[0.08]">
                 {paneIds.map((pid, idx) => {
-                  const t = activeWs.panes[pid]
-                  if (!t) return null
-                  const s = t.kind === 'terminal' ? sessionMap.get(`${t.node_ip}/${t.name}`) : null
+                  const paneTab = activeWs.panes[pid]
+                  if (!paneTab) return null
+                  const s = paneTab.kind === 'terminal' ? sessionMap.get(`${paneTab.node_ip}/${paneTab.name}`) : null
                   const label =
-                    t.kind === 'terminal'
+                    paneTab.kind === 'terminal'
                       ? s
                         ? humanSessionTitle(s, appStore.sessionTitle(s))
-                        : t.label || t.name
-                      : t.kind === 'files'
-                        ? basenameOf(t.path)
-                        : t.kind === 'browser'
-                          ? t.url || '浏览器'
-                          : `面板 ${idx + 1}`
+                        : paneTab.label || paneTab.name
+                      : paneTab.kind === 'files'
+                        ? basenameOf(paneTab.path)
+                        : paneTab.kind === 'browser'
+                          ? paneTab.url || t('flavor.browser')
+                          : `${t('hierarchy.panel')} ${idx + 1}`
                   return (
                     <button
                       key={pid}
@@ -305,10 +309,17 @@ function SplitNodeView({
   onDraggingChange: (id: string | null) => void
   onReload: (paneId: string) => void
   onOpenShare: (s: SessionBlock) => void
-  renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
-  renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
+  renderFiles: (
+    tab: Extract<PaneTab, { kind: 'files' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
+  renderBrowser: (
+    tab: Extract<PaneTab, { kind: 'browser' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
+  const { t } = useI18n()
 
   if (node.type === 'pane') {
     const tab = ws.panes[node.paneId]
@@ -376,9 +387,9 @@ function SplitNodeView({
       <div
         role="separator"
         aria-orientation={isRow ? 'vertical' : 'horizontal'}
-        aria-label="调整分屏比例"
+        aria-label={t('stage.resizeSplit')}
         data-on={draggingId === node.id ? '1' : undefined}
-        title="拖拽调整分屏比例 · 双击均分"
+        title={t('stage.resizeSplitHint')}
         onPointerDown={startDrag}
         onDoubleClick={() => appStore.setSplitRatio(node.id, 0.5)}
         className={cn(

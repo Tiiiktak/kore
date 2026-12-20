@@ -22,14 +22,15 @@ struct ShareSheetTarget: Identifiable, Equatable {
 /// Per-window shell state (Rex keeps it per `WorkspaceWindow`).
 @MainActor
 final class ShellState: ObservableObject {
-    enum MainView: Hashable { case workspace, overview, files, browser }
+    /// Workspace shows the unified `Host Node -> Session -> Tab -> Polymorphic Panel` stage
+    /// (Terminal, Files, Browser, extensible panels in any split/floating layout).
+    /// Overview is a lightweight optional summary across nodes & sessions.
+    enum MainView: Hashable { case workspace, overview }
     enum SidebarMode: String, CaseIterable, Hashable { case workspace, activity, project }
 
     @Published var sidebarVisible = true
     @Published var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
     @Published var mainView: MainView = .workspace
-    @Published var filesInitialPath: String = "~"
-    @Published var browserInitialURL: String = ""
     @Published var hostsCenterInitialTab: HostCommandCenterTab = .hosts
     @Published var shareSheetTarget: ShareSheetTarget?
     @Published var sidebarMode: SidebarMode = .workspace {
@@ -57,6 +58,8 @@ final class ShellState: ObservableObject {
     /// A host waiting for "Remove Host" confirmation.
     @Published var hostToRemove: KoreHostProfile?
     @Published var collapsedSessions: Set<String> = []
+    /// Live hovered pane ID so stacked sidebar icons animate the hovered pane to the front.
+    @Published var hoveredPaneID: String? = nil
     /// The sidebar filter query.
     @Published var filterActive = false
     @Published var filterText = ""
@@ -81,14 +84,35 @@ final class ShellState: ObservableObject {
 
     func toggleSidebar() { sidebarVisible.toggle() }
 
-    func openFiles(path: String? = nil) {
-        if let path, !path.isEmpty { filesInitialPath = path }
-        mainView = .files
+    /// Opens a first-class polymorphic File panel inside the active Tab (split right if a pane is open,
+    /// otherwise a new Tab) instead of hijacking the entire window.
+    func openFiles(path: String? = nil, in model: WorkspaceModel? = nil, asNewTab: Bool = false) {
+        mainView = .workspace
+        guard let targetModel = model ?? WorkspaceActions.shared.model else { return }
+        let resolvedPath = (path?.isEmpty == false ? path! : "~")
+        let cfg: [String: KoreJSONValue] = ["path": .string(resolvedPath)]
+        Task {
+            if asNewTab || targetModel.selectedWindow == nil {
+                _ = await targetModel.createTab(flavor: .file, panelConfig: cfg)
+            } else {
+                _ = await targetModel.splitBlock(nil, direction: .horizontal, side: .after, flavor: .file, panelConfig: cfg)
+            }
+        }
     }
 
-    func openBrowser(url: String? = nil) {
-        if let url, !url.isEmpty { browserInitialURL = url }
-        mainView = .browser
+    /// Opens a first-class polymorphic Browser panel inside the active Tab (split right if a pane is open,
+    /// otherwise a new Tab) instead of hijacking the entire window.
+    func openBrowser(url: String? = nil, in model: WorkspaceModel? = nil, asNewTab: Bool = false) {
+        mainView = .workspace
+        guard let targetModel = model ?? WorkspaceActions.shared.model else { return }
+        let cfg: [String: KoreJSONValue]? = (url?.isEmpty == false) ? ["url": .string(url!)] : nil
+        Task {
+            if asNewTab || targetModel.selectedWindow == nil {
+                _ = await targetModel.createTab(flavor: .browser, panelConfig: cfg)
+            } else {
+                _ = await targetModel.splitBlock(nil, direction: .horizontal, side: .after, flavor: .browser, panelConfig: cfg)
+            }
+        }
     }
 
     func openHostsCenter(tab: HostCommandCenterTab = .hosts) {
@@ -184,6 +208,7 @@ struct WorkspaceShellView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hoverSidebarReveal = false
+    @State private var windowWidth: CGFloat = 1100
 
     private var toolbarLayout: String {
         settings.choice(forKey: "interface.toolbar.layout")
@@ -199,6 +224,33 @@ struct WorkspaceShellView: View {
         return shell.sidebarVisible
     }
 
+    private var maxAllowedSidebarWidth: CGFloat {
+        min(ShellMetrics.sidebarMaxWidth, max(ShellMetrics.sidebarMinWidth, windowWidth - 320))
+    }
+
+    private var clampedSidebarWidth: CGFloat {
+        min(max(shell.sidebarWidth, ShellMetrics.sidebarMinWidth), maxAllowedSidebarWidth)
+    }
+
+    private var effectiveTitlebarReserve: CGFloat {
+        if effectiveSidebarVisible {
+            if toolbarLayout == "right" || toolbarLayout == "below" {
+                return ShellTitlebarReserve.trafficLightsOnly
+            }
+            return 0
+        }
+        return ShellTitlebarReserve.collapsedSidebar
+    }
+
+    private var autoHideEdgeAlignment: Alignment {
+        switch toolbarLayout {
+        case "right": return .trailing
+        case "above": return .top
+        case "below": return .bottom
+        default: return .leading
+        }
+    }
+
     private var notificationAlignment: Alignment {
         switch settings.choice(forKey: "notifications.overview.position") {
         case "top_left": return .topLeading
@@ -209,65 +261,99 @@ struct WorkspaceShellView: View {
     }
 
     var body: some View {
+        let bottomStripVisible = (toolbarLayout == "below" && effectiveSidebarVisible)
         Group {
             if toolbarLayout == "above" || toolbarLayout == "below" {
                 VStack(spacing: 0) {
                     if toolbarLayout == "above", effectiveSidebarVisible {
                         HorizontalTabStrip(isTop: true)
+                            .onHover { inside in
+                                if !inside, toolbarAutoHide == "on_hover" { hoverSidebarReveal = false }
+                            }
                     }
                     content
                         .padding(ShellMetrics.cardInset)
-                        .environment(\.shellTitlebarReserve, (toolbarLayout == "above" && effectiveSidebarVisible) ? 0 : ShellTitlebarReserve.hiddenSidebar)
+                        .environment(\.shellTitlebarReserve, effectiveTitlebarReserve)
                     if toolbarLayout == "below", effectiveSidebarVisible {
                         HorizontalTabStrip(isTop: false)
+                            .onHover { inside in
+                                if !inside, toolbarAutoHide == "on_hover" { hoverSidebarReveal = false }
+                            }
                     }
                 }
             } else {
                 HStack(spacing: 0) {
                     if toolbarLayout != "right", effectiveSidebarVisible {
-                        ShellSidebar()
+                        ShellSidebar(isRightDocked: false)
                             .environment(\.koreInsideGlassSurface, true)
-                            .frame(width: shell.sidebarWidth)
-                            .overlay(alignment: .trailing) { SidebarResizeHandle(width: $shell.sidebarWidth, isRightDocked: false) }
+                            .frame(width: clampedSidebarWidth)
+                            .overlay(alignment: .trailing) {
+                                SidebarResizeHandle(
+                                    width: $shell.sidebarWidth,
+                                    isRightDocked: false,
+                                    maxWidth: maxAllowedSidebarWidth
+                                )
+                            }
+                            .onHover { inside in
+                                if !inside, toolbarAutoHide == "on_hover" { hoverSidebarReveal = false }
+                            }
                             .transition(.move(edge: .leading))
                     }
                     content
                         .padding(.vertical, ShellMetrics.cardInset)
                         .padding(.trailing, toolbarLayout == "right" && effectiveSidebarVisible ? 0 : ShellMetrics.cardInset)
                         .padding(.leading, toolbarLayout != "right" && effectiveSidebarVisible ? 0 : ShellMetrics.cardInset)
-                        .environment(\.shellTitlebarReserve, effectiveSidebarVisible && toolbarLayout != "right" ? 0 : ShellTitlebarReserve.hiddenSidebar)
+                        .environment(\.shellTitlebarReserve, effectiveTitlebarReserve)
                     if toolbarLayout == "right", effectiveSidebarVisible {
-                        ShellSidebar()
+                        ShellSidebar(isRightDocked: true)
                             .environment(\.koreInsideGlassSurface, true)
-                            .frame(width: shell.sidebarWidth)
-                            .overlay(alignment: .leading) { SidebarResizeHandle(width: $shell.sidebarWidth, isRightDocked: true) }
+                            .frame(width: clampedSidebarWidth)
+                            .overlay(alignment: .leading) {
+                                SidebarResizeHandle(
+                                    width: $shell.sidebarWidth,
+                                    isRightDocked: true,
+                                    maxWidth: maxAllowedSidebarWidth
+                                )
+                            }
+                            .onHover { inside in
+                                if !inside, toolbarAutoHide == "on_hover" { hoverSidebarReveal = false }
+                            }
                             .transition(.move(edge: .trailing))
                     }
                 }
             }
         }
-        .overlay(alignment: toolbarLayout == "right" ? .trailing : .leading) {
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+            if newWidth > 0 { windowWidth = newWidth }
+        }
+        .overlay(alignment: autoHideEdgeAlignment) {
             if toolbarAutoHide == "on_hover", !hoverSidebarReveal {
+                let isHorizontal = (toolbarLayout == "above" || toolbarLayout == "below")
                 Color.clear
-                    .frame(width: 10)
+                    .frame(width: isHorizontal ? nil : 10, height: isHorizontal ? 10 : nil)
                     .contentShape(Rectangle())
                     .onHover { if $0 { hoverSidebarReveal = true } }
             }
         }
-        .onHover { inside in
-            if !inside, toolbarAutoHide == "on_hover" { hoverSidebarReveal = false }
-        }
         .overlay(alignment: .topLeading) {
             if !effectiveSidebarVisible {
-                CollapsedSidebarFloatingCapsule()
-                    .padding(.leading, 82)
-                    .padding(.top, 9)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
+                CollapsedSidebarToggleButton()
+                    .padding(.leading, 86)
+                    .padding(.top, 13)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .leading)))
             }
         }
-        .background(WindowBackdrop(toolbarLayout: toolbarLayout, sidebarShown: effectiveSidebarVisible).ignoresSafeArea())
+        .background(
+            WindowBackdrop(
+                toolbarLayout: toolbarLayout,
+                sidebarShown: effectiveSidebarVisible,
+                sidebarWidthOverride: clampedSidebarWidth
+            )
+            .ignoresSafeArea()
+        )
         .ignoresSafeArea(.container, edges: .top)
         .animation(KoreAnimationStyle.snappy.animation(reduceMotion: reduceMotion), value: effectiveSidebarVisible)
+        .animation(KoreAnimationStyle.snappy.animation(reduceMotion: reduceMotion), value: shell.mainView)
         .background(WorkspaceWindowChrome { window in
             shell.window = window
             window.title = SidebarText.windowTitle(model)
@@ -319,10 +405,10 @@ struct WorkspaceShellView: View {
                 }
                 SequenceHintView()
             }
-            .padding(.bottom, 14)
+            .padding(.bottom, bottomStripVisible ? 52 : 14)
             .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.undoBanner)
         }
-        .frame(minWidth: 520, minHeight: 360)
+        .frame(minWidth: 640, minHeight: 420)
     }
 
     @ViewBuilder private var notificationToasts: some View {
@@ -372,33 +458,6 @@ struct WorkspaceShellView: View {
             ConnectEmptyState()
         } else if shell.mainView == .overview {
             OverviewDashboardView()
-        } else if shell.mainView == .files {
-            RemoteFilesView(
-                initialPath: shell.filesInitialPath,
-                onOpenTerminalAtPath: { path in
-                    Task {
-                        if await model.launchTerminal(cwd: path) {
-                            shell.mainView = .workspace
-                        }
-                    }
-                },
-                onClose: { shell.mainView = .workspace }
-            )
-            .clipShape(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous)
-                    .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
-            )
-        } else if shell.mainView == .browser {
-            EmbeddedBrowserView(
-                initialURL: shell.browserInitialURL,
-                onClose: { shell.mainView = .workspace }
-            )
-            .clipShape(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous)
-                    .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
-            )
         } else if let window = model.selectedWindow {
             // The selected session's active window: its tiled layer and its
             // floating layers, as `session.view` describes them.
@@ -478,7 +537,13 @@ private struct Notice: View {
 /// header of the card at the window's top-left corner adds this much
 /// leading space.
 enum ShellTitlebarReserve {
-    static let hiddenSidebar: CGFloat = 192
+    /// Traffic lights only (`x: 18..80`, right/below-docked visible sidebar with no toggle button).
+    static let trafficLightsOnly: CGFloat = 78
+    /// Collapsed sidebar: traffic lights (`x: 18..80`) + single compact `◫` button (`x: 86..114`),
+    /// leaving generous width for the top-left pane title & actions even in narrow splits.
+    static let collapsedSidebar: CGFloat = 114
+    /// Backwards-compatible alias.
+    static let hiddenSidebar: CGFloat = collapsedSidebar
 }
 
 private struct ShellTitlebarReserveKey: EnvironmentKey {
@@ -496,6 +561,7 @@ extension EnvironmentValues {
 private struct SidebarResizeHandle: View {
     @Binding var width: CGFloat
     var isRightDocked: Bool = false
+    var maxWidth: CGFloat = ShellMetrics.sidebarMaxWidth
     @State private var start: CGFloat?
     @State private var hovering = false
 
@@ -519,7 +585,7 @@ private struct SidebarResizeHandle: View {
                     let base = start ?? width
                     if start == nil { start = width }
                     let delta = isRightDocked ? -value.translation.width : value.translation.width
-                    width = min(max(base + delta, ShellMetrics.sidebarMinWidth), ShellMetrics.sidebarMaxWidth)
+                    width = min(max(base + delta, ShellMetrics.sidebarMinWidth), max(ShellMetrics.sidebarMinWidth, maxWidth))
                 }
                 .onEnded { _ in start = nil })
             .onTapGesture(count: 2) {
@@ -532,100 +598,32 @@ private struct SidebarResizeHandle: View {
     }
 }
 
-/// Floating Liquid Glass capsule shown cleanly beside traffic lights when the sidebar is collapsed.
-private struct CollapsedSidebarFloatingCapsule: View {
-    @EnvironmentObject private var model: WorkspaceModel
-    @EnvironmentObject private var shell: ShellState
+/// Single compact quiet sidebar toggle button shown inline beside macOS traffic lights
+/// when the sidebar is collapsed (matching Rex's serene collapsed chrome).
+private struct CollapsedSidebarToggleButton: View {
     @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
 
     var body: some View {
-        KoreGlassContainer(spacing: 4) {
-            HStack(spacing: 4) {
-                Button {
-                    WorkspaceActions.shared.perform("client.sidebar.toggle")
-                } label: {
-                    Image(systemName: "sidebar.leading")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 28, height: 26)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(theme.primaryText)
-                .koreGlassSurface(.interactive(), in: Capsule())
-                .help("展开工作区栏 (⌘B)")
-
-                if model.connected {
-                    Button {
-                        shell.mainView = (shell.mainView == .overview) ? .workspace : .overview
-                    } label: {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .frame(width: 28, height: 26)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(shell.mainView == .overview ? Color.accentColor : theme.primaryText)
-                    .koreGlassSurface(
-                        shell.mainView == .overview ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
-                        in: Capsule()
-                    )
-                    .help("总览")
-
-                    Button {
-                        shell.mainView = (shell.mainView == .files) ? .workspace : .files
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .frame(width: 28, height: 26)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(shell.mainView == .files ? Color.accentColor : theme.primaryText)
-                    .koreGlassSurface(
-                        shell.mainView == .files ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
-                        in: Capsule()
-                    )
-                    .help("远端文件")
-
-                    Button {
-                        shell.mainView = (shell.mainView == .browser) ? .workspace : .browser
-                    } label: {
-                        Image(systemName: "globe")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .frame(width: 28, height: 26)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(shell.mainView == .browser ? Color.accentColor : theme.primaryText)
-                    .koreGlassSurface(
-                        shell.mainView == .browser ? .tinted(Color.accentColor.opacity(0.22), interactive: true) : .interactive(),
-                        in: Capsule()
-                    )
-                    .help("预览浏览器")
-
-                    Button {
-                        shell.newTerminalDefaultCwd = nil
-                        shell.showNewTerminalPopover = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .frame(width: 28, height: 26)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(theme.primaryText)
-                    .koreGlassSurface(.interactive(), in: Capsule())
-                    .help("新建终端 / 启动 Agent")
-                    .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: .bottom) {
-                        NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
-                            shell.showNewTerminalPopover = false
-                        }
-                        .environmentObject(model)
-                        .environmentObject(shell)
-                    }
-                }
-            }
+        Button {
+            WorkspaceActions.shared.perform("client.sidebar.toggle")
+        } label: {
+            Image(systemName: "sidebar.leading")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(hovering ? theme.primaryText : theme.secondaryText)
+                .frame(width: 28, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(hovering ? ShellColors.chromeHover(scheme) : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .paneTooltip(ShellL10n.tr("shell.sidebar.a11y.show"), shortcut: "⌘B")
+        .accessibilityLabel(Text(ShellL10n.tr("shell.sidebar.a11y.show")))
     }
 }
 
@@ -684,8 +682,8 @@ struct UndoCloseFloatingBanner: View {
 private struct HorizontalTabStrip: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
-    @Environment(\.koreAppearanceStyle) private var style
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.colorScheme) private var scheme
     let isTop: Bool
 
     var body: some View {
@@ -695,6 +693,49 @@ private struct HorizontalTabStrip: View {
             } else {
                 Color.clear.frame(width: 8, height: 1)
             }
+
+            // Compact workbench navigation controls so top/bottom strip modes retain full navigation.
+            HStack(spacing: 3) {
+                stripIconButton(
+                    symbol: "sidebar.leading",
+                    active: false,
+                    help: "隐藏工具栏 (⌘B)"
+                ) {
+                    WorkspaceActions.shared.perform("client.sidebar.toggle")
+                }
+
+                if model.connected {
+                    stripIconButton(
+                        symbol: "square.grid.2x2",
+                        active: shell.mainView == .overview,
+                        help: "总览"
+                    ) {
+                        shell.mainView = (shell.mainView == .overview) ? .workspace : .overview
+                    }
+
+                    stripIconButton(
+                        symbol: "folder",
+                        active: false,
+                        help: ShellL10n.tr("panel.action.split_right_file")
+                    ) {
+                        let cwd = model.selectedBlock.flatMap { PaneTitle.cwd(model.block($0)) }
+                        shell.openFiles(path: cwd, in: model)
+                    }
+
+                    stripIconButton(
+                        symbol: "globe",
+                        active: false,
+                        help: ShellL10n.tr("panel.action.split_right_browser")
+                    ) {
+                        shell.openBrowser(in: model)
+                    }
+                }
+            }
+
+            Divider()
+                .frame(height: 16)
+                .opacity(0.45)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(model.tabOrder, id: \.self) { tab in
@@ -720,28 +761,64 @@ private struct HorizontalTabStrip: View {
                     }
                 }
             }
-            Button {
-                shell.newTerminalDefaultCwd = nil
-                shell.showNewTerminalPopover.toggle()
-            } label: {
-                Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!model.connected)
-            .help("新建终端 / 启动 Agent")
-            .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: isTop ? .bottom : .top) {
-                NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
-                    shell.showNewTerminalPopover = false
+
+            HStack(spacing: 4) {
+                Button {
+                    shell.newTerminalDefaultCwd = nil
+                    shell.showNewTerminalPopover.toggle()
+                } label: {
+                    Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .background(ShellColors.chromeControl(scheme), in: Circle())
+                        .contentShape(Circle())
                 }
-                .environment(\.koreInsideGlassSurface, true)
-                .environmentObject(model)
-                .environmentObject(shell)
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.primaryText)
+                .disabled(!model.connected)
+                .help("新建终端 / 启动 Agent")
+                .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: isTop ? .bottom : .top) {
+                    NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
+                        shell.showNewTerminalPopover = false
+                    }
+                    .environment(\.koreInsideGlassSurface, true)
+                    .environmentObject(model)
+                    .environmentObject(shell)
+                }
+
+                stripIconButton(
+                    symbol: "server.rack",
+                    active: shell.showHostsManagerSheet,
+                    help: "主机、配对、转发与通知中心"
+                ) {
+                    shell.openHostsCenter(tab: .hosts)
+                }
+
+                stripIconButton(
+                    symbol: "gearshape",
+                    active: false,
+                    help: "设置 (⌘,)"
+                ) {
+                    WorkspaceActions.shared.perform("client.settings")
+                }
             }
-            .padding(.trailing, 12)
+            .padding(.trailing, 10)
         }
-        .frame(height: SidebarMetrics.topRowHeight)
+        .frame(height: isTop ? ShellMetrics.titlebarRowHeight : 36)
+    }
+
+    private func stripIconButton(symbol: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(active ? Color.accentColor : theme.secondaryText)
+                .frame(width: 26, height: 24)
+                .background(
+                    Capsule().fill(active ? Color.accentColor.opacity(0.16) : ShellColors.chromeControl(scheme))
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 }
 #endif

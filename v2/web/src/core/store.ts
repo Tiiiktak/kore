@@ -2,10 +2,13 @@ import { useSyncExternalStore } from 'react'
 import { resolveFriendlyHostLabel } from './acp'
 import { apiGet, createBlock, setActiveConnection } from './api'
 import { idb } from './idb'
+import { applyLanguageToDom } from './i18n'
 import {
+  addLocalFloatingPolymorphicBlock,
   applySessionView,
   applyTermMetadataEvent,
   balanceLayoutRatios,
+  closeLocalBlockInModel,
   collectBalancedSplitUpdates,
   createEmptyObjectModel,
   findBlockLocation,
@@ -14,15 +17,27 @@ import {
   getActiveWindowView,
   getFloatingLayers,
   getTiledLayer,
+  insertLocalPolymorphicWindow,
+  isLocalVirtualId,
   markBlockRead,
   normalizeBlockHost,
   recordFocusPlace,
+  splitWithLocalPolymorphicBlock,
+  updateBlockConfigInModel,
   updateSplitRatioInLayout,
   type ObjectModelState,
 } from './objectModel'
 import { claimPairingCode, parsePairingUri, type PairingParseResult } from './pairing'
-import type { FocusDirection, LayerState, Rect, SplitDirection } from './protocol'
-import { koreRpc, shellLayoutSpec } from './rpc'
+import {
+  isTerminalFlavor,
+  type FocusDirection,
+  type LayerState,
+  type PanelConfig,
+  type PanelFlavorInput,
+  type Rect,
+  type SplitDirection,
+} from './protocol'
+import { koreRpc, panelLayoutSpec } from './rpc'
 import type {
   ActivityRecord,
   AppPrefs,
@@ -100,6 +115,7 @@ export interface AppStoreSnapshot {
   mobileTab: 'projects' | 'stage' | 'overview'
   nodeFilter: string | null
   searchQuery: string
+  hoveredBlockId: string | null
   canGoBack: boolean
   canGoForward: boolean
 }
@@ -141,6 +157,7 @@ let state: AppStoreSnapshot = {
   mobileTab: 'stage',
   nodeFilter: null,
   searchQuery: '',
+  hoveredBlockId: null,
   canGoBack: false,
   canGoForward: false,
 }
@@ -260,16 +277,6 @@ function defaultNodeIp(): string {
   )
 }
 
-function activeWorkspaceIsUtility(): boolean {
-  const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId)
-  const focused = ws ? ws.panes[ws.focusedPaneId] : null
-  return Boolean(focused && (focused.kind === 'files' || focused.kind === 'browser'))
-}
-
-function exitUtilityPatch(): Partial<AppStoreSnapshot> {
-  return activeWorkspaceIsUtility() ? { activeWorkspaceId: null } : {}
-}
-
 function applyRoster(roster: RosterData): void {
   const { workspaces, activeWorkspaceId } = reconcileWorkspacesWithRoster(
     state.workspaces,
@@ -355,8 +362,10 @@ export const appStore = {
     if (storedFallback.density && !savedApp?.prefs?.density) prefs.density = storedFallback.density
     if (storedFallback.scrollback && !savedApp?.prefs?.scrollback) prefs.scrollback = storedFallback.scrollback
     if (storedFallback.cursorStyle && !savedApp?.prefs?.cursorStyle) prefs.cursorStyle = storedFallback.cursorStyle
+    if (storedFallback.language && !savedApp?.prefs?.language) prefs.language = storedFallback.language
     applyThemeToDom(prefs.theme)
     applyDensityToDom(prefs.density)
+    applyLanguageToDom(prefs.language)
     patch({
       profiles,
       prefs,
@@ -580,6 +589,8 @@ export const appStore = {
     host?: string
     provider?: string
     command?: string[]
+    flavor?: PanelFlavorInput
+    panelConfig?: PanelConfig
   }): Promise<boolean> {
     const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     try {
@@ -588,7 +599,9 @@ export const appStore = {
         initial_windows: [
           {
             window_label: opts?.label,
-            layout: shellLayoutSpec({
+            layout: panelLayoutSpec({
+              flavor: opts?.flavor,
+              panel_config: opts?.panelConfig,
               label: opts?.label,
               cwd: opts?.cwd,
               host: normalizedHost,
@@ -600,9 +613,22 @@ export const appStore = {
       })
       const attached = await koreRpc.sessionAttach(res.session_id)
       const next = applySessionView({ ...state.model, activeSessionId: res.session_id }, attached.view)
-      patch({ ...exitUtilityPatch(), model: next, mainView: 'workspace', mobileTab: 'stage' })
+      patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
       return true
     } catch {
+      if (opts?.flavor && !isTerminalFlavor(opts.flavor)) {
+        const next = insertLocalPolymorphicWindow(state.model, {
+          windowId: `local:window:${uid('w')}`,
+          blockId: `local:block:${uid('b')}`,
+          layerId: `local:layer:${uid('l')}`,
+          flavor: opts.flavor,
+          label: opts.label,
+          panelConfig: opts.panelConfig,
+          hostId: normalizedHost,
+        })
+        patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+        return true
+      }
       return false
     }
   },
@@ -624,7 +650,6 @@ export const appStore = {
 
   async selectSession(sessionId: string): Promise<void> {
     patch({
-      ...exitUtilityPatch(),
       model: { ...state.model, activeSessionId: sessionId },
       mainView: 'workspace',
       mobileTab: 'stage',
@@ -646,6 +671,8 @@ export const appStore = {
     host?: string
     provider?: string
     command?: string[]
+    flavor?: PanelFlavorInput
+    panelConfig?: PanelConfig
   }): Promise<boolean> {
     const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     const sid = opts?.sessionId ?? getActiveSessionView(state.model)?.session_id ?? state.model.sessions[0]?.session_id
@@ -656,13 +683,17 @@ export const appStore = {
         host: normalizedHost,
         provider: opts?.provider,
         command: opts?.command,
+        flavor: opts?.flavor,
+        panelConfig: opts?.panelConfig,
       })
     }
     try {
       await koreRpc.windowCreate({
         session_id: sid,
         window_label: opts?.label,
-        layout: shellLayoutSpec({
+        layout: panelLayoutSpec({
+          flavor: opts?.flavor,
+          panel_config: opts?.panelConfig,
           label: opts?.label,
           cwd: opts?.cwd,
           host: normalizedHost,
@@ -672,18 +703,45 @@ export const appStore = {
         focus: true,
       })
       scheduleSessionViewFetch(sid, syncCb)
-      patch({ ...exitUtilityPatch(), mainView: 'workspace', mobileTab: 'stage' })
+      patch({ mainView: 'workspace', mobileTab: 'stage' })
       return true
     } catch {
+      if (opts?.flavor && !isTerminalFlavor(opts.flavor)) {
+        const next = insertLocalPolymorphicWindow(state.model, {
+          sessionId: sid,
+          windowId: `local:window:${uid('w')}`,
+          blockId: `local:block:${uid('b')}`,
+          layerId: `local:layer:${uid('l')}`,
+          flavor: opts.flavor,
+          label: opts.label,
+          panelConfig: opts.panelConfig,
+          hostId: normalizedHost,
+        })
+        patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+        return true
+      }
       return false
     }
   },
 
   async closeWindow(sessionId: string, windowId: string, undoable = true): Promise<boolean> {
     const win = state.model.views[sessionId]?.windows.find((w) => w.window_id === windowId)
+    if (isLocalVirtualId(windowId)) {
+      const view = state.model.views[sessionId]
+      if (!view) return false
+      const windows = view.windows.filter((w) => w.window_id !== windowId)
+      const nextActive = view.active_window_id === windowId ? windows[0]?.window_id ?? null : view.active_window_id
+      patch({
+        model: {
+          ...state.model,
+          views: { ...state.model.views, [sessionId]: { ...view, active_window_id: nextActive, windows } },
+        },
+      })
+      return true
+    }
     try {
       await koreRpc.windowClose({ session_id: sessionId, window_id: windowId, undoable })
-      if (undoable) setUndoBanner('window', win?.label || '窗口', sessionId)
+      if (undoable) setUndoBanner('window', win?.label || 'Tab', sessionId)
       scheduleSessionViewFetch(sessionId, syncCb)
       return true
     } catch {
@@ -697,11 +755,11 @@ export const appStore = {
       ? { ...state.model.views, [sessionId]: { ...view, active_window_id: windowId } }
       : state.model.views
     patch({
-      ...exitUtilityPatch(),
       model: { ...state.model, activeSessionId: sessionId, views: nextViews },
       mainView: 'workspace',
       mobileTab: 'stage',
     })
+    if (isLocalVirtualId(windowId)) return
     try {
       await koreRpc.windowFocus(sessionId, windowId)
     } catch {
@@ -806,7 +864,31 @@ export const appStore = {
         },
       })
     }
+    if (isLocalVirtualId(blockId)) return
     await koreRpc.paneSetLabel(sessionId, blockId, trimmed)
+  },
+
+  async setBlockConfig(
+    sessionId: string,
+    blockId: string,
+    panelConfig: PanelConfig | null,
+    merge = true,
+  ): Promise<void> {
+    const nextModel = updateBlockConfigInModel(state.model, sessionId, blockId, panelConfig, merge)
+    if (nextModel !== state.model) {
+      patch({ model: nextModel })
+    }
+    if (isLocalVirtualId(sessionId) || isLocalVirtualId(blockId)) return
+    try {
+      await koreRpc.paneSetConfig({
+        session_id: sessionId,
+        block_id: blockId,
+        panel_config: panelConfig,
+        merge,
+      })
+    } catch {
+      // Legacy daemon without `session.set_block_config` keeps local optimistic state cleanly.
+    }
   },
 
   async clearTerminal(sessionId: string | undefined, blockId: string, paneId?: string): Promise<void> {
@@ -881,7 +963,15 @@ export const appStore = {
   async splitPane(
     direction: SplitDirection,
     anchorBlockId?: string,
-    opts?: { cwd?: string; host?: string; provider?: string; command?: string[]; label?: string },
+    opts?: {
+      flavor?: PanelFlavorInput
+      panelConfig?: PanelConfig
+      cwd?: string
+      host?: string
+      provider?: string
+      command?: string[]
+      label?: string
+    },
   ): Promise<boolean> {
     const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     try {
@@ -890,18 +980,45 @@ export const appStore = {
         { direction, anchorBlockId, ...opts, host: normalizedHost },
         syncCb,
       )
-      if (ok && activeWorkspaceIsUtility()) {
-        patch({ activeWorkspaceId: null, mainView: 'workspace', mobileTab: 'stage' })
+      if (ok) {
+        patch({ mainView: 'workspace', mobileTab: 'stage' })
       }
       return ok
     } catch {
+      if (opts?.flavor && !isTerminalFlavor(opts.flavor)) {
+        const loc = anchorBlockId ? findBlockLocation(state.model, anchorBlockId) : null
+        const sv = loc ? state.model.views[loc.sessionId] : getActiveSessionView(state.model)
+        const win = loc
+          ? sv?.windows.find((w) => w.window_id === loc.windowId) ?? null
+          : getActiveWindowView(state.model)
+        if (sv && win) {
+          const next = splitWithLocalPolymorphicBlock(state.model, {
+            sessionId: sv.session_id,
+            windowId: win.window_id,
+            anchorBlockId: anchorBlockId ?? win.focused_block_id ?? undefined,
+            blockId: `local:block:${uid('b')}`,
+            splitId: `local:split:${uid('sp')}`,
+            direction,
+            flavor: opts.flavor,
+            label: opts.label,
+            panelConfig: opts.panelConfig,
+            hostId: normalizedHost,
+          })
+          patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+          return true
+        }
+      }
       return false
     }
   },
 
   async closeBlock(sessionId: string, blockId: string, undoable = true): Promise<boolean> {
     const loc = findBlockLocation(state.model, blockId)
-    const label = state.model.blockMeta[blockId]?.title || loc?.block.label || '面板'
+    const label = state.model.blockMeta[blockId]?.title || loc?.block.label || 'Panel'
+    if (isLocalVirtualId(blockId)) {
+      patch({ model: closeLocalBlockInModel(state.model, sessionId, blockId) })
+      return true
+    }
     try {
       await koreRpc.paneClose({ session_id: sessionId, block_id: blockId, undoable })
       if (undoable) setUndoBanner('block', label, sessionId)
@@ -947,10 +1064,13 @@ export const appStore = {
         }
       }
     }
-    patch({ ...exitUtilityPatch(), model: nextModel, mainView: 'workspace', mobileTab: 'stage' })
+    patch({ model: nextModel, mainView: 'workspace', mobileTab: 'stage' })
+    if (isLocalVirtualId(blockId) || isLocalVirtualId(sessionId)) return
     try {
       await koreRpc.paneFocus(sessionId, blockId)
-      await koreRpc.paneOwn(sessionId, [blockId], 'take')
+      if (!loc || isTerminalFlavor(loc.block.flavor)) {
+        await koreRpc.paneOwn(sessionId, [blockId], 'take')
+      }
     } catch {
       /* ignore transient focus errors */
     }
@@ -1103,6 +1223,8 @@ export const appStore = {
   async createFloatingLayer(opts?: {
     sessionId?: string
     windowId?: string
+    flavor?: PanelFlavorInput
+    panelConfig?: PanelConfig
     cwd?: string
     host?: string
     label?: string
@@ -1122,7 +1244,9 @@ export const appStore = {
         session_id: sv.session_id,
         window_id: win?.window_id,
         bounds,
-        layout: shellLayoutSpec({
+        layout: panelLayoutSpec({
+          flavor: opts?.flavor,
+          panel_config: opts?.panelConfig,
           label: opts?.label,
           cwd: opts?.cwd || state.prefs.defaultCwd || undefined,
           host: normalizedHost,
@@ -1132,14 +1256,41 @@ export const appStore = {
         focus: true,
       })
       scheduleSessionViewFetch(sv.session_id, syncCb)
-      patch({ ...exitUtilityPatch(), mainView: 'workspace', mobileTab: 'stage' })
+      patch({ mainView: 'workspace', mobileTab: 'stage' })
       return true
     } catch {
+      if (win && opts?.flavor && !isTerminalFlavor(opts.flavor)) {
+        const next = addLocalFloatingPolymorphicBlock(state.model, {
+          sessionId: sv.session_id,
+          windowId: win.window_id,
+          layerId: `local:layer:${uid('fl')}`,
+          blockId: `local:block:${uid('b')}`,
+          bounds,
+          flavor: opts.flavor,
+          label: opts.label,
+          panelConfig: opts.panelConfig,
+          hostId: normalizedHost,
+        })
+        patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+        return true
+      }
       return false
     }
   },
 
   async closeLayer(sessionId: string, layerId: string): Promise<void> {
+    if (isLocalVirtualId(layerId)) {
+      const sv = state.model.views[sessionId]
+      if (!sv) return
+      const nextWindows = sv.windows.map((w) => ({
+        ...w,
+        layers: w.layers.filter((l) => l.layer_id !== layerId),
+      }))
+      patch({
+        model: { ...state.model, views: { ...state.model.views, [sessionId]: { ...sv, windows: nextWindows } } },
+      })
+      return
+    }
     try {
       await koreRpc.layerClose(sessionId, layerId)
       scheduleSessionViewFetch(sessionId, syncCb)
@@ -1175,8 +1326,9 @@ export const appStore = {
       },
     })
 
-    if (commit && adj) {
+    if (commit && adj && !isLocalVirtualId(splitId)) {
       const target = adj as { direction: SplitDirection; beforeBlockId: string; afterBlockId: string }
+      if (isLocalVirtualId(target.beforeBlockId) || isLocalVirtualId(target.afterBlockId)) return
       try {
         await koreRpc.paneResize({
           session_id: sessionId,
@@ -1337,19 +1489,102 @@ export const appStore = {
     return true
   },
 
-  openFiles(node_ip: string, path: string, opts?: { split?: 'right' | 'down' }): void {
-    const clean = normalizePath(path || '/')
+  openFiles(
+    node_ip: string,
+    path: string,
+    opts?: {
+      split?: 'right' | 'down'
+      floating?: boolean
+      sessionId?: string
+      anchorBlockId?: string
+      label?: string
+    },
+  ): void {
+    const clean = normalizePath(path || '~')
     const ip = node_ip || defaultNodeIp()
+    const panelConfig: PanelConfig = { path: clean, ...(ip ? { node_ip: ip } : {}) }
+    const label = opts?.label || basenamePath(clean) || 'Files'
+    if (state.v21Ready || state.model.sessions.length > 0) {
+      if (opts?.floating) {
+        void appStore.createFloatingLayer({
+          sessionId: opts.sessionId,
+          flavor: 'file',
+          label,
+          host: ip || undefined,
+          panelConfig,
+        })
+        return
+      }
+      if (opts?.split) {
+        void appStore.splitPane(opts.split === 'down' ? 'vertical' : 'horizontal', opts.anchorBlockId, {
+          flavor: 'file',
+          label,
+          host: ip || undefined,
+          panelConfig,
+        })
+        return
+      }
+      void appStore.createWindow({
+        sessionId: opts?.sessionId,
+        flavor: 'file',
+        label,
+        host: ip || undefined,
+        panelConfig,
+      })
+      return
+    }
     openPane(
       { id: uid('files'), kind: 'files', node_ip: ip, root: clean, path: clean },
-      { node_ip: ip, cwd: clean, title: basenamePath(clean) },
+      { node_ip: ip, cwd: clean, title: label },
       opts,
     )
   },
 
-  openBrowser(url: string, opts?: { node_ip?: string; split?: 'right' | 'down' }): void {
+  openBrowser(
+    url: string,
+    opts?: {
+      node_ip?: string
+      split?: 'right' | 'down'
+      floating?: boolean
+      sessionId?: string
+      anchorBlockId?: string
+      label?: string
+    },
+  ): void {
     const ip = opts?.node_ip || defaultNodeIp()
-    openPane({ id: uid('web'), kind: 'browser', node_ip: ip, url }, { node_ip: ip, cwd: '', title: url }, opts)
+    const trimmed = (url || '').trim()
+    const panelConfig: PanelConfig = { ...(trimmed ? { url: trimmed } : {}), ...(ip ? { node_ip: ip } : {}) }
+    const label = opts?.label || trimmed || 'Browser'
+    if (state.v21Ready || state.model.sessions.length > 0) {
+      if (opts?.floating) {
+        void appStore.createFloatingLayer({
+          sessionId: opts.sessionId,
+          flavor: 'browser',
+          label,
+          host: ip || undefined,
+          panelConfig,
+        })
+        return
+      }
+      if (opts?.split) {
+        void appStore.splitPane(opts.split === 'down' ? 'vertical' : 'horizontal', opts.anchorBlockId, {
+          flavor: 'browser',
+          label,
+          host: ip || undefined,
+          panelConfig,
+        })
+        return
+      }
+      void appStore.createWindow({
+        sessionId: opts?.sessionId,
+        flavor: 'browser',
+        label,
+        host: ip || undefined,
+        panelConfig,
+      })
+      return
+    }
+    openPane({ id: uid('web'), kind: 'browser', node_ip: ip, url: trimmed }, { node_ip: ip, cwd: '', title: label }, opts)
   },
 
   setMainView(v: 'workspace' | 'overview'): void {
@@ -1477,6 +1712,7 @@ export const appStore = {
     const prefs: AppPrefs = { ...state.prefs, ...p }
     if (p.theme) applyThemeToDom(prefs.theme)
     if (p.density) applyDensityToDom(prefs.density)
+    if (p.language) applyLanguageToDom(prefs.language)
     persistTerminalLocalPrefs(p)
     patch({ prefs })
     persistLocalState()
@@ -1512,6 +1748,11 @@ export const appStore = {
   },
   setSearchQuery(q: string): void {
     patch({ searchQuery: q })
+  },
+  setHoveredBlockId(blockId: string | null): void {
+    if (state.hoveredBlockId !== blockId) {
+      patch({ hoveredBlockId: blockId })
+    }
   },
   markSeen(sk: string): void {
     patch({ seenSeqs: { ...state.seenSeqs, [sk]: Date.now() } })

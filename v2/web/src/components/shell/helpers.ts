@@ -1,3 +1,5 @@
+import { translate, type ResolvedLanguage } from '@/core/i18n'
+import { getActiveLanguage } from '@/core/useI18n'
 import type {
   ActivityRecord,
   HostNode,
@@ -117,22 +119,27 @@ export function statusDotClass(state?: SessionState | string, dormant?: boolean)
   }
 }
 
-export function statusLabel(state?: SessionState | string, dormant?: boolean): string {
-  if (dormant || state === 'dormant') return '休眠'
+export function statusLabel(
+  state?: SessionState | string,
+  dormant?: boolean,
+  lang?: ResolvedLanguage,
+): string {
+  const l = lang ?? getActiveLanguage()
+  if (dormant || state === 'dormant') return translate(l, 'status.dormant')
   switch (state) {
     case 'busy':
-      return '运行中'
+      return translate(l, 'status.busy')
     case 'waiting':
-      return '等待输入'
+      return translate(l, 'status.waiting')
     case 'done':
-      return '刚完成'
+      return translate(l, 'status.done')
     case 'exited':
     case 'dead':
-      return '已退出'
+      return translate(l, 'status.exited')
     case 'error':
-      return '出错'
+      return translate(l, 'status.error')
     default:
-      return '空闲'
+      return translate(l, 'status.idle')
   }
 }
 
@@ -140,7 +147,9 @@ export function wsHealthMeta(
   wsState: WsConnState,
   rttMs: number | null,
   version?: string,
+  lang?: ResolvedLanguage,
 ): { dotClass: string; label: string; title: string } {
+  const l = lang ?? getActiveLanguage()
   const fullVer = version ? (version.startsWith('v') ? version : `v${version}`) : 'v2.1'
   const shortVer = fullVer.replace(/^v(\d+\.\d+).*$/, 'v$1')
   const rttStr = rttMs != null ? `${Math.round(rttMs)}ms` : ''
@@ -148,20 +157,20 @@ export function wsHealthMeta(
     return {
       dotClass: 'bg-[var(--ok)]',
       label: rttStr ? `${shortVer} · ${rttStr}` : shortVer,
-      title: `已连接 ${fullVer}${rttStr ? ` · RTT ${rttStr}` : ''}`,
+      title: `${translate(l, 'status.connectedTitle', { version: fullVer })}${rttStr ? ` · RTT ${rttStr}` : ''}`,
     }
   }
   if (wsState === 'connecting' || wsState === 'reconnecting') {
     return {
       dotClass: 'bg-[var(--warn)] kore-blink',
-      label: `${shortVer} · 重连中`,
-      title: `正在连接 WebSocket (${wsState})`,
+      label: `${shortVer} · ${translate(l, 'status.reconnectingLabel')}`,
+      title: translate(l, 'status.connectingTitle', { state: wsState }),
     }
   }
   return {
     dotClass: 'bg-[var(--bad)]',
-    label: `${shortVer} · 离线`,
-    title: 'WebSocket 已断开',
+    label: `${shortVer} · ${translate(l, 'status.offlineLabel')}`,
+    title: translate(l, 'status.offlineTitle'),
   }
 }
 

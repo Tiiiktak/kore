@@ -565,6 +565,7 @@ impl DaemonState {
                     node_id: Some(node_id.clone()),
                     legacy_node_ip: None,
                     options: ephemeral_opts,
+                    panel_config: None,
                     created_at_ms,
                     last_exit: None,
                 });

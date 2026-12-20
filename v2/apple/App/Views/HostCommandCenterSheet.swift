@@ -11,7 +11,7 @@ import AppKit
 import UIKit
 #endif
 
-// MARK: - Tab Definition
+// MARK: - Canonical Tab Definition
 
 enum HostCommandCenterTab: String, CaseIterable, Identifiable, Sendable {
     case hosts
@@ -21,21 +21,23 @@ enum HostCommandCenterTab: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    @MainActor
     var title: String {
         switch self {
-        case .hosts: return "主机列表"
-        case .pairing: return "配对与设备"
-        case .tunnels: return "端口转发"
-        case .notifications: return "通知规则"
+        case .hosts: return SettingsL10n.tr("hosts.tab.hosts")
+        case .pairing: return SettingsL10n.tr("hosts.tab.pairing")
+        case .tunnels: return SettingsL10n.tr("hosts.tab.tunnels")
+        case .notifications: return SettingsL10n.tr("hosts.tab.notifications")
         }
     }
 
+    @MainActor
     var shortTitle: String {
         switch self {
-        case .hosts: return "主机"
-        case .pairing: return "配对"
-        case .tunnels: return "转发"
-        case .notifications: return "通知"
+        case .hosts: return SettingsL10n.tr("hosts.tab.hosts_short")
+        case .pairing: return SettingsL10n.tr("hosts.tab.pairing_short")
+        case .tunnels: return SettingsL10n.tr("hosts.tab.tunnels_short")
+        case .notifications: return SettingsL10n.tr("hosts.tab.notifications_short")
         }
     }
 
@@ -134,7 +136,7 @@ private struct CommandCenterPairedDevice: Codable, Identifiable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tokenID = (try? c.decode(String.self, forKey: .tokenID)) ?? ""
-        deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? "Unknown Device"
+        deviceName = (try? c.decode(String.self, forKey: .deviceName)) ?? ""
         clientKind = (try? c.decode(String.self, forKey: .clientKind)) ?? "client"
         scope = (try? c.decode([String].self, forKey: .scope)) ?? []
         createdAt = (try? c.decode(UInt64.self, forKey: .createdAt)) ?? 0
@@ -214,11 +216,13 @@ private struct CommandCenterNotifyChannel: Codable, Identifiable, Equatable, Sen
     var enabled: Bool
     var token: String?
 
-    init(id: String = "ch_\(UUID().uuidString.prefix(8).lowercased())",
-         type: String = "webhook",
-         url: String,
-         enabled: Bool = true,
-         token: String? = nil) {
+    init(
+        id: String = "ch_\(UUID().uuidString.prefix(8).lowercased())",
+        type: String = "webhook",
+        url: String,
+        enabled: Bool = true,
+        token: String? = nil
+    ) {
         self.id = id
         self.type = type
         self.url = url
@@ -399,7 +403,7 @@ private enum CommandCenterDaemonAPI {
     }
 }
 
-// MARK: - CoreImage QR Generator
+// MARK: - CoreImage QR Renderer
 
 private enum KoreQRCodeRenderer {
     private static let context = CIContext()
@@ -415,8 +419,9 @@ private enum KoreQRCodeRenderer {
     }
 }
 
-// MARK: - Cross-Platform Helpers
+// MARK: - Cross-Platform Formatting Utilities
 
+@MainActor
 private enum CommandCenterUtilities {
     static func copyToClipboard(_ text: String) {
         #if canImport(AppKit)
@@ -440,14 +445,14 @@ private enum CommandCenterUtilities {
         guard epochSeconds > 0 else { return "—" }
         let now = UInt64(Date().timeIntervalSince1970)
         let delta = now > epochSeconds ? (now - epochSeconds) : 0
-        if delta < 60 { return "刚刚" }
-        if delta < 3600 { return "\(delta / 60) 分钟前" }
-        if delta < 86_400 { return "\(delta / 3600) 小时前" }
-        return "\(delta / 86_400) 天前"
+        if delta < 60 { return SettingsL10n.tr("hosts.list.just_now") }
+        if delta < 3600 { return SettingsL10n.tr("hosts.list.minutes_ago", delta / 60) }
+        if delta < 86_400 { return SettingsL10n.tr("hosts.list.hours_ago", delta / 3600) }
+        return SettingsL10n.tr("hosts.list.days_ago", delta / 86_400)
     }
 
     static func formatRelativeDate(_ date: Date?) -> String {
-        guard let date else { return "从未连接" }
+        guard let date else { return SettingsL10n.tr("hosts.list.never_connected") }
         let sec = UInt64(max(0, date.timeIntervalSince1970))
         return formatRelativeUnix(sec)
     }
@@ -478,44 +483,44 @@ private enum CommandCenterUtilities {
     }
 }
 
-// MARK: - HostCommandCenterSheet
+// MARK: - Canonical Unified Hosts, Multi-Node, Pairing, Tunnels & Webhooks View
 
-/// Native 4-Tab Liquid Glass Host Command Center mirroring Web's
-/// `HostManagerModal.tsx`, `HostRelayTab.tsx`, and `HostNotifyTab.tsx`.
+/// ONE canonical, unified Server & Multi-Node Host Management experience used BOTH:
+/// 1. Directly inside Settings → `服务器与主机` (`embeddedInSettings: true`)
+/// 2. Wrapped cleanly inside `HostCommandCenterSheet` (`embeddedInSettings: false`)
 ///
-/// Tabs:
-/// 1. **主机列表 (Hosts)**: Saved Direct/HTTPS/SSH/Mosh/Relay hosts, live latency,
-///    Switch/Connect, inline Add/Edit, Set Default, Delete, plus Cluster Peers & `--join`.
-/// 2. **配对与设备 (Pairing & Devices)**: `POST /api/v2/pair` CoreImage QR generator,
-///    6-digit verify code, live countdown, copy `kore://pair?...`, `GET /api/v2/pair/devices`,
-///    and 1-click `POST /api/v2/pair/revoke`.
-/// 3. **端口转发 (Port Forwards)**: `GET /api/v2/tunnels`, quick Create Forward form
-///    (`POST /api/v2/tunnels`), live TX/RX traffic, and 1-click Close.
-/// 4. **通知规则 (Notifications)**: Live config editor (`GET/POST /api/v2/config`) for
-///    Webhook channels, quiet hours, trigger states (Waiting / Error / Done),
-///    `POST /api/v2/notify/test`, and delivery history (`GET /api/v2/notify/history`).
-struct HostCommandCenterSheet: View {
-    @EnvironmentObject private var model: WorkspaceModel
-    @Environment(\.dismiss) private var dismiss
+/// Converges local server status, live CPU/RAM/Disk/GPU node telemetry, remote hosts
+/// (HTTPS/SSH/Mosh/Relay/Unix/Pairing), inline add/edit/delete, cluster federation peers,
+/// SSH Agent config, QR pairing & paired devices, TCP port forwards (overflow-safe at 720pt
+/// and 520pt), and daemon webhook rules into one coherent bilingual interface.
+struct KoreUnifiedHostsView: View {
+    @ObservedObject var model: WorkspaceModel
+    @ObservedObject private var lang = SettingsLanguageStore.shared
+    var settingsStore: KoreSettingsStore? = nil
+    var embeddedInSettings: Bool = false
+    var spotlightID: String? = nil
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.koreTheme) private var theme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     #if os(iOS)
     @ObservedObject private var iosHostStore = IOSHostStore.shared
     #endif
 
-    var onClose: (() -> Void)? = nil
-
     @State private var selectedTab: HostCommandCenterTab
-    @Namespace private var tabNamespace
+    @StateObject private var sysinfoPoller = KoreSysinfoPoller()
 
-    // Feedback banner
+    // Toast feedback
     @State private var toastMessage: String?
     @State private var toastIsError: Bool = false
 
-    // Tab 1 — Hosts & Cluster Peers
+    // Tab 1 — Server Status, Saved Hosts & Cluster Peers
+    @State private var serverStatus: KoreServerStatus?
+    @State private var loadingStatus: Bool = false
     @State private var hostLatencies: [String: Int] = [:]
+    @State private var probingLatencies: Bool = false
     @State private var showHostForm: Bool = false
     @State private var editingHostID: String? = nil
     @State private var formAddress: String = ""
@@ -525,6 +530,7 @@ struct HostCommandCenterSheet: View {
     @State private var showFormToken: Bool = false
     @State private var savingHost: Bool = false
     @State private var hostPendingDelete: KoreHostProfile? = nil
+    @State private var hoveredHostID: String? = nil
     @State private var clusterPeers: [CommandCenterPeerRow] = []
     @State private var joinCommand: String = ""
     @State private var copiedJoin: Bool = false
@@ -550,7 +556,7 @@ struct HostCommandCenterSheet: View {
     @State private var creatingTunnel: Bool = false
     @State private var closingTunnelID: String? = nil
 
-    // Tab 4 — Notifications
+    // Tab 4 — Server Webhooks
     @State private var notifyConfig = CommandCenterNotifyConfig()
     @State private var notifyHistory: [CommandCenterNotifyHistoryEntry] = []
     @State private var loadingNotify: Bool = false
@@ -560,9 +566,18 @@ struct HostCommandCenterSheet: View {
     @State private var newChannelURL: String = ""
     @State private var newChannelToken: String = ""
 
-    init(initialTab: HostCommandCenterTab = .hosts, onClose: (() -> Void)? = nil) {
+    init(
+        model: WorkspaceModel,
+        settingsStore: KoreSettingsStore? = nil,
+        initialTab: HostCommandCenterTab = .hosts,
+        embeddedInSettings: Bool = false,
+        spotlightID: String? = nil
+    ) {
+        self.model = model
+        self.settingsStore = settingsStore
         self._selectedTab = State(initialValue: initialTab)
-        self.onClose = onClose
+        self.embeddedInSettings = embeddedInSettings
+        self.spotlightID = spotlightID
     }
 
     private var isCompactLayout: Bool {
@@ -595,170 +610,127 @@ struct HostCommandCenterSheet: View {
         }
         if let label = model.host?.label, !label.isEmpty { return label }
         if let hostname = model.host?.hostname, !hostname.isEmpty { return hostname }
-        return model.connected ? "已连接主机" : "未连接"
+        return model.connected
+            ? SettingsL10n.tr("hosts.center.connected_fallback")
+            : SettingsL10n.tr("hosts.center.disconnected")
+    }
+
+    private var activeTransportBadge: String {
+        if let active = savedHosts.first(where: { $0.id == activeHostID }) {
+            return CommandCenterUtilities.transportLabel(for: active)
+        }
+        if model.relayHostID != nil { return "RELAY" }
+        #if os(macOS)
+        if model.sshTunnel != nil { return "SSH" }
+        if model.unixBridge != nil { return "UNIX" }
+        if model.moshTransport != nil { return "MOSH" }
+        #endif
+        return model.address.lowercased().hasPrefix("https://") ? "HTTPS" : "DIRECT"
+    }
+
+    private var resolvedEndpoint: KoreEndpoint? {
+        if let ep = model.activeEndpoint { return ep }
+        guard model.connected,
+              !model.address.isEmpty,
+              let url = URL(string: model.address.contains("://") ? model.address : "http://\(model.address)") else {
+            return nil
+        }
+        return try? KoreEndpoint(
+            baseURL: url,
+            token: model.token,
+            tlsPin: model.tlsPin,
+            relayHostID: model.relayHostID
+        )
     }
 
     var body: some View {
-        ZStack {
-            LuminousGlassBackdrop(intensity: 1.0, ignoresSafeArea: true)
-
-            VStack(spacing: 0) {
-                headerBar
-                tabBar
-                if let toastMessage {
-                    toastBanner(message: toastMessage, isError: toastIsError)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .padding(.horizontal, isCompactLayout ? 14 : 20)
-                        .padding(.top, 8)
-                }
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch selectedTab {
-                        case .hosts:
-                            hostsTabContent
-                        case .pairing:
-                            pairingTabContent
-                        case .tunnels:
-                            tunnelsTabContent
-                        case .notifications:
-                            notificationsTabContent
-                        }
-                    }
-                    .padding(.horizontal, isCompactLayout ? 14 : 20)
-                    .padding(.top, 14)
-                    .padding(.bottom, 24)
-                }
-                .koreScrollEdgeSoft(.vertical)
+        VStack(alignment: .leading, spacing: 14) {
+            // Sliding 4-tab switcher
+            ScrollView(.horizontal, showsIndicators: false) {
+                SettingsSlidingSegmentedPicker(
+                    options: HostCommandCenterTab.allCases.map { tab in
+                        SettingsSegmentOption(
+                            value: tab,
+                            title: isCompactLayout ? tab.shortTitle : tab.title,
+                            systemImage: tab.systemImage
+                        )
+                    },
+                    selection: $selectedTab,
+                    namespaceID: "unified-hosts-tab"
+                )
             }
+
+            if let toastMessage {
+                toastBanner(message: toastMessage, isError: toastIsError)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            Group {
+                switch selectedTab {
+                case .hosts:
+                    hostsTabContent
+                case .pairing:
+                    pairingTabContent
+                case .tunnels:
+                    tunnelsTabContent
+                case .notifications:
+                    notificationsTabContent
+                }
+            }
+            .id("unified-hosts-\(selectedTab.rawValue)-\(lang.resolvedLanguageCode)")
+            .transition(.opacity)
         }
-        #if os(macOS)
-        .frame(minWidth: 660, idealWidth: 740, maxWidth: 860, minHeight: 540, idealHeight: 620, maxHeight: 780)
-        #endif
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selectedTab)
         .task(id: selectedTab) {
             if selectedTab == .hosts {
                 refreshHostsList()
+                syncSysinfoPoller()
             }
             await loadTabData(for: selectedTab)
         }
+        .onChange(of: model.connected) { _, _ in
+            syncSysinfoPoller()
+            Task { await loadTabData(for: selectedTab) }
+        }
+        .onChange(of: spotlightID) { _, id in
+            guard let id else { return }
+            if id.contains("tunnels") {
+                selectedTab = .tunnels
+            } else if id.contains("paired") || id.contains("qr") {
+                selectedTab = .pairing
+            } else {
+                selectedTab = .hosts
+            }
+        }
+        .onDisappear {
+            sysinfoPoller.stop()
+        }
         .alert(
-            "删除主机「\(hostPendingDelete?.label ?? "")」？",
+            SettingsL10n.tr("hosts.list.delete_title", hostPendingDelete?.label ?? ""),
             isPresented: Binding(
                 get: { hostPendingDelete != nil },
                 set: { if !$0 { hostPendingDelete = nil } }
             ),
             presenting: hostPendingDelete
         ) { profile in
-            Button("取消", role: .cancel) {}
-            Button("删除主机", role: .destructive) {
+            Button(SettingsL10n.tr("hosts.list.delete_cancel"), role: .cancel) {}
+            Button(SettingsL10n.tr("hosts.list.delete_confirm"), role: .destructive) {
                 deleteHost(profile)
             }
         } message: { _ in
-            Text("仅移除本地配置与 Keychain 令牌，远程主机上正在运行的终端会话不受影响。")
+            Text(SettingsL10n.tr("hosts.list.delete_msg"))
         }
     }
 
-    // MARK: - Header & Liquid Glass 4-Tab Bar
-
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.13))
-                Image(systemName: "network")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
-            .frame(width: 34, height: 34)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text("主机与网络中心")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(theme.primaryText)
-
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(model.connected ? Color(koreHex: 0x22C55E) : Color.secondary.opacity(0.55))
-                            .frame(width: 6.5, height: 6.5)
-                        Text(activeHostDisplayName)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.secondaryText)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        (colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05)),
-                        in: Capsule()
-                    )
-                }
-
-                if !isCompactLayout {
-                    Text("管理多协议主机、单次配对二维码与设备、TCP 端口转发与事件推送规则")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(theme.secondaryText)
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            Button {
-                if let onClose { onClose() } else { dismiss() }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 28, height: 28)
-            }
-            .koreGlassButton()
-            .accessibilityLabel("关闭主机与网络中心")
+    private func syncSysinfoPoller() {
+        if model.connected, let ep = resolvedEndpoint {
+            sysinfoPoller.start(endpoint: ep, interval: 6.0)
+        } else {
+            sysinfoPoller.stop()
         }
-        .padding(.horizontal, isCompactLayout ? 14 : 20)
-        .padding(.top, isCompactLayout ? 14 : 18)
-        .padding(.bottom, 10)
     }
 
-    private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(HostCommandCenterTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                            selectedTab = tab
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: tab.systemImage)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(isSelected ? Color.accentColor : theme.secondaryText)
-                            Text(isCompactLayout ? tab.shortTitle : tab.title)
-                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? theme.primaryText : theme.secondaryText)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, isCompactLayout ? 11 : 13)
-                        .frame(height: 30)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.14))
-                                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.5))
-                                    .matchedGeometryEffect(id: "host-cc-active-tab", in: tabNamespace)
-                            }
-                        }
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(3)
-            .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
-            .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
-            .padding(.horizontal, isCompactLayout ? 14 : 20)
-        }
-        .padding(.bottom, 6)
-    }
+    // MARK: - Toast Banner
 
     private func toastBanner(message: String, isError: Bool) -> some View {
         HStack(spacing: 8) {
@@ -783,1315 +755,1249 @@ struct HostCommandCenterSheet: View {
         .padding(.vertical, 9)
         .background(
             (isError ? Color.red : Color.green).opacity(colorScheme == .dark ? 0.18 : 0.11),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder((isError ? Color.red : Color.green).opacity(0.32), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder((isError ? Color.red : Color.green).opacity(0.32), lineWidth: 0.75)
         )
     }
 
-    // MARK: - Tab 1: 主机列表 (Hosts)
+    // MARK: - Tab 1: Hosts, Live Node Telemetry & Cluster Peers
 
     private var hostsTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Top action bar
-            HStack(spacing: 8) {
-                Text("已保存主机 (\(savedHosts.count))")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(theme.secondaryText)
+            // 1. Active Server & Live Node Telemetry
+            activeServerStatusCard
+                .settingsStaggeredCard(index: 0)
 
-                Spacer()
+            // 2. Saved Remote Hosts Section
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(SettingsL10n.tr("hosts.list.header", savedHosts.count))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(savedHosts.count)))
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: savedHosts.count)
 
-                KoreGlassContainer(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { await probeAllLatencies() }
-                        } label: {
-                            HStack(spacing: 4) {
+                    Spacer()
+
+                    Button {
+                        Task { await probeAllLatencies() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if probingLatencies {
+                                ProgressView().controlSize(.mini)
+                            } else {
                                 Image(systemName: "waveform.path.ecg")
                                     .font(.system(size: 11))
-                                Text("测速")
-                                    .font(.system(size: 11.5, weight: .medium))
                             }
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
+                            Text(probingLatencies ? SettingsL10n.tr("hosts.list.probing") : SettingsL10n.tr("hosts.list.probe"))
+                                .font(.system(size: 11.5, weight: .medium))
                         }
-                        .koreGlassButton()
+                        .padding(.horizontal, 9)
+                        .frame(height: 27)
+                    }
+                    .koreGlassButton()
+                    .disabled(savedHosts.isEmpty || probingLatencies)
 
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                if showHostForm && editingHostID == nil {
-                                    showHostForm = false
-                                } else {
-                                    beginAddHost()
-                                }
+                    Button {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                            if showHostForm && editingHostID == nil {
+                                showHostForm = false
+                            } else {
+                                beginAddHost()
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: showHostForm && editingHostID == nil ? "chevron.up" : "plus")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("添加主机")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .padding(.horizontal, 11)
-                            .frame(height: 28)
                         }
-                        .koreGlassButton(prominent: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showHostForm && editingHostID == nil ? "chevron.up" : "plus")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(showHostForm && editingHostID == nil ? SettingsL10n.tr("hosts.list.collapse") : SettingsL10n.tr("hosts.list.add"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 27)
+                    }
+                    .koreGlassButton(prominent: true)
+                }
+
+                if showHostForm {
+                    inlineHostEditorCard
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if savedHosts.isEmpty {
+                    emptyCard(
+                        icon: "server.rack",
+                        title: SettingsL10n.tr("hosts.list.empty_title"),
+                        subtitle: SettingsL10n.tr("hosts.list.empty_desc")
+                    )
+                } else {
+                    VStack(spacing: 8) {
+                        ForEach(savedHosts) { profile in
+                            hostRowCard(profile)
+                        }
                     }
                 }
             }
+            .settingsStaggeredCard(index: 1)
 
-            // Inline Add / Edit Host Form
-            if showHostForm {
-                inlineHostEditorCard
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            // Saved Hosts List
-            if savedHosts.isEmpty {
-                emptyCard(
-                    icon: "server.rack",
-                    title: "还没有保存任何主机",
-                    subtitle: "支持 Direct HTTP/HTTPS、SSH、Mosh、Outbound Relay 与 kore://pair 一键配对链接。",
-                    ctaTitle: "添加第一台主机"
-                ) {
-                    withAnimation { beginAddHost() }
-                }
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(savedHosts) { profile in
-                        hostRowCard(profile)
-                    }
-                }
-            }
-
-            // Daemon Cluster Peers & --join box (when connected)
+            // 3. Cluster Federation Peers
             if model.connected {
                 clusterPeersCard
+                    .settingsStaggeredCard(index: 2)
             }
+
+            // 4. SSH Agent Settings (macOS Settings)
+            #if os(macOS)
+            if let settingsStore {
+                sshAgentCard(store: settingsStore)
+                    .settingsStaggeredCard(index: 3)
+            }
+            #endif
         }
     }
 
-    private var inlineHostEditorCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var activeServerStatusCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(editingHostID == nil ? "添加新主机" : "编辑主机配置", systemImage: editingHostID == nil ? "plus.circle.fill" : "pencil.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(theme.primaryText)
+                Label(SettingsL10n.tr("hosts.status.title"), systemImage: "cpu")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Button("收起") {
-                    withAnimation {
-                        showHostForm = false
-                        editingHostID = nil
+                Button {
+                    Task {
+                        await loadServerStatus()
+                        await sysinfoPoller.refreshNow(endpoint: resolvedEndpoint)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if loadingStatus || sysinfoPoller.isLoading {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11))
+                        }
+                        Text(SettingsL10n.tr("hosts.status.refresh"))
+                            .font(.system(size: 11.5))
                     }
                 }
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(theme.secondaryText)
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
+                .disabled(!model.connected || loadingStatus)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
+            if model.connected {
+                LiveHostTelemetryCard(
+                    hostLabel: activeHostDisplayName,
+                    hostname: model.host?.hostname,
+                    transportBadge: activeTransportBadge,
+                    online: model.connected,
+                    isSelected: true,
+                    sessionCount: model.sessions.count,
+                    paneCount: model.allPaneIDs.count,
+                    metrics: sysinfoPoller.primaryMetrics,
+                    latencyMs: model.terminalRTTms ?? sysinfoPoller.latencyMs,
+                    isLoading: sysinfoPoller.isLoading,
+                    layoutMode: .compact,
+                    onRefresh: {
+                        Task { await sysinfoPoller.refreshNow(endpoint: resolvedEndpoint) }
+                    }
+                )
+
+                if let st = serverStatus ?? model.serverStatus {
+                    SettingsGroupedCard(padding: 12) {
+                        statusRow(
+                            SettingsL10n.tr("hosts.status.version_pid"),
+                            value: "\(st.version ?? model.host?.version ?? "2.1.0") · PID \(st.pid)"
+                        )
+                        SettingsCardDivider(verticalPadding: 6)
+                        statusRow(
+                            SettingsL10n.tr("hosts.status.uptime"),
+                            value: uptimeDescription(startedAt: st.startedAt, uptimeS: model.host?.uptimeS)
+                        )
+                        SettingsCardDivider(verticalPadding: 6)
+                        HStack {
+                            Text(SettingsL10n.tr("hosts.status.sessions"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            SettingsNumericText(
+                                text: "\(st.sessionCount)",
+                                value: Double(st.sessionCount),
+                                font: .system(size: 12, weight: .medium, design: .monospaced)
+                            )
+                        }
+                        SettingsCardDivider(verticalPadding: 6)
+                        statusRow(
+                            SettingsL10n.tr("hosts.status.pairing_window"),
+                            value: st.pairingState == "on"
+                                ? SettingsL10n.tr("hosts.status.pairing_on")
+                                : SettingsL10n.tr("hosts.status.pairing_off"),
+                            tint: st.pairingState == "on" ? .green : .secondary
+                        )
+                        SettingsCardDivider(verticalPadding: 6)
+                        statusRow(
+                            SettingsL10n.tr("hosts.status.tailscale"),
+                            value: st.tailscaleState == "running"
+                                ? SettingsL10n.tr("hosts.status.tailscale_running")
+                                : (st.tailscaleState ?? SettingsL10n.tr("hosts.status.not_configured")),
+                            tint: st.tailscaleState == "running" ? .green : .secondary
+                        )
+                        if let fp = model.activeHost?.tlsFingerprint ?? model.tlsPin?.canonical, !fp.isEmpty {
+                            SettingsCardDivider(verticalPadding: 6)
+                            statusRow(SettingsL10n.tr("hosts.status.tls_fingerprint"), value: fp, mono: true)
+                        }
+                        if !st.listeners.isEmpty {
+                            SettingsCardDivider(verticalPadding: 6)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(SettingsL10n.tr("hosts.status.listeners"))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                ForEach(st.listeners) { listener in
+                                    HStack(spacing: 6) {
+                                        Text(listener.transport.uppercased())
+                                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                        Text(listener.addresses.first ?? listener.endpoint)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                SettingsGroupedCard(padding: 12) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.slash")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                        Text(SettingsL10n.tr("hosts.status.disconnected_hint"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .id("remote.server.status")
+    }
+
+    private func statusRow(_ label: String, value: String, tint: Color? = nil, mono: Bool = true) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(mono ? .system(size: 11.5, design: .monospaced) : .system(size: 12, weight: .medium))
+                .foregroundStyle(tint ?? .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+    }
+
+    // MARK: - Inline Host Add / Edit Card
+
+    private var inlineHostEditorCard: some View {
+        let isPairURI = formAddress.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("kore://")
+        return SettingsGroupedCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Label(
+                        editingHostID == nil ? SettingsL10n.tr("hosts.form.add_title") : SettingsL10n.tr("hosts.form.edit_title"),
+                        systemImage: editingHostID == nil ? "plus.circle.fill" : "pencil.circle.fill"
+                    )
+                    .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Button {
+                        withAnimation { showHostForm = false }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 styledTextField(
-                    title: "主机地址 / 配对 URI",
-                    placeholder: "https://host:8198, ssh://user@host, mosh://..., relay://..., kore://pair?...",
+                    title: SettingsL10n.tr("hosts.form.address"),
+                    placeholder: SettingsL10n.tr("hosts.form.address_placeholder"),
                     text: $formAddress,
                     monospaced: true
                 )
 
-                if isCompactLayout {
-                    styledTextField(title: "备注名称 (可选)", placeholder: "例如：Studio / GPU 节点", text: $formName)
-                    tokenInputField
-                } else {
-                    HStack(spacing: 10) {
-                        styledTextField(title: "备注名称 (可选)", placeholder: "例如：Studio / GPU 节点", text: $formName)
-                        tokenInputField
-                    }
-                }
+                styledTextField(
+                    title: SettingsL10n.tr("hosts.form.name"),
+                    placeholder: SettingsL10n.tr("hosts.form.name_placeholder"),
+                    text: $formName
+                )
 
-                if !formAddress.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("kore://") {
+                if !isPairURI {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(SettingsL10n.tr("hosts.form.token"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Group {
+                                if showFormToken {
+                                    TextField(SettingsL10n.tr("hosts.form.token_placeholder"), text: $formToken)
+                                } else {
+                                    SecureField(SettingsL10n.tr("hosts.form.token_placeholder"), text: $formToken)
+                                }
+                            }
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+
+                            Button {
+                                showFormToken.toggle()
+                            } label: {
+                                Image(systemName: showFormToken ? "eye.slash" : "eye")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(showFormToken ? SettingsL10n.tr("hosts.form.token_hide") : SettingsL10n.tr("hosts.form.token_show"))
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(fieldBorder(radius: 8))
+                    }
+
                     styledTextField(
-                        title: "TLS SHA-256 指纹 (可选)",
-                        placeholder: "sha256:...",
+                        title: SettingsL10n.tr("hosts.form.fingerprint"),
+                        placeholder: SettingsL10n.tr("hosts.form.fingerprint_placeholder"),
                         text: $formFingerprint,
                         monospaced: true
                     )
                 }
-            }
 
-            HStack(spacing: 10) {
-                Spacer()
-                Button("取消") {
-                    withAnimation {
-                        showHostForm = false
-                        editingHostID = nil
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button(SettingsL10n.tr("hosts.form.cancel")) {
+                        withAnimation { showHostForm = false }
                     }
-                }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(theme.secondaryText)
-                .padding(.horizontal, 12)
-                .frame(height: 30)
-                .background(fieldBackground, in: Capsule())
-                .buttonStyle(.plain)
+                    .controlSize(.small)
 
-                Button {
-                    Task { await saveHostForm() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if savingHost { ProgressView().controlSize(.mini) }
-                        Text(editingHostID == nil ? "保存并连接" : "保存修改")
-                            .font(.system(size: 12, weight: .semibold))
+                    Button {
+                        Task { await saveHostForm() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if savingHost {
+                                ProgressView().controlSize(.mini)
+                                Text(SettingsL10n.tr("hosts.form.saving"))
+                            } else {
+                                Text(isPairURI
+                                     ? SettingsL10n.tr("hosts.form.pair_connect")
+                                     : (editingHostID == nil ? SettingsL10n.tr("hosts.form.save_connect") : SettingsL10n.tr("hosts.form.save")))
+                            }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
                     }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .frame(height: 30)
-                    .background(Color.accentColor, in: Capsule())
+                    .koreGlassButton(prominent: true)
+                    .disabled(savingHost || formAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .buttonStyle(.plain)
-                .disabled(savingHost || formAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(14)
-        .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
     }
 
-    private var tokenInputField: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(editingHostID != nil ? "访问令牌 (留空保持不变)" : "访问令牌 (Bearer Token)")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(theme.secondaryText)
-            HStack(spacing: 6) {
-                Group {
-                    if showFormToken {
-                        TextField("输入 Daemon Token", text: $formToken)
-                    } else {
-                        SecureField("输入 Daemon Token", text: $formToken)
-                    }
-                }
-                .textFieldStyle(.plain)
-                .font(.system(size: 12, design: .monospaced))
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                #endif
-
-                Button {
-                    showFormToken.toggle()
-                } label: {
-                    Image(systemName: showFormToken ? "eye.slash" : "eye")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(theme.secondaryText)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(fieldBorder(radius: 9))
-        }
-    }
+    // MARK: - Host Row Card
 
     private func hostRowCard(_ profile: KoreHostProfile) -> some View {
-        let isActive = activeHostID == profile.id && model.connected
+        let isActive = model.connected && activeHostID == profile.id
         let isConnecting = model.connectingHostID == profile.id
-        let isPooled = model.hostPool.state(for: profile.id) == .connected
-        let failure = model.hostErrors[profile.id]
+        let isDefault = profile.isDefault
+        let err = model.hostErrors[profile.id]
         let transport = CommandCenterUtilities.transportLabel(for: profile)
-        let transportColor = CommandCenterUtilities.transportTint(transport)
-        let latency = isActive ? (model.terminalRTTms ?? hostLatencies[profile.id]) : hostLatencies[profile.id]
+        let transportTint = CommandCenterUtilities.transportTint(transport)
+        let rtt = isActive ? (model.terminalRTTms ?? hostLatencies[profile.id]) : hostLatencies[profile.id]
+        let isHovered = hoveredHostID == profile.id
+
+        let statusDotColor: Color = {
+            if isActive { return Color(koreHex: 0x22C55E) }
+            if isConnecting { return .orange }
+            if err != nil { return .red }
+            return Color.secondary.opacity(0.45)
+        }()
+        let rowFill: Color = {
+            if colorScheme == .dark {
+                return Color.white.opacity(isHovered ? 0.085 : 0.055)
+            }
+            return Color.black.opacity(isHovered ? 0.048 : 0.028)
+        }()
+        let rowBorder: Color = {
+            if isActive { return Color.accentColor.opacity(0.45) }
+            return colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.065)
+        }()
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                // Status dot / spinner
-                Group {
-                    if isConnecting {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Circle()
-                            .fill(
-                                isActive ? Color(koreHex: 0x22C55E) :
-                                isPooled ? Color(koreHex: 0x22C55E).opacity(0.65) :
-                                failure != nil ? Color(koreHex: 0xEF4444) :
-                                Color.secondary.opacity(0.45)
-                            )
-                            .frame(width: 8, height: 8)
-                    }
-                }
-                .frame(width: 14, height: 14)
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 8, height: 8)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(profile.label)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(theme.primaryText)
+                            .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
 
                         Text(transport)
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(transportColor)
+                            .foregroundStyle(transportTint)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(transportColor.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+                            .padding(.vertical, 1.5)
+                            .background(transportTint.opacity(0.14), in: Capsule())
 
-                        if profile.isDefault {
+                        if isActive {
+                            pillBadge(SettingsL10n.tr("hosts.list.badge_active"), color: Color(koreHex: 0x22C55E))
+                        } else if isConnecting {
+                            pillBadge(SettingsL10n.tr("hosts.list.badge_connecting"), color: .orange)
+                        }
+
+                        if isDefault {
                             HStack(spacing: 2) {
-                                Image(systemName: "star.fill")
-                                    .font(.system(size: 8.5))
-                                Text("默认")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                Image(systemName: "star.fill").font(.system(size: 8))
+                                Text(SettingsL10n.tr("hosts.list.badge_default"))
                             }
-                            .foregroundStyle(Color(koreHex: 0xF59E0B))
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color(koreHex: 0xF59E0B).opacity(0.14), in: Capsule())
+                            .padding(.vertical, 1.5)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
                         }
-
-                        if let latency {
-                            Text("\(latency)ms")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(latency < 80 ? Color(koreHex: 0x22C55E) : (latency < 200 ? Color(koreHex: 0xF59E0B) : Color(koreHex: 0xEF4444)))
-                                .monospacedDigit()
-                        }
-                    }
-
-                    Text("\(profile.primaryEndpoint ?? "—") · \(CommandCenterUtilities.formatRelativeDate(profile.lastConnectedAt))")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(theme.secondaryText)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                // Action buttons
-                HStack(spacing: 6) {
-                    if isActive {
-                        Button {
-                            disconnectHost(profile)
-                        } label: {
-                            Text("断开")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(theme.secondaryText)
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .background(fieldBackground, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Button {
-                            Task { await connectHost(profile) }
-                        } label: {
-                            Text(isConnecting ? "连接中…" : "切换连接")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .background(Color.accentColor, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isConnecting)
-                    }
-
-                    if !profile.isDefault {
-                        iconActionButton(symbol: "star", helpText: "设为默认主机") {
-                            setDefaultHost(profile)
-                        }
-                    }
-
-                    iconActionButton(symbol: "pencil", helpText: "编辑主机") {
-                        withAnimation { beginEditHost(profile) }
-                    }
-
-                    iconActionButton(symbol: "trash", tint: Color(koreHex: 0xEF4444), helpText: "删除主机") {
-                        hostPendingDelete = profile
-                    }
-                }
-            }
-
-            if let failure, !failure.isEmpty {
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                    Text(failure)
-                        .font(.system(size: 11))
-                        .lineLimit(2)
-                }
-                .foregroundStyle(Color(koreHex: 0xF59E0B))
-                .padding(.leading, 24)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .modifier(CommandCenterCardSurface(
-            cornerRadius: 15,
-            scheme: colorScheme,
-            accentBorder: isActive ? Color(koreHex: 0x22C55E).opacity(0.45) : nil
-        ))
-    }
-
-    private var clusterPeersCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("集群联邦节点 (\(clusterPeers.count))", systemImage: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(theme.primaryText)
-                Spacer()
-                Button {
-                    Task { await loadClusterPeers() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11))
-                        .foregroundStyle(theme.secondaryText)
-                }
-                .buttonStyle(.plain)
-            }
-
-            if !joinCommand.isEmpty {
-                HStack(spacing: 8) {
-                    Text(joinCommand)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(theme.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Button {
-                        CommandCenterUtilities.copyToClipboard(joinCommand)
-                        copiedJoin = true
-                        showToast("已复制集群接入命令 (--join)")
-                        Task {
-                            try? await Task.sleep(nanoseconds: 1_800_000_000)
-                            copiedJoin = false
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copiedJoin ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10.5))
-                            Text(copiedJoin ? "已复制" : "复制 --join")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(theme.primaryText)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(fieldBackground, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(9)
-                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-
-            if !clusterPeers.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(clusterPeers) { peer in
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(Color(koreHex: 0x22C55E))
-                                .frame(width: 6.5, height: 6.5)
-                            Text(peer.label.isEmpty ? (peer.hostname.isEmpty ? peer.nodeIP : peer.hostname) : peer.label)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.primaryText)
-                            Text(peer.nodeIP)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(theme.tertiaryText)
-                            Spacer()
-                            Text("\(peer.sessions) 会话 · \(CommandCenterUtilities.formatRelativeUnix(peer.lastSeen))")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(theme.secondaryText)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
-    }
-
-    // MARK: - Tab 2: 配对与设备 (Pairing & Devices)
-
-    private var pairingTabContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if model.activeEndpoint == nil {
-                notConnectedCard(feature: "生成配对二维码与管理已配对设备")
-            } else {
-                // QR Pairing Generator Card
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Label("生成单次配对二维码 (POST /api/v2/pair)", systemImage: "qrcode")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(theme.primaryText)
-                            Text("新设备扫码或粘贴 kore://pair 链接后通过 /api/v2/pair/claim 换取独立设备令牌。")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(theme.secondaryText)
-                        }
-                        Spacer(minLength: 4)
                     }
 
                     HStack(spacing: 8) {
-                        Picker("有效期", selection: $pairTTL) {
-                            Text("5 分钟").tag(300)
-                            Text("15 分钟").tag(900)
-                            Text("30 分钟").tag(1800)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 220)
+                        Text(profile.primaryEndpoint ?? "")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
-                        Spacer(minLength: 4)
-
-                        Button {
-                            Task { await generatePairingSession() }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if generatingPair {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "qrcode.viewfinder")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                Text(generatingPair ? "生成中…" : (pairSession == nil ? "生成配对二维码" : "重新生成"))
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .frame(height: 32)
-                            .background(Color.accentColor, in: Capsule())
+                        if let rtt {
+                            let rttColor: Color = rtt < 80 ? Color(koreHex: 0x22C55E) : (rtt < 200 ? .orange : .red)
+                            SettingsNumericText(
+                                text: "\(rtt) ms",
+                                value: Double(rtt),
+                                font: .system(size: 10.5, weight: .semibold, design: .monospaced),
+                                color: rttColor
+                            )
                         }
-                        .buttonStyle(.plain)
-                        .disabled(generatingPair)
                     }
+                }
 
-                    if let session = pairSession {
-                        Divider().opacity(0.4)
+                Spacer(minLength: 6)
 
-                        let layoutContent = Group {
-                            if let qr = pairQRImage {
-                                VStack(spacing: 6) {
-                                    Image(decorative: qr, scale: 1.0)
+                hostRowActions(profile: profile, isActive: isActive, isConnecting: isConnecting, isDefault: isDefault)
+            }
+
+            if let err {
+                Label(err, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(rowFill))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(rowBorder, lineWidth: isActive ? 1.0 : 0.5)
+        )
+        .onHover { hovering in
+            hoveredHostID = hovering ? profile.id : (hoveredHostID == profile.id ? nil : hoveredHostID)
+        }
+    }
+
+    private func hostRowActions(
+        profile: KoreHostProfile,
+        isActive: Bool,
+        isConnecting: Bool,
+        isDefault: Bool
+    ) -> some View {
+        HStack(spacing: 5) {
+            if isActive {
+                Button(SettingsL10n.tr("hosts.list.disconnect")) {
+                    disconnectHost(profile)
+                }
+                .controlSize(.small)
+            } else {
+                Button(SettingsL10n.tr("hosts.list.connect")) {
+                    Task { await connectHost(profile) }
+                }
+                .koreGlassButton(prominent: true)
+                .controlSize(.small)
+                .disabled(isConnecting)
+            }
+
+            if !isDefault {
+                iconActionButton(symbol: "star", helpText: SettingsL10n.tr("hosts.list.set_default")) {
+                    setDefaultHost(profile)
+                }
+            }
+
+            iconActionButton(symbol: "pencil", helpText: SettingsL10n.tr("hosts.list.edit")) {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    beginEditHost(profile)
+                }
+            }
+
+            iconActionButton(symbol: "trash", tint: Color(koreHex: 0xEF4444), helpText: SettingsL10n.tr("hosts.list.delete")) {
+                hostPendingDelete = profile
+            }
+        }
+    }
+
+    // MARK: - Cluster Peers Card
+
+    private var clusterPeersCard: some View {
+        SettingsGroupedCard(padding: 13) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(SettingsL10n.tr("hosts.cluster.title", clusterPeers.count), systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Spacer()
+                    Button {
+                        Task { await loadClusterPeers() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                if clusterPeers.isEmpty {
+                    Text(SettingsL10n.tr("hosts.cluster.empty"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(clusterPeers) { peer in
+                        HStack(spacing: 8) {
+                            Circle().fill(Color.green).frame(width: 6, height: 6)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(peer.label.isEmpty ? peer.hostname : peer.label)
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("\(peer.nodeIP) · \(peer.baseURL)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(SettingsL10n.tr("hosts.cluster.sessions", peer.sessions))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if !joinCommand.isEmpty {
+                    SettingsCardDivider(verticalPadding: 4)
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(SettingsL10n.tr("hosts.cluster.join_label"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text(joinCommand)
+                                .font(.system(size: 11, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        Spacer()
+                        Button {
+                            CommandCenterUtilities.copyToClipboard(joinCommand)
+                            copiedJoin = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedJoin = false }
+                        } label: {
+                            Label(
+                                copiedJoin ? SettingsL10n.tr("hosts.cluster.copied") : SettingsL10n.tr("hosts.cluster.copy_join"),
+                                systemImage: copiedJoin ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.system(size: 11))
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - SSH Agent Card (macOS Settings)
+
+    #if os(macOS)
+    private func sshAgentCard(store: KoreSettingsStore) -> some View {
+        let agentBinding = Binding<String>(
+            get: { store.choice(forKey: "remote_hosts.ssh.agent") },
+            set: { store.setChoice($0, forKey: "remote_hosts.ssh.agent") }
+        )
+        let customPathBinding = Binding<String>(
+            get: { store.string(forKey: "remote_hosts.ssh.custom_path") },
+            set: { store.setString($0, forKey: "remote_hosts.ssh.custom_path") }
+        )
+
+        return VStack(alignment: .leading, spacing: 8) {
+            SettingsSectionHeader(title: SettingsL10n.tr("hosts.ssh.section"))
+            SettingsGroupedCard {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(SettingsL10n.tr("hosts.ssh.agent"))
+                            .font(.system(size: 13))
+                        Text(SettingsL10n.tr("schema.key.remote_hosts.ssh.agent.desc"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: agentBinding) {
+                        ForEach(["system", "secretive", "1password", "bitwarden", "yubikey_agent", "gpg_agent", "custom"], id: \.self) { opt in
+                            Text(SettingsL10n.choiceLabel(forKey: "remote_hosts.ssh.agent", choice: opt)).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 180, alignment: .trailing)
+                }
+                .id("remote_hosts.ssh.agent")
+
+                if store.choice(forKey: "remote_hosts.ssh.agent") == "custom" {
+                    SettingsCardDivider()
+                    HStack(spacing: 12) {
+                        Text(SettingsL10n.tr("hosts.ssh.custom_path"))
+                            .font(.system(size: 13))
+                        Spacer()
+                        TextField(SettingsL10n.tr("hosts.ssh.custom_placeholder"), text: customPathBinding)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 210)
+                    }
+                    .id("remote_hosts.ssh.custom_path")
+                }
+            }
+        }
+    }
+    #endif
+
+    // MARK: - Tab 2: Pairing QR, Relay & Paired Devices
+
+    private var pairingTabContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !model.connected {
+                notConnectedCard(feature: SettingsL10n.tr("hosts.tab.pairing"))
+            } else {
+                // 1. Pairing QR Card
+                SettingsGroupedCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 18))
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(SettingsL10n.tr("hosts.pairing.qr_title"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(SettingsL10n.tr("hosts.pairing.qr_desc"))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 6)
+                        }
+
+                        HStack(spacing: 10) {
+                            SettingsSlidingSegmentedPicker(
+                                options: [
+                                    SettingsSegmentOption(value: 300, title: SettingsL10n.tr("hosts.pairing.ttl_5m")),
+                                    SettingsSegmentOption(value: 900, title: SettingsL10n.tr("hosts.pairing.ttl_15m")),
+                                    SettingsSegmentOption(value: 1800, title: SettingsL10n.tr("hosts.pairing.ttl_30m")),
+                                ],
+                                selection: $pairTTL,
+                                namespaceID: "pair-ttl-seg",
+                                compact: true
+                            )
+                            Spacer()
+                            Button {
+                                Task { await generatePairingSession() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if generatingPair {
+                                        ProgressView().controlSize(.mini)
+                                        Text(SettingsL10n.tr("hosts.pairing.generating"))
+                                    } else {
+                                        Image(systemName: "qrcode.viewfinder")
+                                        Text(pairSession == nil ? SettingsL10n.tr("hosts.pairing.generate") : SettingsL10n.tr("hosts.pairing.regenerate"))
+                                    }
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                            }
+                            .koreGlassButton(prominent: pairSession == nil)
+                            .disabled(generatingPair)
+                        }
+
+                        if let session = pairSession {
+                            SettingsCardDivider(verticalPadding: 4)
+                            HStack(alignment: .top, spacing: 14) {
+                                if let cg = pairQRImage {
+                                    Image(decorative: cg, scale: 1.0)
                                         .interpolation(.none)
                                         .resizable()
                                         .scaledToFit()
-                                        .frame(width: 156, height: 156)
-                                        .padding(10)
-                                        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                        .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
-                                    Text("使用 Kore iOS / macOS 扫码")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(theme.tertiaryText)
+                                        .frame(width: 128, height: 128)
+                                        .padding(8)
+                                        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
-                            }
 
-                            VStack(alignment: .leading, spacing: 10) {
-                                // 6-digit verify code + live countdown (strictly active while session exists)
-                                HStack(spacing: 8) {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "checkmark.shield.fill")
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Text(SettingsL10n.tr("hosts.pairing.verify_code"))
                                             .font(.system(size: 11.5))
-                                        Text("核验码 \(session.verifyCode)")
-                                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                            .monospacedDigit()
+                                            .foregroundStyle(.secondary)
+                                        Text(formattedVerifyCode(session.verifyCode))
+                                            .font(.system(size: 16, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     }
-                                    .foregroundStyle(Color(koreHex: 0x22C55E))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Color(koreHex: 0x22C55E).opacity(0.14), in: Capsule())
 
-                                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                                        let nowSec = UInt64(max(0, context.date.timeIntervalSince1970))
-                                        let remain = session.expiresAt > nowSec ? Int(session.expiresAt - nowSec) : 0
-                                        let expired = remain <= 0
-                                        let countdownText = expired
-                                            ? "已过期，请重新生成"
-                                            : String(format: "剩余 %02d:%02d", remain / 60, remain % 60)
-                                        Text(countdownText)
-                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                            .monospacedDigit()
-                                            .foregroundStyle(expired ? Color(koreHex: 0xEF4444) : theme.secondaryText)
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 5)
-                                            .background(
-                                                (expired ? Color.red.opacity(0.14) : fieldBackground),
-                                                in: Capsule()
-                                            )
+                                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                                        let rem = max(0, Int(session.expiresAt) - Int(ctx.date.timeIntervalSince1970))
+                                        Label(
+                                            rem > 0
+                                                ? SettingsL10n.tr("hosts.pairing.expires_in", formattedCountdown(rem))
+                                                : SettingsL10n.tr("hosts.pairing.expired"),
+                                            systemImage: rem > 0 ? "timer" : "clock.badge.exclamationmark"
+                                        )
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(rem > 30 ? Color.secondary : Color.orange)
                                     }
-                                }
 
-                                // Copyable kore://pair?... URI box
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("配对 URI (kore://pair)")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(theme.tertiaryText)
+                                    Text(session.uri)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .textSelection(.enabled)
 
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Text(session.uri)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(theme.primaryText)
-                                            .textSelection(.enabled)
-                                            .lineLimit(3)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-
+                                    HStack(spacing: 8) {
                                         Button {
                                             CommandCenterUtilities.copyToClipboard(session.uri)
                                             copiedPairURI = true
-                                            showToast("已复制 kore://pair URI")
-                                            Task {
-                                                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                                copiedPairURI = false
-                                            }
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedPairURI = false }
                                         } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: copiedPairURI ? "checkmark" : "doc.on.doc")
-                                                    .font(.system(size: 11))
-                                                Text(copiedPairURI ? "已复制" : "复制 URI")
-                                                    .font(.system(size: 11.5, weight: .semibold))
-                                            }
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 10)
-                                            .frame(height: 28)
-                                            .background(Color.accentColor, in: Capsule())
+                                            Label(
+                                                copiedPairURI ? SettingsL10n.tr("hosts.pairing.copied_uri") : SettingsL10n.tr("hosts.pairing.copy_uri"),
+                                                systemImage: copiedPairURI ? "checkmark" : "doc.on.doc"
+                                            )
                                         }
-                                        .buttonStyle(.plain)
-                                    }
-                                    .padding(10)
-                                    .background(fieldBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(fieldBorder(radius: 10))
-                                }
+                                        .controlSize(.small)
 
-                                // Code & TLS pin metadata
-                                HStack(spacing: 12) {
-                                    Text("一次性配对码: \(session.code)")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(theme.secondaryText)
-                                        .lineLimit(1)
-                                    if let fp = session.tlsFingerprint, !fp.isEmpty {
-                                        Text("TLS Pin: \(fp.prefix(20))…")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(theme.tertiaryText)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        if isCompactLayout {
-                            VStack(alignment: .center, spacing: 14) { layoutContent }
-                        } else {
-                            HStack(alignment: .top, spacing: 16) { layoutContent }
-                        }
-                    }
-                }
-                .padding(16)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
-
-                // Paired Devices List (`GET /api/v2/pair/devices` + `POST /api/v2/pair/revoke`)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("已配对设备 (\(pairedDevices.count))", systemImage: "iphone.and.arrow.forward")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(theme.primaryText)
-                        Spacer()
-                        Button {
-                            Task { await loadPairedDevices() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if loadingDevices {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11))
-                                }
-                                Text("刷新")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(theme.secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(loadingDevices)
-                    }
-
-                    if pairedDevices.isEmpty {
-                        Text(loadingDevices ? "正在加载已配对设备…" : "暂无已配对客户端设备")
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.secondaryText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 22)
-                            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else {
-                        VStack(spacing: 8) {
-                            ForEach(pairedDevices) { device in
-                                HStack(spacing: 10) {
-                                    Image(systemName: deviceSymbol(for: device.clientKind))
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(Color.accentColor)
-                                        .frame(width: 28, height: 28)
-                                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 6) {
-                                            Text(device.deviceName)
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .foregroundStyle(theme.primaryText)
-                                                .lineLimit(1)
-
-                                            Text(device.clientKind.uppercased())
-                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(theme.secondaryText)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1.5)
-                                                .background(fieldBackground, in: Capsule())
-
-                                            ForEach(device.scope.prefix(3), id: \.self) { sc in
-                                                Text(sc)
-                                                    .font(.system(size: 9.5, design: .monospaced))
-                                                    .foregroundStyle(Color(koreHex: 0x3B82F6))
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1.5)
-                                                    .background(Color(koreHex: 0x3B82F6).opacity(0.14), in: Capsule())
+                                        Button(SettingsL10n.tr("hosts.pairing.dismiss")) {
+                                            withAnimation {
+                                                pairSession = nil
+                                                pairQRImage = nil
                                             }
                                         }
-
-                                        Text("\(device.tokenID) · 创建于 \(CommandCenterUtilities.formatRelativeUnix(device.createdAt)) · 最近使用 \(CommandCenterUtilities.formatRelativeUnix(device.lastUsedAt))")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(theme.tertiaryText)
-                                            .lineLimit(1)
+                                        .controlSize(.small)
                                     }
-
-                                    Spacer(minLength: 4)
-
-                                    Button {
-                                        Task { await revokeDevice(device) }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            if revokingTokenID == device.tokenID {
-                                                ProgressView().controlSize(.mini)
-                                            } else {
-                                                Image(systemName: "xmark.shield")
-                                                    .font(.system(size: 11))
-                                            }
-                                            Text("吊销")
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                        }
-                                        .foregroundStyle(Color(koreHex: 0xEF4444))
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 26)
-                                        .background(Color(koreHex: 0xEF4444).opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(revokingTokenID == device.tokenID)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(fieldBorder(radius: 12))
+                                Spacer(minLength: 0)
                             }
                         }
                     }
                 }
-                .padding(16)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
+                .id("remote.paired.qr")
 
-                // Outbound Relay Quick Status Bar (mirrors HostRelayTab)
-                if let remoteStatus {
+                // 2. Remote Relay Status Card
+                SettingsGroupedCard(padding: 14) {
                     HStack(spacing: 10) {
-                        Image(systemName: remoteStatus.connected == true ? "wifi" : "wifi.slash")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(remoteStatus.connected == true ? Color(koreHex: 0x22C55E) : theme.secondaryText)
-
+                        Image(systemName: "network")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text("Outbound Relay")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(theme.primaryText)
-                                Text(remoteStatus.connected == true ? "已连接" : (remoteStatus.running == true ? "重连中" : "未运行"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(remoteStatus.connected == true ? Color(koreHex: 0x22C55E) : theme.secondaryText)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(fieldBackground, in: Capsule())
+                                Text(SettingsL10n.tr("hosts.pairing.relay_title"))
+                                    .font(.system(size: 13, weight: .semibold))
+                                let running = remoteStatus?.running == true
+                                let connected = remoteStatus?.connected == true
+                                pillBadge(
+                                    connected
+                                        ? SettingsL10n.tr("hosts.pairing.relay_connected")
+                                        : (running ? SettingsL10n.tr("hosts.pairing.relay_running") : SettingsL10n.tr("hosts.pairing.relay_stopped")),
+                                    color: connected ? .green : (running ? .orange : .secondary)
+                                )
                             }
-                            Text(remoteStatus.effectiveURL ?? remoteStatus.lanURL ?? "—")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(theme.secondaryText)
-                                .lineLimit(1)
+                            Text(remoteStatus?.effectiveURL ?? remoteStatus?.relayURL ?? SettingsL10n.tr("hosts.pairing.relay_empty"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
-
-                        Spacer()
-
+                        Spacer(minLength: 8)
+                        let running = remoteStatus?.running == true
                         Button {
-                            Task { await toggleRelay(start: remoteStatus.running != true) }
+                            Task { await toggleRelay(start: !running) }
                         } label: {
-                            HStack(spacing: 4) {
-                                if togglingRelay { ProgressView().controlSize(.mini) }
-                                Text(remoteStatus.running == true ? "停止 Relay" : "启动 Relay")
-                                    .font(.system(size: 11.5, weight: .semibold))
+                            if togglingRelay {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Text(running ? SettingsL10n.tr("hosts.pairing.relay_stop") : SettingsL10n.tr("hosts.pairing.relay_start"))
+                                    .font(.system(size: 12, weight: .medium))
                             }
-                            .foregroundStyle(remoteStatus.running == true ? theme.primaryText : .white)
-                            .padding(.horizontal, 12)
-                            .frame(height: 28)
-                            .background(
-                                remoteStatus.running == true ? fieldBackground : Color.accentColor,
-                                in: Capsule()
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .koreGlassButton(prominent: !running)
+                        .controlSize(.small)
                         .disabled(togglingRelay)
                     }
-                    .padding(14)
-                    .modifier(CommandCenterCardSurface(cornerRadius: 15, scheme: colorScheme))
+                }
+
+                // 3. Paired Devices Card
+                SettingsGroupedCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(SettingsL10n.tr("hosts.pairing.devices_title", pairedDevices.count))
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Button {
+                                Task { await loadPairedDevices() }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11.5))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(loadingDevices)
+                        }
+
+                        if loadingDevices && pairedDevices.isEmpty {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text(SettingsL10n.tr("hosts.pairing.devices_loading"))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if pairedDevices.isEmpty {
+                            Text(SettingsL10n.tr("hosts.pairing.devices_empty"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(Array(pairedDevices.enumerated()), id: \.element.id) { idx, dev in
+                                if idx > 0 { SettingsCardDivider(verticalPadding: 6) }
+                                HStack(spacing: 10) {
+                                    Image(systemName: deviceSymbol(for: dev.clientKind))
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 22)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(dev.deviceName.isEmpty ? SettingsL10n.tr("hosts.pairing.unknown_device") : dev.deviceName)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                            Text(dev.clientKind.uppercased())
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Text(SettingsL10n.tr("hosts.pairing.devices_last_active", CommandCenterUtilities.formatRelativeUnix(dev.lastUsedAt)))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button(role: .destructive) {
+                                        Task { await revokeDevice(dev) }
+                                    } label: {
+                                        Text(revokingTokenID == dev.tokenID
+                                             ? SettingsL10n.tr("hosts.pairing.devices_revoking")
+                                             : SettingsL10n.tr("hosts.pairing.devices_revoke"))
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(revokingTokenID == dev.tokenID)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // MARK: - Tab 3: 端口转发 (Port Forwards)
+    // MARK: - Tab 3: Port Forwards (Overflow-Safe 2-Row Responsive Form — Fixes #31 #7!)
 
     private var tunnelsTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if model.activeEndpoint == nil {
-                notConnectedCard(feature: "创建与管理 TCP 端口转发隧道")
+            if !model.connected {
+                notConnectedCard(feature: SettingsL10n.tr("hosts.tab.tunnels"))
             } else {
-                // Quick Create Forward Form
-                VStack(alignment: .leading, spacing: 11) {
-                    Label("新建端口转发 (POST /api/v2/tunnels)", systemImage: "plus.circle")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(theme.primaryText)
-
-                    if isCompactLayout {
-                        VStack(spacing: 8) {
-                            HStack(spacing: 8) {
-                                styledTextField(title: "本地监听端口", placeholder: "8080 (0=自动)", text: $tunnelListenPort, monospaced: true)
-                                styledTextField(title: "目标端口", placeholder: "3000", text: $tunnelTargetPort, monospaced: true)
+                // Create Tunnel Card — clean 2-row responsive layout (ZERO overflow at 720pt or 520pt!)
+                SettingsGroupedCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label(SettingsL10n.tr("hosts.tunnels.create_title"), systemImage: "arrow.left.arrow.right")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Button {
+                                Task { await loadTunnels() }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11.5))
                             }
-                            styledTextField(title: "目标主机", placeholder: "127.0.0.1", text: $tunnelTargetHost, monospaced: true)
-                            createTunnelButton
-                                .frame(maxWidth: .infinity)
+                            .buttonStyle(.borderless)
+                            .disabled(loadingTunnels)
                         }
-                    } else {
+
+                        // Row 1: Flexible port/host fields — never overflows horizontally!
                         HStack(alignment: .bottom, spacing: 8) {
-                            styledTextField(title: "监听端口", placeholder: "8080", text: $tunnelListenPort, monospaced: true)
-                                .frame(width: 110)
-                            styledTextField(title: "目标主机", placeholder: "127.0.0.1", text: $tunnelTargetHost, monospaced: true)
-                            styledTextField(title: "目标端口", placeholder: "3000", text: $tunnelTargetPort, monospaced: true)
-                                .frame(width: 110)
-                            createTunnelButton
+                            styledTextField(
+                                title: SettingsL10n.tr("hosts.tunnels.listen_port"),
+                                placeholder: "8080",
+                                text: $tunnelListenPort,
+                                monospaced: true
+                            )
+                            .frame(minWidth: 74, maxWidth: 108)
+
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.bottom, 10)
+
+                            styledTextField(
+                                title: SettingsL10n.tr("hosts.tunnels.target_host"),
+                                placeholder: "127.0.0.1",
+                                text: $tunnelTargetHost,
+                                monospaced: true
+                            )
+                            .frame(minWidth: 100, maxWidth: .infinity)
+
+                            Text(":")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.bottom, 8)
+
+                            styledTextField(
+                                title: SettingsL10n.tr("hosts.tunnels.target_port"),
+                                placeholder: "3000",
+                                text: $tunnelTargetPort,
+                                monospaced: true
+                            )
+                            .frame(minWidth: 74, maxWidth: 108)
+                        }
+
+                        // Row 2: Action button cleanly aligned
+                        HStack {
+                            Spacer()
+                            Button {
+                                Task { await createTunnel() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if creatingTunnel {
+                                        ProgressView().controlSize(.mini)
+                                        Text(SettingsL10n.tr("hosts.tunnels.creating"))
+                                    } else {
+                                        Image(systemName: "plus")
+                                        Text(SettingsL10n.tr("hosts.tunnels.create_btn"))
+                                    }
+                                }
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .frame(height: 28)
+                            }
+                            .koreGlassButton(prominent: true)
+                            .disabled(creatingTunnel)
                         }
                     }
                 }
-                .padding(15)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
+                .id("remote.tunnels")
 
                 // Active Tunnels List
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("活跃端口转发 (\(tunnels.count))", systemImage: "arrow.left.arrow.right")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(theme.primaryText)
-                        Spacer()
-                        Button {
-                            Task { await loadTunnels() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if loadingTunnels {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11))
-                                }
-                                Text("刷新流量")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(theme.secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(loadingTunnels)
-                    }
+                SettingsGroupedCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(SettingsL10n.tr("hosts.tunnels.active_title", tunnels.count))
+                            .font(.system(size: 13, weight: .semibold))
+                            .contentTransition(reduceMotion ? .identity : .numericText(value: Double(tunnels.count)))
 
-                    if tunnels.isEmpty {
-                        Text(loadingTunnels ? "正在读取隧道列表…" : "暂无活跃端口转发规则")
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.secondaryText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
-                            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else {
-                        VStack(spacing: 8) {
-                            ForEach(tunnels) { tun in
+                        if tunnels.isEmpty {
+                            Text(SettingsL10n.tr("hosts.tunnels.empty"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(Array(tunnels.enumerated()), id: \.element.id) { idx, tun in
+                                if idx > 0 { SettingsCardDivider(verticalPadding: 6) }
                                 HStack(spacing: 10) {
-                                    Text(tun.active ? "运行中" : "已停")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(tun.active ? Color(koreHex: 0x22C55E) : theme.secondaryText)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            (tun.active ? Color(koreHex: 0x22C55E).opacity(0.15) : fieldBackground),
-                                            in: Capsule()
-                                        )
-
+                                    Circle()
+                                        .fill(tun.active ? Color(koreHex: 0x22C55E) : Color.secondary)
+                                        .frame(width: 7, height: 7)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(":\(tun.listenPort) → \(tun.targetHost):\(tun.targetPort)")
-                                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(theme.primaryText)
-                                            .monospacedDigit()
-                                        HStack(spacing: 8) {
-                                            if !tun.nodeIP.isEmpty {
-                                                Text(tun.nodeIP)
-                                                    .font(.system(size: 10.5, design: .monospaced))
-                                                    .foregroundStyle(theme.tertiaryText)
-                                            }
-                                            Text("↑ \(CommandCenterUtilities.formatBytes(tun.bytesTx)) / ↓ \(CommandCenterUtilities.formatBytes(tun.bytesRx))")
-                                                .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(theme.secondaryText)
-                                                .monospacedDigit()
-                                        }
+                                        Text("127.0.0.1:\(tun.listenPort) → \(tun.targetHost):\(tun.targetPort)")
+                                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text("TX \(CommandCenterUtilities.formatBytes(tun.bytesTx)) · RX \(CommandCenterUtilities.formatBytes(tun.bytesRx)) · \(tun.id)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
-
-                                    Spacer(minLength: 4)
-
-                                    Button {
+                                    Spacer(minLength: 8)
+                                    Button(SettingsL10n.tr("hosts.tunnels.close_btn"), role: .destructive) {
                                         Task { await closeTunnel(tun) }
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            if closingTunnelID == tun.id {
-                                                ProgressView().controlSize(.mini)
-                                            } else {
-                                                Image(systemName: "xmark")
-                                                    .font(.system(size: 10.5, weight: .semibold))
-                                            }
-                                            Text("关闭")
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                        }
-                                        .foregroundStyle(Color(koreHex: 0xEF4444))
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 26)
-                                        .background(Color(koreHex: 0xEF4444).opacity(0.12), in: Capsule())
                                     }
-                                    .buttonStyle(.plain)
+                                    .controlSize(.small)
                                     .disabled(closingTunnelID == tun.id)
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(fieldBorder(radius: 12))
                             }
                         }
                     }
                 }
-                .padding(16)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
             }
         }
     }
 
-    private var createTunnelButton: some View {
-        Button {
-            Task { await createTunnel() }
-        } label: {
-            HStack(spacing: 5) {
-                if creatingTunnel {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .bold))
-                }
-                Text("创建转发")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .frame(height: 32)
-            .background(Color.accentColor, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(creatingTunnel || tunnelTargetPort.trimmingCharacters(in: .whitespaces).isEmpty)
-    }
-
-    // MARK: - Tab 4: 通知规则 (Notifications)
+    // MARK: - Tab 4: Server Webhook Notification Rules
 
     private var notificationsTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if model.activeEndpoint == nil {
-                notConnectedCard(feature: "编辑 Webhook 通知规则与发送测试推送")
+            if !model.connected {
+                notConnectedCard(feature: SettingsL10n.tr("hosts.tab.notifications"))
             } else {
-                // Master Switch + Test Button
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 10) {
-                        Toggle(isOn: $notifyConfig.enabled) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("启用事件推送通知")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(theme.primaryText)
-                                Text("当终端或 Agent 进入以下触发状态时推送至已启用的 Webhook 渠道。")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(theme.secondaryText)
+                SettingsGroupedCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label(SettingsL10n.tr("hosts.notify.config_title"), systemImage: "bell.badge")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Button {
+                                Task { await loadNotifyData() }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11.5))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(loadingNotify)
+                        }
+
+                        Toggle(SettingsL10n.tr("hosts.notify.enable"), isOn: $notifyConfig.enabled)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 12.5))
+
+                        HStack(spacing: 12) {
+                            Text(SettingsL10n.tr("hosts.notify.cooldown"))
+                                .font(.system(size: 12.5))
+                            Spacer()
+                            SettingsNumericText(
+                                text: "\(notifyConfig.cooldownSeconds)s",
+                                value: Double(notifyConfig.cooldownSeconds),
+                                font: .system(size: 12, design: .monospaced)
+                            )
+                            Stepper("", value: $notifyConfig.cooldownSeconds, in: 0...3600, step: 15)
+                                .labelsHidden()
+                                .controlSize(.small)
+                        }
+
+                        SettingsCardDivider(verticalPadding: 2)
+
+                        // Trigger event toggles
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(SettingsL10n.tr("hosts.notify.triggers"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                triggerChip(SettingsL10n.tr("hosts.notify.trigger_waiting"), color: .orange, isOn: $notifyConfig.events.waiting)
+                                triggerChip(SettingsL10n.tr("hosts.notify.trigger_error"), color: .red, isOn: $notifyConfig.events.error)
+                                triggerChip(SettingsL10n.tr("hosts.notify.trigger_done"), color: .green, isOn: $notifyConfig.events.done)
                             }
                         }
-                        .toggleStyle(.switch)
 
-                        Spacer(minLength: 6)
-                    }
+                        SettingsCardDivider(verticalPadding: 2)
 
-                    // Trigger States (Waiting / Error / Done)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("触发状态")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(theme.secondaryText)
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], alignment: .leading, spacing: 8) {
-                            triggerStateToggle(
-                                title: "等待输入 (Waiting)",
-                                color: Color(koreHex: 0xF59E0B),
-                                isOn: $notifyConfig.events.waiting
-                            )
-                            triggerStateToggle(
-                                title: "运行异常 (Error)",
-                                color: Color(koreHex: 0xEF4444),
-                                isOn: $notifyConfig.events.error
-                            )
-                            triggerStateToggle(
-                                title: "任务完成 (Done)",
-                                color: Color(koreHex: 0x22C55E),
-                                isOn: $notifyConfig.events.done
-                            )
+                        // Quiet hours
+                        Toggle(SettingsL10n.tr("hosts.notify.quiet_hours"), isOn: $notifyConfig.quietHours.enabled)
+                            .toggleStyle(.switch)
+                            .font(.system(size: 12.5))
+                        if notifyConfig.quietHours.enabled {
+                            HStack(spacing: 10) {
+                                styledTextField(title: SettingsL10n.tr("hosts.notify.quiet_start"), placeholder: "23:00", text: $notifyConfig.quietHours.start, monospaced: true)
+                                styledTextField(title: SettingsL10n.tr("hosts.notify.quiet_end"), placeholder: "08:00", text: $notifyConfig.quietHours.end, monospaced: true)
+                            }
                         }
-                    }
 
-                    // Quiet Hours & Cooldown
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 12) {
-                            Toggle("免打扰时段 (Quiet Hours)", isOn: $notifyConfig.quietHours.enabled)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(theme.primaryText)
-                                .toggleStyle(.switch)
+                        SettingsCardDivider(verticalPadding: 2)
+
+                        // Channels list
+                        Text(SettingsL10n.tr("hosts.notify.channels_title", notifyConfig.channels.count))
+                            .font(.system(size: 12, weight: .semibold))
+
+                        if notifyConfig.channels.isEmpty {
+                            Text(SettingsL10n.tr("hosts.notify.channels_empty"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach($notifyConfig.channels) { $ch in
+                                HStack(spacing: 8) {
+                                    Toggle("", isOn: $ch.enabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(ch.type.uppercased())
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(Color.accentColor)
+                                        Text(ch.url)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        notifyConfig.channels.removeAll { $0.id == ch.id }
+                                    } label: {
+                                        Image(systemName: "trash").font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+
+                        // Add new channel
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Picker("", selection: $newChannelType) {
+                                    Text("Webhook").tag("webhook")
+                                    Text("Slack").tag("slack")
+                                    Text("Feishu").tag("feishu")
+                                    Text("Discord").tag("discord")
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .frame(width: 112)
+
+                                TextField(SettingsL10n.tr("hosts.notify.channel_url"), text: $newChannelURL)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11.5, design: .monospaced))
+
+                                Button(SettingsL10n.tr("hosts.notify.channel_add")) {
+                                    Task { await addNotifyChannel() }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                Task { await sendTestNotification() }
+                            } label: {
+                                Text(testingNotify ? SettingsL10n.tr("hosts.notify.testing") : SettingsL10n.tr("hosts.notify.test"))
+                            }
+                            .controlSize(.small)
+                            .disabled(testingNotify)
 
                             Spacer()
 
-                            HStack(spacing: 6) {
-                                Text("冷却")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(theme.secondaryText)
-                                Stepper("\(notifyConfig.cooldownSeconds)s", value: $notifyConfig.cooldownSeconds, in: 5...600, step: 15)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .monospacedDigit()
-                            }
-                        }
-
-                        if notifyConfig.quietHours.enabled {
-                            HStack(spacing: 10) {
-                                styledTextField(title: "开始时间", placeholder: "23:00", text: $notifyConfig.quietHours.start, monospaced: true)
-                                styledTextField(title: "结束时间", placeholder: "08:00", text: $notifyConfig.quietHours.end, monospaced: true)
-                            }
-                        }
-                    }
-                    .padding(11)
-                    .background(fieldBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                    // Save & Send Test Actions
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await saveNotifyConfig() }
-                        } label: {
-                            HStack(spacing: 5) {
-                                if savingNotify {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "checkmark.circle")
-                                        .font(.system(size: 12))
-                                }
-                                Text("保存规则")
+                            Button {
+                                Task { await saveNotifyConfig() }
+                            } label: {
+                                Text(savingNotify ? SettingsL10n.tr("hosts.notify.saving") : SettingsL10n.tr("hosts.notify.save"))
                                     .font(.system(size: 12, weight: .semibold))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .frame(height: 32)
-                            .background(Color.accentColor, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(savingNotify)
-
-                        Button {
-                            Task { await sendTestNotification() }
-                        } label: {
-                            HStack(spacing: 5) {
-                                if testingNotify {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "paperplane.fill")
-                                        .font(.system(size: 11))
-                                }
-                                Text("发送测试通知")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                            .foregroundStyle(theme.primaryText)
-                            .padding(.horizontal, 13)
-                            .frame(height: 32)
-                            .background(fieldBackground, in: Capsule())
-                            .overlay(Capsule().strokeBorder(theme.divider, lineWidth: 0.8))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(testingNotify)
-
-                        Spacer()
-                    }
-                }
-                .padding(16)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
-
-                // Webhook / Channel Editor
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("推送渠道与 Webhook URL (\(notifyConfig.channels.count))", systemImage: "link.badge.plus")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(theme.primaryText)
-
-                    if isCompactLayout {
-                        VStack(spacing: 8) {
-                            channelTypePicker
-                            styledTextField(title: "Webhook / 推送地址", placeholder: "https://hooks.example.com/...", text: $newChannelURL, monospaced: true)
-                            styledTextField(title: "Token / Secret (可选)", placeholder: "可选 Bearer Token", text: $newChannelToken, monospaced: true)
-                            addChannelButton.frame(maxWidth: .infinity)
-                        }
-                    } else {
-                        HStack(alignment: .bottom, spacing: 8) {
-                            channelTypePicker.frame(width: 112)
-                            styledTextField(title: "Webhook / 推送地址", placeholder: "https://hooks.example.com/...", text: $newChannelURL, monospaced: true)
-                            styledTextField(title: "Token (可选)", placeholder: "Bearer Token", text: $newChannelToken, monospaced: true)
-                                .frame(width: 135)
-                            addChannelButton
-                        }
-                    }
-
-                    if notifyConfig.channels.isEmpty {
-                        Text("尚未配置 Webhook 或推送渠道")
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.secondaryText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    } else {
-                        VStack(spacing: 7) {
-                            ForEach($notifyConfig.channels) { $channel in
-                                HStack(spacing: 9) {
-                                    Toggle("", isOn: $channel.enabled)
-                                        .labelsHidden()
-                                        .toggleStyle(.switch)
-                                        .controlSize(.mini)
-                                        .onChange(of: channel.enabled) { _, _ in
-                                            Task { await saveNotifyConfig() }
-                                        }
-
-                                    Text(channel.type.uppercased())
-                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(Color(koreHex: 0x3B82F6))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color(koreHex: 0x3B82F6).opacity(0.14), in: Capsule())
-
-                                    Text(channel.url)
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundStyle(theme.primaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    iconActionButton(symbol: "trash", tint: Color(koreHex: 0xEF4444), helpText: "移除渠道") {
-                                        notifyConfig.channels.removeAll { $0.id == channel.id }
-                                        Task { await saveNotifyConfig() }
-                                    }
-                                }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .overlay(fieldBorder(radius: 11))
-                            }
+                            .koreGlassButton(prominent: true)
+                            .disabled(savingNotify)
                         }
                     }
                 }
-                .padding(16)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
 
-                // Delivery History
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("最近推送记录 (\(notifyHistory.count))")
+                // Recent Deliveries
+                SettingsGroupedCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(SettingsL10n.tr("hosts.notify.history_title", notifyHistory.count))
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(theme.secondaryText)
-                        Spacer()
-                        Button {
-                            Task { await loadNotifyData() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if loadingNotify { ProgressView().controlSize(.mini) }
-                                else { Image(systemName: "arrow.clockwise").font(.system(size: 11)) }
-                                Text("刷新")
-                                    .font(.system(size: 11.5))
-                            }
-                            .foregroundStyle(theme.secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if notifyHistory.isEmpty {
-                        Text("暂无推送历史记录")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(theme.tertiaryText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                    } else {
-                        VStack(spacing: 6) {
-                            ForEach(notifyHistory.prefix(15)) { entry in
+                        if notifyHistory.isEmpty {
+                            Text(SettingsL10n.tr("hosts.notify.history_empty"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(notifyHistory.prefix(10)) { item in
                                 HStack(spacing: 8) {
-                                    Circle()
-                                        .fill(entry.ok ? Color(koreHex: 0x22C55E) : Color(koreHex: 0xEF4444))
-                                        .frame(width: 6.5, height: 6.5)
-                                    Text(entry.channelType)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(theme.secondaryText)
-                                    Text(entry.title.isEmpty ? (entry.body.isEmpty ? entry.event : entry.body) : entry.title)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(theme.primaryText)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if !entry.ok {
-                                        Text(entry.error.isEmpty ? "HTTP \(entry.statusCode)" : entry.error)
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(Color(koreHex: 0xEF4444))
+                                    Image(systemName: item.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(item.ok ? .green : .red)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("\(item.channelType.uppercased()) · \(item.title)")
+                                            .font(.system(size: 11.5, weight: .medium))
                                             .lineLimit(1)
-                                            .frame(maxWidth: 160, alignment: .trailing)
+                                        Text(item.ok ? item.body : item.error)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
-                                    Text(CommandCenterUtilities.formatRelativeUnix(entry.ts))
+                                    Spacer()
+                                    Text(CommandCenterUtilities.formatRelativeUnix(item.ts))
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(theme.tertiaryText)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             }
                         }
                     }
                 }
-                .padding(14)
-                .modifier(CommandCenterCardSurface(cornerRadius: 16, scheme: colorScheme))
             }
         }
     }
 
-    private func triggerStateToggle(title: String, color: Color, isOn: Binding<Bool>) -> some View {
+    private func triggerChip(_ title: String, color: Color, isOn: Binding<Bool>) -> some View {
         Button {
-            isOn.wrappedValue.toggle()
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+                isOn.wrappedValue.toggle()
+            }
         } label: {
             HStack(spacing: 5) {
                 Circle()
-                    .fill(isOn.wrappedValue ? color : Color.secondary.opacity(0.4))
+                    .fill(isOn.wrappedValue ? color : Color.secondary.opacity(0.35))
                     .frame(width: 7, height: 7)
                 Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(isOn.wrappedValue ? theme.primaryText : theme.secondaryText)
-                    .lineLimit(1)
+                    .font(.system(size: 11.5, weight: isOn.wrappedValue ? .semibold : .regular))
             }
             .padding(.horizontal, 10)
-            .frame(height: 30)
+            .padding(.vertical, 5)
             .background(
-                isOn.wrappedValue ? color.opacity(colorScheme == .dark ? 0.18 : 0.12) : fieldBackground,
-                in: Capsule()
+                Capsule().fill(isOn.wrappedValue ? color.opacity(0.14) : Color.primary.opacity(0.05))
             )
             .overlay(
-                Capsule()
-                    .strokeBorder(isOn.wrappedValue ? color.opacity(0.45) : theme.divider, lineWidth: 0.8)
+                Capsule().strokeBorder(isOn.wrappedValue ? color.opacity(0.38) : Color.primary.opacity(0.08), lineWidth: 0.6)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.96))
     }
 
-    private var channelTypePicker: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("类型")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(theme.secondaryText)
-            Picker("类型", selection: $newChannelType) {
-                Text("Webhook").tag("webhook")
-                Text("飞书").tag("feishu")
-                Text("钉钉").tag("dingtalk")
-                Text("如流").tag("infoflow")
-                Text("Bark").tag("bark")
-                Text("ntfy").tag("ntfy")
-            }
-            .labelsHidden()
-            .frame(height: 32)
-            .padding(.horizontal, 6)
-            .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(fieldBorder(radius: 9))
-        }
-    }
-
-    private var addChannelButton: some View {
-        Button {
-            Task { await addNotifyChannel() }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .bold))
-                Text("添加")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 13)
-            .frame(height: 32)
-            .background(Color.accentColor, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(savingNotify || newChannelURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-    }
-
-    // MARK: - Shared Subviews
+    // MARK: - Shared UI Helpers
 
     private func notConnectedCard(feature: String) -> some View {
         emptyCard(
-            icon: "bolt.horizontal.circle",
-            title: "尚未连接到 Kore 主机",
-            subtitle: "请先在「主机列表」标签连接一台远程或本地主机，然后即可\(feature)。",
-            ctaTitle: "前往主机列表"
-        ) {
-            withAnimation { selectedTab = .hosts }
-        }
+            icon: "wifi.slash",
+            title: SettingsL10n.tr("hosts.center.disconnected"),
+            subtitle: SettingsL10n.tr("hosts.notify.not_connected", feature)
+        )
     }
 
-    private func emptyCard(
-        icon: String,
-        title: String,
-        subtitle: String,
-        ctaTitle: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(theme.tertiaryText)
-            Text(title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(theme.primaryText)
-            Text(subtitle)
-                .font(.system(size: 12))
-                .foregroundStyle(theme.secondaryText)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-            Button(action: action) {
-                Text(ctaTitle)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .frame(height: 32)
-                    .background(Color.accentColor, in: Capsule())
+    private func emptyCard(icon: String, title: String, subtitle: String) -> some View {
+        SettingsGroupedCard(padding: 18) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 20))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .padding(.top, 4)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .padding(.horizontal, 16)
-        .modifier(CommandCenterCardSurface(cornerRadius: 18, scheme: colorScheme))
     }
 
     private func styledTextField(
@@ -2103,77 +2009,97 @@ struct HostCommandCenterSheet: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(theme.secondaryText)
+                .foregroundStyle(.secondary)
             TextField(placeholder, text: text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12, design: monospaced ? .monospaced : .default))
-                #if os(iOS)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                #endif
+                .font(monospaced ? .system(size: 12, design: .monospaced) : .system(size: 12.5))
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(fieldBorder(radius: 9))
+                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(fieldBorder(radius: 8))
         }
     }
 
-    private func iconActionButton(
-        symbol: String,
-        tint: Color? = nil,
-        helpText: String,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func iconActionButton(symbol: String, tint: Color? = nil, helpText: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(tint ?? theme.secondaryText)
+                .foregroundStyle(tint ?? .secondary)
                 .frame(width: 26, height: 26)
-                .background(fieldBackground, in: Circle())
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SettingsPressButtonStyle(pressedScale: 0.92))
         .help(helpText)
         .accessibilityLabel(helpText)
     }
 
+    private func pillBadge(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(color.opacity(0.15), in: Capsule())
+    }
+
     private var fieldBackground: Color {
-        colorScheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.045)
+        colorScheme == .dark ? Color.white.opacity(0.065) : Color.white.opacity(0.85)
     }
 
     private func fieldBorder(radius: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09), lineWidth: 0.7)
+            .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.10), lineWidth: 0.6)
     }
 
     private func deviceSymbol(for clientKind: String) -> String {
         switch clientKind.lowercased() {
-        case "ios", "iphone": return "iphone"
-        case "ipad", "ipados": return "ipad"
-        case "macos", "mac": return "laptopcomputer"
+        case "ios": return "iphone"
+        case "ipados": return "ipad"
+        case "macos": return "laptopcomputer"
         case "web": return "globe"
-        case "cli": return "terminal"
-        default: return "desktopcomputer"
+        default: return "terminal"
         }
     }
 
+    private func formattedVerifyCode(_ code: String) -> String {
+        guard code.count == 6 else { return code }
+        return "\(code.prefix(3)) \(code.suffix(3))"
+    }
+
+    private func formattedCountdown(_ secs: Int) -> String {
+        String(format: "%d:%02d", secs / 60, secs % 60)
+    }
+
+    private func uptimeDescription(startedAt: String, uptimeS: UInt64?) -> String {
+        if let uptimeS, uptimeS > 0 {
+            let h = uptimeS / 3600
+            let m = (uptimeS % 3600) / 60
+            return "\(h)h \(m)m"
+        }
+        return startedAt.isEmpty ? "—" : startedAt
+    }
+
     private func showToast(_ message: String, isError: Bool = false) {
-        withAnimation(.easeOut(duration: 0.2)) {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
             toastMessage = message
             toastIsError = isError
         }
     }
 
-    // MARK: - Tab Data Loaders & Actions
+    // MARK: - Networking & Data Actions
 
     private func loadTabData(for tab: HostCommandCenterTab) async {
+        guard model.connected else { return }
         switch tab {
         case .hosts:
-            refreshHostsList()
-            await probeAllLatencies()
-            await loadClusterPeers()
+            async let st: Void = loadServerStatus()
+            async let peers: Void = loadClusterPeers()
+            _ = await (st, peers)
         case .pairing:
-            await loadPairedDevices()
-            await loadRemoteStatus()
+            async let devs: Void = loadPairedDevices()
+            async let rem: Void = loadRemoteStatus()
+            _ = await (devs, rem)
         case .tunnels:
             await loadTunnels()
         case .notifications:
@@ -2181,11 +2107,20 @@ struct HostCommandCenterSheet: View {
         }
     }
 
+    private func loadServerStatus() async {
+        guard let api = model.objectAPI else { return }
+        loadingStatus = true
+        defer { loadingStatus = false }
+        if let st = try? await api.serverStatus() {
+            serverStatus = st
+        }
+    }
+
     private func refreshHostsList() {
         #if os(iOS)
         iosHostStore.reload()
         #else
-        model.reloadHosts()
+        model.hosts = model.hostStore.list()
         #endif
     }
 
@@ -2195,6 +2130,7 @@ struct HostCommandCenterSheet: View {
         formName = ""
         formToken = ""
         formFingerprint = ""
+        showFormToken = false
         showHostForm = true
     }
 
@@ -2204,478 +2140,466 @@ struct HostCommandCenterSheet: View {
         formName = profile.label
         formToken = ""
         formFingerprint = profile.tlsFingerprint ?? ""
+        showFormToken = false
         showHostForm = true
     }
 
     private func saveHostForm() async {
-        let addr = formAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !addr.isEmpty else { return }
+        let trimmedAddress = formAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAddress.isEmpty else {
+            showToast(SettingsL10n.tr("hosts.toast.address_required"), isError: true)
+            return
+        }
         savingHost = true
         defer { savingHost = false }
 
-        #if os(iOS)
-        do {
-            if addr.lowercased().hasPrefix("kore://") {
-                let saved = try await iosHostStore.pair(
-                    input: addr,
-                    address: nil,
-                    fingerprint: nil,
-                    label: formName.isEmpty ? nil : formName
-                )
-                await iosHostStore.connect(model, to: saved)
-                showToast("已配对并连接主机「\(saved.label)」")
-            } else {
-                let labelTrimmed = formName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let fallbackName: String
-                if case .success(let classified) = KoreHostAddress.classify(addr) {
-                    fallbackName = classified.suggestedName
-                } else {
-                    fallbackName = "Kore Host"
-                }
-                let tok = formToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                let tokenArg: String? = (editingHostID != nil && tok.isEmpty) ? nil : tok
-                let saved = try iosHostStore.save(
-                    id: editingHostID,
-                    label: labelTrimmed.isEmpty ? fallbackName : labelTrimmed,
-                    endpoint: addr,
-                    fingerprint: formFingerprint.isEmpty ? nil : formFingerprint,
-                    token: tokenArg,
-                    makeDefault: editingHostID == nil
-                )
-                if editingHostID == nil || editingHostID == activeHostID {
-                    await iosHostStore.connect(model, to: saved)
-                }
-                showToast(editingHostID == nil ? "已添加并连接「\(saved.label)」" : "已更新「\(saved.label)」")
-            }
-            withAnimation {
-                showHostForm = false
-                editingHostID = nil
-            }
-        } catch {
-            showToast(error.localizedDescription, isError: true)
-        }
-        #else
-        var draft = KoreHostDraft(address: addr, editingID: editingHostID)
-        draft.name = formName.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft.token = formToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft.fingerprint = formFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let editingHostID {
-            draft.hasSavedToken = model.hasSavedToken(editingHostID)
+        #if os(macOS)
+        var draft: KoreHostDraft
+        if let editID = editingHostID, let existing = model.host(id: editID) {
+            draft = KoreHostDraft(editing: existing, hasSavedToken: model.hasSavedToken(editID))
+            draft.address = trimmedAddress
+            draft.name = formName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !formToken.isEmpty { draft.token = formToken }
+            draft.fingerprint = formFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            draft = KoreHostDraft(address: trimmedAddress)
+            draft.name = formName.trimmingCharacters(in: .whitespacesAndNewlines)
+            draft.token = formToken
+            draft.fingerprint = formFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let err = await model.save(draft) {
             showToast(err, isError: true)
-        } else {
-            showToast(editingHostID == nil ? "主机已保存并开始连接" : "主机配置已更新")
-            withAnimation {
-                showHostForm = false
-                editingHostID = nil
+            return
+        }
+        refreshHostsList()
+        showHostForm = false
+        let name = formName.isEmpty ? trimmedAddress : formName
+        showToast(SettingsL10n.tr("hosts.toast.saved", name))
+        #else
+        do {
+            let trimmedLabel = formName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fp = formFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let saved: KoreHostProfile
+            if trimmedAddress.lowercased().hasPrefix("kore://") {
+                saved = try await iosHostStore.pair(
+                    input: trimmedAddress,
+                    address: nil,
+                    fingerprint: fp.isEmpty ? nil : fp,
+                    label: trimmedLabel.isEmpty ? nil : trimmedLabel
+                )
+            } else {
+                let effectiveLabel = trimmedLabel.isEmpty ? (URL(string: trimmedAddress)?.host ?? trimmedAddress) : trimmedLabel
+                saved = try iosHostStore.save(
+                    id: editingHostID,
+                    label: effectiveLabel,
+                    endpoint: trimmedAddress,
+                    fingerprint: fp.isEmpty ? nil : fp,
+                    token: formToken.isEmpty ? nil : formToken
+                )
             }
+            showHostForm = false
+            showToast(SettingsL10n.tr("hosts.toast.saved", saved.label))
+            await iosHostStore.connect(model, to: saved)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
         }
         #endif
     }
 
     private func connectHost(_ profile: KoreHostProfile) async {
-        #if os(iOS)
-        await iosHostStore.connect(model, to: profile)
+        #if os(macOS)
+        await model.connect(toHost: profile.id)
         if model.connected {
-            showToast("已切换到主机「\(profile.label)」")
-        } else if let err = model.error {
+            showToast(SettingsL10n.tr("hosts.toast.switched", profile.label))
+            syncSysinfoPoller()
+            await loadTabData(for: selectedTab)
+        } else if let err = model.hostErrors[profile.id] ?? model.error {
             showToast(err, isError: true)
         }
         #else
-        await model.connect(toHost: profile.id)
+        await iosHostStore.connect(model, to: profile)
         if model.connected {
-            showToast("已切换到主机「\(profile.label)」")
-        } else if let err = model.hostErrors[profile.id] ?? model.error {
+            showToast(SettingsL10n.tr("hosts.toast.switched", profile.label))
+            syncSysinfoPoller()
+            await loadTabData(for: selectedTab)
+        } else if let err = model.error {
             showToast(err, isError: true)
         }
         #endif
     }
 
     private func disconnectHost(_ profile: KoreHostProfile) {
-        #if os(iOS)
+        #if os(macOS)
+        model.disconnect(host: profile.id)
+        #else
         model.disconnect()
         iosHostStore.didDisconnect()
-        #else
-        model.disconnect(host: profile.id)
         #endif
-        showToast("已断开主机「\(profile.label)」")
+        showToast(SettingsL10n.tr("hosts.toast.disconnected", profile.label))
     }
 
     private func setDefaultHost(_ profile: KoreHostProfile) {
-        #if os(iOS)
+        #if os(macOS)
+        try? model.hostStore.setDefault(id: profile.id)
+        refreshHostsList()
+        #else
         try? iosHostStore.store.setDefault(id: profile.id)
         iosHostStore.reload()
-        #else
-        try? model.hostStore.setDefault(id: profile.id)
-        model.reloadHosts()
         #endif
-        showToast("已将「\(profile.label)」设为默认主机")
+        showToast(SettingsL10n.tr("hosts.toast.default_set", profile.label))
     }
 
     private func deleteHost(_ profile: KoreHostProfile) {
-        #if os(iOS)
-        if activeHostID == profile.id {
-            model.disconnect()
-            iosHostStore.didDisconnect()
-        }
-        try? iosHostStore.remove(id: profile.id)
-        #else
+        #if os(macOS)
         model.removeHost(profile.id)
+        refreshHostsList()
+        #else
+        try? iosHostStore.remove(id: profile.id)
         #endif
-        showToast("已删除主机「\(profile.label)」")
+        showToast(SettingsL10n.tr("hosts.toast.deleted", profile.label))
     }
 
     private func probeAllLatencies() async {
-        let targets: [(profile: KoreHostProfile, token: String?)] = savedHosts.map { profile in
-            let tok: String?
-            #if os(iOS)
-            tok = iosHostStore.token(for: profile)
-            #else
-            tok = try? model.hostStore.token(forHostID: profile.id)
-            #endif
-            return (profile, tok)
-        }
+        probingLatencies = true
+        defer { probingLatencies = false }
+        let profiles = savedHosts
+        var updated: [String: Int] = [:]
         await withTaskGroup(of: (String, Int?).self) { group in
-            for target in targets {
+            for p in profiles {
+                #if os(macOS)
+                let tok = try? model.hostStore.token(forHostID: p.id)
+                #else
+                let tok = iosHostStore.token(for: p)
+                #endif
                 group.addTask {
-                    let rtt = await CommandCenterDaemonAPI.probeLatencyMs(for: target.profile, token: target.token)
-                    return (target.profile.id, rtt)
+                    let ms = await CommandCenterDaemonAPI.probeLatencyMs(for: p, token: tok)
+                    return (p.id, ms)
                 }
             }
-            for await (id, rtt) in group {
-                if let rtt {
-                    hostLatencies[id] = rtt
-                }
+            for await (id, ms) in group {
+                if let ms { updated[id] = ms }
             }
         }
+        hostLatencies.merge(updated) { _, new in new }
+        showToast(SettingsL10n.tr("hosts.toast.probed", updated.count))
     }
 
     private func loadClusterPeers() async {
-        guard let endpoint = model.activeEndpoint else { return }
-        if let peersData = try? await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/peers"),
-           let decoded = try? JSONDecoder().decode(CommandCenterPeersResponse.self, from: peersData) {
-            clusterPeers = decoded.peers ?? []
+        guard let ep = resolvedEndpoint else { return }
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/peers"),
+           let resp = try? JSONDecoder().decode(CommandCenterPeersResponse.self, from: data),
+           let peers = resp.peers {
+            clusterPeers = peers
         }
-        if let joinData = try? await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/join"),
-           let decoded = try? JSONDecoder().decode(CommandCenterJoinResponse.self, from: joinData),
-           let cmd = decoded.command {
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/join-command"),
+           let resp = try? JSONDecoder().decode(CommandCenterJoinResponse.self, from: data),
+           let cmd = resp.command {
             joinCommand = cmd
         }
     }
 
-    // MARK: Pairing & Devices API
-
     private func generatePairingSession() async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         generatingPair = true
         defer { generatingPair = false }
-
-        let payload: [String: Any] = ["ttl_s": pairTTL]
-
         do {
-            let data = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: "/api/v2/pair",
-                method: "POST",
-                jsonBody: payload
-            )
+            let body: [String: Any] = ["ttl_s": pairTTL, "name": activeHostDisplayName]
+            let data = try await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/pair", method: "POST", jsonBody: body)
             let session = try JSONDecoder().decode(CommandCenterPairSession.self, from: data)
             pairSession = session
-            pairQRImage = KoreQRCodeRenderer.generateCGImage(from: session.uri, scale: 10)
-            showToast("已生成单次配对二维码（\(max(1, Int(session.ttlSeconds / 60))) 分钟有效）")
+            pairQRImage = KoreQRCodeRenderer.generateCGImage(from: session.uri)
+            showToast(SettingsL10n.tr("hosts.toast.pair_generated"))
         } catch {
-            showToast("生成配对二维码失败：\(error.localizedDescription)", isError: true)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
     private func loadPairedDevices() async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         loadingDevices = true
         defer { loadingDevices = false }
-
-        do {
-            let data = try await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/pair/devices")
-            let decoded = try JSONDecoder().decode(CommandCenterPairDevicesResponse.self, from: data)
-            pairedDevices = decoded.devices ?? []
-        } catch {
-            showToast("加载已配对设备失败：\(error.localizedDescription)", isError: true)
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/pair/devices"),
+           let resp = try? JSONDecoder().decode(CommandCenterPairDevicesResponse.self, from: data),
+           let devices = resp.devices {
+            pairedDevices = devices
         }
     }
 
     private func revokeDevice(_ device: CommandCenterPairedDevice) async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         revokingTokenID = device.tokenID
         defer { revokingTokenID = nil }
-
         do {
-            _ = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: "/api/v2/pair/revoke",
-                method: "POST",
-                jsonBody: ["token_id": device.tokenID]
-            )
+            _ = try await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/pair/revoke", method: "POST", jsonBody: ["token_id": device.tokenID])
             pairedDevices.removeAll { $0.tokenID == device.tokenID }
-            showToast("已吊销设备「\(device.deviceName)」")
+            showToast(SettingsL10n.tr("hosts.toast.device_revoked", device.deviceName))
         } catch {
-            showToast("吊销设备失败：\(error.localizedDescription)", isError: true)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
     private func loadRemoteStatus() async {
-        guard let endpoint = model.activeEndpoint else { return }
-        if let data = try? await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/remote/status"),
-           let decoded = try? JSONDecoder().decode(CommandCenterRemoteStatus.self, from: data) {
-            remoteStatus = decoded
+        guard let ep = resolvedEndpoint else { return }
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/remote/status"),
+           let st = try? JSONDecoder().decode(CommandCenterRemoteStatus.self, from: data) {
+            remoteStatus = st
         }
     }
 
     private func toggleRelay(start: Bool) async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         togglingRelay = true
         defer { togglingRelay = false }
-
         do {
-            let data = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: start ? "/api/v2/remote/start" : "/api/v2/remote/stop",
-                method: "POST",
-                jsonBody: [:]
-            )
-            remoteStatus = try? JSONDecoder().decode(CommandCenterRemoteStatus.self, from: data)
-            showToast(start ? "Outbound Relay 已启动" : "Outbound Relay 已停止")
+            let path = start ? "/api/v2/remote/start" : "/api/v2/remote/stop"
+            _ = try await CommandCenterDaemonAPI.request(endpoint: ep, path: path, method: "POST", jsonBody: [:])
+            await loadRemoteStatus()
+            showToast(SettingsL10n.tr(start ? "hosts.toast.relay_started" : "hosts.toast.relay_stopped"))
         } catch {
-            showToast("切换 Relay 失败：\(error.localizedDescription)", isError: true)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
-    // MARK: Port Forwards API
-
     private func loadTunnels() async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         loadingTunnels = true
         defer { loadingTunnels = false }
-
-        do {
-            let data = try await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/tunnels")
-            let decoded = try JSONDecoder().decode(CommandCenterTunnelsResponse.self, from: data)
-            tunnels = decoded.tunnels ?? []
-        } catch {
-            showToast("加载端口转发失败：\(error.localizedDescription)", isError: true)
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/tunnels"),
+           let resp = try? JSONDecoder().decode(CommandCenterTunnelsResponse.self, from: data),
+           let list = resp.tunnels {
+            tunnels = list
         }
     }
 
     private func createTunnel() async {
-        guard let endpoint = model.activeEndpoint else { return }
-        let trimmedListen = tunnelListenPort.trimmingCharacters(in: .whitespaces)
-        let lp: Int
-        if trimmedListen.isEmpty {
-            lp = 0
-        } else if let parsed = Int(trimmedListen), (1...65535).contains(parsed) {
-            lp = parsed
-        } else {
-            showToast("监听端口需为 1–65535 的数字或留空自动分配", isError: true)
+        guard let ep = resolvedEndpoint else { return }
+        guard let lPort = Int(tunnelListenPort.trimmingCharacters(in: .whitespaces)), (1...65535).contains(lPort),
+              let tPort = Int(tunnelTargetPort.trimmingCharacters(in: .whitespaces)), (1...65535).contains(tPort) else {
+            showToast(SettingsL10n.tr("hosts.tunnels.invalid_port"), isError: true)
             return
         }
-        guard let tp = Int(tunnelTargetPort.trimmingCharacters(in: .whitespaces)), (1...65535).contains(tp) else {
-            showToast("请填写有效的目标端口 (1–65535)", isError: true)
-            return
-        }
-        let host = tunnelTargetHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveHost = host.isEmpty ? "127.0.0.1" : host
-
+        let target = tunnelTargetHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "127.0.0.1" : tunnelTargetHost.trimmingCharacters(in: .whitespacesAndNewlines)
         creatingTunnel = true
         defer { creatingTunnel = false }
-
         do {
-            let data = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: "/api/v2/tunnels",
-                method: "POST",
-                jsonBody: [
-                    "action": "create",
-                    "listen_port": lp,
-                    "target_host": effectiveHost,
-                    "target_port": tp,
-                ]
-            )
-            let decoded = try JSONDecoder().decode(CommandCenterTunnelsResponse.self, from: data)
-            if let updated = decoded.tunnels {
-                tunnels = updated
-            } else {
-                await loadTunnels()
-            }
+            let body: [String: Any] = ["listen_port": lPort, "target_host": target, "target_port": tPort]
+            _ = try await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/tunnels", method: "POST", jsonBody: body)
             tunnelListenPort = ""
             tunnelTargetPort = ""
-            showToast("已创建端口转发 → \(effectiveHost):\(tp)")
+            await loadTunnels()
+            showToast(SettingsL10n.tr("hosts.tunnels.created_toast", lPort, target, tPort))
         } catch {
-            showToast("创建端口转发失败：\(error.localizedDescription)", isError: true)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
     private func closeTunnel(_ tunnel: CommandCenterTunnel) async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         closingTunnelID = tunnel.id
         defer { closingTunnelID = nil }
-
         do {
-            let data = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: "/api/v2/tunnels",
-                method: "POST",
-                jsonBody: ["action": "delete", "id": tunnel.id]
-            )
-            if let decoded = try? JSONDecoder().decode(CommandCenterTunnelsResponse.self, from: data),
-               let updated = decoded.tunnels {
-                tunnels = updated
-            } else {
-                tunnels.removeAll { $0.id == tunnel.id }
-            }
-            showToast("已关闭端口转发 :\(tunnel.listenPort)")
+            _ = try await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/tunnels/\(tunnel.id)", method: "DELETE")
+            tunnels.removeAll { $0.id == tunnel.id }
+            showToast(SettingsL10n.tr("hosts.tunnels.closed_toast", tunnel.id))
         } catch {
-            // Fallback to RESTful DELETE if server supports `/api/v2/tunnels/:id`
-            do {
-                _ = try await CommandCenterDaemonAPI.request(
-                    endpoint: endpoint,
-                    path: "/api/v2/tunnels/\(tunnel.id)",
-                    method: "DELETE"
-                )
-                tunnels.removeAll { $0.id == tunnel.id }
-                showToast("已关闭端口转发 :\(tunnel.listenPort)")
-            } catch {
-                showToast("关闭端口转发失败：\(error.localizedDescription)", isError: true)
-            }
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
-    // MARK: Notifications API
-
     private func loadNotifyData() async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         loadingNotify = true
         defer { loadingNotify = false }
-
-        do {
-            let cfgData = try await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/config")
-            if let env = try? JSONDecoder().decode(CommandCenterConfigEnvelope.self, from: cfgData),
-               let notif = env.config?.notifications {
-                notifyConfig = notif
-            }
-            if let histData = try? await CommandCenterDaemonAPI.request(endpoint: endpoint, path: "/api/v2/notify/history"),
-               let histEnv = try? JSONDecoder().decode(CommandCenterNotifyHistoryEnvelope.self, from: histData) {
-                notifyHistory = histEnv.history ?? []
-                if notifyConfig.channels.isEmpty, let histCfg = histEnv.config {
-                    notifyConfig = histCfg
-                }
-            }
-        } catch {
-            showToast("加载通知规则失败：\(error.localizedDescription)", isError: true)
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/config"),
+           let env = try? JSONDecoder().decode(CommandCenterConfigEnvelope.self, from: data),
+           let cfg = env.config?.notifications {
+            notifyConfig = cfg
+        }
+        if let data = try? await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/notify/history"),
+           let env = try? JSONDecoder().decode(CommandCenterNotifyHistoryEnvelope.self, from: data) {
+            if let hist = env.history { notifyHistory = hist }
+            if let cfg = env.config { notifyConfig = cfg }
         }
     }
 
     private func addNotifyChannel() async {
-        let trimmedURL = newChannelURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
-        let trimmedTok = newChannelToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ch = CommandCenterNotifyChannel(
-            type: newChannelType,
-            url: trimmedURL,
-            enabled: true,
-            token: trimmedTok.isEmpty ? nil : trimmedTok
-        )
-        notifyConfig.channels.append(ch)
-        notifyConfig.enabled = true
+        let trimmed = newChannelURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, URL(string: trimmed)?.scheme?.hasPrefix("http") == true else {
+            showToast(SettingsL10n.tr("hosts.toast.channel_invalid"), isError: true)
+            return
+        }
+        let tok = newChannelToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        notifyConfig.channels.append(CommandCenterNotifyChannel(type: newChannelType, url: trimmed, enabled: true, token: tok.isEmpty ? nil : tok))
         newChannelURL = ""
         newChannelToken = ""
-        await saveNotifyConfig()
+        showToast(SettingsL10n.tr("hosts.toast.channel_added"))
     }
 
     private func saveNotifyConfig() async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         savingNotify = true
         defer { savingNotify = false }
-
-        let channelsPayload: [[String: Any]] = notifyConfig.channels.map { ch in
-            var dict: [String: Any] = [
-                "id": ch.id,
-                "type": ch.type,
-                "url": ch.url,
-                "enabled": ch.enabled,
-            ]
-            if let tok = ch.token, !tok.isEmpty {
-                dict["token"] = tok
-            }
-            return dict
-        }
-
-        let payload: [String: Any] = [
-            "notifications": [
-                "enabled": notifyConfig.enabled,
-                "cooldown_s": notifyConfig.cooldownSeconds,
-                "quiet_hours": [
-                    "enabled": notifyConfig.quietHours.enabled,
-                    "start": notifyConfig.quietHours.start,
-                    "end": notifyConfig.quietHours.end,
-                ],
-                "events": [
-                    "waiting": notifyConfig.events.waiting,
-                    "error": notifyConfig.events.error,
-                    "done": notifyConfig.events.done,
-                ],
-                "channels": channelsPayload,
-            ]
-        ]
-
         do {
-            _ = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: "/api/v2/config",
-                method: "POST",
-                jsonBody: payload
-            )
-            showToast("通知规则已保存")
+            let channelsPayload: [[String: Any]] = notifyConfig.channels.map { ch in
+                var dict: [String: Any] = ["id": ch.id, "type": ch.type, "url": ch.url, "enabled": ch.enabled]
+                if let t = ch.token, !t.isEmpty { dict["token"] = t }
+                return dict
+            }
+            let body: [String: Any] = [
+                "notifications": [
+                    "enabled": notifyConfig.enabled,
+                    "cooldown_s": notifyConfig.cooldownSeconds,
+                    "quiet_hours": [
+                        "enabled": notifyConfig.quietHours.enabled,
+                        "start": notifyConfig.quietHours.start,
+                        "end": notifyConfig.quietHours.end,
+                    ],
+                    "events": [
+                        "waiting": notifyConfig.events.waiting,
+                        "error": notifyConfig.events.error,
+                        "done": notifyConfig.events.done,
+                    ],
+                    "channels": channelsPayload,
+                ]
+            ]
+            _ = try await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/config", method: "POST", jsonBody: body)
+            showToast(SettingsL10n.tr("hosts.notify.saved_toast"))
         } catch {
-            showToast("保存通知规则失败：\(error.localizedDescription)", isError: true)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
     private func sendTestNotification() async {
-        guard let endpoint = model.activeEndpoint else { return }
+        guard let ep = resolvedEndpoint else { return }
         testingNotify = true
         defer { testingNotify = false }
-
         do {
-            _ = try await CommandCenterDaemonAPI.request(
-                endpoint: endpoint,
-                path: "/api/v2/notify/test",
-                method: "POST",
-                jsonBody: [
-                    "title": "Kore 测试通知",
-                    "body": "这是一条来自 Kore Apple 原生工作台的测试推送消息。",
-                ]
-            )
-            showToast("测试通知已触发，请查收推送渠道")
+            let body: [String: Any] = [
+                "title": SettingsL10n.tr("settings.notifications.test.notif_title"),
+                "body": SettingsL10n.tr("settings.notifications.test.notif_body"),
+            ]
+            _ = try await CommandCenterDaemonAPI.request(endpoint: ep, path: "/api/v2/notify/test", method: "POST", jsonBody: body)
+            showToast(SettingsL10n.tr("hosts.notify.test_toast"))
             await loadNotifyData()
         } catch {
-            showToast("发送测试通知失败：\(error.localizedDescription)", isError: true)
+            showToast(error.localizedDescription, isError: true)
         }
     }
 }
 
-/// Calm, non-glass content card surface keeping typography, forms, and telemetry tables
-/// crisp while reserving Apple Liquid Glass strictly for navigation & floating controls.
-private struct CommandCenterCardSurface: ViewModifier {
-    let cornerRadius: CGFloat
-    let scheme: ColorScheme
-    var accentBorder: Color? = nil
+// MARK: - HostCommandCenterSheet (Thin Modal Wrapper Around KoreUnifiedHostsView)
 
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let fill = scheme == .dark ? Color(koreHex: 0x16171C) : Color(koreHex: 0xFFFFFF)
-        let stroke = accentBorder ?? (scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.08))
-        content
-            .background(fill, in: shape)
-            .overlay(shape.strokeBorder(stroke, lineWidth: accentBorder != nil ? 1.15 : 0.75))
-            .shadow(color: .black.opacity(scheme == .dark ? 0.20 : 0.045), radius: 8, y: 2)
+/// Modal presentation wrapper around the single canonical `KoreUnifiedHostsView`.
+/// Fixes `#30` #8: macOS minimum size lowered to `520×420` so sheets never clip compact windows.
+struct HostCommandCenterSheet: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject private var lang = SettingsLanguageStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.koreTheme) private var theme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    var initialTab: HostCommandCenterTab = .hosts
+    var onClose: (() -> Void)? = nil
+
+    private var isCompactLayout: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
+
+    private var activeHostDisplayName: String {
+        if let label = model.host?.label, !label.isEmpty { return label }
+        if let hostname = model.host?.hostname, !hostname.isEmpty { return hostname }
+        return model.connected
+            ? SettingsL10n.tr("hosts.center.connected_fallback")
+            : SettingsL10n.tr("hosts.center.disconnected")
+    }
+
+    var body: some View {
+        ZStack {
+            LuminousGlassBackdrop(intensity: 1.0, ignoresSafeArea: true)
+
+            VStack(spacing: 0) {
+                headerBar
+                Divider().overlay(theme.divider)
+                ScrollView {
+                    KoreUnifiedHostsView(
+                        model: model,
+                        initialTab: initialTab,
+                        embeddedInSettings: false
+                    )
+                    .padding(.horizontal, isCompactLayout ? 14 : 20)
+                    .padding(.top, 14)
+                    .padding(.bottom, 24)
+                }
+                .koreScrollEdgeSoft(.vertical)
+            }
+        }
+        .id("host-sheet-lang-\(lang.resolvedLanguageCode)")
+        #if os(macOS)
+        .frame(minWidth: 520, idealWidth: 720, maxWidth: 860, minHeight: 420, idealHeight: 600, maxHeight: 780)
+        #endif
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.13))
+                Image(systemName: "network")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(SettingsL10n.tr("hosts.center.title"))
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(theme.primaryText)
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(model.connected ? Color(koreHex: 0x22C55E) : Color.secondary.opacity(0.55))
+                            .frame(width: 6.5, height: 6.5)
+                        Text(activeHostDisplayName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05)),
+                        in: Capsule()
+                    )
+                }
+
+                if !isCompactLayout {
+                    Text(SettingsL10n.tr("hosts.center.subtitle"))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                if let onClose { onClose() } else { dismiss() }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 28)
+            }
+            .koreGlassButton()
+            .accessibilityLabel(SettingsL10n.tr("hosts.center.close"))
+        }
+        .padding(.horizontal, isCompactLayout ? 14 : 20)
+        .padding(.top, isCompactLayout ? 14 : 16)
+        .padding(.bottom, 12)
     }
 }

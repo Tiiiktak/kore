@@ -297,5 +297,19 @@ public final class KorePaneGlassContainerView: NSView {
             addSubview(contentView)
         }
     }
+
+    public override func layout() {
+        super.layout()
+        if let glassContainer {
+            if glassContainer.frame != bounds {
+                glassContainer.frame = bounds
+            }
+            if contentView.frame != glassContainer.bounds {
+                contentView.frame = glassContainer.bounds
+            }
+        } else if contentView.frame != bounds {
+            contentView.frame = bounds
+        }
+    }
 }
 #endif

@@ -361,6 +361,37 @@ public struct KoreViewSplit: Codable, Equatable, Sendable {
     }
 }
 
+/// Polymorphic panel flavor inside a Tab's split tree or floating layer.
+/// Maps 1:1 to `BlockView.flavor` (`"terminal"`, `"file"`, `"browser"`, extensible).
+public enum KorePanelKind: Equatable, Hashable, Sendable {
+    case terminal
+    case file
+    case browser
+    case custom(String)
+
+    public init(flavor raw: String) {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty || lower == "terminal" || lower == "shell" || lower.contains("terminal") {
+            self = .terminal
+        } else if lower == "file" || lower == "files" || lower == "kore.panel.file" || lower.contains(".file") {
+            self = .file
+        } else if lower == "browser" || lower == "web" || lower == "kore.panel.browser" || lower.contains(".browser") {
+            self = .browser
+        } else {
+            self = .custom(raw)
+        }
+    }
+
+    public var flavorString: String {
+        switch self {
+        case .terminal: return "kore.terminal.shell"
+        case .file: return "file"
+        case .browser: return "browser"
+        case .custom(let raw): return raw
+        }
+    }
+}
+
 /// A block as `session.view` shows it.
 public struct KoreBlockView: Codable, Equatable, Sendable {
     public var blockID: String
@@ -380,16 +411,25 @@ public struct KoreBlockView: Codable, Equatable, Sendable {
     /// Kore-only: the node running the block, left out when it is the
     /// daemon serving the view.
     public var nodeID: String?
+    /// Optional polymorphic panel configuration (e.g. `{"path": "..."}` for `file`,
+    /// `{"url": "..."}` for `browser`). Omitted when nil for backward compatibility.
+    public var panelConfig: [String: KoreJSONValue]?
 
-    public init(blockID: String, label: String = "", creatorName: String = "", flavor: String = "", hostID: String = "", owner: String? = nil, reachable: Bool? = nil, nodeID: String? = nil) {
+    public init(blockID: String, label: String = "", creatorName: String = "", flavor: String = "", hostID: String = "", owner: String? = nil, reachable: Bool? = nil, nodeID: String? = nil, panelConfig: [String: KoreJSONValue]? = nil) {
         self.blockID = blockID; self.label = label; self.creatorName = creatorName; self.flavor = flavor; self.hostID = hostID
-        self.owner = owner; self.reachable = reachable; self.nodeID = nodeID
+        self.owner = owner; self.reachable = reachable; self.nodeID = nodeID; self.panelConfig = panelConfig
     }
 
     /// Only an explicit `false` means unreachable.
     public var isReachable: Bool { reachable != false }
 
-    enum CodingKeys: String, CodingKey { case blockID = "block_id", label, creatorName = "creator_name", flavor, hostID = "host_id", owner, reachable, nodeID = "node_id" }
+    /// Canonical polymorphic panel kind derived from `flavor`.
+    public var panelKind: KorePanelKind { KorePanelKind(flavor: flavor) }
+
+    enum CodingKeys: String, CodingKey {
+        case blockID = "block_id", label, creatorName = "creator_name", flavor, hostID = "host_id"
+        case owner, reachable, nodeID = "node_id", panelConfig = "panel_config"
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         blockID = try c.decode(String.self, forKey: .blockID)
@@ -400,6 +440,7 @@ public struct KoreBlockView: Codable, Equatable, Sendable {
         owner = try c.decodeIfPresent(String.self, forKey: .owner)
         reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable)
         nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID)
+        panelConfig = try c.decodeIfPresent([String: KoreJSONValue].self, forKey: .panelConfig)
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -411,6 +452,7 @@ public struct KoreBlockView: Codable, Equatable, Sendable {
         try c.encodeIfPresent(owner, forKey: .owner)
         try c.encodeIfPresent(reachable, forKey: .reachable)
         try c.encodeIfPresent(nodeID, forKey: .nodeID)
+        try c.encodeIfPresent(panelConfig, forKey: .panelConfig)
     }
 }
 
@@ -434,13 +476,20 @@ public struct KoreBlockListing: Codable, Equatable, Sendable {
     public var reachable: Bool?
     /// Kore-only, as in `KoreBlockView.nodeID`.
     public var nodeID: String?
+    /// Optional polymorphic panel configuration.
+    public var panelConfig: [String: KoreJSONValue]?
 
-    public init(blockID: String, label: String, creatorName: String = "", flavor: String = "", hostID: String = "", placement: KorePlacement, windowID: String? = nil, owner: String? = nil, reachable: Bool? = nil, nodeID: String? = nil) {
+    public init(blockID: String, label: String, creatorName: String = "", flavor: String = "", hostID: String = "", placement: KorePlacement, windowID: String? = nil, owner: String? = nil, reachable: Bool? = nil, nodeID: String? = nil, panelConfig: [String: KoreJSONValue]? = nil) {
         self.blockID = blockID; self.label = label; self.creatorName = creatorName; self.flavor = flavor; self.hostID = hostID
-        self.placement = placement; self.windowID = windowID; self.owner = owner; self.reachable = reachable; self.nodeID = nodeID
+        self.placement = placement; self.windowID = windowID; self.owner = owner; self.reachable = reachable; self.nodeID = nodeID; self.panelConfig = panelConfig
     }
 
-    enum CodingKeys: String, CodingKey { case blockID = "block_id", label, creatorName = "creator_name", flavor, hostID = "host_id", placement, windowID = "window_id", owner, reachable, nodeID = "node_id" }
+    public var panelKind: KorePanelKind { KorePanelKind(flavor: flavor) }
+
+    enum CodingKeys: String, CodingKey {
+        case blockID = "block_id", label, creatorName = "creator_name", flavor, hostID = "host_id"
+        case placement, windowID = "window_id", owner, reachable, nodeID = "node_id", panelConfig = "panel_config"
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         blockID = try c.decode(String.self, forKey: .blockID)
@@ -453,6 +502,7 @@ public struct KoreBlockListing: Codable, Equatable, Sendable {
         owner = try c.decodeIfPresent(String.self, forKey: .owner)
         reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable)
         nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID)
+        panelConfig = try c.decodeIfPresent([String: KoreJSONValue].self, forKey: .panelConfig)
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -466,6 +516,7 @@ public struct KoreBlockListing: Codable, Equatable, Sendable {
         try c.encodeIfPresent(owner, forKey: .owner)
         try c.encodeIfPresent(reachable, forKey: .reachable)
         try c.encodeIfPresent(nodeID, forKey: .nodeID)
+        try c.encodeIfPresent(panelConfig, forKey: .panelConfig)
     }
 }
 

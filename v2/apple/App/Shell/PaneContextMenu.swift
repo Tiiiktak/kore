@@ -32,21 +32,21 @@ enum PaneCommand: CaseIterable {
         }
     }
 
-    /// Unified Chinese titles for header help text and both context menus.
-    func title(zoomed: Bool = false, floating: Bool = false) -> String {
+    /// Localized titles for header help text and both context menus (`Shell.strings`).
+    @MainActor func title(zoomed: Bool = false, floating: Bool = false) -> String {
         switch self {
-        case .copy: return "复制"
-        case .paste: return "粘贴"
-        case .splitRight: return "向右分屏"
-        case .splitLeft: return "向左分屏"
-        case .splitDown: return "向下分屏"
-        case .splitUp: return "向上分屏"
-        case .float: return floating ? "停靠面板" : "浮动面板"
-        case .zoom: return zoomed ? "还原面板" : "放大面板"
-        case .close: return "关闭面板"
-        case .resetTerminal: return "重置终端"
-        case .rename: return "重命名面板…"
-        case .share: return "分享会话链接…"
+        case .copy: return ShellL10n.tr("panel.context.copy")
+        case .paste: return ShellL10n.tr("panel.context.paste")
+        case .splitRight: return ShellL10n.tr("panel.context.split_right")
+        case .splitLeft: return ShellL10n.tr("panel.context.split_left")
+        case .splitDown: return ShellL10n.tr("panel.context.split_down")
+        case .splitUp: return ShellL10n.tr("panel.context.split_up")
+        case .float: return floating ? ShellL10n.tr("panel.context.dock") : ShellL10n.tr("panel.context.float")
+        case .zoom: return zoomed ? ShellL10n.tr("panel.context.restore") : ShellL10n.tr("panel.context.zoom")
+        case .close: return ShellL10n.tr("panel.context.close")
+        case .resetTerminal: return ShellL10n.tr("panel.context.reset_terminal")
+        case .rename: return ShellL10n.tr("panel.context.rename")
+        case .share: return ShellL10n.tr("panel.context.share")
         }
     }
 
@@ -117,12 +117,29 @@ struct PaneHeaderMenu: View {
     var body: some View {
         let zoomed = model.effectiveZoomedBlock == id
         let floating = model.block(id)?.layerKind == .floating
+        let cwd = PaneTitle.cwd(model.block(id)) ?? "~"
         ForEach(Array(PaneCommand.headerMenu.enumerated()), id: \.offset) { _, command in
             if let command {
                 Button(command.title(zoomed: zoomed, floating: floating)) { command.perform(on: id, in: model) }
                     .disabled(!command.isEnabled(for: id, in: model))
             } else {
                 Divider()
+            }
+        }
+        Divider()
+        Menu(ShellL10n.tr("panel.menu.add_panel")) {
+            Button(ShellL10n.tr("panel.action.split_right_file")) {
+                Task { _ = await model.splitBlock(id, direction: .horizontal, side: .after, flavor: .file, panelConfig: ["path": .string(cwd)]) }
+            }
+            Button(ShellL10n.tr("panel.action.split_right_browser")) {
+                Task { _ = await model.splitBlock(id, direction: .horizontal, side: .after, flavor: .browser) }
+            }
+            Divider()
+            Button(ShellL10n.tr("panel.action.split_down_file")) {
+                Task { _ = await model.splitBlock(id, direction: .vertical, side: .after, flavor: .file, panelConfig: ["path": .string(cwd)]) }
+            }
+            Button(ShellL10n.tr("panel.action.split_down_browser")) {
+                Task { _ = await model.splitBlock(id, direction: .vertical, side: .after, flavor: .browser) }
             }
         }
     }

@@ -1,3 +1,4 @@
+import { applyLanguageToDom, readStoredLanguageFallback } from './i18n.ts'
 import type {
   AppPrefs,
   UiSplitNode,
@@ -5,6 +6,7 @@ import type {
 
 export const DEFAULT_PREFS: AppPrefs = {
   theme: 'dark',
+  language: 'system',
   density: 'comfortable',
   fontSize: 13,
   fontFamily:
@@ -141,6 +143,8 @@ export function readStoredPrefsFallback(): Partial<AppPrefs> {
     if (cursorStyle === 'block' || cursorStyle === 'bar' || cursorStyle === 'underline') {
       out.cursorStyle = cursorStyle
     }
+    const language = readStoredLanguageFallback()
+    if (language) out.language = language
   } catch {
     /* ignore */
   }
@@ -153,6 +157,7 @@ export function persistTerminalLocalPrefs(prefs: Partial<AppPrefs>): void {
     if (prefs.density) localStorage.setItem('kore.v2.density', prefs.density)
     if (typeof prefs.scrollback === 'number') localStorage.setItem('kore.v2.scrollback', String(prefs.scrollback))
     if (prefs.cursorStyle) localStorage.setItem('kore.v2.cursorStyle', prefs.cursorStyle)
+    if (prefs.language) applyLanguageToDom(prefs.language)
   } catch {
     /* ignore */
   }

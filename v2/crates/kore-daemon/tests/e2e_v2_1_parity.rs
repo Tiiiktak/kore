@@ -173,7 +173,16 @@ async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert_eq!(cnames, vec!["com.superlogical.fs", "com.superlogical.tunnel", "kore.terminal"]);
+    assert_eq!(
+        cnames,
+        vec![
+            "com.superlogical.fs",
+            "com.superlogical.tunnel",
+            "kore.browser",
+            "kore.file",
+            "kore.terminal"
+        ]
+    );
 
     // 3. server.pairing.{open,confirm,reject,close,remove} + server.status.pairing
     let (code, opened) = rpc_post(&http, &base, token, "server.pairing.open", json!({ "name": "Studio" })).await;

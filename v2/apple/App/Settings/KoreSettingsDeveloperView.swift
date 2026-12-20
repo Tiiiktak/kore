@@ -5,11 +5,13 @@ import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
-// MARK: - Developer Diagnostics & Live Telemetry View (100% Real)
+// MARK: - Developer Diagnostics & Live Telemetry View (100% Real & Bilingual)
 
 struct KoreSettingsDeveloperView: View {
+    @ObservedObject var store: KoreSettingsStore
     @ObservedObject private var actions = WorkspaceActions.shared
     @ObservedObject private var modelBridge = KoreSettingsModelBridge.shared
+    @ObservedObject private var lang = SettingsLanguageStore.shared
     let highlightQuery: String
     let spotlightID: String?
 
@@ -17,7 +19,7 @@ struct KoreSettingsDeveloperView: View {
     @State private var resetting = false
     @State private var actionFeedback: String?
 
-    private var model: WorkspaceModel? { actions.model }
+    private var model: WorkspaceModel? { modelBridge.model ?? actions.model }
 
     private var koreConfigPath: String {
         if let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
@@ -28,26 +30,26 @@ struct KoreSettingsDeveloperView: View {
     }
 
     private var wsStateDescription: String {
-        guard let model else { return "Unavailable" }
+        guard let model else { return SettingsL10n.tr("settings.developer.ws.unavailable") }
         switch model.terminalState {
-        case .idle: return "Idle"
-        case .connecting: return "Connecting"
-        case .open: return "Open (Live)"
-        case .reconnecting: return "Reconnecting"
-        case .failed(let msg): return "Failed (\(msg))"
+        case .idle: return SettingsL10n.tr("settings.developer.ws.idle")
+        case .connecting: return SettingsL10n.tr("settings.developer.ws.connecting")
+        case .open: return SettingsL10n.tr("settings.developer.ws.open")
+        case .reconnecting: return SettingsL10n.tr("settings.developer.ws.reconnecting")
+        case .failed(let msg): return SettingsL10n.tr("settings.developer.ws.failed", msg)
         }
     }
 
     private var activeTransportDescription: String {
-        guard let model, model.connected else { return "Disconnected" }
-        if model.relayHostID != nil { return "Relay" }
-        if model.sshTunnel != nil { return "SSH Tunnel" }
-        if model.unixBridge != nil { return "Unix Socket" }
-        if model.moshTransport != nil { return "Mosh" }
+        guard let model, model.connected else { return SettingsL10n.tr("settings.developer.transport.disconnected") }
+        if model.relayHostID != nil { return SettingsL10n.tr("settings.developer.transport.relay") }
+        if model.sshTunnel != nil { return SettingsL10n.tr("settings.developer.transport.ssh") }
+        if model.unixBridge != nil { return SettingsL10n.tr("settings.developer.transport.unix") }
+        if model.moshTransport != nil { return SettingsL10n.tr("settings.developer.transport.mosh") }
         let lower = model.address.lowercased()
-        if lower.hasPrefix("https://") { return "HTTPS (Direct)" }
-        if lower.hasPrefix("http://") { return "HTTP (Direct)" }
-        return "Direct"
+        if lower.hasPrefix("https://") { return SettingsL10n.tr("settings.developer.transport.https") }
+        if lower.hasPrefix("http://") { return SettingsL10n.tr("settings.developer.transport.http") }
+        return SettingsL10n.tr("settings.developer.transport.direct")
     }
 
     private var sanitizedAddress: String {
@@ -64,124 +66,185 @@ struct KoreSettingsDeveloperView: View {
         return model.sessions.reduce(0) { $0 + model.windows(in: $1).count }
     }
 
-    var body: some View {
-        Group {
-            // 1. Live Connection & Stream Telemetry
-            Section {
-                LabeledContent("WebSocket State") {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(model?.terminalState == .open ? Color.green : (model?.connected == true ? Color.orange : Color.secondary))
-                            .frame(width: 7, height: 7)
-                        Text(wsStateDescription)
-                            .font(.callout.monospaced())
-                    }
-                }
-                LabeledContent("Round-Trip Latency (RTT)") {
-                    Text(model?.terminalRTTms.map { "\($0) ms" } ?? "—")
-                        .font(.callout.monospacedDigit())
-                }
-                LabeledContent("Control Event Seq (last_seq)") {
-                    Text("\(model?.controlLastSeq ?? 0)")
-                        .font(.callout.monospacedDigit())
-                }
-                LabeledContent("Active Host & Transport") {
-                    Text("\(model?.friendlyHostLabel(for: nil) ?? "Not Connected") · \(activeTransportDescription)")
-                        .font(.callout)
-                }
-                LabeledContent("Endpoint") {
-                    Text(sanitizedAddress)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                LabeledContent("Workspace Objects") {
-                    Text("\(model?.sessions.count ?? 0) sessions · \(totalWindowCount) windows · \(model?.allPaneIDs.count ?? 0) blocks")
-                        .font(.callout.monospacedDigit())
-                }
-                if let cid = model?.controlClientID {
-                    LabeledContent("Client ID") {
-                        Text(cid)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                }
-                if let bootID = model?.controlBootID {
-                    LabeledContent("Daemon Boot ID") {
-                        Text(bootID)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                }
-            } header: {
-                Text("Live Telemetry")
-            }
-            .id("developer.diagnostics.tools")
-            .modifier(SettingsSpotlightModifier(isSpotlighted: spotlightID == "developer.diagnostics.tools"))
+    private var developerGroups: [KoreSettingGroupSection] {
+        KoreSettingsSchema.groups(in: .developer)
+    }
 
-            // 2. Configuration & Debug Actions
-            Section {
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(koreHighlightedText("Configuration File (kore.toml)", query: highlightQuery))
-                            .font(.body)
-                        Text(koreConfigPath)
-                            .font(.caption2.monospaced())
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // 1. Live Telemetry
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsSectionHeader(title: SettingsL10n.tr("settings.developer.telemetry.header"))
+                SettingsGroupedCard {
+                    telemetryRow(SettingsL10n.tr("settings.developer.telemetry.ws_state")) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(model?.terminalState == .open ? Color.green : (model?.connected == true ? Color.orange : Color.secondary))
+                                .frame(width: 7, height: 7)
+                            Text(wsStateDescription)
+                                .font(.callout.monospaced())
+                        }
+                    }
+                    SettingsCardDivider(verticalPadding: 8)
+                    telemetryRow(SettingsL10n.tr("settings.developer.telemetry.rtt")) {
+                        if let rtt = model?.terminalRTTms {
+                            SettingsNumericText(text: "\(rtt) ms", value: Double(rtt), font: .callout.monospacedDigit())
+                        } else {
+                            Text("—").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                    SettingsCardDivider(verticalPadding: 8)
+                    telemetryRow(SettingsL10n.tr("settings.developer.telemetry.last_seq")) {
+                        let seq = model?.controlLastSeq ?? 0
+                        SettingsNumericText(text: "\(seq)", value: Double(seq), font: .callout.monospacedDigit())
+                    }
+                    SettingsCardDivider(verticalPadding: 8)
+                    telemetryRow(SettingsL10n.tr("settings.developer.telemetry.active_host")) {
+                        Text("\(model?.friendlyHostLabel(for: nil) ?? SettingsL10n.tr("settings.general.about.not_connected")) · \(activeTransportDescription)")
+                            .font(.callout)
+                    }
+                    SettingsCardDivider(verticalPadding: 8)
+                    telemetryRow(SettingsL10n.tr("settings.developer.telemetry.endpoint")) {
+                        Text(sanitizedAddress)
+                            .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .textSelection(.enabled)
                     }
-                    Spacer(minLength: 8)
-                    Button("Reveal in Finder") {
-                        revealConfigInFinder()
+                    SettingsCardDivider(verticalPadding: 8)
+                    telemetryRow(SettingsL10n.tr("settings.developer.telemetry.objects")) {
+                        let sessions = model?.sessions.count ?? 0
+                        let panes = model?.allPaneIDs.count ?? 0
+                        SettingsNumericText(
+                            text: SettingsL10n.tr("settings.developer.telemetry.objects_fmt", sessions, totalWindowCount, panes),
+                            value: Double(sessions + totalWindowCount + panes),
+                            font: .callout.monospacedDigit()
+                        )
                     }
-                    .controlSize(.small)
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        copyFullDebugReport()
-                    } label: {
-                        Label(copiedReport ? "Copied Debug Report" : "Copy Full Debug Report", systemImage: copiedReport ? "checkmark" : "doc.on.clipboard")
-                    }
-                    .koreGlassButton()
-
-                    Button {
-                        Task { await resetAndReconnect() }
-                    } label: {
-                        if resetting {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Reconnecting…")
-                            }
-                        } else {
-                            Label("Reset Local Caches & Reconnect", systemImage: "arrow.triangle.2.circlepath")
+                    if let cid = model?.controlClientID {
+                        SettingsCardDivider(verticalPadding: 8)
+                        telemetryRow(SettingsL10n.tr("settings.developer.telemetry.client_id")) {
+                            Text(cid)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
                     }
-                    .controlSize(.small)
-                    .disabled(resetting || model == nil)
-
-                    Spacer()
+                    if let bootID = model?.controlBootID {
+                        SettingsCardDivider(verticalPadding: 8)
+                        telemetryRow(SettingsL10n.tr("settings.developer.telemetry.boot_id")) {
+                            Text(bootID)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
-                .padding(.top, 2)
+            }
+            .id("developer.diagnostics.tools")
+            .modifier(SettingsSpotlightModifier(isSpotlighted: spotlightID == "developer.diagnostics.tools"))
+            .settingsStaggeredCard(index: 0)
 
-                if let actionFeedback {
-                    Label(actionFeedback, systemImage: "checkmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.green)
+            // 2. Configuration & Debug Recovery
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsSectionHeader(
+                    title: SettingsL10n.tr("settings.developer.recovery.header"),
+                    subtitle: SettingsL10n.tr("settings.developer.recovery.footer")
+                )
+                SettingsGroupedCard {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(koreHighlightedText(SettingsL10n.tr("settings.developer.recovery.config_file"), query: highlightQuery))
+                                .font(.system(size: 13))
+                            Text(koreConfigPath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        Spacer(minLength: 8)
+                        Button(SettingsL10n.tr("settings.developer.recovery.reveal_finder")) {
+                            revealConfigInFinder()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    SettingsCardDivider()
+
+                    HStack(spacing: 10) {
+                        Button {
+                            copyFullDebugReport()
+                        } label: {
+                            Label(
+                                copiedReport
+                                    ? SettingsL10n.tr("settings.developer.recovery.copied_report")
+                                    : SettingsL10n.tr("settings.developer.recovery.copy_report"),
+                                systemImage: copiedReport ? "checkmark" : "doc.on.clipboard"
+                            )
+                        }
+                        .koreGlassButton()
+
+                        Button {
+                            Task { await resetAndReconnect() }
+                        } label: {
+                            if resetting {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(SettingsL10n.tr("settings.developer.recovery.reconnecting"))
+                                }
+                            } else {
+                                Label(SettingsL10n.tr("settings.developer.recovery.reset_reconnect"), systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(resetting || model == nil)
+
+                        Spacer()
+                    }
+
+                    if let actionFeedback {
+                        SettingsCardDivider(verticalPadding: 8)
+                        Label(actionFeedback, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
                 }
-            } header: {
-                Text("Diagnostics & Recovery")
-            } footer: {
-                Text("Debug reports exclude Bearer tokens and Keychain credentials.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             .id("developer.config.actions")
+            .settingsStaggeredCard(index: 1)
+
+            // 3. Developer Schema Groups (Developer Mode & Experimental Features)
+            ForEach(Array(developerGroups.enumerated()), id: \.element.id) { idx, group in
+                VStack(alignment: .leading, spacing: 8) {
+                    SettingsSectionHeader(title: SettingsL10n.groupTitle(tab: .developer, group: group.group))
+                    SettingsGroupedCard {
+                        ForEach(Array(group.settings.enumerated()), id: \.element.id) { rowIdx, descriptor in
+                            if rowIdx > 0 {
+                                SettingsCardDivider()
+                            }
+                            KoreSettingRowView(
+                                descriptor: descriptor,
+                                store: store,
+                                highlightQuery: highlightQuery,
+                                isSpotlighted: spotlightID == descriptor.key
+                            )
+                            .id(descriptor.key)
+                        }
+                    }
+                }
+                .settingsStaggeredCard(index: idx + 2)
+            }
+        }
+        .id("developer-lang-\(lang.resolvedLanguageCode)")
+    }
+
+    private func telemetryRow<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 13))
+            Spacer(minLength: 8)
+            trailing()
         }
     }
 
@@ -234,7 +297,7 @@ struct KoreSettingsDeveloperView: View {
         actionFeedback = nil
         defer { resetting = false }
         await model.clearLocalCachesAndReconnect()
-        actionFeedback = "Local caches cleared and stream reconnected."
+        actionFeedback = SettingsL10n.tr("settings.developer.recovery.reconnected")
     }
 }
 #endif

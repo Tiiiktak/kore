@@ -42,6 +42,11 @@ struct WindowBackdrop: View {
 
     var toolbarLayout: String = "left"
     var sidebarShown: Bool? = nil
+    var sidebarWidthOverride: CGFloat? = nil
+
+    private var resolvedSidebarWidth: CGFloat {
+        sidebarWidthOverride ?? shell.sidebarWidth
+    }
 
     private var effectiveSideEdge: SidebarEdge {
         let visible = sidebarShown ?? shell.sidebarVisible
@@ -65,7 +70,7 @@ struct WindowBackdrop: View {
             ZStack {
                 BatchedWindowGlassBackdrop(
                     sidebarEdge: edge,
-                    sidebarWidth: shell.sidebarWidth,
+                    sidebarWidth: resolvedSidebarWidth,
                     tintColor: tintColor
                 )
                 LuminousGlassBackdrop(intensity: 0.85, ignoresSafeArea: true)
@@ -74,12 +79,12 @@ struct WindowBackdrop: View {
                     HStack(spacing: 0) {
                         if edge == .right { Color.clear }
                         tuning.sidebarTone.opacity(max(0, tuning.sidebarVeil - tuning.canvasVeil * 0.45))
-                            .frame(width: shell.sidebarWidth)
+                            .frame(width: resolvedSidebarWidth)
                         if edge == .left { Color.clear }
                     }
+                    .allowsHitTesting(false)
                 }
             }
-            .id(themes.darkThemeID + ":" + themes.lightThemeID)
         } else {
             LuminousGlassBackdrop(ignoresSafeArea: true)
         }
@@ -148,6 +153,8 @@ private struct BatchedWindowGlassBackdrop: NSViewRepresentable {
         private let canvasSurface: NSView
         private var sidebarEdge: WindowBackdrop.SidebarEdge = .left
         private var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
+        private var lastTintColor: NSColor?
+        private var hasConfigured = false
 
         override init(frame frameRect: NSRect) {
             if #available(macOS 26.0, *) {
@@ -182,31 +189,66 @@ private struct BatchedWindowGlassBackdrop: NSViewRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
         func configure(sidebarEdge: WindowBackdrop.SidebarEdge, sidebarWidth: CGFloat, tintColor: NSColor?) {
+            let tintChanged = !Self.colorsEqual(lastTintColor, tintColor)
+            let layoutChanged = !hasConfigured || self.sidebarEdge != sidebarEdge || abs(self.sidebarWidth - sidebarWidth) > 0.25
+            guard layoutChanged || tintChanged else { return }
+            hasConfigured = true
             self.sidebarEdge = sidebarEdge
             self.sidebarWidth = sidebarWidth
-            sidebarSurface.isHidden = (sidebarEdge == .none)
-            if #available(macOS 26.0, *) {
+            self.lastTintColor = tintColor
+            let hideSidebar = (sidebarEdge == .none)
+            if sidebarSurface.isHidden != hideSidebar {
+                sidebarSurface.isHidden = hideSidebar
+            }
+            if tintChanged, #available(macOS 26.0, *) {
                 (sidebarSurface as? NSGlassEffectView)?.tintColor = tintColor
                 (canvasSurface as? NSGlassEffectView)?.tintColor = tintColor
             }
-            needsLayout = true
+            if layoutChanged {
+                needsLayout = true
+            }
         }
 
         override func layout() {
             super.layout()
-            let rect = glassContainer.contentView.bounds
-            let w = min(sidebarWidth, rect.width)
+            // Sync container & contentView frames before placing glass surfaces so we never
+            // compute frames against stale `.zero` or pre-resize `contentView.bounds` (#31).
+            let rect = bounds
+            if glassContainer.frame != rect {
+                glassContainer.frame = rect
+            }
+            glassContainer.layoutSubtreeIfNeeded()
+            if glassContainer.contentView.frame != rect {
+                glassContainer.contentView.frame = rect
+            }
+            let w = min(max(0, sidebarWidth), rect.width)
+            let targetSidebar: NSRect
+            let targetCanvas: NSRect
             switch sidebarEdge {
             case .left:
-                sidebarSurface.frame = NSRect(x: 0, y: 0, width: w, height: rect.height)
-                canvasSurface.frame = NSRect(x: w, y: 0, width: max(0, rect.width - w), height: rect.height)
+                targetSidebar = NSRect(x: 0, y: 0, width: w, height: rect.height)
+                targetCanvas = NSRect(x: w, y: 0, width: max(0, rect.width - w), height: rect.height)
             case .right:
                 let canvasW = max(0, rect.width - w)
-                canvasSurface.frame = NSRect(x: 0, y: 0, width: canvasW, height: rect.height)
-                sidebarSurface.frame = NSRect(x: canvasW, y: 0, width: w, height: rect.height)
+                targetCanvas = NSRect(x: 0, y: 0, width: canvasW, height: rect.height)
+                targetSidebar = NSRect(x: canvasW, y: 0, width: w, height: rect.height)
             case .none:
-                sidebarSurface.frame = .zero
-                canvasSurface.frame = rect
+                targetSidebar = .zero
+                targetCanvas = rect
+            }
+            if sidebarSurface.frame != targetSidebar {
+                sidebarSurface.frame = targetSidebar
+            }
+            if canvasSurface.frame != targetCanvas {
+                canvasSurface.frame = targetCanvas
+            }
+        }
+
+        private static func colorsEqual(_ lhs: NSColor?, _ rhs: NSColor?) -> Bool {
+            switch (lhs, rhs) {
+            case (nil, nil): return true
+            case let (a?, b?): return a == b
+            default: return false
             }
         }
     }

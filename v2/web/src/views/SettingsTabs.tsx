@@ -1,8 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { Database, Download, Loader2, Moon, RefreshCw, Sun, Trash2, Volume2 } from 'lucide-react'
+import { Database, Download, Languages, Loader2, Moon, RefreshCw, Sun, Trash2, Volume2 } from 'lucide-react'
 import { toast } from 'sonner'
+import type { AppLanguage, I18nKey } from '@/core/i18n'
 import { getActiveSessionView } from '@/core/objectModel'
 import { appStore, useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { CursorStyle, DensityMode } from '@/core/types'
 import { cn } from '@/core/utils'
 import { koreWs } from '@/core/ws'
@@ -23,20 +25,20 @@ const FONT_FAMILIES = [
 
 const SCROLLBACK_PRESETS = [2000, 10000, 25000, 50000] as const
 
-const SHORTCUTS: Array<{ keys: string[]; alt?: string; desc: string }> = [
-  { keys: ['⌘', 'K'], alt: '⇧⌘P', desc: '命令面板与窗口/会话跳转' },
-  { keys: ['⌘', 'D'], alt: '⌘\\', desc: '向右分屏新建终端' },
-  { keys: ['⇧', '⌘', 'D'], alt: '⇧⌘\\', desc: '向下分屏新建终端' },
-  { keys: ['⌘', 'T'], desc: '在当前会话新建窗口 (Tab)' },
-  { keys: ['⌘', 'W'], desc: '关闭当前面板（可撤销）' },
-  { keys: ['⇧', '⌘', 'Z'], desc: '撤销关闭（面板 / 窗口 / 会话）' },
-  { keys: ['⇧', '⌘', '↩'], desc: '最大化 / 还原当前面板' },
-  { keys: ['⌘', 'F'], desc: '当前终端内容搜索' },
-  { keys: ['⌘', 'B'], desc: '展开 / 折叠侧边栏' },
-  { keys: ['Alt', '← / →'], desc: '焦点历史后退 / 前进' },
-  { keys: ['⌘', '⌥', '←↑↓→'], desc: '按方向切换相邻终端面板' },
-  { keys: ['⌘', '[ / ]'], desc: '切换到上一个 / 下一个面板' },
-  { keys: ['⇧', '⌘', '[ / ]'], desc: '切换到上一个 / 下一个窗口' },
+const SHORTCUTS: Array<{ keys: string[]; alt?: string; descKey: I18nKey }> = [
+  { keys: ['⌘', 'K'], alt: '⇧⌘P', descKey: 'settings.scPalette' },
+  { keys: ['⌘', 'D'], alt: '⌘\\', descKey: 'settings.scSplitRight' },
+  { keys: ['⇧', '⌘', 'D'], alt: '⇧⌘\\', descKey: 'settings.scSplitDown' },
+  { keys: ['⌘', 'T'], descKey: 'settings.scNewTab' },
+  { keys: ['⌘', 'W'], descKey: 'settings.scClosePane' },
+  { keys: ['⇧', '⌘', 'Z'], descKey: 'settings.scUndoClose' },
+  { keys: ['⇧', '⌘', '↩'], descKey: 'settings.scZoom' },
+  { keys: ['⌘', 'F'], descKey: 'settings.scSearch' },
+  { keys: ['⌘', 'B'], descKey: 'settings.scSidebar' },
+  { keys: ['Alt', '← / →'], descKey: 'settings.scHistory' },
+  { keys: ['⌘', '⌥', '←↑↓→'], descKey: 'settings.scFocusDir' },
+  { keys: ['⌘', '[ / ]'], descKey: 'settings.scCyclePane' },
+  { keys: ['⇧', '⌘', '[ / ]'], descKey: 'settings.scCycleTab' },
 ]
 
 function SegmentedControl<T extends string>({
@@ -143,6 +145,7 @@ export function SettingsTabContent({
   onOpenPair?: () => void
 }) {
   const { prefs, roster, model, wsState, rttMs, profiles, activeProfileId, workspaces } = useAppStore()
+  const { t, prefLang, setLanguage } = useI18n()
   const [syncing, setSyncing] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
   const [clearing, setClearing] = useState(false)
@@ -162,9 +165,9 @@ export function SettingsTabContent({
     setSyncing(true)
     try {
       await appStore.syncNow()
-      toast.success('已同步最新 v2.1 会话与节点状态')
+      toast.success(t('settings.syncSuccess'))
     } catch {
-      toast.error('同步失败，请检查网络连接')
+      toast.error(t('settings.syncFailed'))
     } finally {
       setSyncing(false)
     }
@@ -175,7 +178,7 @@ export function SettingsTabContent({
     try {
       await appStore.resetLocalCache()
       setConfirmClear(false)
-      toast.success('本地 IndexedDB 缓存已清理')
+      toast.success(t('settings.cacheCleared'))
     } finally {
       setClearing(false)
     }
@@ -187,16 +190,16 @@ export function SettingsTabContent({
         <>
           <div className="flex flex-col gap-2.5">
             <div>
-              <div className="text-[13.5px] font-medium text-foreground">壳体外观主题</div>
+              <div className="text-[13.5px] font-medium text-foreground">{t('settings.themeTitle')}</div>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Antigravity Onyx 双明暗主题：柔和哑光外壳配高对比焦点卡片。
+                {t('settings.themeDesc')}
               </p>
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               {(
                 [
-                  { id: 'dark', title: '深色', desc: 'Soft Onyx（默认）', Icon: Moon },
-                  { id: 'light', title: '浅色', desc: '明亮通透', Icon: Sun },
+                  { id: 'dark', title: t('settings.themeDark'), desc: t('settings.themeDarkDesc'), Icon: Moon },
+                  { id: 'light', title: t('settings.themeLight'), desc: t('settings.themeLightDesc'), Icon: Sun },
                 ] as const
               ).map(({ id, title, desc, Icon }) => {
                 const active = prefs.theme === id
@@ -238,27 +241,50 @@ export function SettingsTabContent({
             </div>
           </div>
 
-          <SettingSection title="工作台布局">
-            <SettingRow label="窗格与列表密度" desc="Comfortable 提供宽裕呼吸感，Compact 适合大屏高密度信息。">
-              <SegmentedControl<DensityMode>
-                ariaLabel="窗格密度"
-                value={prefs.density}
-                onChange={(next) => appStore.setPrefs({ density: next })}
+          <SettingSection title={t('settings.languageSection')}>
+            <SettingRow
+              label={
+                <span className="inline-flex items-center gap-1.5">
+                  <Languages className="size-3.5 text-muted-foreground" />
+                  <span>{t('settings.languageLabel')}</span>
+                </span>
+              }
+              desc={t('settings.languageDesc')}
+            >
+              <SegmentedControl<AppLanguage>
+                ariaLabel={t('settings.languageLabel')}
+                value={prefLang}
+                onChange={setLanguage}
                 options={[
-                  { value: 'comfortable', label: 'Comfortable' },
-                  { value: 'compact', label: 'Compact' },
+                  { value: 'system', label: t('settings.langSystem') },
+                  { value: 'zh-Hans', label: t('settings.langZh') },
+                  { value: 'en', label: t('settings.langEn') },
                 ]}
               />
             </SettingRow>
-            <SettingRow label="侧边栏默认视图" desc="选择工作区树（会话与窗口）、活动状态列表或按项目目录分组。">
+          </SettingSection>
+
+          <SettingSection title={t('settings.layoutSection')}>
+            <SettingRow label={t('settings.densityLabel')} desc={t('settings.densityDesc')}>
+              <SegmentedControl<DensityMode>
+                ariaLabel={t('settings.densityLabel')}
+                value={prefs.density}
+                onChange={(next) => appStore.setPrefs({ density: next })}
+                options={[
+                  { value: 'comfortable', label: t('settings.densityComfortable') },
+                  { value: 'compact', label: t('settings.densityCompact') },
+                ]}
+              />
+            </SettingRow>
+            <SettingRow label={t('settings.sidebarDefaultLabel')} desc={t('settings.sidebarDefaultDesc')}>
               <SegmentedControl<'workspace' | 'activity' | 'project'>
-                ariaLabel="侧边栏分组方式"
+                ariaLabel={t('sidebar.groupByAria')}
                 value={prefs.sidebarGroupBy === 'node' ? 'project' : prefs.sidebarGroupBy}
                 onChange={(v) => appStore.setPrefs({ sidebarGroupBy: v })}
                 options={[
-                  { value: 'workspace', label: '工作区' },
-                  { value: 'activity', label: '活动' },
-                  { value: 'project', label: '项目' },
+                  { value: 'workspace', label: t('sidebar.modeWorkspace') },
+                  { value: 'activity', label: t('sidebar.modeActivity') },
+                  { value: 'project', label: t('sidebar.modeProject') },
                 ]}
               />
             </SettingRow>
@@ -268,8 +294,8 @@ export function SettingsTabContent({
 
       {tab === 'terminal' && (
         <>
-          <SettingSection title="字体与渲染">
-            <SettingRow label="字体大小" desc="调整所有终端窗格的基础字号（11px – 20px）。">
+          <SettingSection title={t('settings.fontSection')}>
+            <SettingRow label={t('settings.fontSizeLabel')} desc={t('settings.fontSizeDesc')}>
               <div className="flex items-center gap-2.5">
                 <input
                   type="range"
@@ -285,7 +311,7 @@ export function SettingsTabContent({
                 </span>
               </div>
             </SettingRow>
-            <SettingRow label="终端等宽字体">
+            <SettingRow label={t('settings.fontFamilyLabel')}>
               <select
                 value={FONT_FAMILIES.some((f) => f.value === prefs.fontFamily) ? prefs.fontFamily : FONT_FAMILIES[0].value}
                 onChange={(e) => appStore.setPrefs({ fontFamily: e.target.value })}
@@ -298,9 +324,9 @@ export function SettingsTabContent({
                 ))}
               </select>
             </SettingRow>
-            <SettingRow label="回滚缓冲区 (Scrollback)" desc="实时生效于所有已打开的终端窗格。">
+            <SettingRow label={t('settings.scrollbackLabel')} desc={t('settings.scrollbackDesc')}>
               <SegmentedControl<string>
-                ariaLabel="回滚缓冲区行数"
+                ariaLabel={t('settings.scrollbackLabel')}
                 value={String(prefs.scrollback)}
                 onChange={(v) => appStore.setPrefs({ scrollback: Number(v) })}
                 options={SCROLLBACK_PRESETS.map((n) => ({
@@ -309,50 +335,50 @@ export function SettingsTabContent({
                 }))}
               />
             </SettingRow>
-            <SettingRow label="光标样式" desc="即时更新终端光标渲染形态。">
+            <SettingRow label={t('settings.cursorStyleLabel')} desc={t('settings.cursorStyleDesc')}>
               <SegmentedControl<CursorStyle>
-                ariaLabel="光标样式"
+                ariaLabel={t('settings.cursorStyleLabel')}
                 value={prefs.cursorStyle}
                 onChange={(v) => appStore.setPrefs({ cursorStyle: v })}
                 options={[
-                  { value: 'block', label: '方块' },
-                  { value: 'bar', label: '竖线' },
-                  { value: 'underline', label: '下划线' },
+                  { value: 'block', label: t('settings.cursorBlock') },
+                  { value: 'bar', label: t('settings.cursorBar') },
+                  { value: 'underline', label: t('settings.cursorUnderline') },
                 ]}
               />
             </SettingRow>
           </SettingSection>
 
-          <SettingSection title="交互与默认启动">
+          <SettingSection title={t('settings.interactionSection')}>
             <SettingRow
               label={
                 <span className="inline-flex items-center gap-1.5">
                   <Volume2 className="size-3.5 text-muted-foreground" />
-                  <span>提示音 (Beep / 状态提醒)</span>
+                  <span>{t('settings.soundLabel')}</span>
                 </span>
               }
-              desc="Agent 等待确认或刚完成任务时播放轻柔提示音。"
+              desc={t('settings.soundDesc')}
             >
               <ToggleSwitch
-                ariaLabel="声音提示"
+                ariaLabel={t('settings.soundLabel')}
                 checked={prefs.soundEnabled}
                 onChange={(v) => appStore.setPrefs({ soundEnabled: v })}
               />
             </SettingRow>
-            <SettingRow label="移动端自动折行 (Reflow)" desc="窄屏设备自适应终端列宽，避免横向滚动。">
+            <SettingRow label={t('settings.mobileReflowLabel')} desc={t('settings.mobileReflowDesc')}>
               <ToggleSwitch
-                ariaLabel="移动端自动折行"
+                ariaLabel={t('settings.mobileReflowLabel')}
                 checked={prefs.mobileReflow}
                 onChange={(v) => appStore.setPrefs({ mobileReflow: v })}
               />
             </SettingRow>
-            <SettingRow label="默认目标主机">
+            <SettingRow label={t('settings.defaultNodeLabel')}>
               <select
                 value={prefs.defaultNodeIp}
                 onChange={(e) => appStore.setPrefs({ defaultNodeIp: e.target.value })}
                 className="h-8 max-w-[200px] rounded-lg border border-border bg-background px-2 text-xs text-foreground outline-none"
               >
-                <option value="">自动（主节点）</option>
+                <option value="">{t('settings.defaultNodeAuto')}</option>
                 {nodes.map((n) => (
                   <option key={n.node_ip} value={n.node_ip}>
                     {appStore.nodeLabel(n.node_ip)} ({n.node_ip})
@@ -360,7 +386,7 @@ export function SettingsTabContent({
                 ))}
               </select>
             </SettingRow>
-            <SettingRow label="默认工作目录">
+            <SettingRow label={t('settings.defaultCwdLabel')}>
               <input
                 type="text"
                 value={prefs.defaultCwd}
@@ -377,13 +403,16 @@ export function SettingsTabContent({
 
       {tab === 'sync' && (
         <>
-          <SettingSection title="v2.1 实时控制流遥测">
+          <SettingSection title={t('settings.syncSection')}>
             <SettingRow
-              label="会话视图与事件流状态"
+              label={t('settings.syncStatusLabel')}
               desc={
                 activeProfile
-                  ? `当前节点：${friendlySelfHost || activeProfile.name || activeProfile.baseUrl} · kore v${serverVersion.replace(/^v/, '')}`
-                  : 'v2.1 WebSocket 控制流与会话对象模型实时同步。'
+                  ? t('settings.syncStatusNode', {
+                      host: friendlySelfHost || activeProfile.name || activeProfile.baseUrl,
+                      version: serverVersion.replace(/^v/, ''),
+                    })
+                  : t('settings.syncStatusDesc')
               }
             >
               <button
@@ -393,25 +422,25 @@ export function SettingsTabContent({
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50 cursor-pointer"
               >
                 {syncing ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-                <span>立即同步</span>
+                <span>{t('settings.syncNow')}</span>
               </button>
             </SettingRow>
 
             <div className="grid grid-cols-3 gap-2 pt-3">
               <div className="rounded-xl border border-border/65 bg-card/80 px-3 py-2">
-                <div className="text-[10.5px] text-muted-foreground">Session Revision</div>
+                <div className="text-[10.5px] text-muted-foreground">{t('settings.sessionRevision')}</div>
                 <div className="mt-0.5 font-mono text-[13px] font-semibold text-foreground tabular-nums">
-                  Rev #{liveRevision}
+                  #{liveRevision}
                 </div>
               </div>
               <div className="rounded-xl border border-border/65 bg-card/80 px-3 py-2">
-                <div className="text-[10.5px] text-muted-foreground">WS Event Seq</div>
+                <div className="text-[10.5px] text-muted-foreground">{t('settings.wsEventSeq')}</div>
                 <div className="mt-0.5 font-mono text-[13px] font-semibold text-foreground tabular-nums">
                   #{wsLastSeq}
                 </div>
               </div>
               <div className="rounded-xl border border-border/65 bg-card/80 px-3 py-2">
-                <div className="text-[10.5px] text-muted-foreground">往返延迟 (RTT)</div>
+                <div className="text-[10.5px] text-muted-foreground">{t('settings.rttLabel')}</div>
                 <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[13px] font-semibold text-foreground tabular-nums">
                   <span
                     className={cn(
@@ -429,15 +458,18 @@ export function SettingsTabContent({
             </div>
           </SettingSection>
 
-          <SettingSection title="本地 IndexedDB 缓存">
+          <SettingSection title={t('settings.cacheSection')}>
             <SettingRow
               label={
                 <span className="inline-flex items-center gap-1.5">
                   <Database className="size-3.5 text-muted-foreground" />
-                  <span>本地快照存储</span>
+                  <span>{t('settings.cacheLabel')}</span>
                 </span>
               }
-              desc={`已缓存 ${model.sessions.length || workspaces.length} 个会话 · ${profiles.length} 个主机配置。清除后将返回登录页。`}
+              desc={t('settings.cacheDesc', {
+                sessions: model.sessions.length || workspaces.length,
+                profiles: profiles.length,
+              })}
             >
               {confirmClear ? (
                 <div className="flex items-center gap-1.5">
@@ -447,14 +479,14 @@ export function SettingsTabContent({
                     onClick={() => void handleClearCache()}
                     className="h-8 rounded-lg bg-[var(--bad)] px-2.5 text-xs font-medium text-white cursor-pointer"
                   >
-                    确认清除
+                    {t('settings.confirmClearCache')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmClear(false)}
                     className="h-8 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground hover:bg-accent cursor-pointer"
                   >
-                    取消
+                    {t('app.cancel')}
                   </button>
                 </div>
               ) : (
@@ -464,20 +496,16 @@ export function SettingsTabContent({
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs text-muted-foreground transition-colors hover:border-[var(--bad)]/50 hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] cursor-pointer"
                 >
                   <Trash2 className="size-3.5" />
-                  <span>清除本地缓存</span>
+                  <span>{t('settings.clearCache')}</span>
                 </button>
               )}
             </SettingRow>
           </SettingSection>
 
-          <SettingSection title="桌面 / 移动应用 (PWA)">
+          <SettingSection title={t('settings.pwaSection')}>
             <SettingRow
-              label="安装为独立应用"
-              desc={
-                installPrompt
-                  ? '将 Kore 安装到主屏幕或 Dock，获得无地址栏原生窗口体验。'
-                  : '当前已作为应用运行，或浏览器暂未触发安装提示。'
-              }
+              label={t('settings.pwaLabel')}
+              desc={installPrompt ? t('settings.pwaDescReady') : t('settings.pwaDescInstalled')}
             >
               <button
                 type="button"
@@ -486,7 +514,7 @@ export function SettingsTabContent({
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-40 cursor-pointer"
               >
                 <Download className="size-3.5" />
-                <span>安装 PWA</span>
+                <span>{t('settings.pwaInstall')}</span>
               </button>
             </SettingRow>
           </SettingSection>
@@ -494,10 +522,10 @@ export function SettingsTabContent({
       )}
 
       {tab === 'shortcuts' && (
-        <SettingSection title="v2.1 全局快捷键" desc="在任意工作区和终端窗格中均可快速触发。">
+        <SettingSection title={t('settings.shortcutsSection')} desc={t('settings.shortcutsDesc')}>
           {SHORTCUTS.map((s) => (
-            <div key={s.desc} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
-              <span className="text-[13px] text-foreground">{s.desc}</span>
+            <div key={s.descKey} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+              <span className="text-[13px] text-foreground">{t(s.descKey)}</span>
               <div className="flex shrink-0 items-center gap-1">
                 {s.keys.map((k) => (
                   <kbd

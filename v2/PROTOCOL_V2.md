@@ -1,6 +1,42 @@
 # Kore v2 Native Protocol & API Contract (Authoritative Single Source of Truth)
 
-All 4 layers (`kore-proto`, `kore-daemon`, `kore-cli`, `web/`) MUST adhere strictly to this contract. Zero v0.8.1 backward-compatibility shims.
+All 5 layers (`kore-proto`, `kore-daemon`, `kore-cli`, `v2/apple/`, `v2/web/`) MUST adhere strictly to this contract. Zero v0.8.1 backward-compatibility shims.
+
+---
+
+## 0. Canonical 4-Level Workspace Hierarchy & Polymorphic Panels (v2.1)
+
+Every Kore 2.1.0 client (CLI, macOS/iPad/iOS native SwiftUI/Metal apps, and Web Onyx) renders the same authoritative 4-level object hierarchy:
+
+```
+Host Node (daemon: node_id / host_id)
+  └─ Session (project: session:<uuid>)
+       └─ Tab / Window (window:<uuid>)
+            ├─ Tiled Layer (LayerKind::Tiled — arbitrary nested horizontal/vertical SplitTree)
+            ├─ Floating Layers (LayerKind::Floating — z-ordered resizable/minimizable overlays)
+            └─ Polymorphic Panels / Blocks (block:<uuid>, dispatched by flavor + panel_config)
+```
+
+### Polymorphic Panel Flavors & Zero-PTY Virtual Blocks
+| Panel Kind | Accepted Input `flavor` Aliases | Canonical `creator_name` | Canonical `flavor` | PTY Spawned? | Standard `panel_config` |
+|---|---|---|---|---|---|
+| **Terminal** | `"terminal"`, `"shell"`, `"kore.terminal.shell"`, `"com.superlogical.terminal.shell"` (or omitted) | `"kore.terminal"` | `"kore.terminal.shell"` | Yes (C99 immortal shim) | Optional UI metadata |
+| **File Browser** | `"file"`, `"files"`, `"kore.file"`, `"kore.file.browser"` | `"kore.file"` | `"file"` | **No (0 PTYs)** | `{"path": "/dir/or/file"}` |
+| **Browser** | `"browser"`, `"web"`, `"kore.browser"`, `"kore.browser.view"` | `"kore.browser"` | `"browser"` | **No (0 PTYs)** | `{"url": "http://localhost:3000"}` |
+| **Custom Panel** | `"kore.panel.<name>"`, `"custom:<name>"` | `"kore.panel"` | `<as-given>` | **No (0 PTYs)** | Arbitrary JSON object (≤64 KiB) |
+
+- **`panel_config` (`Option<Value>`, omitted when unset via `skip_serializing_if = "Option::is_none"`)**:
+  - Carried on `BlockSpec`, `NewBlockRequest`, `BlockEntity` (persisted in `object_model.json`), `BlockView` (in `session.view`), and `BlockListing` (in `session.list_blocks` / `session.describe_block`).
+  - Accepted both inside `layout: { "block": { "flavor": "file", "panel_config": { "path": "/repo" } } }` AND via optional top-level shorthand (`flavor`, `panel_config`, `label`) on `session.new_window`, `session.new_split`, and `session.new_layer`.
+- **Updating `panel_config` (`session.set_block_config`, REST & WS)**:
+  - Request: `{ "session_id": "session:...", "block_id": "block:...", "panel_config": { ... } | null, "merge"?: true|false }`.
+  - Response: `{ "revision": <u64> }`.
+  - Ordered session events emitted on change:
+    1. `session_event` → `{"type": "block_config_changed", "payload": {"block_id": "block:...", "panel_config"?: {...}}}`
+    2. `session_event` → `{"type": "session_view_changed", "payload": {"revision": <u64>}}` (for placed blocks; persisted synchronously to `object_model.json`).
+- **Virtual Panel Lifecycle & Guards**:
+  - Splitting, closing, undo-closing, floating/docking, zooming, swapping, focus history, and daemon restart (`reconcile_boot`) preserve `flavor` and `panel_config` identically to terminal blocks with **zero PTYs spawned**.
+  - Terminal-only calls on non-terminal blocks are guarded: `kore.terminal.resize` and `block.event(focus)` are safe no-ops (`{}`); `kore.terminal.write`, `capture`, `send_key`, `block.event` (key/paste/mouse/wheel), `/ws` `sub`, and `data.connect` return `bad_request`.
 
 ---
 

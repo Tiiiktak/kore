@@ -499,19 +499,58 @@ struct IOSFullScreenTerminalView: View {
     @ViewBuilder
     private func terminalPane(for id: String) -> some View {
         let isVisible = (id == activeBlockID)
-        IOSTerminalPaneView(
-            id: id,
-            isActive: isVisible,
-            stickyModifiers: shell.stickyModifiers,
-            reportsSize: isVisible,
-            minimumColsToReport: 20,
-            onActivate: {
-                shell.select(block: id, in: model, focusTerminal: false)
+        let info = model.block(id)
+        switch info?.panelKind ?? .terminal {
+        case .terminal:
+            IOSTerminalPaneView(
+                id: id,
+                isActive: isVisible,
+                stickyModifiers: shell.stickyModifiers,
+                reportsSize: isVisible,
+                minimumColsToReport: 20,
+                onActivate: {
+                    shell.select(block: id, in: model, focusTerminal: false)
+                }
+            )
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(IOSBlockPresentation.terminalSurfaceColor)
+        case .file:
+            RemoteFilesView(
+                initialPath: info?.panelFilePath ?? "~",
+                embeddedInPane: true,
+                onOpenTerminalAtPath: { path in
+                    Task {
+                        if await model.launchTerminal(cwd: path), let bid = model.selectedBlock {
+                            shell.select(block: bid, in: model, focusTerminal: true)
+                        }
+                    }
+                },
+                onPathChanged: { newPath in
+                    Task { await model.updateBlockConfig(id, config: ["path": .string(newPath)]) }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .browser:
+            EmbeddedBrowserView(
+                initialURL: info?.panelBrowserURL ?? "",
+                embeddedInPane: true,
+                onURLChanged: { newURL in
+                    Task { await model.updateBlockConfig(id, config: ["url": .string(newURL)]) }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .custom(let flavor):
+            VStack(spacing: 8) {
+                Image(systemName: "puzzlepiece.extension")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(.secondary)
+                Text(flavor)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
             }
-        )
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(IOSBlockPresentation.terminalSurfaceColor)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     // MARK: - Actions

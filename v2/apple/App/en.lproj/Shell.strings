@@ -1,0 +1,214 @@
+/* Kore 2.1.0 Main Shell — English (en) */
+
+/* Top Bar & Sidebar */
+"shell.sidebar.toggle.hide" = "Hide Sidebar (⌘B)";
+"shell.sidebar.toggle.show" = "Show Sidebar (⌘B)";
+"shell.sidebar.a11y.hide" = "Hide Sidebar";
+"shell.sidebar.a11y.show" = "Show Sidebar";
+"shell.sidebar.a11y.tabs" = "Workspace Sidebar";
+"shell.sidebar.a11y.list" = "Workspaces and Projects";
+"shell.sidebar.resize.help" = "Drag to resize · Double-click to reset";
+"shell.toolbar.hide" = "Hide Toolbar (⌘B)";
+"shell.toolbar.overview" = "Overview";
+"shell.toolbar.files" = "Remote Files";
+"shell.toolbar.browser" = "Preview Browser";
+"shell.toolbar.palette" = "Command Palette (⌘K)";
+"shell.toolbar.new_terminal" = "New Terminal / Launch Agent";
+"shell.toolbar.hosts" = "Hosts, Pairing, Forwards & Notifications";
+"shell.toolbar.settings" = "Settings (⌘,)";
+
+"sidebar.search.placeholder" = "Search projects or workspaces…";
+"sidebar.search.clear" = "Clear Search";
+"sidebar.nav.overview" = "Overview";
+"sidebar.nav.files" = "Files";
+"sidebar.nav.browser" = "Browser";
+"sidebar.mode.workspace" = "Workspace";
+"sidebar.mode.activity" = "Activity";
+"sidebar.mode.project" = "Projects";
+"sidebar.filter.all_hosts" = "All Hosts (%d)";
+"sidebar.filter.by_host" = "Filter by Host";
+"sidebar.pin.title" = "Pin Project Folder";
+"sidebar.pin.add" = "Add";
+"sidebar.server.switch" = "Switch Server Profile";
+"sidebar.server.title" = "Server Profiles";
+"sidebar.server.connect_new" = "Connect New Server";
+"sidebar.server.empty" = "No saved servers";
+"sidebar.server.connect_other" = "Connect Another Server…";
+"sidebar.server.manage" = "Pairing & Host Management…";
+"sidebar.server.name_placeholder" = "Name (optional, e.g. GPU Cluster)";
+"sidebar.server.url_placeholder" = "https://host:port or kore://pair?...";
+"sidebar.server.token_placeholder" = "Bearer Token";
+"sidebar.server.connecting" = "Connecting…";
+"sidebar.server.connect_save" = "Connect & Save";
+"sidebar.empty.sessions" = "No Sessions";
+"sidebar.empty.matches" = "No matching workspaces";
+"sidebar.empty.activity" = "No active sessions";
+"sidebar.empty.activity_matches" = "No matching activity";
+"sidebar.disconnected.title" = "Not Connected";
+"sidebar.disconnected.desc" = "Connect on the right or use kore://pair to pair a host.";
+"sidebar.disconnected.action" = "Add / Pair Host…";
+"sidebar.footer.settings" = "Settings";
+"sidebar.footer.status_help" = "Host Status: %@";
+"sidebar.health.disconnected" = "Offline";
+"sidebar.health.disconnected.compact" = "Off";
+"sidebar.health.connected" = "Connected";
+"sidebar.health.connected.compact" = "Live";
+"sidebar.health.connected_rtt" = "Connected · %dms";
+"sidebar.health.reconnecting" = "Reconnecting…";
+"sidebar.health.reconnecting.compact" = "Sync";
+"sidebar.health.stream_failed" = "Stream Lost";
+"sidebar.health.stream_failed.compact" = "Lost";
+"sidebar.tab.close" = "Close Tab";
+"sidebar.tab.progress.running" = "Running";
+"sidebar.tab.progress.percent" = "Progress: %d%%";
+"sidebar.tab.exit_ok" = "Last command succeeded (exit 0)";
+"sidebar.tab.exit_code" = "Last command exit code: %d";
+"sidebar.group.expand" = "Expand Group";
+"sidebar.group.collapse" = "Collapse Group";
+
+/* Activity States */
+"activity.blocked" = "Blocked";
+"activity.error" = "Error";
+"activity.working" = "Working";
+"activity.done" = "Done";
+"activity.idle" = "Idle";
+"activity.bucket.attention" = "Needs Attention";
+
+/* Empty Workspace & Banners */
+"workspace.empty.sessions.title" = "No Sessions";
+"workspace.empty.sessions.desc" = "Start a native terminal or launch an AI Agent session.";
+"workspace.empty.sessions.action" = "New Terminal";
+"workspace.empty.tabs.title" = "No Tabs";
+"workspace.empty.tabs.action" = "New Tab";
+"workspace.banner.dismiss" = "Dismiss";
+"workspace.banner.disconnected" = "Connection lost: %@";
+"workspace.banner.reconnect" = "Reconnect";
+"workspace.banner.reconnecting" = "Reconnecting…";
+"workspace.undo.closed" = "Closed \"%@\"";
+"workspace.undo.action" = "Undo";
+"workspace.undo.dismiss" = "Dismiss Undo";
+"workspace.notification.default_title" = "Terminal Notification";
+"workspace.notification.dismiss" = "Dismiss Notification";
+
+/* Pane Card & Header */
+"pane.unreachable.host" = "%@ Unreachable";
+"pane.unreachable.default" = "Host Unreachable";
+"pane.unreachable.desc" = "Waiting for the remote daemon to reconnect.";
+"pane.unreachable.retry" = "Retry";
+"pane.move.a11y" = "Move %@";
+"pane.rename.a11y" = "Rename Pane";
+"pane.minimize_floating" = "Minimize Floating Pane";
+"pane.find.close" = "Close Find";
+"pane.scroll_bottom" = "Scroll to Bottom (%d lines)";
+"pane.panes_count" = "%d Panes";
+
+/* Overview Dashboard */
+"overview.title" = "Overview";
+"overview.filter.all" = "All";
+"overview.filter.attention" = "Needs Attention";
+"overview.filter.working" = "Working";
+"overview.filter.done" = "Done";
+"overview.filter.idle" = "Idle";
+"overview.clear_filters" = "Clear Filters";
+"overview.refresh" = "Refresh";
+"overview.refresh.help" = "Refresh Status";
+"overview.new_terminal" = "New Terminal";
+"overview.tabs_count" = "%d Tabs";
+"overview.empty.all" = "No active sessions yet";
+"overview.empty.filtered" = "No sessions match the current filter";
+
+/* Remote Files */
+"files.back_to_list" = "Files";
+"files.parent_dir.help" = "Parent Directory";
+"files.roots.title" = "Roots";
+"files.roots.help" = "Switch Root";
+"files.search.placeholder" = "Search files…";
+"files.hidden.hide" = "Hide Dotfiles";
+"files.hidden.show" = "Show Hidden Files";
+"files.refresh.help" = "Refresh Directory";
+"files.mkdir.title" = "New Folder";
+"files.mkdir.placeholder" = "Folder Name";
+"files.mkdir.cancel" = "Cancel";
+"files.mkdir.create" = "Create";
+"files.upload.help" = "Upload to Current Directory";
+"files.open_terminal" = "Open Terminal Here";
+"files.open_terminal.help" = "Open new terminal at %@";
+"files.close.help" = "Close File Browser";
+"files.sidebar.show" = "Show Sidebar";
+"files.list.header" = "Directory";
+"files.search.header" = "Search Results";
+"files.items_count" = "%d items";
+"files.items_count_truncated" = "%d items (truncated)";
+
+/* Embedded Browser */
+"browser.back" = "Back";
+"browser.forward" = "Forward";
+"browser.stop" = "Stop Loading";
+"browser.reload" = "Reload";
+"browser.url.placeholder" = "Enter URL or port, e.g. 5173 or http://127.0.0.1:3000";
+"browser.go" = "Go";
+"browser.proxy.remote" = "Proxy";
+"browser.proxy.direct" = "Direct";
+"browser.proxy.help.remote" = "Using daemon reverse proxy (/api/v2/wview). Click for direct.";
+"browser.proxy.help.direct" = "Direct connection. Click to use daemon reverse proxy.";
+"browser.open_external" = "Open in External Browser";
+"browser.close" = "Close Browser";
+"browser.sidebar.show" = "Show Sidebar";
+
+/* Connect Screen */
+"connect.connecting" = "Connecting to %@…";
+"connect.default_host" = "host";
+"connect.cancel" = "Cancel";
+
+/* New Terminal Popover */
+"new_terminal.title.split" = "New Split Terminal";
+"new_terminal.title.new" = "New Terminal / Launch Agent";
+"new_terminal.target_host" = "Target Host";
+"new_terminal.quick_switch.placeholder" = "Switch to an open terminal or session…";
+
+/* iOS / iPadOS */
+"ios.home.projects" = "Projects";
+"ios.home.overview" = "Overview";
+"ios.home.files" = "Files";
+"ios.home.browser" = "Browser";
+"ios.search.placeholder" = "Search projects or workspaces…";
+
+/* Unified 4-Level Hierarchy (Host Node -> Session -> Tab -> Panel) */
+"hierarchy.node" = "Node";
+"hierarchy.session" = "Session";
+"hierarchy.tab" = "Tab";
+"hierarchy.panel" = "Panel";
+"hierarchy.node.local" = "Local Node";
+"hierarchy.node.new_session" = "New Session on Node";
+"hierarchy.node.switch" = "Switch to Node";
+"hierarchy.node.sessions_count" = "%d Sessions";
+"panel.kind.terminal" = "Terminal";
+"panel.kind.file" = "Files";
+"panel.kind.browser" = "Browser";
+"panel.action.new_tab_terminal" = "New Terminal Tab";
+"panel.action.new_tab_file" = "New Files Tab";
+"panel.action.new_tab_browser" = "New Browser Tab";
+"panel.action.split_right_terminal" = "Split Right: Terminal";
+"panel.action.split_right_file" = "Split Right: Files Panel";
+"panel.action.split_right_browser" = "Split Right: Browser Panel";
+"panel.action.split_down_terminal" = "Split Down: Terminal";
+"panel.action.split_down_file" = "Split Down: Files Panel";
+"panel.action.split_down_browser" = "Split Down: Browser Panel";
+"panel.action.float_file" = "Open Floating Files Panel";
+"panel.action.float_browser" = "Open Floating Browser Panel";
+"panel.menu.add_panel" = "Add / Split Panel";
+"panel.context.copy" = "Copy";
+"panel.context.paste" = "Paste";
+"panel.context.split_right" = "Split Right";
+"panel.context.split_left" = "Split Left";
+"panel.context.split_down" = "Split Down";
+"panel.context.split_up" = "Split Up";
+"panel.context.float" = "Float Panel";
+"panel.context.dock" = "Dock Panel";
+"panel.context.zoom" = "Zoom Panel";
+"panel.context.restore" = "Restore Panel";
+"panel.context.close" = "Close Panel";
+"panel.context.reset_terminal" = "Reset Terminal";
+"panel.context.rename" = "Rename Panel…";
+"panel.context.share" = "Share Session Link…";
+

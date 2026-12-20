@@ -1,13 +1,14 @@
 import SwiftUI
+import KoreDesign
 import KoreProtocol
 #if os(macOS)
-import KoreDesign
 import KoreWorkbench
 #endif
 
 @main
 struct KoreApp: App {
     @StateObject private var model = WorkspaceModel()
+    @State private var localization = KoreLocalizationStore.shared
     #if os(macOS)
     @ObservedObject private var actions = WorkspaceActions.shared
     @Environment(\.openWindow) private var openWindow
@@ -31,6 +32,7 @@ struct KoreApp: App {
             } else {
                 root
                     .environmentObject(model)
+                    .environment(\.locale, localization.effectiveLocale)
                     .task { await model.autoConnectFromLaunchArguments() }
                     #if os(macOS)
                     .onAppear {

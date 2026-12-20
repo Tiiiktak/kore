@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "KoreProtocol",
+    defaultLocalization: "en",
     // Rex's minimums. Without them SwiftPM targets macOS 10.13, where the
     // renderer's CoreText/AppKit/Metal calls are unavailable.
     platforms: [.macOS(.v15), .iOS(.v26)],
@@ -27,7 +28,7 @@ let package = Package(
         .target(name: "KoreTerminalCore", dependencies: ["KoreProtocol", "GhosttyVt"]),
         .testTarget(name: "KoreProtocolTests", dependencies: ["KoreProtocol"], linkerSettings: [.linkedLibrary("z")]),
         .testTarget(name: "KoreTerminalCoreTests", dependencies: ["KoreTerminalCore", "KoreProtocol"]),
-        .target(name: "KoreDesign"),
+        .target(name: "KoreDesign", resources: [.process("Resources")]),
         .testTarget(name: "KoreDesignTests", dependencies: ["KoreDesign"]),
         .target(name: "KoreWorkbench"),
         .testTarget(name: "KoreWorkbenchTests", dependencies: ["KoreWorkbench"])

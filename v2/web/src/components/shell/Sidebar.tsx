@@ -13,6 +13,7 @@ import {
 import { toast } from 'sonner'
 import { killBlock } from '@/core/api'
 import { appStore, useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { ActivityRecord, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
 import { BrandMark } from '@/components/icons/BrandMark'
@@ -53,6 +54,7 @@ export function Sidebar({
   onOpenShare: (s: SessionBlock) => void
 }) {
   const snap = useAppStore()
+  const { t, lang } = useI18n()
   const [newOpen, setNewOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -146,7 +148,12 @@ export function Sidebar({
 
   if (!mobile && snap.sidebarCollapsed) return null
 
-  const health = wsHealthMeta(snap.wsState, snap.rttMs, snap.model.serverStatus?.version || snap.roster?.version)
+  const health = wsHealthMeta(
+    snap.wsState,
+    snap.rttMs,
+    snap.model.serverStatus?.version || snap.roster?.version,
+    lang,
+  )
   const widthPx = Math.max(MIN_W, Math.min(MAX_W, snap.sidebarWidth || DEFAULT_W))
   const defaultNodeIp = nodes.find((n) => n.self)?.node_ip || nodes[0]?.node_ip || ''
 
@@ -185,11 +192,11 @@ export function Sidebar({
     try {
       const res = await killBlock(s.node_ip, s.name)
       if (res.ok) {
-        toast.success(`已关闭 ${humanSessionTitle(s, appStore.sessionTitle(s))}`)
+        toast.success(t('sidebar.closedSessionToast', { title: humanSessionTitle(s, appStore.sessionTitle(s)) }))
         void appStore.refreshRoster()
-      } else toast.error('关闭终端失败')
+      } else toast.error(t('sidebar.closeTerminalFailed'))
     } catch {
-      toast.error('关闭终端失败')
+      toast.error(t('sidebar.closeTerminalFailed'))
     } finally {
       setKillingKey(null)
       setConfirmKill(null)
@@ -198,7 +205,7 @@ export function Sidebar({
 
   return (
     <aside
-      aria-label="工作区与项目列表"
+      aria-label={t('sidebar.ariaLabel')}
       style={mobile ? undefined : { width: widthPx }}
       className={cn(
         'relative flex shrink-0 flex-col select-none',
@@ -214,7 +221,7 @@ export function Sidebar({
           <BrandMark animate="hover" className="size-5 shrink-0 text-[var(--claude)]" />
           <div
             role="group"
-            aria-label="切换首页视图"
+            aria-label={t('sidebar.switchHomeView')}
             className="inline-flex h-[30px] items-center rounded-full bg-foreground/[0.055] p-[2px] text-[12px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]"
           >
             <button
@@ -223,7 +230,7 @@ export function Sidebar({
               className="inline-flex h-[26px] items-center gap-1 rounded-full bg-background px-2.5 font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]"
             >
               <Folder className="size-3.5" />
-              <span>项目</span>
+              <span>{t('hierarchy.session')}</span>
             </button>
             <button
               type="button"
@@ -231,7 +238,7 @@ export function Sidebar({
               className="text-muted-foreground/80 hover:text-foreground inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 transition-colors"
             >
               <LayoutGrid className="size-3.5" />
-              <span>总览</span>
+              <span>{t('app.overview')}</span>
               {(needsYou || doneSomewhere) && (
                 <span
                   className={cn('size-1.5 shrink-0 rounded-full', needsYou && 'kore-blink')}
@@ -247,7 +254,7 @@ export function Sidebar({
               type="button"
               onClick={() => void handleRefresh()}
               disabled={refreshing}
-              aria-label="刷新"
+              aria-label={t('app.refresh')}
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors disabled:opacity-50"
             >
               <RefreshCw className={cn('size-[18px]', refreshing && 'animate-spin')} strokeWidth={1.85} />
@@ -255,7 +262,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => setNewOpen((v) => !v)}
-              aria-label="新建终端或会话"
+              aria-label={t('sidebar.newTrigger')}
               className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
             >
               <Plus className="size-[18px]" strokeWidth={1.85} />
@@ -269,8 +276,8 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => appStore.toggleSidebar()}
-              title="收起工作区栏 (⌘B)"
-              aria-label="折叠工作区栏"
+              title={t('app.collapseSidebar')}
+              aria-label={t('app.collapseSidebar')}
               className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-7 items-center justify-center rounded-lg transition-colors"
             >
               <PanelLeftClose className="size-4" />
@@ -298,15 +305,15 @@ export function Sidebar({
                   appStore.setSearchQuery('')
                 }
               }}
-              placeholder="搜索项目或工作区…"
-              aria-label="筛选工作区"
+              placeholder={t('sidebar.searchPlaceholder')}
+              aria-label={t('sidebar.searchAria')}
               className="text-foreground placeholder:text-muted-foreground/60 min-w-0 flex-1 bg-transparent text-[16px] sm:text-[12.5px] outline-none"
             />
             {snap.searchQuery ? (
               <button
                 type="button"
                 onClick={() => appStore.setSearchQuery('')}
-                aria-label="清除筛选"
+                aria-label={t('sidebar.clearSearch')}
                 className="text-muted-foreground hover:text-foreground flex size-4 shrink-0 items-center justify-center rounded-full"
               >
                 <X className="size-3" />
@@ -316,8 +323,8 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={onOpenPalette}
-                  title="命令面板 (⌘K)"
-                  aria-label="打开命令面板"
+                  title={t('app.commandPalette')}
+                  aria-label={t('app.openCommandPalette')}
                   className="bg-foreground/[0.06] text-muted-foreground/75 hover:bg-foreground/[0.12] hover:text-foreground inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 font-mono text-[10px] leading-none transition-colors"
                 >
                   ⌘K
@@ -331,9 +338,9 @@ export function Sidebar({
               type="button"
               data-new-tab-trigger=""
               onClick={() => setNewOpen((v) => !v)}
-              title="新建终端 / 会话"
-              aria-label="新建终端或会话"
-              className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors"
+              title={t('sidebar.newTrigger')}
+              aria-label={t('sidebar.newTrigger')}
+              className="bg-white/90 hover:bg-white dark:bg-white/[0.07] dark:hover:bg-white/[0.13] text-foreground border-black/[0.08] dark:border-white/[0.08] flex size-8 shrink-0 items-center justify-center rounded-full border shadow-2xs dark:shadow-none transition-colors cursor-pointer"
             >
               <Plus className="size-3.5" />
             </button>
@@ -350,14 +357,14 @@ export function Sidebar({
             }}
             aria-pressed={snap.mainView === 'overview'}
             className={cn(
-              'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors',
+              'flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-[13px] transition-colors cursor-pointer',
               snap.mainView === 'overview'
                 ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
                 : 'text-muted-foreground hover:bg-[var(--onyx-selected)]/65 hover:text-foreground',
             )}
           >
             <LayoutGrid className="size-3.5 shrink-0" />
-            <span>总览</span>
+            <span>{t('app.overview')}</span>
             <span className="ml-auto flex items-center gap-1.5">
               {(needsYou || doneSomewhere) && (
                 <span
@@ -367,7 +374,7 @@ export function Sidebar({
                 />
               )}
               <span className="text-muted-foreground/65 font-mono text-[11px] tabular-nums">
-                {allSessions.length}
+                {snap.model.sessions.length || allSessions.length}
               </span>
             </span>
           </button>
@@ -442,20 +449,20 @@ export function Sidebar({
         <button
           type="button"
           onClick={() => { if (mobile) onAfterSelect?.(); onOpenSettings() }}
-          aria-label="设置"
-          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors"
+          aria-label={t('app.settings')}
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-normal transition-colors cursor-pointer"
         >
           <Settings className="size-4 shrink-0" />
-          <span>设置</span>
+          <span>{t('app.settings')}</span>
         </button>
 
         {!mobileHome && (
           <button
             type="button"
             onClick={() => { if (mobile) onAfterSelect?.(); onOpenHosts() }}
-            title="主机、端口与隧道管理"
-            aria-label="主机与隧道管理"
-            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors"
+            title={t('app.hostsAndTunnels')}
+            aria-label={t('app.hostsAndTunnels')}
+            className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors cursor-pointer"
           >
             <Server className="size-4" />
           </button>
@@ -466,7 +473,7 @@ export function Sidebar({
           onClick={() => { if (mobile) onAfterSelect?.(); onOpenSettings() }}
           title={health.title}
           aria-label={health.title}
-          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-7 min-w-0 max-w-[126px] items-center gap-1.5 rounded-full px-2 font-mono text-[11px] tabular-nums transition-colors"
+          className="text-muted-foreground hover:bg-[var(--worktree-sidebar-accent)] hover:text-foreground ml-auto inline-flex h-7 min-w-0 max-w-[126px] items-center gap-1.5 rounded-full px-2 font-mono text-[11px] tabular-nums transition-colors cursor-pointer"
         >
           <span className={cn('size-1.5 shrink-0 rounded-full', health.dotClass)} aria-hidden />
           <span className="truncate">{health.label}</span>
@@ -477,11 +484,11 @@ export function Sidebar({
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整侧栏宽度"
+          aria-label={t('app.resizeSidebar')}
           data-dragging={resizing ? 'true' : undefined}
           onPointerDown={startResize}
           onDoubleClick={() => appStore.setSidebarWidth(DEFAULT_W)}
-          title="拖拽调整宽度 · 双击还原"
+          title={t('app.resizeSidebarHint')}
           className="shell-sidebar-resizer -right-[2px]"
         />
       )}

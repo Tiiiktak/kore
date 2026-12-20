@@ -1,3 +1,5 @@
+import type { AppLanguage } from './i18n'
+
 export interface HostNode {
   node_ip: string
   self?: boolean
@@ -143,6 +145,7 @@ export type CursorStyle = 'block' | 'bar' | 'underline'
 
 export interface AppPrefs {
   theme: 'dark' | 'light'
+  language: AppLanguage
   density: DensityMode
   fontSize: number
   fontFamily: string

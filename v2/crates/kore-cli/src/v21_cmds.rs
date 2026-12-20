@@ -8,20 +8,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Subcommand, ValueEnum};
 use kore_proto::object_model::{
-    short_id, AnyId, BlockCloseRequest, BlockCreatorListResponse, BlockEventRequest, BlockId,
-    BlockListing, BlockMethodRequest, BlockRequest, BlockSpec, BoundsInput, CliCommand,
-    ClientInspectRequest, ClientInspectResponse, ClientKind, ClientListRequest,
-    ClientPerformRequest, ClientPerformResponse, CloseWindowRequest, DescribeBlockResponse, Empty,
-    Event, EventScope, FloatBlockRequest, FocusDirection, FocusDirectionRequest,
-    FocusWindowRequest, InitialWindowSpec, InputEvent, LayerKind, LayerResponse, LayoutSpec,
-    ListBlocksResponse, ListClientsResponse, MoveBlockRequest, MoveBlockResponse,
-    MoveWindowRequest, NewBlockRequest, NewBlockResponse, NewSplitRequest, NewSplitResponse,
-    NewWindowRequest, NewWindowResponse, Placement, ResizePaneRequest, SessionAttachResponse,
+    is_terminal_block, short_id, AnyId, BlockCloseRequest, BlockCreatorListResponse,
+    BlockEventRequest, BlockId, BlockListing, BlockMethodRequest, BlockRequest, BlockSpec,
+    BoundsInput, CliCommand, ClientInspectRequest, ClientInspectResponse, ClientKind,
+    ClientListRequest, ClientPerformRequest, ClientPerformResponse, CloseWindowRequest,
+    DescribeBlockResponse, Empty, Event, EventScope, FloatBlockRequest, FocusDirection,
+    FocusDirectionRequest, FocusWindowRequest, InitialWindowSpec, InputEvent, LayerKind,
+    LayerResponse, LayoutSpec, ListBlocksResponse, ListClientsResponse, MoveBlockRequest,
+    MoveBlockResponse, MoveWindowRequest, NewBlockRequest, NewBlockResponse, NewLayerRequest,
+    NewLayerResponse, NewSplitRequest, NewSplitResponse, NewWindowRequest, NewWindowResponse,
+    Placement, ResizePaneRequest, RevisionResponse, ServerStatus, SessionAttachResponse,
     SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SessionEvent, SessionId,
     SessionListResponse, SessionMoveRequest, SessionRequest, SessionSetLabelRequest, SessionView,
-    SetBlockLabelRequest, SetWindowLabelRequest, Side, SplitDirection, SwapBlocksRequest,
-    TransferWindowRequest, ViewLayoutNode, WindowId, WrapRequest, ZoomBlockRequest,
-    TERMINAL_SHELL_FLAVOR,
+    SetBlockConfigRequest, SetBlockLabelRequest, SetWindowLabelRequest, Side, SplitDirection,
+    SwapBlocksRequest, TransferWindowRequest, ViewLayoutNode, WindowId, WrapRequest,
+    ZoomBlockRequest, BROWSER_FLAVOR, FILE_FLAVOR, TERMINAL_SHELL_FLAVOR,
 };
 use serde_json::{json, Map, Value};
 
@@ -62,6 +63,18 @@ pub struct SessionNewArgs {
     /// Label the first window
     #[arg(long = "window", value_name = "LABEL")]
     pub window: Option<String>,
+    /// Initial panel flavor (`terminal`, `file`, `browser`, or custom `kore.panel.*`)
+    #[arg(long = "flavor")]
+    pub flavor: Option<String>,
+    /// Directory/file path for `file` panel (`panel_config.path`)
+    #[arg(long = "path")]
+    pub path: Option<String>,
+    /// URL for `browser` panel (`panel_config.url`)
+    #[arg(long = "url")]
+    pub url: Option<String>,
+    /// Raw JSON object for `panel_config`
+    #[arg(long = "panel-config")]
+    pub panel_config: Option<String>,
     /// [Kore-only] Target cluster node IP or host label
     #[arg(long = "node", alias = "host")]
     pub node: Option<String>,
@@ -183,6 +196,18 @@ pub enum WindowAction {
             action = ArgAction::Set
         )]
         focus: bool,
+        /// Panel flavor (`terminal`, `file`, `browser`, or custom `kore.panel.*`)
+        #[arg(long = "flavor")]
+        flavor: Option<String>,
+        /// Directory/file path for `file` panel (`panel_config.path`)
+        #[arg(long = "path")]
+        path: Option<String>,
+        /// URL for `browser` panel (`panel_config.url`)
+        #[arg(long = "url")]
+        url: Option<String>,
+        /// Raw JSON object for `panel_config`
+        #[arg(long = "panel-config")]
+        panel_config: Option<String>,
         /// [Kore-only] Target node or host
         #[arg(long = "node", alias = "host")]
         node: Option<String>,
@@ -288,7 +313,8 @@ pub enum WindowAction {
 pub enum BlockAction {
     /// Create a new detached block of the given flavor
     New {
-        /// Block flavor (e.g. `kore.terminal.shell` or `com.superlogical.terminal.shell`)
+        /// Block flavor (`terminal`, `file`, `browser`, `kore.terminal.shell`, `kore.panel.*`)
+        #[arg(default_value = "terminal")]
         flavor: String,
         /// Use session SESSION
         #[arg(short = 's', long = "session")]
@@ -296,9 +322,18 @@ pub enum BlockAction {
         /// Optional block label
         #[arg(long)]
         label: Option<String>,
-        /// Optional working directory
+        /// Optional working directory (terminal panels)
         #[arg(short = 'c', short_alias = 'd', long = "cwd")]
         cwd: Option<String>,
+        /// Directory/file path for `file` panel (`panel_config.path`)
+        #[arg(long = "path")]
+        path: Option<String>,
+        /// URL for `browser` panel (`panel_config.url`)
+        #[arg(long = "url")]
+        url: Option<String>,
+        /// Raw JSON object for `panel_config`
+        #[arg(long = "panel-config")]
+        panel_config: Option<String>,
         /// [Kore-only] Target node or host
         #[arg(long = "node", alias = "host")]
         node: Option<String>,
@@ -308,6 +343,36 @@ pub enum BlockAction {
         /// Optional command
         #[arg(last = true)]
         command: Vec<String>,
+    },
+    /// Update a polymorphic panel's persisted `panel_config` (`--path`, `--url`, `--config`, `--json`)
+    #[command(name = "set-config")]
+    SetConfig {
+        /// Target block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Set `panel_config.path` (for `file` panels)
+        #[arg(long = "path")]
+        path: Option<String>,
+        /// Set `panel_config.url` (for `browser` panels)
+        #[arg(long = "url")]
+        url: Option<String>,
+        /// Raw JSON object config (inline JSON, `@file`, or `-` for stdin)
+        #[arg(long = "config", alias = "panel-config")]
+        config: Option<String>,
+        /// Shallow-merge keys into existing `panel_config` instead of replacing
+        #[arg(long)]
+        merge: bool,
+        /// Clear `panel_config` completely
+        #[arg(long)]
+        clear: bool,
+        /// Output response as JSON, or pass inline JSON object (`--json '{"url":"..."}'`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        json: Option<String>,
     },
     /// List blocks in a session or window
     #[command(visible_alias = "list")]
@@ -580,12 +645,24 @@ pub struct RunArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct V21SplitArgs {
-    /// Split direction: `right`, `left`, `above`, `below` (default `right`)
-    #[arg(long = "split", alias = "dir", default_value = "right")]
+    /// Split direction: `right`, `left`, `above`/`up`, `below`/`down` (default `right`)
+    #[arg(long = "split", alias = "dir", alias = "direction", default_value = "right")]
     pub split: String,
     /// Give the new block PCT percent of the split (1..=99, default 50)
     #[arg(long, default_value_t = 50)]
     pub ratio: i32,
+    /// Panel flavor (`terminal`, `file`, `browser`, or custom `kore.panel.*`)
+    #[arg(long = "flavor")]
+    pub flavor: Option<String>,
+    /// Directory/file path for `file` panel (`panel_config.path`)
+    #[arg(long = "path")]
+    pub path: Option<String>,
+    /// URL for `browser` panel (`panel_config.url`)
+    #[arg(long = "url")]
+    pub url: Option<String>,
+    /// Raw JSON object for `panel_config`
+    #[arg(long = "panel-config")]
+    pub panel_config: Option<String>,
     /// Use BLOCK as the split anchor (defaults to focused block)
     #[arg(short = 'b', long = "block", alias = "target")]
     pub block: Option<String>,
@@ -1062,6 +1139,152 @@ pub fn parse_split_dir_and_ratio(dir_raw: &str, pct: i32) -> Result<(SplitDirect
     Ok((dir, side, ratio))
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct OpenPanelArgs {
+    /// URLs or local file paths to open on the connected client app (when `--flavor` is omitted)
+    #[arg(value_name = "URL|FILE")]
+    pub targets: Vec<String>,
+    /// Open a new polymorphic panel tab/layer (`terminal`, `file`, `browser`, or custom `kore.panel.*`)
+    #[arg(long = "flavor")]
+    pub flavor: Option<String>,
+    /// Directory/file path for `file` panel (`panel_config.path`)
+    #[arg(long = "path")]
+    pub path: Option<String>,
+    /// URL for `browser` panel (`panel_config.url`)
+    #[arg(long = "url")]
+    pub url: Option<String>,
+    /// Raw JSON object for `panel_config`
+    #[arg(long = "panel-config")]
+    pub panel_config: Option<String>,
+    /// Target session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Target window WINDOW (used with `--floating`)
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Optional panel label
+    #[arg(long = "label", short = 'n')]
+    pub label: Option<String>,
+    /// Optional tab/window label (when opening a new tab)
+    #[arg(long = "window-label")]
+    pub window_label: Option<String>,
+    /// Open as a floating panel layer in the current window instead of a new tab
+    #[arg(long = "floating")]
+    pub floating: bool,
+    /// Floating bounds `x,y,w,h` in [0,1] (default `0.15,0.15,0.7,0.7`, with `--floating`)
+    #[arg(long = "bounds")]
+    pub bounds: Option<String>,
+    /// Focus the new panel (`--focus=false` preserves focus)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub focus: bool,
+    /// [Kore-only] Target node or host
+    #[arg(long = "node", alias = "host")]
+    pub node: Option<String>,
+    /// Output creation result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl OpenPanelArgs {
+    pub fn is_panel_mode(&self) -> bool {
+        self.flavor.is_some()
+            || self.path.is_some()
+            || self.url.is_some()
+            || self.panel_config.is_some()
+            || self.floating
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ViewArgs {
+    /// Target session (defaults to caller/sole session, or all sessions with `--all`)
+    pub session: Option<String>,
+    /// Show every session under this Host Node
+    #[arg(short = 'A', long = "all")]
+    pub all: bool,
+    /// Show short IDs (`--short=false` shows full IDs)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub short: bool,
+    /// Output hierarchy as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn resolve_cli_flavor(flavor: Option<&str>, path: Option<&str>, url: Option<&str>) -> String {
+    if let Some(f) = flavor.map(str::trim).filter(|s| !s.is_empty()) {
+        return match f {
+            "terminal" | "shell" => TERMINAL_SHELL_FLAVOR.to_string(),
+            "file" | "files" => FILE_FLAVOR.to_string(),
+            "browser" | "web" => BROWSER_FLAVOR.to_string(),
+            other => other.to_string(),
+        };
+    }
+    if path.is_some() {
+        return FILE_FLAVOR.to_string();
+    }
+    if url.is_some() {
+        return BROWSER_FLAVOR.to_string();
+    }
+    TERMINAL_SHELL_FLAVOR.to_string()
+}
+
+fn build_panel_config(
+    path: Option<&str>,
+    url: Option<&str>,
+    config_json: Option<&str>,
+) -> Result<Option<Value>> {
+    let mut map = match config_json {
+        Some(raw) => {
+            let v = read_json_arg(raw)?;
+            if v.is_null() {
+                Map::new()
+            } else {
+                v.as_object()
+                    .cloned()
+                    .ok_or_else(|| CliExitError::usage("panel_config must be a JSON object"))?
+            }
+        }
+        None => Map::new(),
+    };
+    if let Some(p) = path {
+        map.insert("path".into(), json!(p));
+    }
+    if let Some(u) = url {
+        map.insert("url".into(), json!(u));
+    }
+    Ok((!map.is_empty()).then_some(Value::Object(map)))
+}
+
+fn format_panel_config_summary(cfg: Option<&Value>) -> String {
+    let Some(Value::Object(map)) = cfg else {
+        return "-".into();
+    };
+    if map.is_empty() {
+        return "-".into();
+    }
+    if let Some(p) = map.get("path").and_then(Value::as_str) {
+        return format!("path={p}");
+    }
+    if let Some(u) = map.get("url").and_then(Value::as_str) {
+        return format!("url={u}");
+    }
+    serde_json::to_string(map).unwrap_or_else(|_| "-".into())
+}
+
 fn new_idempotency_key() -> String {
     format!("cli-{}", uuid::Uuid::new_v4().simple())
 }
@@ -1078,23 +1301,38 @@ pub async fn cmd_session_new(v21: &V21Client, args: SessionNewArgs) -> Result<()
     if let Some(ref wl) = args.window {
         validate_cli_label(wl)?;
     }
-    let options = build_terminal_options(
-        args.cwd.as_deref(),
-        args.keep_open,
-        args.shell.as_deref(),
-        args.interactive,
-        &args.env,
-        &args.command,
+    let flavor = resolve_cli_flavor(
+        args.flavor.as_deref(),
+        args.path.as_deref(),
+        args.url.as_deref(),
+    );
+    let panel_config = build_panel_config(
+        args.path.as_deref(),
+        args.url.as_deref(),
+        args.panel_config.as_deref(),
     )?;
+    let options = if is_terminal_block("", &flavor) {
+        build_terminal_options(
+            args.cwd.as_deref(),
+            args.keep_open,
+            args.shell.as_deref(),
+            args.interactive,
+            &args.env,
+            &args.command,
+        )?
+    } else {
+        None
+    };
     let req = SessionCreateRequest {
         idempotency_key: Some(new_idempotency_key()),
         label,
         initial_windows: vec![InitialWindowSpec {
             window_label: args.window,
             layout: LayoutSpec::Block(BlockSpec {
-                flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+                flavor,
                 label: None,
                 options,
+                panel_config,
                 host: args.node,
             }),
         }],
@@ -1373,6 +1611,10 @@ pub async fn dispatch_window(v21: &V21Client, action: WindowAction) -> Result<()
             interactive,
             env,
             focus,
+            flavor,
+            path,
+            url,
+            panel_config,
             node,
             json,
             command,
@@ -1384,25 +1626,40 @@ pub async fn dispatch_window(v21: &V21Client, action: WindowAction) -> Result<()
             let sid = st
                 .session_id
                 .ok_or_else(|| CliExitError::not_found("session target not found"))?;
-            let options = build_terminal_options(
-                cwd.as_deref(),
-                keep_open,
-                shell.as_deref(),
-                interactive,
-                &env,
-                &command,
+            let resolved_flavor =
+                resolve_cli_flavor(flavor.as_deref(), path.as_deref(), url.as_deref());
+            let built_panel_config = build_panel_config(
+                path.as_deref(),
+                url.as_deref(),
+                panel_config.as_deref(),
             )?;
+            let options = if is_terminal_block("", &resolved_flavor) {
+                build_terminal_options(
+                    cwd.as_deref(),
+                    keep_open,
+                    shell.as_deref(),
+                    interactive,
+                    &env,
+                    &command,
+                )?
+            } else {
+                None
+            };
             let req = NewWindowRequest {
                 session_id: sid,
                 focus: Some(focus),
                 idempotency_key: Some(new_idempotency_key()),
                 layout: Some(LayoutSpec::Block(BlockSpec {
-                    flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+                    flavor: resolved_flavor,
                     label: None,
                     options,
+                    panel_config: built_panel_config,
                     host: node,
                 })),
                 window_label: label,
+                flavor: None,
+                panel_config: None,
+                label: None,
             };
             let resp: NewWindowResponse = v21.call("session.new_window", &req).await?;
             if json {
@@ -1838,6 +2095,9 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             session,
             label,
             cwd,
+            path,
+            url,
+            panel_config,
             node,
             json,
             command,
@@ -1849,20 +2109,37 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             let sid = st
                 .session_id
                 .ok_or_else(|| CliExitError::not_found("session target not found"))?;
-            let options = build_terminal_options(
-                cwd.as_deref(),
-                false,
-                None,
-                false,
-                &[],
-                &command,
+            let explicit_flavor = if flavor == "terminal" && (path.is_some() || url.is_some()) {
+                None
+            } else {
+                Some(flavor.as_str())
+            };
+            let resolved_flavor =
+                resolve_cli_flavor(explicit_flavor, path.as_deref(), url.as_deref());
+            let built_panel_config = build_panel_config(
+                path.as_deref(),
+                url.as_deref(),
+                panel_config.as_deref(),
             )?;
+            let options = if is_terminal_block("", &resolved_flavor) {
+                build_terminal_options(
+                    cwd.as_deref(),
+                    false,
+                    None,
+                    false,
+                    &[],
+                    &command,
+                )?
+            } else {
+                None
+            };
             let req = NewBlockRequest {
                 session_id: sid,
-                flavor,
+                flavor: resolved_flavor,
                 idempotency_key: Some(new_idempotency_key()),
                 label,
                 options,
+                panel_config: built_panel_config,
                 host: node,
             };
             let resp: NewBlockResponse = v21.call("session.new_block", &req).await?;
@@ -1870,6 +2147,59 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                 print_json_pretty(&serde_json::to_value(&resp)?)?;
             } else {
                 println!("{}", resp.block_id);
+            }
+            Ok(None)
+        }
+        BlockAction::SetConfig {
+            block,
+            session,
+            window,
+            path,
+            url,
+            config,
+            merge,
+            clear,
+            json,
+        } => {
+            let (json_config_arg, json_output) = match json.as_deref() {
+                None => (None, false),
+                Some("true") | Some("") => (None, true),
+                Some(raw) => (Some(raw), true),
+            };
+            let raw_cfg = config.as_deref().or(json_config_arg);
+            if !clear && path.is_none() && url.is_none() && raw_cfg.is_none() {
+                return Err(CliExitError::usage(
+                    "give --path, --url, --config, --json '{...}', or --clear",
+                )
+                .into());
+            }
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let built_cfg = if clear {
+                None
+            } else {
+                build_panel_config(path.as_deref(), url.as_deref(), raw_cfg)?
+            };
+            let req = SetBlockConfigRequest {
+                session_id: sid,
+                block_id: bid.clone(),
+                panel_config: built_cfg,
+                merge: merge.then_some(true),
+            };
+            let resp: RevisionResponse = v21.call("session.set_block_config", &req).await?;
+            if json_output {
+                print_json_pretty(&json!({
+                    "block_id": bid,
+                    "revision": resp.revision,
+                    "panel_config": req.panel_config,
+                }))?;
             }
             Ok(None)
         }
@@ -1921,6 +2251,7 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                             b.label.clone(),
                             placement.into(),
                             owner,
+                            format_panel_config_summary(b.panel_config.as_ref()),
                         ]);
                         all_blocks.push(b);
                     }
@@ -1938,7 +2269,7 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                 print!(
                     "{}",
                     format_table(
-                        &["SESSION", "WINDOW", "ID", "FLAVOR", "LABEL", "PLACEMENT", "OWNER"],
+                        &["SESSION", "WINDOW", "ID", "FLAVOR", "LABEL", "PLACEMENT", "OWNER", "CONFIG"],
                         &rows
                     )
                 );
@@ -2004,12 +2335,13 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                         b.label.clone(),
                         placement.into(),
                         owner,
+                        format_panel_config_summary(b.panel_config.as_ref()),
                     ]
                 })
                 .collect();
             print!(
                 "{}",
-                format_table(&["WINDOW", "ID", "FLAVOR", "LABEL", "PLACEMENT", "OWNER"], &rows)
+                format_table(&["WINDOW", "ID", "FLAVOR", "LABEL", "PLACEMENT", "OWNER", "CONFIG"], &rows)
             );
             Ok(None)
         }
@@ -2061,6 +2393,12 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             println!("label: {}", b.label);
             println!("creator: {}", b.creator_name);
             println!("flavor: {}", b.flavor);
+            if let Some(ref cfg) = b.panel_config {
+                println!(
+                    "panel_config: {}",
+                    serde_json::to_string(cfg).unwrap_or_default()
+                );
+            }
             println!("host: {}", b.host_id.0);
             println!("placement: {placement}");
             println!(
@@ -2685,6 +3023,7 @@ pub async fn cmd_run(v21: &V21Client, args: RunArgs) -> Result<WaitResult> {
         flavor: TERMINAL_SHELL_FLAVOR.to_string(),
         label: args.label,
         options,
+        panel_config: None,
         host: args.node.clone(),
     };
 
@@ -2722,11 +3061,14 @@ pub async fn cmd_run(v21: &V21Client, args: RunArgs) -> Result<WaitResult> {
                 anchor_id: Some(AnyId(aid.0)),
                 direction,
                 side,
-                layout: LayoutSpec::Block(block_spec),
+                layout: Some(LayoutSpec::Block(block_spec)),
                 ratio: Some(ratio),
                 focus: Some(args.focus),
                 idempotency_key: Some(new_idempotency_key()),
                 window_id: None,
+                flavor: None,
+                panel_config: None,
+                label: None,
             };
             let resp: NewSplitResponse = if let Some(ref mut conn) = ws_conn {
                 conn.request("session.new_split", &req).await?
@@ -2770,6 +3112,9 @@ pub async fn cmd_run(v21: &V21Client, args: RunArgs) -> Result<WaitResult> {
                 idempotency_key: Some(new_idempotency_key()),
                 layout: Some(LayoutSpec::Block(block_spec)),
                 window_label: None,
+                flavor: None,
+                panel_config: None,
+                label: None,
             };
             let resp: NewWindowResponse = if let Some(ref mut conn) = ws_conn {
                 conn.request("session.new_window", &req).await?
@@ -2805,14 +3150,28 @@ pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult
         validate_cli_label(lbl)?;
     }
     let (direction, side, ratio) = parse_split_dir_and_ratio(&args.split, args.ratio)?;
-    let options = build_terminal_options(
-        args.cwd.as_deref(),
-        args.keep_open,
-        args.shell.as_deref(),
-        args.interactive,
-        &args.env,
-        &args.command,
+    let flavor = resolve_cli_flavor(
+        args.flavor.as_deref(),
+        args.path.as_deref(),
+        args.url.as_deref(),
+    );
+    let panel_config = build_panel_config(
+        args.path.as_deref(),
+        args.url.as_deref(),
+        args.panel_config.as_deref(),
     )?;
+    let options = if is_terminal_block("", &flavor) {
+        build_terminal_options(
+            args.cwd.as_deref(),
+            args.keep_open,
+            args.shell.as_deref(),
+            args.interactive,
+            &args.env,
+            &args.command,
+        )?
+    } else {
+        None
+    };
 
     let anchor = v21
         .resolve_block(
@@ -2848,16 +3207,20 @@ pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult
         anchor_id: Some(AnyId(aid.0)),
         direction,
         side,
-        layout: LayoutSpec::Block(BlockSpec {
-            flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+        layout: Some(LayoutSpec::Block(BlockSpec {
+            flavor,
             label: args.label,
             options,
+            panel_config,
             host: args.node.clone(),
-        }),
+        })),
         ratio: Some(ratio),
         focus: Some(args.focus),
         idempotency_key: Some(new_idempotency_key()),
         window_id: None,
+        flavor: None,
+        panel_config: None,
+        label: None,
     };
     let resp: NewSplitResponse = if let Some(ref mut conn) = ws_conn {
         conn.request("session.new_split", &req).await?
@@ -4485,6 +4848,232 @@ fn print_do_result(resp: &Value, json_out: bool) -> Result<()> {
         print_json_pretty(out)?;
     } else if !out.is_null() {
         println!("{}", serde_json::to_string(out)?);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Polymorphic Panel Open (`kore open --flavor ...`) & Hierarchy View (`kore view`)
+// ---------------------------------------------------------------------------
+
+pub async fn cmd_open_panel(v21: &V21Client, args: OpenPanelArgs) -> Result<()> {
+    if let Some(ref l) = args.label {
+        validate_cli_label(l)?;
+    }
+    if let Some(ref wl) = args.window_label {
+        validate_cli_label(wl)?;
+    }
+    let flavor = resolve_cli_flavor(
+        args.flavor.as_deref(),
+        args.path.as_deref(),
+        args.url.as_deref(),
+    );
+    let mut panel_config = build_panel_config(
+        args.path.as_deref(),
+        args.url.as_deref(),
+        args.panel_config.as_deref(),
+    )?;
+    // If a positional target was passed alongside `--flavor file` / `--flavor browser`,
+    // populate `path` or `url` conveniently when not already set.
+    if let Some(first_target) = args.targets.first() {
+        if flavor == FILE_FLAVOR && args.path.is_none() {
+            let map = panel_config
+                .get_or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut();
+            if let Some(m) = map {
+                m.entry("path".to_string()).or_insert_with(|| json!(first_target));
+            }
+        } else if flavor == BROWSER_FLAVOR && args.url.is_none() {
+            let map = panel_config
+                .get_or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut();
+            if let Some(m) = map {
+                m.entry("url".to_string()).or_insert_with(|| json!(first_target));
+            }
+        }
+    }
+
+    let block_spec = BlockSpec {
+        flavor,
+        label: args.label,
+        options: None,
+        panel_config,
+        host: args.node,
+    };
+
+    if args.floating {
+        let (sid, wid) = if args.window.is_some() {
+            let wt = v21
+                .resolve_window(args.session.as_deref(), args.window.as_deref())
+                .await?;
+            let sid = wt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            (sid, wt.window_id)
+        } else {
+            let st = v21.resolve_session(args.session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            (sid, None)
+        };
+        let bounds = parse_float_bounds(args.bounds.as_deref(), None, None, None, None)?;
+        let req = NewLayerRequest {
+            session_id: sid,
+            bounds: BoundsInput::Array(bounds),
+            layout: Some(LayoutSpec::Block(block_spec)),
+            focus: Some(args.focus),
+            idempotency_key: Some(new_idempotency_key()),
+            window_id: wid,
+            flavor: None,
+            panel_config: None,
+            label: None,
+        };
+        let resp: NewLayerResponse = v21.call("session.new_layer", &req).await?;
+        if args.json {
+            print_json_pretty(&serde_json::to_value(&resp)?)?;
+        } else if let Some(bid) = resp.block_ids.first() {
+            println!("{bid}");
+        } else {
+            println!("{}", resp.layer_id);
+        }
+        return Ok(());
+    }
+
+    let st = v21.resolve_session(args.session.as_deref()).await?;
+    let sid = st
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let req = NewWindowRequest {
+        session_id: sid,
+        focus: Some(args.focus),
+        idempotency_key: Some(new_idempotency_key()),
+        layout: Some(LayoutSpec::Block(block_spec)),
+        window_label: args.window_label,
+        flavor: None,
+        panel_config: None,
+        label: None,
+    };
+    let resp: NewWindowResponse = v21.call("session.new_window", &req).await?;
+    if args.json {
+        print_json_pretty(&serde_json::to_value(&resp)?)?;
+    } else if let Some(bid) = resp.block_ids.first() {
+        println!("{bid}");
+    } else {
+        println!("{}", resp.window_id);
+    }
+    Ok(())
+}
+
+pub async fn cmd_view(v21: &V21Client, args: ViewArgs) -> Result<()> {
+    let status: ServerStatus = v21.call("server.status", &Empty {}).await?;
+    let node_label = status
+        .node_id
+        .as_ref()
+        .map(|n| n.0.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(status.host_id.0.as_str());
+
+    let views: Vec<SessionView> = if args.all || args.session.is_none() {
+        let list: SessionListResponse = v21.call("session.list", &Empty {}).await?;
+        if !args.all && list.sessions.len() == 1 {
+            let v: SessionView = v21
+                .call(
+                    "session.view",
+                    &SessionRequest {
+                        session_id: list.sessions[0].session_id.clone(),
+                    },
+                )
+                .await?;
+            vec![v]
+        } else if !args.all && list.sessions.is_empty() {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(list.sessions.len());
+            for s in &list.sessions {
+                let v: SessionView = v21
+                    .call(
+                        "session.view",
+                        &SessionRequest {
+                            session_id: s.session_id.clone(),
+                        },
+                    )
+                    .await?;
+                out.push(v);
+            }
+            out
+        }
+    } else {
+        let st = v21.resolve_session(args.session.as_deref()).await?;
+        let sid = st
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        let v: SessionView = v21
+            .call("session.view", &SessionRequest { session_id: sid })
+            .await?;
+        vec![v]
+    };
+
+    if args.json {
+        print_json_pretty(&json!({
+            "host_id": status.host_id,
+            "node_id": status.node_id,
+            "sessions": views,
+        }))?;
+        return Ok(());
+    }
+
+    println!("Node: {node_label}");
+    if views.is_empty() {
+        println!("  (no sessions)");
+        return Ok(());
+    }
+    for v in &views {
+        println!(
+            "  Session: {} ({}, rev {})",
+            v.label,
+            format_id(v.session_id.as_str(), args.short),
+            v.revision
+        );
+        for (wi, w) in v.windows.iter().enumerate() {
+            let active_mark = if v.active_window_id.as_ref() == Some(&w.window_id) {
+                "*"
+            } else {
+                " "
+            };
+            println!(
+                "   {active_mark}Tab {}: {} ({})",
+                wi + 1,
+                w.label,
+                format_id(w.window_id.as_str(), args.short)
+            );
+            for layer in &w.layers {
+                let layer_tag = match layer.kind {
+                    LayerKind::Tiled => "tiled",
+                    LayerKind::Floating => "floating",
+                };
+                for b in &layer.blocks {
+                    let focus_mark = if w.focused_block_id.as_ref() == Some(&b.block_id) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let cfg = format_panel_config_summary(b.panel_config.as_ref());
+                    let cfg_suffix = if cfg == "-" {
+                        String::new()
+                    } else {
+                        format!(" [{cfg}]")
+                    };
+                    println!(
+                        "     {focus_mark}[{layer_tag}] {} ({}) flavor={} label={}{cfg_suffix}",
+                        format_id(b.block_id.as_str(), args.short),
+                        b.creator_name,
+                        b.flavor,
+                        b.label
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

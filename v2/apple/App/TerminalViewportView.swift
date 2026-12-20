@@ -321,6 +321,7 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     private var lastDragPoint: CGPoint?
     private var hoveredLink: KoreHoveredLink?
     private var lastHoverCell: KoreGridPoint?
+    private var lastHoverCommandHeld: Bool = false
     private var lastReportedFocus: Bool?
     private var windowObservers: [NSObjectProtocol] = []
 
@@ -357,7 +358,9 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     }
 
     private func updateHoverLink(at cell: KoreGridPoint?, commandHeld: Bool) {
+        guard cell != lastHoverCell || commandHeld != lastHoverCommandHeld else { return }
         lastHoverCell = cell
+        lastHoverCommandHeld = commandHeld
         let next: KoreHoveredLink? = cell.flatMap { pointer?.hyperlinkAt($0) }
         if next != hoveredLink {
             hoveredLink = next
@@ -365,7 +368,7 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         }
         if next != nil && commandHeld {
             NSCursor.pointingHand.set()
-        } else {
+        } else if cell != nil {
             NSCursor.iBeam.set()
         }
     }

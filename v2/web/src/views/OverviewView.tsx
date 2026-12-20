@@ -6,6 +6,7 @@ import { BrandMark } from '@/components/icons/BrandMark'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
 import { StatusDot, isSignalState } from '@/components/icons/StatusDot'
 import { appStore, useAppStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { ActivityRecord, HostNode, NodeMetrics, SessionBlock, SessionState } from '@/core/types'
 import { basenamePath, cn } from '@/core/utils'
 import {
@@ -21,6 +22,7 @@ export function OverviewView({
   onSwitchToProjects?: () => void
 } = {}) {
   const { roster, sysinfo, activities, model, v21Ready } = useAppStore()
+  const { t } = useI18n()
   const [refreshing, setRefreshing] = useState(false)
   const [spawning, setSpawning] = useState(false)
   const [nodeFilter, setNodeFilter] = useState('')
@@ -240,10 +242,10 @@ export function OverviewView({
           <BrandMark className="size-5 shrink-0 text-[var(--claude)]" />
           <div className="agy-onyx-well inline-flex items-center rounded-full p-[2px]">
             <button type="button" onClick={switchToProjects} className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer">
-              <Folder className="size-3.5" /><span>项目</span>
+              <Folder className="size-3.5" /><span>{t('hierarchy.session')}</span>
             </button>
             <button type="button" aria-current="page" className="agy-onyx-key inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-foreground cursor-pointer">
-              <LayoutGrid className="size-3.5" /><span>总览</span>
+              <LayoutGrid className="size-3.5" /><span>{t('app.overview')}</span>
             </button>
           </div>
           <div className="ml-auto flex items-center gap-0.5">
@@ -268,7 +270,7 @@ export function OverviewView({
           <div className="border-b border-border/50 px-4 py-2">
             <div className="flex h-10 items-center gap-2 rounded-xl bg-muted/60 px-3">
               <Search className="size-4 shrink-0 text-muted-foreground/70" />
-              <input value={mobileQuery} onChange={(e) => setMobileQuery(e.target.value)} placeholder="搜索会话、目录、机器…" autoFocus className="min-w-0 flex-1 bg-transparent text-[16px] text-foreground placeholder:text-muted-foreground/65 outline-none" />
+              <input value={mobileQuery} onChange={(e) => setMobileQuery(e.target.value)} placeholder={t('overview.searchPlaceholder')} autoFocus className="min-w-0 flex-1 bg-transparent text-[16px] text-foreground placeholder:text-muted-foreground/65 outline-none" />
               {mobileQuery && (
                 <button type="button" onClick={() => setMobileQuery('')} aria-label="清空搜索" className="flex size-6 items-center justify-center rounded-full text-muted-foreground">
                   <X className="size-4" />
@@ -305,7 +307,7 @@ export function OverviewView({
 
           <div className="mb-3 flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
             <button type="button" onClick={() => setStFilter('')} className={cn('shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer', !stFilter ? 'bg-primary text-primary-foreground' : 'bg-muted/70 text-muted-foreground')}>
-              全部 {allSessions.length}
+              {t('overview.all')} {allSessions.length}
             </button>
             {ST_TILES.map((t) => {
               const cnt = stateCounts[t.st] || 0
@@ -321,11 +323,11 @@ export function OverviewView({
           {groups.length === 0 ? (
             <div className="flex flex-col items-center gap-2.5 py-12 text-center text-xs text-muted-foreground">
               <TerminalSquare className="size-8 opacity-50" />
-              <span>{hasFilters || mobileQuery ? '没有符合筛选的会话' : '还没有运行中的会话'}</span>
+              <span>{hasFilters || mobileQuery ? t('overview.noMatchingSessions') : t('overview.noSessionsYet')}</span>
               {hasFilters || mobileQuery ? (
-                <button type="button" onClick={clearFilters} className="h-8 rounded-lg border border-border bg-card px-3 text-xs text-foreground hover:bg-accent cursor-pointer">清除筛选</button>
+                <button type="button" onClick={clearFilters} className="h-8 rounded-lg border border-border bg-card px-3 text-xs text-foreground hover:bg-accent cursor-pointer">{t('overview.clearFilters')}</button>
               ) : (
-                <button type="button" onClick={() => void handleNewTerminal()} className="h-8 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground cursor-pointer">新建终端</button>
+                <button type="button" onClick={() => void handleNewTerminal()} className="h-8 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground cursor-pointer">{t('overview.newTerminal')}</button>
               )}
             </div>
           ) : (
@@ -399,7 +401,7 @@ export function OverviewView({
               aria-pressed={!stFilter}
               className={cn('inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-all duration-150 cursor-pointer', !stFilter ? 'agy-onyx-key text-foreground' : 'text-muted-foreground hover:text-foreground')}
             >
-              <span>全部</span><span className="font-mono tabular-nums opacity-75">{allSessions.length}</span>
+              <span>{t('overview.all')}</span><span className="font-mono tabular-nums opacity-75">{allSessions.length}</span>
             </button>
             {ST_TILES.map((t) => {
               const cnt = stateCounts[t.st] || 0
@@ -427,7 +429,7 @@ export function OverviewView({
               aria-pressed={nodeFilter === ''}
               className={cn('flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition-colors cursor-pointer', nodeFilter === '' ? 'border border-border bg-card text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground')}
             >
-              所有机器
+              {t('overview.allNodes')}
             </button>
             {sortedNodes.map((n) => {
               const active = nodeFilter === n.node_ip
@@ -451,17 +453,17 @@ export function OverviewView({
           <div className="ml-auto flex items-center gap-1.5">
             {hasFilters && (
               <button type="button" onClick={clearFilters} className="flex items-center gap-1 rounded-full bg-muted py-1 pr-2 pl-2.5 text-xs text-muted-foreground hover:text-foreground cursor-pointer">
-                清除筛选 <X className="size-3" />
+                {t('overview.clearFilters')} <X className="size-3" />
               </button>
             )}
             <button
               type="button"
               onClick={() => void handleRefresh()}
               disabled={refreshing}
-              aria-label="刷新"
+              aria-label={t('app.refresh')}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/75 bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50 cursor-pointer"
             >
-              <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} /><span>刷新</span>
+              <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} /><span>{t('app.refresh')}</span>
             </button>
             <button
               type="button"
@@ -470,7 +472,7 @@ export function OverviewView({
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
               {spawning ? <Loader2 className="size-3.5 animate-spin" /> : <Terminal className="size-3.5" />}
-              <span>新建终端</span>
+              <span>{t('overview.newTerminal')}</span>
             </button>
           </div>
         </div>
@@ -539,17 +541,17 @@ export function OverviewView({
                 <TerminalSquare className="size-8 text-muted-foreground/70" />
                 {hasFilters && allSessions.length > 0 ? (
                   <>
-                    <div className="text-sm text-muted-foreground">没有符合筛选的会话</div>
-                    <button type="button" onClick={clearFilters} className="h-8 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground hover:bg-accent cursor-pointer">清除筛选</button>
+                    <div className="text-sm text-muted-foreground">{t('overview.noMatchingSessions')}</div>
+                    <button type="button" onClick={clearFilters} className="h-8 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground hover:bg-accent cursor-pointer">{t('overview.clearFilters')}</button>
                   </>
                 ) : (
                   <>
                     <div className="flex flex-col gap-1">
-                      <div className="text-sm font-medium text-foreground">还没有会话</div>
-                      <div className="text-xs text-muted-foreground">新建一个 Native PTY 终端或 Agent 会话，或接入更多机器。</div>
+                      <div className="text-sm font-medium text-foreground">{t('overview.noSessionsYet')}</div>
+                      <div className="text-xs text-muted-foreground">{t('overview.noSessionsHint')}</div>
                     </div>
                     <button type="button" disabled={spawning} onClick={() => void handleNewTerminal()} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-primary-foreground hover:opacity-90 cursor-pointer">
-                      <Plus className="size-3.5" /><span>新建终端</span>
+                      <Plus className="size-3.5" /><span>{t('overview.newTerminal')}</span>
                     </button>
                   </>
                 )}

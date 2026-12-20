@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { FolderPlus, Server, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { appStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { HostNode } from '@/core/types'
 import { cn } from '@/core/utils'
 import { nodeDotColor } from '@/components/shell/helpers'
@@ -23,6 +24,7 @@ export function SidebarFilterControls({
   defaultNodeIp: string
   activityBadge?: number
 }) {
+  const { t } = useI18n()
   const [nodeMenuOpen, setNodeMenuOpen] = useState(false)
   const [addProjOpen, setAddProjOpen] = useState(false)
   const [addProjPath, setAddProjPath] = useState('~')
@@ -47,7 +49,7 @@ export function SidebarFilterControls({
     if (groupBy !== 'project') appStore.setPrefs({ sidebarGroupBy: 'project' })
     setAddProjOpen(false)
     setAddProjPath('~')
-    toast.success('已添加到侧栏项目')
+    toast.success(t('sidebar.pinnedToast'))
   }
 
   return (
@@ -55,7 +57,7 @@ export function SidebarFilterControls({
       <div className="flex items-center justify-between gap-1 pt-0.5">
         <div
           role="group"
-          aria-label="侧栏分组方式"
+          aria-label={t('sidebar.groupByAria')}
           className="inline-flex h-[26px] items-center rounded-full bg-foreground/[0.055] p-[2px] text-[11.5px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]"
         >
           {(['workspace', 'activity', 'project'] as const).map((mode) => {
@@ -67,13 +69,19 @@ export function SidebarFilterControls({
                 aria-pressed={active}
                 onClick={() => appStore.setPrefs({ sidebarGroupBy: mode })}
                 className={cn(
-                  'inline-flex h-[22px] items-center gap-1 rounded-full px-2 transition-all duration-150',
+                  'inline-flex h-[22px] items-center gap-1 rounded-full px-2 transition-all duration-150 cursor-pointer',
                   active
                     ? 'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
                     : 'text-muted-foreground/80 hover:text-foreground',
                 )}
               >
-                <span>{mode === 'workspace' ? '工作区' : mode === 'activity' ? '活动' : '项目'}</span>
+                <span>
+                  {mode === 'workspace'
+                    ? t('sidebar.modeWorkspace')
+                    : mode === 'activity'
+                      ? t('sidebar.modeActivity')
+                      : t('sidebar.modeProject')}
+                </span>
                 {mode === 'activity' && activityBadge > 0 && (
                   <span className="size-1.5 rounded-full bg-[var(--st-waiting)]" aria-hidden />
                 )}
@@ -87,10 +95,10 @@ export function SidebarFilterControls({
             <div ref={nodeMenuRef} className="relative">
               <button
                 type="button"
-                aria-label="按机器筛选"
+                aria-label={t('sidebar.filterByNode')}
                 onClick={() => setNodeMenuOpen((v) => !v)}
                 className={cn(
-                  'hover:bg-[var(--onyx-selected)] inline-flex h-6.5 max-w-[84px] items-center gap-1 rounded-[7px] px-1.5 text-[11px] transition-colors',
+                  'hover:bg-[var(--onyx-selected)] inline-flex h-6.5 max-w-[84px] items-center gap-1 rounded-[7px] px-1.5 text-[11px] transition-colors cursor-pointer',
                   nodeFilter
                     ? 'bg-[var(--onyx-selected)] text-foreground font-medium'
                     : 'text-muted-foreground hover:text-foreground',
@@ -101,7 +109,7 @@ export function SidebarFilterControls({
                 ) : (
                   <Server className="size-3 shrink-0 opacity-70" />
                 )}
-                <span className="truncate">{nodeFilter ? appStore.nodeLabel(nodeFilter) : '全部机器'}</span>
+                <span className="truncate">{nodeFilter ? appStore.nodeLabel(nodeFilter) : t('sidebar.allNodes')}</span>
               </button>
 
               {nodeMenuOpen && (
@@ -110,11 +118,11 @@ export function SidebarFilterControls({
                     type="button"
                     onClick={() => { appStore.setNodeFilter(null); setNodeMenuOpen(false) }}
                     className={cn(
-                      'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors',
+                      'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors cursor-pointer',
                       !nodeFilter ? 'bg-[var(--onyx-selected)] text-foreground font-medium' : 'text-muted-foreground hover:bg-accent hover:text-foreground',
                     )}
                   >
-                    <span>全部机器 ({totalSessions})</span>
+                    <span>{t('sidebar.allNodes')} ({totalSessions})</span>
                   </button>
                   <div className="bg-border/70 my-1 h-px" />
                   {nodes.map((n, idx) => (
@@ -123,7 +131,7 @@ export function SidebarFilterControls({
                       type="button"
                       onClick={() => { appStore.setNodeFilter(n.node_ip); setNodeMenuOpen(false) }}
                       className={cn(
-                        'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors',
+                        'flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors cursor-pointer',
                         nodeFilter === n.node_ip ? 'bg-[var(--onyx-selected)] text-foreground font-medium' : 'text-foreground/80 hover:bg-accent hover:text-foreground',
                       )}
                     >
@@ -142,10 +150,10 @@ export function SidebarFilterControls({
 
           <button
             type="button"
-            aria-label="添加项目"
-            title="添加项目"
+            aria-label={t('sidebar.addProject')}
+            title={t('sidebar.addProject')}
             onClick={() => { setAddProjNode(nodeFilter || defaultNodeIp); setAddProjOpen((v) => !v) }}
-            className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex size-6.5 items-center justify-center rounded-full transition-colors"
+            className="text-muted-foreground hover:bg-[var(--onyx-selected)] hover:text-foreground flex size-6.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
             <FolderPlus className="size-3.5" />
           </button>
@@ -155,8 +163,8 @@ export function SidebarFilterControls({
       {addProjOpen && (
         <form onSubmit={handleAddProject} className="border-border bg-popover flex flex-col gap-1.5 rounded-xl border p-2 shadow-md">
           <div className="text-muted-foreground flex items-center justify-between text-[11px] font-medium">
-            <span>置顶项目目录</span>
-            <button type="button" onClick={() => setAddProjOpen(false)} className="hover:text-foreground rounded p-0.5">
+            <span>{t('sidebar.pinProjectTitle')}</span>
+            <button type="button" onClick={() => setAddProjOpen(false)} className="hover:text-foreground rounded p-0.5 cursor-pointer">
               <X className="size-3" />
             </button>
           </div>
@@ -164,7 +172,7 @@ export function SidebarFilterControls({
             <select
               value={addProjNode}
               onChange={(e) => setAddProjNode(e.target.value)}
-              aria-label="选择机器"
+              aria-label={t('sidebar.selectNode')}
               className="bg-card border-border/75 text-foreground h-7 rounded-md border px-2 text-[11.5px] outline-none"
             >
               {nodes.map((n) => (
@@ -179,8 +187,8 @@ export function SidebarFilterControls({
               placeholder="/path/to/project"
               className="bg-card border-border/75 text-foreground focus:border-ring h-7 min-w-0 flex-1 rounded-md border px-2 font-mono text-[11.5px] outline-none"
             />
-            <button type="submit" className="bg-primary text-primary-foreground hover:bg-primary/90 h-7 shrink-0 rounded-md px-2.5 text-[11.5px] font-medium">
-              添加
+            <button type="submit" className="bg-primary text-primary-foreground hover:bg-primary/90 h-7 shrink-0 rounded-md px-2.5 text-[11.5px] font-medium cursor-pointer">
+              {t('sidebar.add')}
             </button>
           </div>
         </form>

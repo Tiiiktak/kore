@@ -5,6 +5,7 @@ import {
   Eraser,
   FileCode,
   Folder,
+  FolderOpen,
   Globe,
   History,
   LayoutGrid,
@@ -15,6 +16,7 @@ import {
   MoreHorizontal,
   Pencil,
   PictureInPicture2,
+  Plus,
   PlusSquare,
   RotateCcw,
   RotateCw,
@@ -22,13 +24,16 @@ import {
   Server,
   Settings,
   Share2,
+  Terminal,
   Unplug,
   WifiOff,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { BlockRuntimeMeta } from '@/core/objectModel'
+import { resolvePanelKind, type PanelConfig } from '@/core/protocol'
 import { appStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { ActivityRecord, PaneTab, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
 import { TerminalPane } from '@/terminal/TerminalPane'
@@ -96,6 +101,7 @@ export function PaneLeaf({
   v21SessionId,
   v21BlockId,
   v21LayerKind,
+  v21Flavor,
   blockMeta,
   remoteHostLabel,
   blockReachable = true,
@@ -113,6 +119,7 @@ export function PaneLeaf({
   activity,
   reloadKey,
   onReload,
+  onPanelConfigChange,
   onOpenMobileMenu,
   onOpenSettings,
   onOpenShare,
@@ -123,6 +130,7 @@ export function PaneLeaf({
   v21SessionId?: string
   v21BlockId?: string
   v21LayerKind?: 'tiled' | 'floating'
+  v21Flavor?: string
   blockMeta?: BlockRuntimeMeta
   remoteHostLabel?: string | null
   blockReachable?: boolean
@@ -140,18 +148,28 @@ export function PaneLeaf({
   activity?: ActivityRecord
   reloadKey: number
   onReload: () => void
+  onPanelConfigChange?: (patch: PanelConfig) => void
   onOpenMobileMenu?: () => void
   onOpenSettings?: () => void
   onOpenShare: (s: SessionBlock) => void
-  renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
-  renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
+  renderFiles: (
+    tab: Extract<PaneTab, { kind: 'files' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
+  renderBrowser: (
+    tab: Extract<PaneTab, { kind: 'browser' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
 }) {
+  const { t } = useI18n()
   const [renaming, setRenaming] = useState(false)
   const [renameDraft, setRenameDraft] = useState('')
   const [menuOpen, setMenuOpen] = useState(false)
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false)
   const [swapDropTarget, setSwapDropTarget] = useState(false)
   const [bellRinging, setBellRinging] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const splitMenuRef = useRef<HTMLDivElement>(null)
   const renameRef = useRef<HTMLInputElement>(null)
 
   const lastBellAt = blockMeta?.lastBellAt
@@ -164,12 +182,18 @@ export function PaneLeaf({
   }, [lastBellAt])
 
   useEffect(() => {
-    if (!menuOpen) return
+    if (!menuOpen && !splitMenuOpen) return
     const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false)
+      if (menuOpen && menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false)
+      if (splitMenuOpen && splitMenuRef.current && !splitMenuRef.current.contains(e.target as Node)) {
+        setSplitMenuOpen(false)
+      }
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false)
+      if (e.key === 'Escape') {
+        setMenuOpen(false)
+        setSplitMenuOpen(false)
+      }
     }
     window.addEventListener('mousedown', onDown)
     window.addEventListener('keydown', onKey)
@@ -177,7 +201,7 @@ export function PaneLeaf({
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
     }
-  }, [menuOpen])
+  }, [menuOpen, splitMenuOpen])
 
   useEffect(() => {
     if (renaming) {
@@ -188,7 +212,9 @@ export function PaneLeaf({
     }
   }, [renaming])
 
-  const isTerminal = tab.kind === 'terminal'
+  const panelKind = resolvePanelKind({ flavor: v21Flavor })
+  const isCustomPanel = panelKind === 'custom'
+  const isTerminal = tab.kind === 'terminal' && !isCustomPanel
   const nodeIp = 'node_ip' in tab ? tab.node_ip || '' : ''
   const nodeLabel = remoteHostLabel || (isTerminal || nodeIp ? appStore.nodeLabel(nodeIp) : '')
   const liveCwd = isTerminal
@@ -237,38 +263,40 @@ export function PaneLeaf({
   const resumeRecords = blockMeta?.programResume?.records ?? []
   const oscStatusLabel =
     v21ActivityState === 'blocked'
-      ? `等待${blockMeta?.primaryStatus?.kind && blockMeta.primaryStatus.kind !== 'none' ? ` · ${blockMeta.primaryStatus.kind}` : ''}`
+      ? `${t('pane.oscWaiting')}${blockMeta?.primaryStatus?.kind && blockMeta.primaryStatus.kind !== 'none' ? ` · ${blockMeta.primaryStatus.kind}` : ''}`
       : v21ActivityState === 'error'
-        ? '错误'
+        ? t('pane.oscError')
         : v21ActivityState === 'done'
-          ? '完成'
+          ? t('pane.oscDone')
           : v21ActivityState === 'working'
-            ? '运行中'
+            ? t('pane.oscWorking')
             : null
 
-  const title = isTerminal
-    ? blockMeta?.title?.trim() ||
-      (session
-        ? humanSessionTitle(session, appStore.sessionTitle(session))
-        : tab.label || shortCwd(tab.cwd) || 'Terminal')
-    : tab.kind === 'files'
-      ? tab.selectedFile
-        ? basenameOf(tab.selectedFile)
-        : basenameOf(tab.path) || '文件'
-      : tab.kind === 'browser'
-        ? tab.url || '浏览器预览'
-        : '集群总览'
+  const title = isCustomPanel
+    ? (tab.kind === 'terminal' ? tab.label : undefined) || v21Flavor || t('flavor.custom')
+    : isTerminal
+      ? blockMeta?.title?.trim() ||
+        (session
+          ? humanSessionTitle(session, appStore.sessionTitle(session))
+          : tab.label || shortCwd(tab.cwd) || t('flavor.terminal'))
+      : tab.kind === 'files'
+        ? tab.selectedFile
+          ? basenameOf(tab.selectedFile)
+          : basenameOf(tab.path) || t('flavor.file')
+        : tab.kind === 'browser'
+          ? tab.url || t('flavor.browser')
+          : t('app.clusterOverview')
 
   const leadIcon = isTerminal ? (
     <ProgramIcon program={prog} size="xs" />
   ) : tab.kind === 'files' ? (
-    tab.selectedFile ? (
-      <FileCode className="size-3.5 shrink-0 text-[var(--info)]" />
-    ) : (
-      <Folder className="size-3.5 shrink-0 text-[var(--info)]" />
-    )
+    <span className="inline-flex size-[17px] shrink-0 items-center justify-center rounded-[5px] bg-[var(--claude)]/15 text-[var(--claude)]">
+      {tab.selectedFile ? <FileCode className="size-3" /> : <Folder className="size-3" />}
+    </span>
   ) : tab.kind === 'browser' ? (
-    <Globe className="size-3.5 shrink-0 text-[var(--info)]" />
+    <span className="inline-flex size-[17px] shrink-0 items-center justify-center rounded-[5px] bg-[var(--info-bg)] text-[var(--info)]">
+      <Globe className="size-3" />
+    </span>
   ) : (
     <LayoutGrid className="size-3.5 shrink-0 text-[var(--brand)]" />
   )
@@ -290,7 +318,55 @@ export function PaneLeaf({
     try {
       await appStore.renameBlock(v21SessionId, v21BlockId, next)
     } catch {
-      toast.error('重命名面板失败')
+      toast.error(t('pane.renamePanelFailed'))
+    }
+  }
+
+  const handleSplitFlavor = (direction: 'right' | 'down', flavor: 'terminal' | 'file' | 'browser') => {
+    setSplitMenuOpen(false)
+    setMenuOpen(false)
+    const dir = direction === 'down' ? 'vertical' : 'horizontal'
+    if (flavor === 'file') {
+      appStore.openFiles(nodeIp, liveCwd || '~', {
+        split: direction,
+        sessionId: v21SessionId,
+        anchorBlockId: v21BlockId,
+      })
+      return
+    }
+    if (flavor === 'browser') {
+      appStore.openBrowser('', {
+        node_ip: nodeIp || undefined,
+        split: direction,
+        sessionId: v21SessionId,
+        anchorBlockId: v21BlockId,
+      })
+      return
+    }
+    if (v21SessionId && v21BlockId) {
+      void appStore.splitPane(dir, v21BlockId, { cwd: liveCwd || undefined })
+    } else {
+      void appStore.launchTerminal({
+        node_ip: nodeIp || undefined,
+        cwd: liveCwd || '~',
+        split: direction,
+      })
+    }
+  }
+
+  const handleFloatFlavor = (flavor: 'terminal' | 'file' | 'browser') => {
+    setSplitMenuOpen(false)
+    setMenuOpen(false)
+    if (flavor === 'file') {
+      appStore.openFiles(nodeIp, liveCwd || '~', { floating: true, sessionId: v21SessionId })
+      return
+    }
+    if (flavor === 'browser') {
+      appStore.openBrowser('', { node_ip: nodeIp || undefined, floating: true, sessionId: v21SessionId })
+      return
+    }
+    if (v21SessionId) {
+      void appStore.createFloatingLayer({ sessionId: v21SessionId, cwd: liveCwd || undefined })
     }
   }
 
@@ -306,15 +382,24 @@ export function PaneLeaf({
     const bid = v21BlockId || (tab.kind === 'terminal' ? tab.entity_id || tab.name : '')
     if (!bid) return
     void appStore.resetTerminal(v21SessionId, bid, tab.id)
-    toast.success('终端已重置')
+    toast.success(t('pane.terminalResetToast'))
   }
 
   return (
     <section
       data-pane-card=""
+      data-panel-kind={tab.kind}
       data-active-pane={focused ? '' : undefined}
       data-single-pane={paneCount <= 1 ? '' : undefined}
       data-pane-zoomed={zoomed ? '' : undefined}
+      onPointerEnter={() => {
+        if (v21BlockId) appStore.setHoveredBlockId(v21BlockId)
+      }}
+      onPointerLeave={() => {
+        if (v21BlockId && appStore.getSnapshot().hoveredBlockId === v21BlockId) {
+          appStore.setHoveredBlockId(null)
+        }
+      }}
       onPointerDownCapture={() => {
         if (focused) return
         if (v21SessionId && v21BlockId) void appStore.focusBlock(v21SessionId, v21BlockId)
@@ -356,7 +441,7 @@ export function PaneLeaf({
           <button
             type="button"
             onClick={() => appStore.setMainView('overview')}
-            aria-label="返回首页"
+            aria-label={t('pane.backHome')}
             className="text-muted-foreground hover:bg-accent hover:text-foreground relative flex size-10 shrink-0 items-center justify-center rounded-xl transition-colors"
           >
             <ArrowLeft className="size-[19px]" />
@@ -388,7 +473,7 @@ export function PaneLeaf({
             </span>
             {hasProgress && <ProgressPie progress={progressValue} state={progressState} />}
             {bellRinging && (
-              <Bell className="kore-bell-pulse size-3.5 shrink-0 text-[var(--warn)]" aria-label="终端响铃" />
+              <Bell className="kore-bell-pulse size-3.5 shrink-0 text-[var(--warn)]" aria-label={t('activity.bell')} />
             )}
           </div>
 
@@ -397,7 +482,7 @@ export function PaneLeaf({
               <button
                 type="button"
                 onClick={onOpenMobileMenu}
-                aria-label="打开工作区侧栏"
+                aria-label={t('pane.openSidebar')}
                 className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
               >
                 <Menu className="size-[18px]" strokeWidth={1.85} />
@@ -407,7 +492,7 @@ export function PaneLeaf({
               <button
                 type="button"
                 onClick={onReload}
-                aria-label="重连终端"
+                aria-label={t('pane.reconnectTerminal')}
                 className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
               >
                 <RotateCw className="size-[17px]" strokeWidth={1.85} />
@@ -417,7 +502,7 @@ export function PaneLeaf({
               <button
                 type="button"
                 onClick={onOpenSettings}
-                aria-label="设置"
+                aria-label={t('app.settings')}
                 className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
               >
                 <Settings className="size-[18px]" strokeWidth={1.85} />
@@ -430,7 +515,6 @@ export function PaneLeaf({
           data-pane-header=""
           data-focused={focused ? 'true' : undefined}
           onContextMenu={(e) => {
-            if (!isTerminal) return
             e.preventDefault()
             setMenuOpen(true)
           }}
@@ -448,7 +532,7 @@ export function PaneLeaf({
               e.dataTransfer.setData(DRAG_BLOCK_MIME, v21BlockId)
               e.dataTransfer.effectAllowed = 'move'
             }}
-            title={canDragSwap ? '拖拽到另一面板以交换位置 · 双击标题重命名' : undefined}
+            title={canDragSwap ? t('pane.dragSwapHint') : undefined}
             className={cn(
               'flex min-w-[100px] flex-1 items-center gap-1.5 overflow-hidden rounded-lg px-1 py-0.5 text-[12.5px]',
               canDragSwap && !renaming && 'cursor-grab active:cursor-grabbing',
@@ -459,7 +543,7 @@ export function PaneLeaf({
 
             {remoteHostLabel ? (
               <span
-                title={`远端联邦主机 · ${remoteHostLabel}${!blockReachable ? '（不可达）' : ''}`}
+                title={`${t('pane.remoteHostTooltip', { host: remoteHostLabel })}${!blockReachable ? t('pane.unreachableSuffix') : ''}`}
                 className={cn(
                   'inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.2 font-mono text-[10.5px] font-medium',
                   blockReachable
@@ -500,10 +584,14 @@ export function PaneLeaf({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation()
-                    appStore.openFiles(nodeIp, liveCwd, { split: 'right' })
+                    appStore.openFiles(nodeIp, liveCwd, {
+                      split: 'right',
+                      sessionId: v21SessionId,
+                      anchorBlockId: v21BlockId,
+                    })
                   }}
-                  title={`浏览项目文件 · ${liveCwd}`}
-                  className="text-muted-foreground/80 hover:bg-foreground/[0.06] hover:text-foreground inline-flex min-w-0 max-w-[130px] shrink items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[12px] transition-colors"
+                  title={t('pane.browseFilesTooltip', { path: liveCwd })}
+                  className="text-muted-foreground/80 hover:bg-foreground/[0.06] hover:text-foreground inline-flex min-w-0 max-w-[130px] shrink items-center gap-1 rounded-md px-1 py-0.5 font-mono text-[12px] transition-colors cursor-pointer"
                 >
                   <Folder className="size-3 shrink-0 opacity-65" />
                   <span className="truncate">{projName}</span>
@@ -529,7 +617,7 @@ export function PaneLeaf({
                     setRenaming(false)
                   }
                 }}
-                aria-label="重命名面板"
+                aria-label={t('pane.renamePanel')}
                 className="border-ring bg-background text-foreground h-5.5 min-w-[80px] flex-1 rounded border px-1.5 text-[12px] font-medium outline-none"
               />
             ) : (
@@ -540,7 +628,7 @@ export function PaneLeaf({
                   beginRename()
                 }}
                 className="text-foreground/95 min-w-[48px] flex-1 truncate font-medium"
-                title={canRename ? `${title}（双击重命名）` : title}
+                title={canRename ? t('pane.doubleClickRename', { title }) : title}
               >
                 {title}
               </span>
@@ -548,7 +636,7 @@ export function PaneLeaf({
 
             {bellRinging && (
               <span
-                title="终端收到响铃 (BEL)"
+                title={t('pane.bellTooltip')}
                 className="bg-[var(--warn-bg)] text-[var(--warn)] inline-flex shrink-0 items-center rounded-full p-1"
               >
                 <Bell className="kore-bell-pulse size-2.5" />
@@ -583,7 +671,7 @@ export function PaneLeaf({
 
             {isTerminal && resumeRecords.length > 0 && (
               <span
-                title={`OSC 7577 可恢复会话 (${resumeRecords.length})`}
+                title={t('pane.resumeTooltip', { count: resumeRecords.length })}
                 className="bg-foreground/[0.06] text-muted-foreground hidden shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 font-mono text-[9.5px] lg:inline-flex"
               >
                 <History className="size-2.5 text-[var(--claude)]" />
@@ -599,14 +687,20 @@ export function PaneLeaf({
 
             {isEphemeral ? (
               <span className="ml-1 hidden shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-300/90 xl:inline-flex">
-                <span>临时终端</span>
+                <span>{t('pane.ephemeral')}</span>
                 <span className="opacity-60">· Native PTY</span>
               </span>
             ) : isTerminal ? (
               <span className="text-muted-foreground/50 ml-1 hidden shrink-0 items-center gap-1 font-mono text-[11px] xl:inline-flex">
                 <span>{providerDisplayLabel(prog)}</span>
-                <span className="opacity-50">·</span>
-                <span>Native PTY</span>
+              </span>
+            ) : tab.kind === 'files' ? (
+              <span className="text-muted-foreground/55 ml-1 hidden shrink-0 items-center gap-1 font-mono text-[10.5px] xl:inline-flex">
+                {t('flavor.file')}
+              </span>
+            ) : tab.kind === 'browser' ? (
+              <span className="text-muted-foreground/55 ml-1 hidden shrink-0 items-center gap-1 font-mono text-[10.5px] xl:inline-flex">
+                {t('flavor.browser')}
               </span>
             ) : null}
           </div>
@@ -617,8 +711,8 @@ export function PaneLeaf({
               <button
                 type="button"
                 onClick={() => onOpenShare(session)}
-                title="分享只读链接"
-                aria-label="分享只读链接"
+                title={t('pane.shareReadOnly')}
+                aria-label={t('pane.shareReadOnly')}
                 className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
               >
                 <Share2 className="size-3.5" />
@@ -628,130 +722,276 @@ export function PaneLeaf({
               <button
                 type="button"
                 onClick={onReload}
-                title="重连终端"
-                aria-label="重连终端"
+                title={t('pane.reconnectTerminal')}
+                aria-label={t('pane.reconnectTerminal')}
                 className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
               >
                 <RotateCw className="size-3.5" />
               </button>
             )}
-            {isTerminal && (
-              <div ref={menuRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setMenuOpen((v) => !v)}
-                  title="更多终端操作（重命名 / 清屏 / 重置 / 浮动 / 分离）"
-                  aria-label="更多终端操作"
-                  aria-expanded={menuOpen}
-                  className={cn(
-                    'flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer',
-                    menuOpen
-                      ? 'bg-foreground/[0.1] text-foreground'
-                      : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
-                  )}
+
+            {/* More Actions Menu (available for Terminal, Files & Browser panels!) */}
+            <div ref={menuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setSplitMenuOpen(false)
+                  setMenuOpen((v) => !v)
+                }}
+                title={t('pane.moreActions')}
+                aria-label={t('pane.moreActions')}
+                aria-expanded={menuOpen}
+                className={cn(
+                  'flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer',
+                  menuOpen
+                    ? 'bg-foreground/[0.1] text-foreground'
+                    : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
+                )}
+              >
+                <MoreHorizontal className="size-3.5" />
+              </button>
+              {menuOpen && (
+                <div
+                  role="menu"
+                  className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+4px)] right-0 z-50 w-48 rounded-xl border p-1 shadow-xl"
                 >
-                  <MoreHorizontal className="size-3.5" />
-                </button>
-                {menuOpen && (
-                  <div
-                    role="menu"
-                    className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+4px)] right-0 z-50 w-44 rounded-xl border p-1 shadow-xl"
-                  >
-                    {canRename && (
+                  {canRename && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={beginRename}
+                      className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                    >
+                      <Pencil className="size-3.5 text-muted-foreground" />
+                      <span>{t('pane.renamePanel')}</span>
+                    </button>
+                  )}
+                  {isTerminal && (
+                    <>
                       <button
                         type="button"
                         role="menuitem"
-                        onClick={beginRename}
+                        onClick={handleClear}
                         className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
                       >
-                        <Pencil className="size-3.5 text-muted-foreground" />
-                        <span>重命名面板</span>
+                        <Eraser className="size-3.5 text-muted-foreground" />
+                        <span>{t('pane.clearTerminal')}</span>
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={handleClear}
-                      className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
-                    >
-                      <Eraser className="size-3.5 text-muted-foreground" />
-                      <span>清空终端 (Clear)</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={handleReset}
-                      className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
-                    >
-                      <RotateCcw className="size-3.5 text-muted-foreground" />
-                      <span>重置终端 (Reset)</span>
-                    </button>
-                    {v21SessionId && (
-                      <>
-                        <div className="my-1 h-px bg-border/60" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={handleReset}
+                        className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="size-3.5 text-muted-foreground" />
+                        <span>{t('pane.resetTerminal')}</span>
+                      </button>
+                    </>
+                  )}
+                  {v21SessionId && (
+                    <>
+                      <div className="my-1 h-px bg-border/60" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleFloatFlavor('terminal')}
+                        className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <PlusSquare className="size-3.5 text-muted-foreground" />
+                        <span>{t('pane.floatTerminal')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleFloatFlavor('file')}
+                        className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <FolderOpen className="size-3.5 text-[var(--claude)]" />
+                        <span>{t('pane.floatFile')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleFloatFlavor('browser')}
+                        className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                      >
+                        <Globe className="size-3.5 text-[var(--info)]" />
+                        <span>{t('pane.floatBrowser')}</span>
+                      </button>
+                      {paneCount > 1 && (
                         <button
                           type="button"
                           role="menuitem"
                           onClick={() => {
                             setMenuOpen(false)
-                            void appStore.createFloatingLayer({ sessionId: v21SessionId, cwd: liveCwd || undefined })
+                            void appStore.balanceSplits()
                           }}
                           className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
                         >
-                          <PlusSquare className="size-3.5 text-muted-foreground" />
-                          <span>新建浮动面板</span>
+                          <Scale className="size-3.5 text-muted-foreground" />
+                          <span>{t('pane.balanceSplits')}</span>
                         </button>
-                        {paneCount > 1 && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuOpen(false)
-                              void appStore.balanceSplits()
-                            }}
-                            className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
-                          >
-                            <Scale className="size-3.5 text-muted-foreground" />
-                            <span>均分所有分屏</span>
-                          </button>
-                        )}
-                        {v21BlockId && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              setMenuOpen(false)
-                              void appStore.detachBlock(v21SessionId, v21BlockId)
-                            }}
-                            className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
-                          >
-                            <Unplug className="size-3.5 text-muted-foreground" />
-                            <span>分离面板 (Detach)</span>
-                          </button>
-                        )}
-                      </>
-                    )}
-                  </div>
+                      )}
+                      {v21BlockId && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMenuOpen(false)
+                            void appStore.detachBlock(v21SessionId, v21BlockId)
+                          }}
+                          className="hover:bg-[var(--onyx-selected)] flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer"
+                        >
+                          <Unplug className="size-3.5 text-muted-foreground" />
+                          <span>{t('pane.detachPanel')}</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />
+
+            {/* Polymorphic Split Flavor Picker (+): Split Right / Down / Float as Terminal, Files, or Browser */}
+            <div ref={splitMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false)
+                  setSplitMenuOpen((v) => !v)
+                }}
+                title={t('pane.addPanelMenu')}
+                aria-label={t('pane.addPanelMenu')}
+                aria-expanded={splitMenuOpen}
+                className={cn(
+                  'flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer',
+                  splitMenuOpen
+                    ? 'bg-foreground/[0.1] text-foreground'
+                    : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
                 )}
-              </div>
-            )}
-            {isTerminal && <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />}
+              >
+                <Plus className="size-3.5" />
+              </button>
+              {splitMenuOpen && (
+                <div
+                  role="menu"
+                  className="border-border bg-popover text-popover-foreground absolute top-[calc(100%+4px)] right-0 z-50 w-52 rounded-xl border p-1.5 shadow-xl"
+                >
+                  <div className="text-muted-foreground/80 px-2 pt-0.5 pb-1 text-[10px] font-semibold tracking-wide uppercase">
+                    {t('pane.splitRightSection')}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 pb-1.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSplitFlavor('right', 'terminal')}
+                      className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <Terminal className="size-3.5 text-foreground" />
+                      <span>{t('flavor.terminal')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSplitFlavor('right', 'file')}
+                      className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <FolderOpen className="size-3.5 text-[var(--claude)]" />
+                      <span>{t('flavor.file')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSplitFlavor('right', 'browser')}
+                      className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <Globe className="size-3.5 text-[var(--info)]" />
+                      <span>{t('flavor.browser')}</span>
+                    </button>
+                  </div>
+
+                  <div className="my-0.5 h-px bg-border/60" />
+                  <div className="text-muted-foreground/80 px-2 pt-1 pb-1 text-[10px] font-semibold tracking-wide uppercase">
+                    {t('pane.splitDownSection')}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 pb-1.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSplitFlavor('down', 'terminal')}
+                      className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <Terminal className="size-3.5 text-foreground" />
+                      <span>{t('flavor.terminal')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSplitFlavor('down', 'file')}
+                      className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <FolderOpen className="size-3.5 text-[var(--claude)]" />
+                      <span>{t('flavor.file')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleSplitFlavor('down', 'browser')}
+                      className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <Globe className="size-3.5 text-[var(--info)]" />
+                      <span>{t('flavor.browser')}</span>
+                    </button>
+                  </div>
+
+                  {v21SessionId && (
+                    <>
+                      <div className="my-0.5 h-px bg-border/60" />
+                      <div className="text-muted-foreground/80 px-2 pt-1 pb-1 text-[10px] font-semibold tracking-wide uppercase">
+                        {t('pane.floatSection')}
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => handleFloatFlavor('terminal')}
+                          className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                        >
+                          <Terminal className="size-3.5 text-foreground" />
+                          <span>{t('flavor.terminal')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => handleFloatFlavor('file')}
+                          className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                        >
+                          <FolderOpen className="size-3.5 text-[var(--claude)]" />
+                          <span>{t('flavor.file')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => handleFloatFlavor('browser')}
+                          className="hover:bg-[var(--onyx-selected)] flex flex-col items-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] transition-colors cursor-pointer"
+                        >
+                          <Globe className="size-3.5 text-[var(--info)]" />
+                          <span>{t('flavor.browser')}</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
-              onClick={() => {
-                if (v21SessionId && v21BlockId) {
-                  void appStore.splitPane('horizontal', v21BlockId, { cwd: liveCwd || undefined })
-                } else {
-                  void appStore.launchTerminal({
-                    node_ip: nodeIp || undefined,
-                    cwd: liveCwd || '~',
-                    split: 'right',
-                  })
-                }
-              }}
-              title="向右分屏 (⌘D)"
-              aria-label="向右分屏"
+              onClick={() => handleSplitFlavor('right', 'terminal')}
+              title={t('pane.splitRight')}
+              aria-label={t('pane.splitRightAria')}
               className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
             >
               <SplitRightSvg className="size-4" />
@@ -759,19 +999,9 @@ export function PaneLeaf({
 
             <button
               type="button"
-              onClick={() => {
-                if (v21SessionId && v21BlockId) {
-                  void appStore.splitPane('vertical', v21BlockId, { cwd: liveCwd || undefined })
-                } else {
-                  void appStore.launchTerminal({
-                    node_ip: nodeIp || undefined,
-                    cwd: liveCwd || '~',
-                    split: 'down',
-                  })
-                }
-              }}
-              title="向下分屏 (⇧⌘D)"
-              aria-label="向下分屏"
+              onClick={() => handleSplitFlavor('down', 'terminal')}
+              title={t('pane.splitDown')}
+              aria-label={t('pane.splitDownAria')}
               className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
             >
               <SplitDownSvg className="size-4" />
@@ -787,8 +1017,8 @@ export function PaneLeaf({
                     void appStore.floatBlock(v21SessionId, v21BlockId)
                   }
                 }}
-                title={v21LayerKind === 'floating' ? '取消浮动并停靠' : '浮动为独立窗口'}
-                aria-label={v21LayerKind === 'floating' ? '取消浮动' : '浮动窗口'}
+                title={v21LayerKind === 'floating' ? t('pane.unfloatPanel') : t('pane.floatPanel')}
+                aria-label={v21LayerKind === 'floating' ? t('pane.unfloatPanel') : t('pane.floatPanel')}
                 className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
               >
                 {v21LayerKind === 'floating' ? (
@@ -809,8 +1039,8 @@ export function PaneLeaf({
                     appStore.toggleZoomPane(tab.id)
                   }
                 }}
-                title={zoomed ? '还原分屏 (⇧⌘↩)' : '最大化面板 (⇧⌘↩)'}
-                aria-label={zoomed ? '还原分屏' : '最大化面板'}
+                title={zoomed ? t('pane.unzoomPanel') : t('pane.zoomPanel')}
+                aria-label={zoomed ? t('pane.unzoomPanel') : t('pane.zoomPanel')}
                 className={cn(
                   'flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer',
                   zoomed
@@ -831,8 +1061,8 @@ export function PaneLeaf({
                   appStore.closePane(tab.id)
                 }
               }}
-              title="关闭面板 (⌘W)"
-              aria-label="关闭面板"
+              title={t('pane.closePanel')}
+              aria-label={t('pane.closePanelAria')}
               className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-full transition-colors cursor-pointer"
             >
               <X className="size-3.5" />
@@ -855,7 +1085,7 @@ export function PaneLeaf({
         {hasProgress && (
           <div
             role="progressbar"
-            aria-label="终端任务进度"
+            aria-label={t('pane.progressAria')}
             aria-valuenow={progressValue ?? undefined}
             aria-valuemin={0}
             aria-valuemax={100}
@@ -873,7 +1103,15 @@ export function PaneLeaf({
         )}
 
         <div className="relative min-h-0 flex-1 overflow-hidden">
-          {tab.kind === 'terminal' ? (
+          {isCustomPanel ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">
+              <LayoutGrid className="size-7 opacity-40" />
+              <div className="font-medium text-foreground">{title}</div>
+              <div className="font-mono text-[11px]">
+                {t('pane.customPanelDesc', { flavor: v21Flavor || 'custom' })}
+              </div>
+            </div>
+          ) : tab.kind === 'terminal' ? (
             <TerminalPane
               nodeIp={tab.node_ip}
               name={tab.name}
@@ -887,9 +1125,9 @@ export function PaneLeaf({
               session={session}
             />
           ) : tab.kind === 'files' ? (
-            renderFiles(tab)
+            renderFiles(tab, onPanelConfigChange)
           ) : tab.kind === 'browser' ? (
-            renderBrowser(tab)
+            renderBrowser(tab, onPanelConfigChange)
           ) : (
             <div className="flex h-full items-center justify-center">
               <button
@@ -897,7 +1135,7 @@ export function PaneLeaf({
                 onClick={() => appStore.setMainView('overview')}
                 className="border-border bg-card hover:bg-accent text-foreground rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
               >
-                前往集群总览
+                {t('pane.goOverview')}
               </button>
             </div>
           )}
@@ -913,10 +1151,10 @@ export function PaneLeaf({
                 <WifiOff className="size-4.5" />
               </div>
               <div className="text-xs font-semibold text-foreground">
-                远端主机{remoteHostLabel ? `「${remoteHostLabel}」` : ''}暂时不可达
+                {t('pane.unreachableTitle', { host: remoteHostLabel ? ` ${remoteHostLabel}` : '' })}
               </div>
               <p className="max-w-[260px] text-[11px] leading-relaxed text-muted-foreground">
-                该联邦终端所在节点已断开连接，恢复可达后将自动重新挂载视图。
+                {t('pane.unreachableDesc')}
               </p>
               <button
                 type="button"
@@ -927,7 +1165,7 @@ export function PaneLeaf({
                 className="mt-0.5 inline-flex h-7.5 items-center gap-1.5 rounded-full border border-border bg-popover px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent cursor-pointer"
               >
                 <RotateCw className="size-3" />
-                <span>尝试重连</span>
+                <span>{t('pane.tryReconnect')}</span>
               </button>
             </div>
           )}

@@ -95,6 +95,7 @@ struct LuminousGlassBackdrop: View {
                 endPoint: .bottom
             )
         }
+        .drawingGroup(opaque: false)
     }
 
     // MARK: - Light Mode: Calm Neutral Alabaster Monochrome
@@ -133,6 +134,7 @@ struct LuminousGlassBackdrop: View {
                 endPoint: .bottom
             )
         }
+        .drawingGroup(opaque: false)
     }
 }
 

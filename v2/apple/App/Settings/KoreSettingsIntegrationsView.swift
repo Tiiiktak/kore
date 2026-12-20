@@ -6,15 +6,16 @@ import CoreGraphics
 import SwiftUI
 import KoreDesign
 
-// MARK: - Integrations & Permissions View (100% Real Live Checks & Actions)
+// MARK: - Integrations & Permissions View (100% Real Live Checks & Bilingual i18n)
 
 struct KoreSettingsIntegrationsView: View {
+    @ObservedObject private var lang = SettingsLanguageStore.shared
     let highlightQuery: String
     let spotlightID: String?
 
     struct IntegrationCheck: Identifiable {
         let id: String
-        let title: String
+        let titleKey: String
         let detail: String
         let path: String
         let installed: Bool
@@ -22,9 +23,9 @@ struct KoreSettingsIntegrationsView: View {
 
     struct PrivacyCheck: Identifiable {
         let id: String
-        let title: String
-        let detail: String
-        let statusLabel: String
+        let titleKey: String
+        let detailKey: String
+        let statusKey: String
         let granted: Bool
         let systemSettingsURL: String
     }
@@ -38,130 +39,148 @@ struct KoreSettingsIntegrationsView: View {
     @State private var setupFailed = false
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 18) {
             // 1. Coding Agents (Universal Skill, Hooks & ACP)
-            Section {
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await runSkillSetup() }
-                    } label: {
-                        if runningSetup {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Running kore skill setup…")
-                            }
-                        } else {
-                            Label("Setup All Agents (kore skill setup)", systemImage: "wand.and.stars")
-                        }
-                    }
-                    .koreGlassButton(prominent: true)
-                    .disabled(runningSetup || koreBinaryPath == nil)
-
-                    Spacer()
-
-                    Button {
-                        refreshAll()
-                    } label: {
-                        Label("Refresh Status", systemImage: "arrow.clockwise")
-                    }
-                    .controlSize(.small)
-                }
-                .padding(.vertical, 2)
-
-                if koreBinaryPath == nil {
-                    Label("`kore` CLI was not found in PATH, /opt/homebrew/bin, /usr/local/bin, or ~/.cargo/bin.", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                } else if let bin = koreBinaryPath {
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsSectionHeader(
+                    title: SettingsL10n.tr("settings.integrations.agents.header"),
+                    subtitle: SettingsL10n.tr("settings.integrations.agents.footer")
+                )
+                SettingsGroupedCard {
                     HStack(spacing: 8) {
-                        Image(systemName: "terminal.fill")
-                            .foregroundStyle(.green)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("kore CLI & ACP Bridge")
-                                .font(.body.weight(.medium))
-                            Text("\(bin) · \(acpAvailable ? "kore acp ready" : "kore acp unavailable")")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        statusPill(installed: true, trueText: "Available", falseText: "Missing")
-                    }
-                }
-
-                ForEach(agentChecks) { item in
-                    HStack(spacing: 10) {
-                        KoreAgentBrandIcon(provider: item.id, size: 16)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(koreHighlightedText(item.title, query: highlightQuery))
-                                .font(.body)
-                            Text(item.detail)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer(minLength: 8)
-                        statusPill(installed: item.installed, trueText: "Installed", falseText: "Not Found")
-                    }
-                    .padding(.vertical, 2)
-                }
-
-                if let setupOutput, !setupOutput.isEmpty {
-                    Text(setupOutput)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(setupFailed ? .red : .secondary)
-                        .textSelection(.enabled)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-            } header: {
-                Text("Coding Agents (Universal Skill, Hooks & ACP)")
-            } footer: {
-                Text("Inspects ~/.agents/skills/kore, Claude Code, Codex, and Gemini integrations on this Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .id("integrations.agents.install")
-            .modifier(SettingsSpotlightModifier(isSpotlighted: spotlightID == "integrations.agents.install"))
-
-            // 2. macOS Privacy Permissions
-            Section {
-                ForEach(privacyChecks) { perm in
-                    HStack(spacing: 10) {
-                        Image(systemName: perm.granted ? "checkmark.shield.fill" : "exclamationmark.shield")
-                            .foregroundStyle(perm.granted ? .green : .orange)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(koreHighlightedText(perm.title, query: highlightQuery))
-                                .font(.body)
-                            Text(perm.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        statusPill(installed: perm.granted, trueText: perm.statusLabel, falseText: perm.statusLabel)
-                        Button("Open System Settings") {
-                            if let url = URL(string: perm.systemSettingsURL) {
-                                NSWorkspace.shared.open(url)
+                        Button {
+                            Task { await runSkillSetup() }
+                        } label: {
+                            if runningSetup {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text(SettingsL10n.tr("settings.integrations.agents.running_setup"))
+                                }
+                            } else {
+                                Label(SettingsL10n.tr("settings.integrations.agents.setup_all"), systemImage: "wand.and.stars")
                             }
+                        }
+                        .koreGlassButton(prominent: true)
+                        .disabled(runningSetup || koreBinaryPath == nil)
+
+                        Spacer()
+
+                        Button {
+                            refreshAll()
+                        } label: {
+                            Label(SettingsL10n.tr("settings.integrations.agents.refresh"), systemImage: "arrow.clockwise")
                         }
                         .controlSize(.small)
                     }
-                    .padding(.vertical, 2)
+
+                    SettingsCardDivider()
+
+                    if koreBinaryPath == nil {
+                        Label(SettingsL10n.tr("settings.integrations.agents.cli_missing"), systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.orange)
+                    } else if let bin = koreBinaryPath {
+                        HStack(spacing: 10) {
+                            Image(systemName: "terminal.fill")
+                                .foregroundStyle(.green)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(SettingsL10n.tr("settings.integrations.agents.cli_title"))
+                                    .font(.system(size: 13, weight: .medium))
+                                Text("\(bin) · \(acpAvailable ? SettingsL10n.tr("settings.integrations.agents.acp_ready") : SettingsL10n.tr("settings.integrations.agents.acp_unavailable"))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            statusPill(
+                                installed: true,
+                                trueText: SettingsL10n.tr("settings.integrations.agents.available"),
+                                falseText: SettingsL10n.tr("settings.integrations.agents.missing")
+                            )
+                        }
+                    }
+
+                    ForEach(agentChecks) { item in
+                        SettingsCardDivider(verticalPadding: 8)
+                        HStack(spacing: 10) {
+                            KoreAgentBrandIcon(provider: item.id, size: 16)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(koreHighlightedText(SettingsL10n.tr(item.titleKey), query: highlightQuery))
+                                    .font(.system(size: 13))
+                                Text(item.detail)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer(minLength: 8)
+                            statusPill(
+                                installed: item.installed,
+                                trueText: SettingsL10n.tr("settings.integrations.agents.installed"),
+                                falseText: SettingsL10n.tr("settings.integrations.agents.not_found")
+                            )
+                        }
+                    }
+
+                    if let setupOutput, !setupOutput.isEmpty {
+                        SettingsCardDivider(verticalPadding: 8)
+                        Text(setupOutput)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(setupFailed ? .red : .secondary)
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
                 }
-            } header: {
-                Text("macOS Privacy Permissions")
-            } footer: {
-                Text("Grant permissions in macOS System Settings if you use global hotkeys, screen capture, QR camera scanning, or SSH key discovery.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            }
+            .id("integrations.agents.install")
+            .modifier(SettingsSpotlightModifier(isSpotlighted: spotlightID == "integrations.agents.install"))
+            .settingsStaggeredCard(index: 0)
+
+            // 2. macOS Privacy Permissions
+            VStack(alignment: .leading, spacing: 8) {
+                SettingsSectionHeader(
+                    title: SettingsL10n.tr("settings.integrations.privacy.header"),
+                    subtitle: SettingsL10n.tr("settings.integrations.privacy.footer")
+                )
+                SettingsGroupedCard {
+                    ForEach(Array(privacyChecks.enumerated()), id: \.element.id) { idx, perm in
+                        if idx > 0 {
+                            SettingsCardDivider(verticalPadding: 9)
+                        }
+                        HStack(spacing: 10) {
+                            Image(systemName: perm.granted ? "checkmark.shield.fill" : "exclamationmark.shield")
+                                .foregroundStyle(perm.granted ? .green : .orange)
+                                .frame(width: 18)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(koreHighlightedText(SettingsL10n.tr(perm.titleKey), query: highlightQuery))
+                                    .font(.system(size: 13))
+                                Text(SettingsL10n.tr(perm.detailKey))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            let statusLabel = SettingsL10n.tr(perm.statusKey)
+                            statusPill(installed: perm.granted, trueText: statusLabel, falseText: statusLabel)
+                            Button(SettingsL10n.tr("settings.integrations.privacy.open_system")) {
+                                if let url = URL(string: perm.systemSettingsURL) {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
             }
             .id("integrations.permissions.privacy")
             .modifier(SettingsSpotlightModifier(isSpotlighted: spotlightID == "integrations.permissions.privacy"))
+            .settingsStaggeredCard(index: 1)
         }
+        .id("integrations-lang-\(lang.resolvedLanguageCode)")
         .onAppear { refreshAll() }
     }
 
@@ -192,28 +211,28 @@ struct KoreSettingsIntegrationsView: View {
         agentChecks = [
             IntegrationCheck(
                 id: "shell",
-                title: "Universal Agent Skill",
+                titleKey: "settings.integrations.agents.universal",
                 detail: "~/.agents/skills/kore/SKILL.md",
                 path: universalPath,
                 installed: fm.fileExists(atPath: universalPath)
             ),
             IntegrationCheck(
                 id: "claude",
-                title: "Claude Code Skill & Hooks",
+                titleKey: "settings.integrations.agents.claude",
                 detail: "~/.claude/skills/kore · ~/.claude/settings.json",
                 path: claudeSkillPath,
                 installed: fm.fileExists(atPath: claudeSkillPath) || claudeSettingsHasKore
             ),
             IntegrationCheck(
                 id: "codex",
-                title: "Codex Hooks",
+                titleKey: "settings.integrations.agents.codex",
                 detail: "~/.codex/hooks.json",
                 path: codexHooksPath,
                 installed: fm.fileExists(atPath: codexHooksPath)
             ),
             IntegrationCheck(
                 id: "gemini",
-                title: "Gemini CLI Skill",
+                titleKey: "settings.integrations.agents.gemini",
                 detail: "~/.gemini/skills/kore",
                 path: geminiSkillPath,
                 installed: fm.fileExists(atPath: geminiSkillPath)
@@ -224,51 +243,50 @@ struct KoreSettingsIntegrationsView: View {
         koreBinaryPath = foundBin
         acpAvailable = foundBin != nil
 
-        // Real macOS Privacy Permissions
         let axTrusted = AXIsProcessTrusted()
         let screenGranted = CGPreflightScreenCaptureAccess()
         let sshDir = "\(home)/.ssh"
         let sshReadable = fm.isReadableFile(atPath: sshDir)
         let cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
         let cameraGranted = (cameraStatus == .authorized)
-        let cameraLabel: String = switch cameraStatus {
-        case .authorized: "Granted"
-        case .denied: "Denied"
-        case .restricted: "Restricted"
-        case .notDetermined: "Not Requested"
-        @unknown default: "Unknown"
+        let cameraStatusKey: String = switch cameraStatus {
+        case .authorized: "settings.integrations.privacy.granted"
+        case .denied: "settings.integrations.privacy.denied"
+        case .restricted: "settings.integrations.privacy.restricted"
+        case .notDetermined: "settings.integrations.privacy.not_requested"
+        @unknown default: "settings.integrations.privacy.unknown"
         }
 
         privacyChecks = [
             PrivacyCheck(
                 id: "accessibility",
-                title: "Accessibility",
-                detail: "Allows global hotkeys and cross-window automation.",
-                statusLabel: axTrusted ? "Granted" : "Not Granted",
+                titleKey: "settings.integrations.privacy.ax_title",
+                detailKey: "settings.integrations.privacy.ax_desc",
+                statusKey: axTrusted ? "settings.integrations.privacy.granted" : "settings.integrations.privacy.not_granted",
                 granted: axTrusted,
                 systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
             ),
             PrivacyCheck(
                 id: "screen_recording",
-                title: "Screen Recording",
-                detail: "Allows window thumbnails and diagnostic snapshots.",
-                statusLabel: screenGranted ? "Granted" : "Not Granted",
+                titleKey: "settings.integrations.privacy.screen_title",
+                detailKey: "settings.integrations.privacy.screen_desc",
+                statusKey: screenGranted ? "settings.integrations.privacy.granted" : "settings.integrations.privacy.not_granted",
                 granted: screenGranted,
                 systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
             ),
             PrivacyCheck(
                 id: "ssh_access",
-                title: "SSH Configuration (~/.ssh)",
-                detail: "Reads ~/.ssh/config and known_hosts for ssh:// and mosh:// tunnels.",
-                statusLabel: sshReadable ? "Readable" : "Not Accessible",
+                titleKey: "settings.integrations.privacy.ssh_title",
+                detailKey: "settings.integrations.privacy.ssh_desc",
+                statusKey: sshReadable ? "settings.integrations.privacy.readable" : "settings.integrations.privacy.not_accessible",
                 granted: sshReadable,
                 systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
             ),
             PrivacyCheck(
                 id: "camera",
-                title: "Camera",
-                detail: "Used when scanning pairing QR codes directly from this Mac.",
-                statusLabel: cameraLabel,
+                titleKey: "settings.integrations.privacy.camera_title",
+                detailKey: "settings.integrations.privacy.camera_desc",
+                statusKey: cameraStatusKey,
                 granted: cameraGranted,
                 systemSettingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
             ),
@@ -315,14 +333,20 @@ struct KoreSettingsIntegrationsView: View {
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 proc.waitUntilExit()
                 let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                return (proc.terminationStatus, text.isEmpty ? "Completed with exit code \(proc.terminationStatus)." : text)
+                return (proc.terminationStatus, text)
             } catch {
-                return (-1, "Failed to run \(bin) skill setup: \(error.localizedDescription)")
+                return (-1, error.localizedDescription)
             }
         }.value
 
         setupFailed = (result.0 != 0)
-        setupOutput = result.1
+        if result.0 == -1 {
+            setupOutput = SettingsL10n.tr("settings.integrations.agents.run_failed", bin, result.1)
+        } else if result.1.isEmpty {
+            setupOutput = SettingsL10n.tr("settings.integrations.agents.exit_code", result.0)
+        } else {
+            setupOutput = result.1
+        }
         refreshAll()
     }
 }

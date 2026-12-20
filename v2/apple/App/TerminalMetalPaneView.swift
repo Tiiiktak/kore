@@ -32,13 +32,79 @@ struct TerminalMetalPaneView: View {
     let id: String
 
     var body: some View {
-        // The screen exists once the pane is tracked; `terminalPanes`
-        // changes then, which re-runs this body.
+        // Observe ONLY this pane's live entry so stream tracking/start updates
+        // re-evaluate this pane alone and never sibling panes.
+        let entry = model.livePanes.entry(for: id)
+        let _ = entry.started
         if let screen = model.terminalScreen(for: id) {
-            TerminalMetalScreenView(id: id, screen: screen)
+            TerminalMetalScreenView(id: id, screen: screen, liveEntry: entry)
         } else {
-            TerminalMetalScreenView(id: id, screen: nil)
+            TerminalMetalScreenView(id: id, screen: nil, liveEntry: entry)
         }
+    }
+}
+
+/// Memoizes `PaneTheme.recolor` per `(sourceID, generation, theme, cursorConfig)`
+/// so unrelated SwiftUI body passes (focus, hover, sidebar toggles) never re-copy
+/// and recolor every cell of the terminal grid on MainActor.
+@MainActor
+private final class TerminalRecolorCache {
+    struct Key: Equatable {
+        var sourceID: UInt64
+        var generation: UInt64
+        var isDark: Bool
+        var presetID: String
+        var forceCursor: Bool
+        var cursorStyle: String
+        var cursorBlink: Bool
+    }
+
+    private var lastKey: Key?
+    private var lastGrid: KoreTerminalGrid?
+
+    func grid(
+        from raw: KoreTerminalGrid,
+        scheme: ColorScheme,
+        presetID: String,
+        forceCursor: Bool,
+        cursorStyle: String,
+        cursorBlink: Bool
+    ) -> KoreTerminalGrid {
+        #if os(macOS)
+        let key = Key(
+            sourceID: raw.sourceID,
+            generation: raw.generation,
+            isDark: scheme == .dark,
+            presetID: presetID,
+            forceCursor: forceCursor,
+            cursorStyle: cursorStyle,
+            cursorBlink: cursorBlink
+        )
+        if raw.sourceID != 0, key == lastKey, let cached = lastGrid {
+            return cached
+        }
+        var out = PaneTheme.recolor(raw, for: scheme)
+        if forceCursor || out.cursor.shape == .block {
+            switch cursorStyle {
+            case "bar": out.cursor.shape = .bar
+            case "underline": out.cursor.shape = .underline
+            case "block": out.cursor.shape = .block
+            default: break
+            }
+        }
+        if forceCursor {
+            out.cursor.blinking = cursorBlink
+        } else if cursorBlink {
+            out.cursor.blinking = true
+        }
+        if raw.sourceID != 0 {
+            lastKey = key
+            lastGrid = out
+        }
+        return out
+        #else
+        return raw
+        #endif
     }
 }
 
@@ -52,7 +118,9 @@ private struct TerminalMetalScreenView: View {
     @ObservedObject private var themes = KoreThemeSelectionStore.shared
     #endif
     let id: String
+    let liveEntry: PaneLiveEntry
     @ObservedObject private var screen: KoreTerminalPaneScreen
+    @State private var recolorCache = TerminalRecolorCache()
     @State private var layout: KoreTerminalLayout?
     /// IME marked text and its caret (in Characters), drawn at the cursor.
     @State private var markedText = ""
@@ -68,8 +136,9 @@ private struct TerminalMetalScreenView: View {
     private let clearBackground = false
     #endif
 
-    init(id: String, screen: KoreTerminalPaneScreen?) {
+    init(id: String, screen: KoreTerminalPaneScreen?, liveEntry: PaneLiveEntry) {
         self.id = id
+        self.liveEntry = liveEntry
         self._screen = ObservedObject(wrappedValue: screen ?? Self.placeholderScreen(id))
     }
 
@@ -77,7 +146,6 @@ private struct TerminalMetalScreenView: View {
         KoreTerminalPaneScreen.placeholder(blockID: id)
     }
 
-    private var pane: KoreTerminalPaneState? { model.terminalPane(for: id) }
     private var isActive: Bool { model.selectedBlock == id }
 
     /// Drawn until the first snapshot arrives, in the engine theme's colours.
@@ -132,7 +200,7 @@ private struct TerminalMetalScreenView: View {
                         .padding(.trailing, 8)
                 }
                 #endif
-                TerminalStatusBadge(pane: pane)
+                TerminalLiveStatusBadge(entry: liveEntry)
             }
         }
         // SwiftUI may reuse this view (and its Metal view) for another
@@ -143,17 +211,19 @@ private struct TerminalMetalScreenView: View {
             markedCaret = nil
             hoveredLink = nil
         }
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: .bottomLeading) {
             if screen.scrollOffset > 0 {
                 Button { model.scrollTerminalToBottom(blockID: id) } label: {
-                    Label("Scroll to Bottom (\(screen.scrollOffset) lines)", systemImage: "arrow.down.to.line")
+                    Label(ShellL10n.tr("pane.scroll_bottom", screen.scrollOffset), systemImage: "arrow.down.to.line")
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(screen.scrollOffset)))
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .koreGlassSurface(.interactive(), in: .capsule)
-                .padding(8)
+                .padding(10)
             }
         }
     }
@@ -172,24 +242,15 @@ private struct TerminalMetalScreenView: View {
 
     private func themed(_ grid: KoreTerminalGrid, _ scheme: ColorScheme) -> KoreTerminalGrid {
         #if os(macOS)
-        var out = PaneTheme.recolor(grid, for: scheme)
-        let forceCursor = settings.bool(forKey: "terminal.cursor.force")
-        let configuredStyle = settings.choice(forKey: "terminal.cursor.style")
-        if forceCursor || out.cursor.shape == .block {
-            switch configuredStyle {
-            case "bar": out.cursor.shape = .bar
-            case "underline": out.cursor.shape = .underline
-            case "block": out.cursor.shape = .block
-            default: break
-            }
-        }
-        let configuredBlink = settings.bool(forKey: "terminal.cursor.blink")
-        if forceCursor {
-            out.cursor.blinking = configuredBlink
-        } else if configuredBlink {
-            out.cursor.blinking = true
-        }
-        return out
+        let presetID = scheme == .dark ? themes.darkThemeID : themes.lightThemeID
+        return recolorCache.grid(
+            from: grid,
+            scheme: scheme,
+            presetID: presetID,
+            forceCursor: settings.bool(forKey: "terminal.cursor.force"),
+            cursorStyle: settings.choice(forKey: "terminal.cursor.style"),
+            cursorBlink: settings.bool(forKey: "terminal.cursor.blink")
+        )
         #else
         return grid
         #endif
@@ -247,20 +308,7 @@ private struct TerminalMetalScreenView: View {
     }
 
     private var placeholder: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "terminal")
-                .font(.title2)
-            Text(pane?.started == true ? "Waiting for Output" : "Connecting…")
-                .font(.callout.weight(.medium))
-            if let error = pane?.lastError, !error.isEmpty {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-            }
-        }
-        .foregroundStyle(.secondary)
-        .allowsHitTesting(false)
+        TerminalLivePlaceholderView(entry: liveEntry)
     }
 
     /// Same bounds as the ANSI fallback renderer.
@@ -269,6 +317,53 @@ private struct TerminalMetalScreenView: View {
         model.reportTerminalSize(blockID: id,
                                  cols: max(20, min(500, layout.cols)),
                                  rows: max(5, min(200, layout.rows)))
+    }
+}
+
+/// Isolated status badge observing ONLY `entry.started` and `entry.pendingInputCount`,
+/// preventing input-ack updates from invalidating `TerminalMetalScreenView`.
+private struct TerminalLiveStatusBadge: View {
+    let entry: PaneLiveEntry
+
+    var body: some View {
+        if !entry.started || entry.pendingInputCount > 0 {
+            HStack(spacing: 6) {
+                if entry.pendingInputCount > 0 {
+                    Label("\(entry.pendingInputCount)", systemImage: "arrow.triangle.2.circlepath")
+                        .labelStyle(.iconOnly)
+                        .help("Pending input acknowledgements: \(entry.pendingInputCount)")
+                }
+                Circle()
+                    .fill(entry.started ? .green : .orange)
+                    .frame(width: 7, height: 7)
+            }
+            .font(.caption)
+            .padding(8)
+            .koreGlassSurface(.interactive(), in: .capsule)
+            .padding(8)
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct TerminalLivePlaceholderView: View {
+    let entry: PaneLiveEntry
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "terminal")
+                .font(.title2)
+            Text(entry.started ? "Waiting for Output" : "Connecting…")
+                .font(.callout.weight(.medium))
+            if let error = entry.lastError, !error.isEmpty {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .foregroundStyle(.secondary)
+        .allowsHitTesting(false)
     }
 }
 

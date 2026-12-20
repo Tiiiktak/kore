@@ -5,6 +5,8 @@
 import type { SnapshotScope } from './eventStream.ts'
 import {
   TERMINAL_SHELL_FLAVOR,
+  canonicalPanelFlavor,
+  isTerminalFlavor,
   type BlockListing,
   type BootstrapResponse,
   type EventScope,
@@ -14,6 +16,8 @@ import {
   type LayerState,
   type LayoutSpec,
   type OwnMode,
+  type PanelConfig,
+  type PanelFlavorInput,
   type ProgramStatusRecord,
   type Rect,
   type ServerStatus,
@@ -33,6 +37,51 @@ function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
   return out as Partial<T>
 }
 
+function cleanPanelConfig(cfg?: PanelConfig | null): PanelConfig | undefined {
+  if (!cfg || typeof cfg !== 'object') return undefined
+  const out: PanelConfig = {}
+  for (const [k, v] of Object.entries(cfg)) {
+    if (v !== undefined && v !== null && v !== '') out[k] = v
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+export function panelLayoutSpec(opts?: {
+  flavor?: PanelFlavorInput
+  label?: string
+  cwd?: string
+  command?: string[]
+  provider?: string
+  host?: string
+  panel_config?: PanelConfig | null
+}): LayoutSpec {
+  const canonicalFlavor = canonicalPanelFlavor(opts?.flavor)
+  const isTerm = isTerminalFlavor(canonicalFlavor)
+  const blockOptions: Record<string, unknown> = {}
+  if (isTerm) {
+    if (opts?.cwd) blockOptions.cwd = opts.cwd
+    if (opts?.command && opts.command.length > 0) blockOptions.command = opts.command
+    if (opts?.provider) blockOptions.provider = opts.provider
+  }
+  const panelConfig = cleanPanelConfig(opts?.panel_config)
+
+  return {
+    block: compact({
+      flavor: canonicalFlavor || TERMINAL_SHELL_FLAVOR,
+      label: opts?.label,
+      host: opts?.host,
+      options: Object.keys(blockOptions).length > 0 ? blockOptions : undefined,
+      panel_config: panelConfig,
+    }) as {
+      flavor: string
+      label?: string
+      host?: string
+      options?: Record<string, unknown>
+      panel_config?: PanelConfig
+    },
+  }
+}
+
 export function shellLayoutSpec(opts?: {
   label?: string
   cwd?: string
@@ -40,20 +89,9 @@ export function shellLayoutSpec(opts?: {
   provider?: string
   host?: string
   flavor?: string
+  panel_config?: PanelConfig | null
 }): LayoutSpec {
-  const blockOptions: Record<string, unknown> = {}
-  if (opts?.cwd) blockOptions.cwd = opts.cwd
-  if (opts?.command && opts.command.length > 0) blockOptions.command = opts.command
-  if (opts?.provider) blockOptions.provider = opts.provider
-
-  return {
-    block: compact({
-      flavor: opts?.flavor || TERMINAL_SHELL_FLAVOR,
-      label: opts?.label,
-      host: opts?.host,
-      options: Object.keys(blockOptions).length > 0 ? blockOptions : undefined,
-    }) as { flavor: string; label?: string; host?: string; options?: Record<string, unknown> },
-  }
+  return panelLayoutSpec(opts)
 }
 
 export const koreRpc = {
@@ -355,6 +393,46 @@ export const koreRpc = {
 
   async paneSetLabel(session_id: string, block_id: string, label?: string): Promise<void> {
     await koreWs.request('session.set_block_label', compact({ session_id, block_id, label }))
+  },
+
+  async paneSetConfig(opts: {
+    session_id: string
+    block_id: string
+    panel_config: PanelConfig | null
+    merge?: boolean
+  }): Promise<{ revision?: number }> {
+    const res = await koreWs.request<{ revision?: number }>(
+      'session.set_block_config',
+      compact({
+        session_id: opts.session_id,
+        block_id: opts.block_id,
+        panel_config: opts.panel_config,
+        merge: opts.merge,
+      }),
+    )
+    return res.payload
+  },
+
+  async blockCreate(opts: {
+    session_id: string
+    flavor?: PanelFlavorInput
+    label?: string
+    host?: string
+    panel_config?: PanelConfig | null
+    options?: Record<string, unknown>
+  }): Promise<{ block_id: string; revision?: number }> {
+    const res = await koreWs.request<{ block_id: string; revision?: number }>(
+      'session.new_block',
+      compact({
+        session_id: opts.session_id,
+        flavor: canonicalPanelFlavor(opts.flavor),
+        label: opts.label,
+        host: opts.host,
+        panel_config: cleanPanelConfig(opts.panel_config),
+        options: opts.options,
+      }),
+    )
+    return res.payload
   },
 
   async paneOwn(session_id: string, block_ids: string[], mode: OwnMode = 'take'): Promise<void> {

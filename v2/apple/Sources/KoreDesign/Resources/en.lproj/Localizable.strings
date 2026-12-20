@@ -1,0 +1,55 @@
+/* Core shared strings for Kore (English) */
+
+"app.name" = "Kore";
+"app.tagline" = "Multi-host Terminal & Agent Workspace";
+
+/* Language Picker */
+"language.label" = "Language";
+"language.system" = "Follow System";
+"language.zhHans" = "简体中文";
+"language.en" = "English";
+"language.instantNote" = "Applies immediately across all windows without restarting.";
+
+/* Common Actions */
+"common.ok" = "OK";
+"common.cancel" = "Cancel";
+"common.save" = "Save";
+"common.delete" = "Delete";
+"common.remove" = "Remove";
+"common.close" = "Close";
+"common.done" = "Done";
+"common.edit" = "Edit";
+"common.add" = "Add";
+"common.copy" = "Copy";
+"common.copied" = "Copied";
+"common.refresh" = "Refresh";
+"common.retry" = "Retry";
+"common.connect" = "Connect";
+"common.disconnect" = "Disconnect";
+"common.search" = "Search";
+"common.reset" = "Reset";
+"common.undo" = "Undo";
+
+/* Connection & Host Status */
+"status.connected" = "Connected";
+"status.connecting" = "Connecting…";
+"status.reconnecting" = "Reconnecting…";
+"status.disconnected" = "Disconnected";
+"status.offline" = "Offline";
+"status.online" = "Online";
+"status.running" = "Running";
+"status.idle" = "Idle";
+"status.busy" = "Working";
+"status.blocked" = "Blocked";
+"status.attention" = "Needs Attention";
+"status.latencyMs" = "%d ms";
+
+/* Terminal Status */
+"terminal.waitingForOutput" = "Waiting for Output";
+"terminal.scrollToBottomCount" = "Scroll to Bottom (%d lines)";
+"terminal.pendingInputs" = "Pending input acknowledgements: %d";
+
+/* Local Storage & Credentials */
+"hosts.storage.macosLocalNote" = "Host profiles and tokens are stored locally in an owner-only (0600) file with no macOS Keychain prompts.";
+"hosts.storage.iosKeychainNote" = "Stored securely in the Keychain on this device only.";
+"hosts.error.readTokenFailed" = "Couldn’t read the saved host token: %@";

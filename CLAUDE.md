@@ -1,67 +1,72 @@
 # CLAUDE.md
 
-**kore** is a zero-dependency (Python ≥ 3.9 stdlib only, plus an optional C99 PTY shim) multi-node terminal multiplexer and live single-file React workbench. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for the full design and contribution model; this file is the fast path for agents working in this repository.
+**Kore 2.1.0** is a native Rust multi-node workspace multiplexer (`v2/crates/`), single-file Web Onyx workbench (`v2/web/`), and native Apple macOS/iPad/iOS client (`v2/apple/`) sharing one authoritative v2.1 control & data protocol ([v2/PROTOCOL_V2.md](v2/PROTOCOL_V2.md)). Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/CLI.md](docs/CLI.md) for the full design; this file is the canonical fast path for engineers and agents working in this repository.
 
-**Keep the Python runtime strictly stdlib-only (`dependencies = []`).**
+## Canonical Global Architecture Contract (Kore 2.1.0 — Mandatory)
 
-## Engineering Standards (Mandatory)
+1. **Unified 4-Level Hierarchy (`Host Node → Session → Tab → Polymorphic Panel`)**:
+   - Every surface (Rust daemon, CLI, macOS/iPad/iOS native apps, Web Onyx) MUST model the workspace identically:
+     - **Level 1 — Host Node (节点)**: A Kore daemon (`node_id` / `host_id`), local `0600` UDS or remote federated/TLS/SSH/Relay host (`~/.config/kore/hosts.json`).
+     - **Level 2 — Session (项目)**: A logical project/workspace container (`session:<uuid>`) owned by a Host Node.
+     - **Level 3 — Tab (标签页 / Window)**: A tab (`window:<uuid>`) inside a Session containing an authoritative tiled `SplitTree` plus zero or more `Floating` layers. Tabs with ≥2 panels render stacked overlapping panel-flavor icons with dynamic focus/hover z-order.
+     - **Level 4 — Polymorphic Panel (面板 / Block)**: A pane (`block:<uuid>`) inside a Tab (tiled in any arbitrary horizontal/vertical split tree, floating, or detached) dispatched polymorphically by `flavor` + optional persisted `panel_config` JSON object:
+       - `terminal` (canonical `kore.terminal.shell`, creator `kore.terminal`) — PTY-backed interactive shell or coding agent (`libghostty-vt` + immortal C99 PTY shim).
+       - `file` (creator `kore.file`, zero-PTY) — embedded remote file browser/preview/editor (`panel_config: {"path": "..."}`).
+       - `browser` (creator `kore.browser`, zero-PTY) — embedded web browser / dev-server preview (`panel_config: {"url": "..."}`).
+       - Extensible custom panels (`kore.panel.<name>` / `custom:<name>`, creator `kore.panel`, zero-PTY).
+   - **Never silo `Files` or `Browser` into fullscreen top-level modes** that replace the workspace; they are first-class panels that split, float, dock, zoom, undo-close, and sync across all clients via `session.set_block_config` (`block_config_changed` + `session_view_changed`).
+   - **Zero wasted PTYs**: Non-terminal panels MUST NEVER spawn shell PTYs, MUST survive daemon restarts (`reconcile_boot`), and MUST guard terminal-only RPCs (`kore.terminal.*`, `block.event`, `data.connect`) cleanly.
 
-1. **Modular Convergence Over Ad-Hoc Branching**:
-   - Before adding any feature or bug fix, ask: *"Does this truly require a new conditional branch or provider special-case, or can a small, focused refactor converge it into a unified domain model, wire contract (`src/kore/contracts/schema.py`), capability flag (`ProviderCapabilities`), or provider adapter/driver (`src/kore/providers/`, `src/kore/chat/runtime/`)?"*
-   - Never scatter `if provider == ...` checks across orchestration (`orchestration/orchestrator.py`, `orchestration/broker.py`), server routes (`workbench/server.py`), or frontend UI components. Drive behavior from declared capabilities and adapters, keeping `python3 scripts/gen_contracts.py --check` green.
-2. **Multi-Agent Runtime E2E Verification Gate**:
-   - All architectural and functional changes MUST pass real end-to-end tests across **multiple agent runtimes** (`claude`, `codex`, `agy`, generic `acp`, and `shell`, covering `native-pty`, `tmux`, and `structured` modes)—never validate against a single provider or unit mocks alone.
-   - Always run the full verification loop before declaring done:
-     - `python3 scripts/gen_contracts.py --check`
-     - `python3 -m pytest -q tests --ignore=tests/e2e`
-     - `python3 -m pytest -q tests/e2e --ignore=tests/e2e/test_browser.py`
-     - Frontend: `cd src/kore/workbench/web && npm run lint && npm run build`
-     - `python3 scripts/leakscan --staged` (and `--tree HEAD --no-local` before release)
-3. **Isolated tmux Hygiene**:
-   - Any test or script that starts or stops an isolated `tmux` server MUST clear `TMUX` and `TMUX_PANE` and pass a dedicated `TMUX_TMPDIR` plus explicit `-L`/`-S` socket. Never run `tmux kill-server` with an inherited `TMUX`.
+2. **100% Bilingual i18n Parity (`zh-Hans` + `en`)**:
+   - Every user-visible string across Apple (`v2/apple/App/Resources/{zh-Hans,en}.lproj/*.strings`) and Web Onyx (`v2/web/`) MUST exist in BOTH Simplified Chinese (`zh-Hans`) and English (`en`) with 100% key parity and zero mixed-language leaks.
+   - Canonical hierarchy terminology: `Host Node / 节点`, `Session / 项目`, `Tab / 标签页`, `Panel / 面板`, `Terminal / 终端`, `Files / 文件`, `Browser / 浏览器`.
 
-## Ship Workflow
+3. **Zero-Keychain Local Auth & Rex-Grade UI Craft**:
+   - **macOS Local Auth**: NEVER trigger macOS Keychain prompts; store local auth tokens in `0600` private files synced with `~/.config/kore/hosts.json` and use zero-token `0600` peer-UID UDS (`<runtime_dir>/daemon.sock`) locally.
+   - **UI Craft & Apple HIG Motion**: Match Rex-grade density, clarity, tactile hover/press feedback, smooth spring transitions, `<16ms` optimistic local updates reconciled with authoritative daemon revisions, and Apple HIG / Liquid Glass conventions on macOS/iOS and Antigravity Onyx dark craft on Web.
 
-`scripts/ship` is the definition of done: gates → canary deploy + auto-rollback → publish.
-See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the full gate table and [docs/LESSONS.md](docs/LESSONS.md) for test-backed production lessons. Never bypass `scripts/leakscan` hooks.
+4. **Modular Convergence & Verification Gates**:
+   - Converge behavior into shared protocol types (`v2/crates/kore-proto/src/object_model.rs`), daemon state-machine ops (`v2/crates/kore-daemon/src/object_ops.rs`), and polymorphic panel renderers rather than ad-hoc branching.
+   - Verification commands:
+     - Rust workspace (zero warnings): `cd v2 && RUSTFLAGS="-D warnings" cargo test --workspace`
+     - Web Onyx: `cd v2/web && npm run typecheck && npm test && npm run build`
+     - Apple SwiftPM + Xcode: `cd v2/apple && swift test` (+ macOS Release & iOS Simulator `xcodebuild`)
+     - Secret hygiene: `python3 scripts/leakscan --staged` (never bypass `scripts/leakscan` hooks).
 
-## Common Commands
+## Common Commands (Kore 2.1.0)
 
 ```bash
-# Backend (Python stdlib + pytest)
-python3 scripts/gen_contracts.py --check
-python3 -m pytest -q tests --ignore=tests/e2e
-python3 -m pytest -q tests/e2e/test_architecture_e2e.py tests/e2e/test_board_api.py
-./kore doctor
-./kore daemon status
-./kore server --restart
+# Rust Workspace (kore-proto, kore-vt, kore-pty, kore-daemon, kore-relay, kore-cli)
+cd v2 && RUSTFLAGS="-D warnings" cargo test --workspace
+cd v2 && cargo build --release --bin kore
 
-# Frontend (src/kore/workbench/web — React 19 + TS + Tailwind + xterm.js)
-cd src/kore/workbench/web
-npm run dev     # Vite HMR on :8290, proxies /api,/ws,/vendor -> board :8198
-npm run lint    # oxlint
-npm run build   # tsc -b && vite build -> single-file dist/index.html
-command cp -f dist/index.html ../index.html   # cut over to served bundle
+# Polymorphic Panel CLI Examples
+kore open --flavor file --path /workspace
+kore open --flavor browser --url http://localhost:3000 --floating
+kore split --direction right --flavor browser --url http://localhost:3000
+kore split --direction down --flavor terminal
+kore block set-config <block_id> --path /workspace/src
+kore view --all
+
+# Web Onyx Frontend (v2/web — React + TS + Vite single-file bundle)
+cd v2/web && npm run typecheck && npm test && npm run build
+
+# Apple Native Client (v2/apple — macOS + iPad + iPhone SwiftUI + Metal/libghostty-vt)
+cd v2/apple && swift test
 ```
 
-## Module Map (v0.8.1)
+## Module Map (v2.1.0)
 
-- `src/kore/cli.py`, `cli_runtime.py`, `cli_cmds/` — 6-group multiplexer CLI (`common`, `layout`, `resources`, `automation`, `cluster`, `internal`), identity-first `TargetResolver`, 5-tier exit codes, `kore daemon`, `kore keymap`.
-- `src/kore/backends/shim/kore_pty_shim.c` & `backends/shim_client.py` — Layer-1 C99 crash-isolated PTY shim (0600 UDS + bounded byte ring + pure-Python fallback).
-- `src/kore/backends/native_pty.py`, `router.py`, `tmux.py` — Layer-2 `PtyDaemon` (`flock` single-instance, hot reload, dormant/wake, `--undoable` grace holds) and `BackendRouter`.
-- `src/kore/protocols/` — `vt_engine.py` (`StdlibVtEngine` + optional `libghostty-vt`), `vt_store.py` (CRC32 `GHOSTSNP` host-local checkpoints), `binary_wire.py` (WS v3 12-byte `!BBHQ` binary codec & APC nonce), `entity_ids.py`, `osc7.py`, `osc7501.py`, `osc7577.py`.
-- `src/kore/providers/` — `base.py`, `drivers.py` (unified `ProviderDriver.build_resume_argv`), `session_binder.py` (`SessionBinder` + `ExclusiveClaimTable`).
-- `src/kore/agent_integration.py` — Dynamic v2 skill stubs + `SessionStart`/activity hooks for 8 coding agents (`claude`, `codex`, `ducx`, `agy`, `gemini`, `opencode`, `cursor`, `pi`).
-- `src/kore/multihost/` — `reverse_ws.py` (`ReverseAgentClient`/`ReverseAgentHub` over `/ws/agent`, `AgentHttpPool`, TLS/mTLS, DNS-rebinding guard), `device_policy.py` (fail-closed `/etc/kore/device-policy.json[c]`), `port_tunnel.py`, `kore_open.py`, `ssh_bootstrap.py`.
-- `src/kore/contracts/schema.py` — Single source of truth for `PROTOCOL_VERSION=3`, `API_REVISION=43`, wire types, capabilities, and default keybindings (generated to `web/src/lib/contracts.generated.ts`).
-- `src/kore/koreops.py`, `kore-bridge.py`, `kore-agent.py`, `node_runtime.py` — Audited write door + resident read/write/tap children, per-node routing/MCP server, worker agent, and unified node runtime.
-- `src/kore/workbench/` — `server.py` (HTTP + WS v3 `/ws/control` & `/ws/data`), `ws_outbox.py` (non-blocking 4-tier priority outbox), `layout_ops.py` (authoritative server-side split tree), `shares.py`, `index.html`, `web/`.
+- `v2/crates/kore-proto/` — Single source of truth for v2.1 object model (`object_model.rs`), polymorphic panel flavors & `panel_config`, `session.set_block_config`, ordered events, binary `!BBHQ` wire codec, TLS pinning, and `kore://pair`.
+- `v2/crates/kore-vt/` & `v2/crates/kore-pty/` — `libghostty-vt` engine, C99 immortal PTY shim (`0600` UDS + ring buffer), `VtStore` checkpoints, OSC 7501/7577/133/9;4, and universal 3-layer Agent Skill/Hook injection (`agent_inject.rs`).
+- `v2/crates/kore-daemon/` — Authoritative `ObjectModelStore` (`model_store.rs`, `object_ops.rs`), unified `/ws` + `/api/v2/call/*` RPC dispatcher (`api/rpc.rs`, `api/schema.rs`), 4-Tier `WsOutbox`, multi-host federation, and `/ws/data` tunnel/file streams.
+- `v2/crates/kore-cli/` — Rex-parity & polymorphic panel CLI (`kore open|split|view|window|tab|block|panel|session|api|skill|acp|daemon|relay`).
+- `v2/apple/` — Native macOS/iPad/iOS SwiftUI + Metal (`libghostty-vt`) workspace implementing `Host Node → Session → Tab → Panel` with bilingual `zh-Hans`/`en` localization and zero-Keychain `0600` auth.
+- `v2/web/` — Antigravity Onyx Web workbench embedded into `kore-daemon`, implementing the same 4-level polymorphic panel hierarchy and bilingual i18n.
 
 ## Critical Gotchas
 
-- **Hot local state vs. network mounts (NFS/GPFS)**: Never run Kore from, or write hot state (`KORE_RUNTIME_DIR`, `VtStore`, SQLite, PTY sockets, hook `agent-state/`) to, NFS/GPFS. One stalled `open()`/`fsync()` blocks `vfork` with the GIL held. Durable state (`~/.kore/sessions.json`) is served from memory and refreshed off-thread with a stale-holder timeout.
-- **Execve arg limit (`MAX_ARG_STRLEN` = 128 KiB)**: Remote node commands execute as one `sh -c "<cmd>"` argument. Keep chunked uploads under `kore.fs.put_chunk_bytes` (48 KiB raw) and never construct oversized single `sh()` arguments.
-- **Run-by-path scripts**: `kore-bridge.py` and `kore-agent.py` are executed by file path via `runpy.run_path` / subprocess, not imported as Python modules.
-- **Two token domains**: Never conflate `WB_TOKEN_FILE` (browser/CLI ↔ workbench) with `KORE_AGENT_TOKEN` (server ↔ worker `/exec` and `/ws/agent`).
-- **Frontend cutover**: `npm run build` outputs `web/dist/index.html`; copy it to `src/kore/workbench/index.html` (`command cp -f dist/index.html ../index.html`) so the served bundle and `scripts/ship` G1 gate stay in sync.
-- **`docs/LESSONS.md` contract**: `tests/test_lessons.py` verifies every entry in `docs/LESSONS.md` resolves to a real test function; keep its format intact when adding incidents.
+- **Hot local state vs. network mounts (NFS/GPFS)**: Never place `KORE_RUNTIME_DIR`, `VtStore`, PTY sockets, or `object_model.json` on NFS/GPFS.
+- **Zero-PTY virtual panels on boot**: `ObjectModelStore::reconcile_boot` MUST preserve non-terminal panels (`!is_terminal_block`) across daemon restarts even though they have no local PTY shim.
+- **Never commit build/runtime artifacts**: Keep `v2/target/`, `v2/Cargo.lock`, `v2/web/dist/`, and `*.token` out of commits.
+- **Legacy v0.8.1 Python reference**: Legacy `src/kore/` (stdlib-only Python) remains strictly stdlib-only (`dependencies = []`) if maintained; `docs/LESSONS.md` entries must continue to resolve to real test functions (`tests/test_lessons.py`).

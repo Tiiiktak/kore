@@ -85,7 +85,7 @@
 			buildConfigurationList = A5000002 /* Build configuration list for PBXProject "KoreApp" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
-			knownRegions = ( en, Base, );
+			knownRegions = ( en, "zh-Hans", Base, );
 			mainGroup = A3000002;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = ( A8000001 /* XCLocalSwiftPackageReference "KoreProtocol" */, );

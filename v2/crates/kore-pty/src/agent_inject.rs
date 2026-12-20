@@ -98,17 +98,35 @@ Passing `-S HOST` clears inherited local `KORE_BLOCK` so remote commands never t
 - `--color <auto|always|never>` — colorize diagnostics
 - Exit codes: `0` ok | `1` runtime/server error | `2` usage/bad args | `3` target not found/ambiguous | `4` unreachable/auth/timeout (`run --wait`, `split --wait`, and `wait` pass through the child exit code)
 
+## Unified 4-Level Workspace Hierarchy & Polymorphic Panels
+Kore organizes workspaces as:
+`Host Node (daemon) -> Session (project) -> Tab (window) -> Panel (block: terminal | file | browser | custom)`
+
+Every Tab (Window) holds a tiled split tree plus optional floating layers. Any Panel inside a Tab can be:
+- `terminal` (canonical `kore.terminal.shell`) — PTY-backed interactive shell or coding agent
+- `file` (`kore.file`) — lightweight virtual remote file browser/editor panel (zero PTYs, `panel_config: {"path": "/dir"}`)
+- `browser` (`kore.browser`) — lightweight virtual embedded browser/preview panel (zero PTYs, `panel_config: {"url": "http://localhost:3000"}`)
+- `kore.panel.<name>` / `custom:<name>` — extensible custom virtual panels (zero PTYs)
+
+Panel commands (`kore tab` aliases `kore window`; `kore panel` aliases `kore block`):
+- `kore open --flavor file --path /repo` / `kore open --flavor browser --url http://localhost:3000` (add `--floating` for a floating panel)
+- `kore split --direction right --flavor browser --url http://localhost:3000` / `kore split --direction down --flavor file --path ./src`
+- `kore block set-config <BLOCK> --path /new/dir` / `kore block set-config <BLOCK> --url http://localhost:5173` / `--config '{...}' --merge`
+- `kore view [SESSION] [--all] [--json]` — inspect the full `Host Node -> Session -> Tab -> Panel` hierarchy with flavors and `panel_config`
+- RPC: `session.set_block_config` (`{session_id, block_id, panel_config, merge?}`) updates panel config and broadcasts ordered `block_config_changed` + `session_view_changed` events.
+
 ## Common Commands (Sessions, Panes & Terminal I/O)
 - `kore ls [--json] [-q]` (alias `list`) — list sessions on the server
-- `kore new [LABEL] [-c DIR] [--window LABEL] [--keep-open] [--shell SHELL|none] [--interactive] [--env NAME[=VAL]] [--json] [-- CMD...]` — create a new session
+- `kore view [SESSION] [--all] [--json]` — view Host Node -> Session -> Tab -> Panel tree with flavors & `panel_config`
+- `kore new [LABEL] [-c DIR] [--window LABEL] [--flavor terminal|file|browser] [--path DIR] [--url URL] [--keep-open] [--shell SHELL|none] [--interactive] [--env NAME[=VAL]] [--json] [-- CMD...]` — create a new session
 - `kore run [--split right|left|above|below] [--ratio PCT] [-b BLOCK] [-s SESSION] [-w WINDOW] [-c DIR] [--keep-open] [--shell SHELL|none] [--interactive] [--label TEXT] [--focus=false] [--wait] [--json] -- CMD...` — run a command in a new window or split (`--wait` exits with child status)
-- `kore split [--split right|left|above|below] [--ratio PCT] [-b BLOCK] [-s SESSION] [-w WINDOW] [-c DIR] [--keep-open] [--label TEXT] [--focus=false] [--wait] [--json] [-- CMD...]` — split a pane
+- `kore split [--direction|--split right|left|up|down|above|below] [--flavor terminal|file|browser] [--path DIR] [--url URL] [--ratio PCT] [-b BLOCK] [-s SESSION] [-w WINDOW] [-c DIR] [--keep-open] [--label TEXT] [--focus=false] [--wait] [--json] [-- CMD...]` — split a pane with any panel flavor
 - `kore send [-b BLOCK] [-s SESSION] [-w WINDOW] [TEXT]` — send exact literal text (reads stdin if omitted; use `kore send-key enter` for Enter)
 - `kore send-key [-b BLOCK] [-s SESSION] [-w WINDOW] [--action press|release|repeat] KEY...` — send Rex keys (`enter`, `tab`, `escape`, `backspace`, `ctrl+c`, `shift+left`, `ctrl+[KeyQ]`)
 - `kore capture [-b BLOCK] [-s SESSION] [-w WINDOW] [--format text|html|vt] [--trim] [--unwrap]` — print screen and full scrollback (always ends with newline)
 - `kore kill SESSION...` — atomically resolve and destroy one or more sessions
 - `kore wait [-s SESSION] [-w WINDOW] [--for DURATION] [--json] TARGET` — wait for a block, window, or session to end and return child exit status
-- `kore open URL|FILE...` — open URLs or local files on the connected client app (`kore-open` multicall alias)
+- `kore open URL|FILE...` — open URLs or local files on the connected client app (`kore-open` multicall alias); or `kore open --flavor <terminal|file|browser> [--path DIR] [--url URL] [--floating]` to open a panel tab/floating layer
 - `kore cp [-r] [--progress] [-s SESSION] SOURCE... DEST` — copy files/directories (`:path` or `HOSTLABEL:path`)
 - `kore forward new -L [bind:]port:host:port -R [bind:]port:host:port [-s SESSION]` (alias `fwd`) — TCP & Unix socket forwarding over `/ws/data`
 - `kore forward ls [--all] [--json] [-q]` / `kore forward close [ID...|--orphaned|--all]` / `kore forward open TARGET` / `kore forward share TARGET`
@@ -121,8 +139,8 @@ Passing `-S HOST` clears inherited local `KORE_BLOCK` so remote commands never t
 - `kore swap [-s SESSION] [-w WINDOW] BLOCK OTHER`
 - `kore resize [-b BLOCK] [-s SESSION] [-w WINDOW] [--dir DIR] [--delta F] [--ratio PCT] [BLOCK]`
 - `kore session new|ls|inspect|rename|move|focus|kill`
-- `kore window new|ls|inspect|focus|move|rename|close`
-- `kore block new|ls|inspect|focus|types|rename|close|float|unfloat|detach|attach|call|stream|send|send-key|capture|zoom|move|swap`
+- `kore window|tab new|ls|inspect|focus|move|rename|close`
+- `kore block|panel new|ls|inspect|set-config|focus|types|rename|close|float|unfloat|detach|attach|call|stream|send|send-key|capture|zoom|move|swap`
 - `kore client ls|inspect|actions`
 
 ## Automation, Server, Config, Agents & Diagnostics

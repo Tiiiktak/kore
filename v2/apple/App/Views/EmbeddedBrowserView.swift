@@ -242,7 +242,10 @@ struct EmbeddedBrowserView: View {
 
     var initialURL: String = ""
     var nodeIP: String = ""
+    var embeddedInPane: Bool = false
+    var onURLChanged: ((String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
+    var onShowSidebar: (() -> Void)? = nil
 
     @StateObject private var controller = KoreEmbeddedBrowserController()
     @State private var addressText: String = ""
@@ -251,7 +254,11 @@ struct EmbeddedBrowserView: View {
     @State private var wviewTicket: String?
     @State private var loadingTicket: Bool = false
     @State private var discoveredPorts: [KoreBrowserPortInfo] = []
+    @State private var containerWidth: CGFloat = 900
     @FocusState private var addressFocused: Bool
+
+    private var compactProxyLabel: Bool { containerWidth < 580 }
+    private var ultraCompactWidth: Bool { containerWidth < 430 }
 
     private static let quickDevPorts: [UInt16] = [3000, 5173, 8000, 8080, 8427]
 
@@ -283,9 +290,9 @@ struct EmbeddedBrowserView: View {
     var body: some View {
         VStack(spacing: 0) {
             #if os(macOS)
-            let topPad: CGFloat = titlebarReserve > 0 ? 40 : 10
+            let topPad: CGFloat = embeddedInPane ? 8 : (titlebarReserve > 0 ? 44 : 10)
             #else
-            let topPad: CGFloat = 10
+            let topPad: CGFloat = embeddedInPane ? 6 : 10
             #endif
             VStack(spacing: 8) {
                 topGlassToolbar
@@ -328,6 +335,9 @@ struct EmbeddedBrowserView: View {
             .padding(.bottom, 12)
         }
         .background(theme.canvasBackground)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+            if w > 0 { containerWidth = w }
+        }
         .onAppear {
             controller.attachIfNeeded()
             controller.tlsPin = activeEndpoint?.tlsPin
@@ -351,65 +361,84 @@ struct EmbeddedBrowserView: View {
             if !newURL.contains("/api/v2/wview/") {
                 addressText = newURL
                 activeDisplayURL = newURL
+                onURLChanged?(newURL)
             }
         }
     }
 
     // MARK: - Top Liquid Glass Toolbar
 
+    @ViewBuilder
     private var topGlassToolbar: some View {
-        HStack(spacing: 8) {
+        let btnSize: CGFloat = ultraCompactWidth ? 26 : 28
+        HStack(spacing: ultraCompactWidth ? 5 : 8) {
+            if let onShowSidebar {
+                Button(action: onShowSidebar) {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .frame(width: btnSize, height: btnSize)
+                        .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.primaryText)
+                .help(ShellL10n.tr("browser.sidebar.show"))
+            }
+
             // Navigation buttons cluster
-            HStack(spacing: 4) {
+            HStack(spacing: ultraCompactWidth ? 3 : 4) {
                 Button {
                     controller.goBack()
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: btnSize, height: btnSize)
                         .background(ShellColors.chromeControl(colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(controller.canGoBack ? theme.primaryText : theme.tertiaryText.opacity(0.45))
                 .disabled(!controller.canGoBack)
-                .help("后退")
+                .help(ShellL10n.tr("browser.back"))
 
-                Button {
-                    controller.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 28)
-                        .background(ShellColors.chromeControl(colorScheme), in: Circle())
-                        .contentShape(Circle())
+                if !ultraCompactWidth || controller.canGoForward {
+                    Button {
+                        controller.goForward()
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: btnSize, height: btnSize)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(controller.canGoForward ? theme.primaryText : theme.tertiaryText.opacity(0.45))
+                    .disabled(!controller.canGoForward)
+                    .help(ShellL10n.tr("browser.forward"))
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(controller.canGoForward ? theme.primaryText : theme.tertiaryText.opacity(0.45))
-                .disabled(!controller.canGoForward)
-                .help("前进")
 
                 Button {
                     controller.reloadOrStop()
                 } label: {
                     Image(systemName: controller.isLoading ? "xmark" : "arrow.clockwise")
                         .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: btnSize, height: btnSize)
                         .background(ShellColors.chromeControl(colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(theme.primaryText)
-                .help(controller.isLoading ? "停止加载" : "重新加载")
+                .help(controller.isLoading ? ShellL10n.tr("browser.stop") : ShellL10n.tr("browser.reload"))
             }
+            .fixedSize(horizontal: true, vertical: false)
 
             // Calm Inset URL Bar
-            HStack(spacing: 7) {
+            HStack(spacing: ultraCompactWidth ? 5 : 7) {
                 Image(systemName: activeDisplayURL.hasPrefix("https://") ? "lock.fill" : "globe")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(activeDisplayURL.hasPrefix("https://") ? Color.green : theme.tertiaryText)
 
-                TextField("输入地址或端口，例如 5173 或 http://127.0.0.1:3000", text: $addressText)
+                TextField(ShellL10n.tr("browser.url.placeholder"), text: $addressText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(theme.primaryText)
@@ -437,24 +466,27 @@ struct EmbeddedBrowserView: View {
                 Button {
                     navigate(to: addressText)
                 } label: {
-                    Text("前往")
+                    Text(ShellL10n.tr("browser.go"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 6)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, ultraCompactWidth ? 4 : 6)
                         .padding(.vertical, 3)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, ultraCompactWidth ? 8 : 11)
+            .frame(minWidth: 110, maxWidth: .infinity)
             .frame(height: 30)
-            .frame(maxWidth: .infinity)
+            .layoutPriority(1)
             .background(ShellColors.fieldSurface(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
             )
 
-            // Optional Daemon WView Reverse-Proxy Toggle (when connected to remote daemon)
+            // Optional Daemon WView Reverse-Proxy Toggle (icon-only on compact widths so URL bar stays wide)
             if activeEndpoint != nil {
                 Button {
                     useDaemonProxy.toggle()
@@ -469,12 +501,16 @@ struct EmbeddedBrowserView: View {
                             Image(systemName: "network")
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        Text(useDaemonProxy ? "远端代理" : "直连")
-                            .font(.system(size: 11, weight: .medium))
+                        if !compactProxyLabel {
+                            Text(useDaemonProxy ? ShellL10n.tr("browser.proxy.remote") : ShellL10n.tr("browser.proxy.direct"))
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                     .foregroundStyle(useDaemonProxy ? Color.accentColor : theme.secondaryText)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
+                    .padding(.horizontal, compactProxyLabel ? 0 : 10)
+                    .frame(width: compactProxyLabel ? btnSize : nil, height: btnSize)
                     .background(
                         Capsule().fill(useDaemonProxy ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12) : ShellColors.chromeControl(colorScheme))
                     )
@@ -484,7 +520,8 @@ struct EmbeddedBrowserView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("切换是否通过 Kore 守护进程 /api/v2/wview 反向代理访问远端 127.0.0.1 服务")
+                .fixedSize(horizontal: true, vertical: false)
+                .help(useDaemonProxy ? ShellL10n.tr("browser.proxy.help.remote") : ShellL10n.tr("browser.proxy.help.direct"))
             }
 
             // Open in External Browser
@@ -495,26 +532,26 @@ struct EmbeddedBrowserView: View {
             } label: {
                 Image(systemName: "safari")
                     .font(.system(size: 12.5, weight: .medium))
-                    .frame(width: 28, height: 28)
+                    .frame(width: btnSize, height: btnSize)
                     .background(ShellColors.chromeControl(colorScheme), in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(externalURL != nil ? theme.primaryText : theme.tertiaryText.opacity(0.45))
             .disabled(externalURL == nil)
-            .help("在外部浏览器中打开")
+            .help(ShellL10n.tr("browser.open_external"))
 
             if let onClose {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                        .frame(width: btnSize, height: btnSize)
                         .background(ShellColors.chromeControl(colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(theme.secondaryText)
-                .help("关闭内置浏览器")
+                .help(ShellL10n.tr("browser.close"))
             }
         }
     }

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use kore_proto::object_model::{
     ClientActionInfo, BlockActionSpec, BlockApi, BlockCreator, BlockMethodSpec, Flavor, HostId,
-    MethodSpec, Surface, METHODS, TERMINAL_CREATOR, TERMINAL_EVENTS, TERMINAL_METHODS,
-    TERMINAL_SHELL_FLAVOR,
+    MethodSpec, Surface, BROWSER_CREATOR, BROWSER_FLAVOR, FILE_CREATOR, FILE_FLAVOR, METHODS,
+    TERMINAL_CREATOR, TERMINAL_EVENTS, TERMINAL_METHODS, TERMINAL_SHELL_FLAVOR,
 };
 use serde_json::{json, Value};
 
@@ -183,16 +183,19 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
             empty_obj_schema(),
         ),
         "session.new_window" => (
-            "Create a window and the blocks in its layout.",
+            "Create a window (tab) and the polymorphic panels (blocks) in its layout.",
             obj_schema(
                 json!({
                     "session_id": { "type": "string" },
-                    "layout": { "type": "object" },
+                    "layout": { "type": "object", "description": "LayoutSpec tree of polymorphic blocks (terminal, file, browser, or custom)." },
                     "window_label": { "type": "string" },
+                    "flavor": { "type": "string", "description": "Optional single-panel flavor shorthand when layout is omitted (terminal, file, browser, kore.panel.*)." },
+                    "panel_config": { "type": ["object", "null"], "description": "Optional polymorphic panel config (e.g. {\"path\": \"/dir\"} or {\"url\": \"http://localhost:3000\"})." },
+                    "label": { "type": "string", "description": "Optional block label when using flavor shorthand." },
                     "focus": { "type": "boolean" },
                     "idempotency_key": { "type": "string" }
                 }),
-                &["session_id", "layout"],
+                &["session_id"],
             ),
             obj_schema(
                 json!({
@@ -283,7 +286,7 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
             ),
         ),
         "session.new_split" => (
-            "Create blocks in a new split beside an existing block or split.",
+            "Create polymorphic panels (blocks) in a new split beside an existing block or split.",
             obj_schema(
                 json!({
                     "session_id": { "type": "string" },
@@ -293,36 +296,41 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
                     "side": { "type": "string", "enum": ["before", "after"] },
                     "ratio": { "type": "number" },
                     "focus": { "type": "boolean" },
-                    "layout": { "type": "object" },
+                    "layout": { "type": "object", "description": "LayoutSpec tree of polymorphic blocks (terminal, file, browser, or custom)." },
+                    "flavor": { "type": "string", "description": "Optional single-panel flavor shorthand when layout is omitted (terminal, file, browser, kore.panel.*)." },
+                    "panel_config": { "type": ["object", "null"], "description": "Optional polymorphic panel config (e.g. {\"path\": \"/dir\"} or {\"url\": \"http://localhost:3000\"})." },
+                    "label": { "type": "string", "description": "Optional block label when using flavor shorthand." },
                     "idempotency_key": { "type": "string" }
                 }),
-                &["session_id", "direction", "layout"],
+                &["session_id", "direction", "side"],
             ),
             obj_schema(
                 json!({
-                    "split_id": { "type": "string" },
+                    "anchor_id": { "type": "string" },
+                    "split_ids": { "type": "array", "items": { "type": "string" } },
                     "block_ids": { "type": "array", "items": { "type": "string" } },
                     "revision": { "type": "integer" }
                 }),
-                &["split_id", "block_ids", "revision"],
+                &["anchor_id", "split_ids", "block_ids", "revision"],
             ),
         ),
         "session.new_block" => (
-            "Create a detached block without placing it in a window.",
+            "Create a detached polymorphic panel (block) without placing it in a window.",
             obj_schema(
                 json!({
                     "session_id": { "type": "string" },
-                    "flavor": { "type": "string" },
+                    "flavor": { "type": "string", "description": "Panel flavor (terminal, file, browser, kore.terminal.shell, kore.panel.*). Defaults to kore.terminal.shell." },
                     "label": { "type": "string" },
                     "host": { "type": "string" },
                     "options": { "type": "object" },
+                    "panel_config": { "type": ["object", "null"], "description": "Optional polymorphic panel config (e.g. {\"path\": \"/dir\"} or {\"url\": \"http://localhost:3000\"})." },
                     "idempotency_key": { "type": "string" }
                 }),
-                &["session_id", "flavor"],
+                &["session_id"],
             ),
             obj_schema(
-                json!({ "block_id": { "type": "string" } }),
-                &["block_id"],
+                json!({ "block_id": { "type": "string" }, "revision": { "type": "integer" } }),
+                &["block_id", "revision"],
             ),
         ),
         "session.describe_block" => (
@@ -414,6 +422,19 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
             ),
             rev_out_schema(),
         ),
+        "session.set_block_config" => (
+            "Update a polymorphic panel block's persisted panel_config (e.g. file path or browser URL) and broadcast block_config_changed + session_view_changed.",
+            obj_schema(
+                json!({
+                    "session_id": { "type": "string" },
+                    "block_id": { "type": "string" },
+                    "panel_config": { "type": ["object", "null"], "description": "JSON object configuration (max 64 KiB), or null to clear." },
+                    "merge": { "type": "boolean", "description": "When true, shallow-merge keys into existing panel_config (null values delete keys) instead of replacing." }
+                }),
+                &["session_id", "block_id"],
+            ),
+            rev_out_schema(),
+        ),
         "session.own_block" => (
             "Claim blocks for the calling client.",
             obj_schema(
@@ -499,17 +520,20 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
             ),
         ),
         "session.new_layer" => (
-            "Create blocks in a new floating layer at the front of a window.",
+            "Create polymorphic panels (blocks) in a new floating layer at the front of a window.",
             obj_schema(
                 json!({
                     "session_id": { "type": "string" },
                     "window_id": { "type": "string" },
                     "layout": { "type": "object" },
+                    "flavor": { "type": "string", "description": "Optional single-panel flavor shorthand when layout is omitted (terminal, file, browser, kore.panel.*)." },
+                    "panel_config": { "type": ["object", "null"], "description": "Optional polymorphic panel config." },
+                    "label": { "type": "string" },
                     "bounds": { "type": "object" },
                     "focus": { "type": "boolean" },
                     "idempotency_key": { "type": "string" }
                 }),
-                &["session_id", "layout"],
+                &["session_id", "bounds"],
             ),
             obj_schema(
                 json!({
@@ -1625,11 +1649,65 @@ pub fn tunnel_block_creator(host_id: HostId) -> BlockCreator {
     }
 }
 
+pub fn file_block_creator(host_id: HostId) -> BlockCreator {
+    BlockCreator {
+        name: FILE_CREATOR.to_string(),
+        title: "Files".to_string(),
+        description: "Virtual remote file browser and preview panel (zero-PTY).".to_string(),
+        flavors: vec![Flavor {
+            name: "file".to_string(),
+            flavor: FILE_FLAVOR.to_string(),
+            title: "File Browser".to_string(),
+            description: "Browse, preview, and edit remote files inside any split or floating pane.".to_string(),
+            options_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Initial directory or file path (stored in panel_config.path)." }
+                }
+            })),
+        }],
+        api: BlockApi {
+            methods: BTreeMap::new(),
+            events: BTreeMap::new(),
+        },
+        host_id,
+        features: vec!["virtual".into(), "panel_config".into()],
+    }
+}
+
+pub fn browser_block_creator(host_id: HostId) -> BlockCreator {
+    BlockCreator {
+        name: BROWSER_CREATOR.to_string(),
+        title: "Browser".to_string(),
+        description: "Virtual embedded web browser and localhost preview panel (zero-PTY).".to_string(),
+        flavors: vec![Flavor {
+            name: "browser".to_string(),
+            flavor: BROWSER_FLAVOR.to_string(),
+            title: "Embedded Browser".to_string(),
+            description: "Render web apps and dev servers inside any split or floating pane.".to_string(),
+            options_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Initial URL (stored in panel_config.url)." }
+                }
+            })),
+        }],
+        api: BlockApi {
+            methods: BTreeMap::new(),
+            events: BTreeMap::new(),
+        },
+        host_id,
+        features: vec!["virtual".into(), "panel_config".into()],
+    }
+}
+
 /// Return all block creators sorted by `name` (Rex ordering contract).
 pub fn all_block_creators(host_id: HostId) -> Vec<BlockCreator> {
     let mut creators = vec![
         fs_block_creator(host_id.clone()),
         tunnel_block_creator(host_id.clone()),
+        browser_block_creator(host_id.clone()),
+        file_block_creator(host_id.clone()),
         kore_terminal_creator(host_id),
     ];
     creators.sort_by(|a, b| a.name.cmp(&b.name));

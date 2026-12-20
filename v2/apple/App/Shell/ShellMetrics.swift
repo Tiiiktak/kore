@@ -13,9 +13,9 @@ enum ShellMetrics {
     static let cardInset: CGFloat = 8
     /// Pane card corner radius (inset rounded Liquid Glass terminal cards).
     static let cardRadius: CGFloat = 14
-    /// Traffic lights sit on a row centred ~18-24 pt from the top; keeping a
-    /// dedicated 34 pt top drag strip ensures zero overlap with sidebar controls.
-    static let titlebarRowHeight: CGFloat = 34
+    /// Traffic lights sit at window y = 18..34 pt (bottom edge at 34 pt); keeping a
+    /// dedicated 42 pt top drag strip ensures 8 pt breathing clearance below window buttons.
+    static let titlebarRowHeight: CGFloat = 42
     static let trafficLightsWidth: CGFloat = 80
     /// Sidebar rows: 32 pt pitch.
     static let rowHeight: CGFloat = 30

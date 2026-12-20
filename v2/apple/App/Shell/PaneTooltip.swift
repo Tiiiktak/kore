@@ -4,18 +4,34 @@ import SwiftUI
 
 extension View {
     /// Rex's tooltip: a small rounded panel centred below the control,
-    /// shown after the pointer rests on it for about 1.5 s, with the title
-    /// and the shortcut in a key cap. The text is also the element's
-    /// accessibility help (AXHelp), as Rex sets it.
+    /// shown after a brief hover delay, with the title and optional shortcut key cap.
     func paneTooltip(_ title: String, shortcut: String? = nil, help: String? = nil) -> some View {
-        modifier(PaneTooltipModifier(title: title, shortcut: shortcut))
+        modifier(PaneTooltipModifier(kind: .compact(title: title, shortcut: shortcut)))
             .accessibilityHint(Text(help ?? shortcut.map { "\(title) (\($0))" } ?? title))
+    }
+
+    /// Rex's rich pane-header hover card (two-row frosted card: `title + status`
+    /// on row 1 and `cwd` on row 2, aligned beneath the pane title pill).
+    func paneHeaderInfoTooltip(title: String, status: String?, cwd: String?) -> some View {
+        modifier(PaneTooltipModifier(kind: .paneInfo(title: title, status: status, cwd: cwd)))
+            .accessibilityHint(Text([title, status, cwd].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")))
+    }
+}
+
+private enum PaneTooltipKind: Equatable {
+    case compact(title: String, shortcut: String?)
+    case paneInfo(title: String, status: String?, cwd: String?)
+
+    var delay: TimeInterval {
+        switch self {
+        case .compact: return 0.45
+        case .paneInfo: return 0.28
+        }
     }
 }
 
 private struct PaneTooltipModifier: ViewModifier {
-    let title: String
-    let shortcut: String?
+    let kind: PaneTooltipKind
     @State private var anchor = TooltipAnchor.Box()
 
     func body(content: Content) -> some View {
@@ -23,7 +39,7 @@ private struct PaneTooltipModifier: ViewModifier {
             .background(TooltipAnchor(box: anchor))
             .onHover { inside in
                 if inside {
-                    PaneTooltipPanel.shared.schedule(title: title, shortcut: shortcut, anchor: anchor)
+                    PaneTooltipPanel.shared.schedule(kind: kind, anchor: anchor)
                 } else {
                     PaneTooltipPanel.shared.cancel(anchor: anchor)
                 }
@@ -48,32 +64,28 @@ private struct TooltipAnchor: NSViewRepresentable {
 
     private final class PassThroughView: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        // A plain NSView says it can move the window. The pane header lies in
-        // the title bar's band, where that turns every button under a tooltip
-        // anchor into a drag region and real clicks never reach it.
         override var mouseDownCanMoveWindow: Bool { false }
     }
 }
 
-/// One shared tooltip window, as Rex shows one at a time.
+/// One shared tooltip window, matching Rex's single-active floating popover feel.
 @MainActor
 private final class PaneTooltipPanel {
     static let shared = PaneTooltipPanel()
-    static let delay: TimeInterval = 1.5
 
     private var panel: NSPanel?
     private var pending: DispatchWorkItem?
     private weak var owner: TooltipAnchor.Box?
 
-    func schedule(title: String, shortcut: String?, anchor: TooltipAnchor.Box) {
+    func schedule(kind: PaneTooltipKind, anchor: TooltipAnchor.Box) {
         cancel(anchor: nil)
         owner = anchor
         let work = DispatchWorkItem { [weak self, weak anchor] in
             guard let self, let anchor, self.owner === anchor else { return }
-            self.show(title: title, shortcut: shortcut, anchor: anchor)
+            self.show(kind: kind, anchor: anchor)
         }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.delay, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + kind.delay, execute: work)
     }
 
     /// Hides the tooltip; with an anchor, only if that anchor owns it.
@@ -85,21 +97,41 @@ private final class PaneTooltipPanel {
         panel?.orderOut(nil)
     }
 
-    private func show(title: String, shortcut: String?, anchor: TooltipAnchor.Box) {
+    private func show(kind: PaneTooltipKind, anchor: TooltipAnchor.Box) {
         guard let view = anchor.view, let window = view.window, window.isVisible else { return }
-        let host = NSHostingView(rootView: PaneTooltipContent(title: title, shortcut: shortcut))
+        let rootView: AnyView = switch kind {
+        case .compact(let title, let shortcut):
+            AnyView(PaneTooltipContent(title: title, shortcut: shortcut))
+        case .paneInfo(let title, let status, let cwd):
+            AnyView(PaneHeaderInfoTooltipContent(title: title, status: status, cwd: cwd))
+        }
+        let host = NSHostingView(rootView: rootView)
         let size = host.fittingSize
         let anchorRect = window.convertToScreen(view.convert(view.bounds, to: nil))
-        // Centred under the control, 4 pt below it, kept on screen.
-        var origin = CGPoint(x: anchorRect.midX - size.width / 2, y: anchorRect.minY - 4 - size.height)
-        if let screen = window.screen?.visibleFrame {
-            origin.x = min(max(origin.x, screen.minX + 4), screen.maxX - size.width - 4)
-            if origin.y < screen.minY { origin.y = anchorRect.maxY + 4 }
+
+        var origin: CGPoint
+        switch kind {
+        case .compact:
+            origin = CGPoint(x: anchorRect.midX - size.width / 2, y: anchorRect.minY - 5 - size.height)
+        case .paneInfo:
+            // Leading-aligned directly below the pane title capsule (matching Rex).
+            origin = CGPoint(x: anchorRect.minX, y: anchorRect.minY - 6 - size.height)
         }
+        if let screen = window.screen?.visibleFrame {
+            origin.x = min(max(origin.x, screen.minX + 6), screen.maxX - size.width - 6)
+            if origin.y < screen.minY + 4 { origin.y = anchorRect.maxY + 6 }
+        }
+
         let panel = self.panel ?? makePanel()
         panel.contentView = host
         panel.setFrame(CGRect(origin: origin, size: size), display: true)
+        panel.alphaValue = 0
         panel.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 1
+        }
         self.panel = panel
     }
 
@@ -118,7 +150,7 @@ private final class PaneTooltipPanel {
     }
 }
 
-/// Rex's tooltip body: the title, then the shortcut in a key cap.
+/// Rex's compact control tooltip: title + optional shortcut key cap.
 private struct PaneTooltipContent: View {
     let title: String
     let shortcut: String?
@@ -126,12 +158,12 @@ private struct PaneTooltipContent: View {
     var body: some View {
         HStack(spacing: 8) {
             Text(title)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
             if let shortcut {
                 Text(shortcut)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 5)
                     .frame(minHeight: 16)
@@ -140,12 +172,50 @@ private struct PaneTooltipContent: View {
             }
         }
         .padding(.leading, 9)
-        .padding(.trailing, shortcut == nil ? 9 : 4)
-        .frame(height: 25)
-        .frame(maxWidth: 520)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .windowBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+        .padding(.trailing, shortcut == nil ? 9 : 5)
+        .frame(height: 26)
+        .frame(maxWidth: 420)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .fixedSize()
+    }
+}
+
+/// Rex's frosted floating pane info tooltip (`title + status` on row 1, `cwd` on row 2).
+private struct PaneHeaderInfoTooltipContent: View {
+    let title: String
+    let status: String?
+    let cwd: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let status, !status.isEmpty {
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            if let cwd, !cwd.isEmpty {
+                Text(cwd)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 460, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
         .fixedSize()
     }
 }

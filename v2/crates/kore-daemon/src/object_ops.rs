@@ -12,20 +12,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kore_proto::object_model::{
     canonical_terminal_name, default_label, is_terminal_creator, ratio_is_valid, split_rect,
-    validate_label, ActiveWindowPayload, AnyId, BlockCloseRequest, BlockCloseResponse, BlockEntity,
-    BlockId, BlockRef, BlockSpec, CloseWindowRequest, CreatedWindow, ErrorCode, Event,
-    FloatBlockRequest, FocusDirection, FocusDirectionRequest, FocusPlace, FocusWindowRequest,
-    HostId, LabelPayload, LayerEntity, LayerId, LayerKind, LayerRequest, LayerResponse, LayerState,
-    LayoutSpec, MoveBlockRequest, MoveBlockResponse, MoveWindowRequest, NewBlockResponse,
-    NewLayerRequest, NewLayerResponse, NewSplitRequest, NewSplitResponse, NewWindowRequest,
-    NewWindowResponse, NodeId, ObjectModelStore, Rect, ResizeLayerRequest, ResizePaneRequest,
-    RestackLayerRequest, RevisionPayload, RevisionResponse, RpcError, ServerLimits,
-    SessionCreateRequest, SessionCreateResponse, SessionCreatedPayload, SessionEntity,
-    SessionEvent, SessionEventEnvelope, SessionId, SessionMoveRequest, SessionMovedPayload,
-    SessionRef, SessionSetLabelRequest, SessionSummary, SetBlockLabelRequest, SetLayerStateRequest,
-    SetWindowLabelRequest, Side, SplitDirection, SplitId, SwapBlocksRequest, TransferWindowRequest,
-    TransferWindowResponse, TreeNode, WindowEntity, WindowId, WindowLabelPayload, WindowRef,
-    WrapRequest, ZoomBlockRequest, ZoomBlockResponse, FULL_RECT, LABEL_MAX_CHARS, TERMINAL_CREATOR,
+    validate_label, validate_panel_config, ActiveWindowPayload, AnyId, BlockCloseRequest,
+    BlockCloseResponse, BlockConfigChangedPayload, BlockEntity, BlockId, BlockRef, BlockSpec,
+    CloseWindowRequest, CreatedWindow, ErrorCode, Event, FloatBlockRequest, FocusDirection,
+    FocusDirectionRequest, FocusPlace, FocusWindowRequest, HostId, LabelPayload, LayerEntity,
+    LayerId, LayerKind, LayerRequest, LayerResponse, LayerState, LayoutSpec, MoveBlockRequest,
+    MoveBlockResponse, MoveWindowRequest, NewBlockResponse, NewLayerRequest, NewLayerResponse,
+    NewSplitRequest, NewSplitResponse, NewWindowRequest, NewWindowResponse, NodeId,
+    ObjectModelStore, Rect, ResizeLayerRequest, ResizePaneRequest, RestackLayerRequest,
+    RevisionPayload, RevisionResponse, RpcError, ServerLimits, SessionCreateRequest,
+    SessionCreateResponse, SessionCreatedPayload, SessionEntity, SessionEvent,
+    SessionEventEnvelope, SessionId, SessionMoveRequest, SessionMovedPayload, SessionRef,
+    SessionSetLabelRequest, SessionSummary, SetBlockConfigRequest, SetBlockLabelRequest,
+    SetLayerStateRequest, SetWindowLabelRequest, Side, SplitDirection, SplitId, SwapBlocksRequest,
+    TransferWindowRequest, TransferWindowResponse, TreeNode, WindowEntity, WindowId, WindowLabelPayload,
+    WindowRef, WrapRequest, ZoomBlockRequest, ZoomBlockResponse, BROWSER_CREATOR, BROWSER_FLAVOR,
+    FILE_CREATOR, FILE_FLAVOR, FULL_RECT, LABEL_MAX_CHARS, PANEL_CREATOR, TERMINAL_CREATOR,
     TERMINAL_SHELL_FLAVOR,
 };
 
@@ -99,8 +101,9 @@ pub fn pick_auto_session_label(store: &ObjectModelStore) -> String {
     unreachable!()
 }
 
-/// Validate a supported block flavor (accepting Rex `com.superlogical.terminal*` aliases)
-/// and return `(canonical_creator_name, canonical_flavor, short_default_label)`.
+/// Validate a supported block flavor (accepting Rex `com.superlogical.terminal*` aliases,
+/// ergonomic shorthands `"terminal"` / `"file"` / `"browser"`, and extensible `"kore.panel.*"`
+/// / `"custom:*"` virtual panels) and return `(canonical_creator_name, canonical_flavor, short_default_label)`.
 pub fn validate_flavor(raw: &str) -> Result<(String, String, String), RpcError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -110,11 +113,42 @@ pub fn validate_flavor(raw: &str) -> Result<(String, String, String), RpcError> 
         ));
     }
     let canon = canonical_terminal_name(trimmed).into_owned();
-    if canon == TERMINAL_SHELL_FLAVOR {
+    if canon == TERMINAL_SHELL_FLAVOR || trimmed == "terminal" || trimmed == "shell" {
         return Ok((
             TERMINAL_CREATOR.to_string(),
             TERMINAL_SHELL_FLAVOR.to_string(),
             "shell".to_string(),
+        ));
+    }
+    if matches!(trimmed, "file" | "files" | "kore.file" | "kore.file.browser") {
+        return Ok((
+            FILE_CREATOR.to_string(),
+            FILE_FLAVOR.to_string(),
+            "file".to_string(),
+        ));
+    }
+    if matches!(trimmed, "browser" | "web" | "kore.browser" | "kore.browser.view") {
+        return Ok((
+            BROWSER_CREATOR.to_string(),
+            BROWSER_FLAVOR.to_string(),
+            "browser".to_string(),
+        ));
+    }
+    if let Some(custom_name) = trimmed
+        .strip_prefix("kore.panel.")
+        .or_else(|| trimmed.strip_prefix("custom:"))
+    {
+        let clean = custom_name.trim();
+        if clean.is_empty() || clean.chars().any(char::is_control) {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                format!("invalid custom panel flavor {raw:?}"),
+            ));
+        }
+        return Ok((
+            PANEL_CREATOR.to_string(),
+            trimmed.to_string(),
+            clean.to_string(),
         ));
     }
     if trimmed == crate::api::schema::TUNNEL_DIAL_FLAVOR || trimmed == "kore.tunnel.dial" {
@@ -156,6 +190,7 @@ pub struct PreparedBlock {
     pub node_id: NodeId,
     pub window_id: Option<WindowId>,
     pub options: Option<serde_json::Value>,
+    pub panel_config: Option<serde_json::Value>,
     pub created_at_ms: u64,
 }
 
@@ -171,19 +206,22 @@ impl PreparedBlock {
             node_id: Some(self.node_id),
             legacy_node_ip: None,
             options: self.options,
+            panel_config: self.panel_config,
             created_at_ms: self.created_at_ms,
             last_exit: None,
         }
     }
 }
 
-/// Prepare a single `BlockSpec` (validate flavor and label, mint UUIDv7 `BlockId`).
+/// Prepare a single `BlockSpec` (validate flavor, label, and `panel_config`; mint UUIDv7 `BlockId`).
 pub fn prepare_block_spec(
     spec: &BlockSpec,
     host_id: &HostId,
     node_id: &NodeId,
 ) -> Result<PreparedBlock, RpcError> {
     let (creator_name, flavor, default_short) = validate_flavor(&spec.flavor)?;
+    let panel_config = validate_panel_config(spec.panel_config.as_ref())
+        .map_err(|msg| RpcError::new(ErrorCode::BadRequest, msg))?;
     let block_id = mint_block_id();
     let label = match spec.label.as_deref() {
         Some(l) => {
@@ -205,6 +243,7 @@ pub fn prepare_block_spec(
         node_id: node_id.clone(),
         window_id: None,
         options: spec.options.clone(),
+        panel_config,
         created_at_ms: now_ms(),
     })
 }
@@ -1169,7 +1208,7 @@ pub fn op_new_window(
     req: &NewWindowRequest,
     prepared_blocks: Vec<PreparedBlock>,
 ) -> Result<OpOutput<NewWindowResponse>, RpcError> {
-    let layout = req.layout.as_ref().ok_or_else(|| {
+    let layout = req.resolved_layout().ok_or_else(|| {
         RpcError::new(ErrorCode::BadRequest, "session.new_window requires layout")
     })?;
     let sidx = session_idx(store, &req.session_id)?;
@@ -1183,7 +1222,7 @@ pub fn op_new_window(
     limits.check_panes(&window_id, 0, prepared_blocks.len())?;
 
     let block_ids: Vec<BlockId> = prepared_blocks.iter().map(|b| b.block_id.clone()).collect();
-    let (root, _) = compile_layout_tree(layout, &block_ids)?;
+    let (root, _) = compile_layout_tree(&layout, &block_ids)?;
     let first_block = block_ids.first().cloned();
     let wlabel = match req.window_label.as_deref() {
         Some(raw) => {
@@ -1850,9 +1889,12 @@ pub fn op_new_split(
     let (target_wid, widx, anchor_id) =
         validate_new_split_anchor(store, limits, held_blocks, req, prepared_blocks.len())?;
 
+    let layout = req.resolved_layout().ok_or_else(|| {
+        RpcError::new(ErrorCode::BadRequest, "session.new_split requires layout")
+    })?;
     let ratio = req.ratio.unwrap_or(0.5);
     let block_ids: Vec<BlockId> = prepared_blocks.iter().map(|b| b.block_id.clone()).collect();
-    let (new_subtree, inner_splits) = compile_layout_tree(&req.layout, &block_ids)?;
+    let (new_subtree, inner_splits) = compile_layout_tree(&layout, &block_ids)?;
     let outer_split_id = mint_split_id();
     let mut split_ids = Vec::with_capacity(1 + inner_splits.len());
     split_ids.push(outer_split_id.clone());
@@ -2605,6 +2647,94 @@ pub fn op_set_block_label(
     ))
 }
 
+/// `session.set_block_config`: update (replace or shallow-merge) a block's polymorphic `panel_config`.
+/// Emits `block_config_changed` (and `session_view_changed` with incremented revision for placed blocks).
+/// Returns `(output, is_detached)`.
+pub fn op_set_block_config(
+    store: &mut ObjectModelStore,
+    req: &SetBlockConfigRequest,
+) -> Result<(OpOutput<RevisionResponse>, bool), RpcError> {
+    let sidx = session_idx(store, &req.session_id)?;
+    let bidx = store
+        .blocks
+        .iter()
+        .position(|b| b.block_id == req.block_id && b.session_id == req.session_id)
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("no block {} in session {}", req.block_id, req.session_id),
+            )
+        })?;
+
+    let merge = req.merge.unwrap_or(false);
+    let next_config = if merge {
+        let patch = match req.panel_config.as_ref() {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Object(m)) => Some(m),
+            Some(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "panel_config must be a JSON object or null",
+                ));
+            }
+        };
+        let mut base = store.blocks[bidx]
+            .panel_config
+            .as_ref()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(patch_map) = patch {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    base.remove(k);
+                } else {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let candidate = (!base.is_empty()).then_some(serde_json::Value::Object(base));
+        validate_panel_config(candidate.as_ref())
+            .map_err(|msg| RpcError::new(ErrorCode::BadRequest, msg))?
+    } else {
+        validate_panel_config(req.panel_config.as_ref())
+            .map_err(|msg| RpcError::new(ErrorCode::BadRequest, msg))?
+    };
+
+    let is_detached = store.sessions[sidx].detached_block_ids.contains(&req.block_id);
+    let changed = store.blocks[bidx].panel_config != next_config;
+    store.blocks[bidx].panel_config = next_config.clone();
+
+    let sess = &mut store.sessions[sidx];
+    let mut events = Vec::new();
+    if changed {
+        events.push(sess_event(
+            &req.session_id,
+            SessionEvent::BlockConfigChanged(BlockConfigChangedPayload {
+                block_id: req.block_id.clone(),
+                panel_config: next_config,
+            }),
+        ));
+        if !is_detached {
+            sess.revision += 1;
+            events.push(sess_event(
+                &req.session_id,
+                SessionEvent::SessionViewChanged(RevisionPayload {
+                    revision: sess.revision,
+                }),
+            ));
+        }
+    }
+    Ok((
+        OpOutput::simple(
+            RevisionResponse {
+                revision: sess.revision,
+            },
+            events,
+        ),
+        is_detached,
+    ))
+}
+
 /// `block.close`: close a block by `block_id` or `window_id` (its focused block).
 /// Supports `keep_last` and `undoable` (placed blocks only).
 pub fn op_block_close(
@@ -3204,8 +3334,11 @@ pub fn op_new_layer(
     let (widx, rect) =
         validate_new_layer_target(store, limits, held_blocks, req, prepared_blocks.len())?;
 
+    let layout = req.resolved_layout().ok_or_else(|| {
+        RpcError::new(ErrorCode::BadRequest, "session.new_layer requires layout")
+    })?;
     let block_ids: Vec<BlockId> = prepared_blocks.iter().map(|b| b.block_id.clone()).collect();
-    let (root, _) = compile_layout_tree(&req.layout, &block_ids)?;
+    let (root, _) = compile_layout_tree(&layout, &block_ids)?;
     let first_block = block_ids.first().cloned();
     let layer_id = mint_layer_id();
 

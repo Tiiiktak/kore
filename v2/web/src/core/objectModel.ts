@@ -2,7 +2,14 @@
 // Hierarchy: Session -> Window -> Layer (tiled + floating) -> Pane -> Block + FocusHistory + UndoClose.
 
 import {
+  BROWSER_CREATOR,
+  CUSTOM_PANEL_CREATOR,
+  FILE_CREATOR,
+  FULL_RECT,
+  TERMINAL_CREATOR,
+  canonicalPanelFlavor,
   isTerminalCreator,
+  resolvePanelKind,
   type BlockEventPayload,
   type BlockListing,
   type BlockView,
@@ -12,9 +19,13 @@ import {
   type HostEntry,
   type LastExitPayload,
   type LayerView,
+  type PanelConfig,
+  type PanelFlavorInput,
+  type PanelKind,
   type ProgramStatusRecord,
   type ProgramStatusStateKind,
   type ProgressReportPayload,
+  type Rect,
   type SemanticPromptPayload,
   type ServerStatus,
   type SessionSummary,
@@ -990,6 +1001,18 @@ export function applyControlEvent(
           }
           break
         }
+        case 'block_config_changed': {
+          const bid = typeof inner.payload?.block_id === 'string' ? inner.payload.block_id : ''
+          const cfgRaw = inner.payload?.panel_config
+          const cfg =
+            cfgRaw && typeof cfgRaw === 'object' && !Array.isArray(cfgRaw)
+              ? (cfgRaw as PanelConfig)
+              : null
+          if (view && bid) {
+            next = updateBlockConfigInModel(next, sid, bid, cfg, false)
+          }
+          break
+        }
         case 'block_event': {
           const be = inner.payload as unknown as BlockEventPayload
           if (be?.block_id) {
@@ -1069,4 +1092,632 @@ export function groupBlocksByActivity(
     groups[key].sort((a, b) => b.updatedAt - a.updatedAt)
   }
   return groups
+}
+
+// ---------------------------------------------------------------------------
+// Polymorphic Panel Config & Local Fallback Helpers
+// ---------------------------------------------------------------------------
+
+export function isLocalVirtualId(id?: string | null): boolean {
+  return Boolean(id && id.startsWith('local:'))
+}
+
+export function updateBlockConfigInModel(
+  model: ObjectModelState,
+  sessionId: string,
+  blockId: string,
+  panelConfig: PanelConfig | null,
+  merge = false,
+): ObjectModelState {
+  const view = model.views[sessionId]
+  if (!view) return model
+  let changed = false
+
+  const nextWindows = view.windows.map((w) => {
+    let winChanged = false
+    const nextLayers = w.layers.map((l) => {
+      let layerChanged = false
+      const nextBlocks = l.blocks.map((b) => {
+        if (b.block_id !== blockId) return b
+        layerChanged = true
+        let nextCfg: PanelConfig | undefined
+        if (panelConfig === null) {
+          nextCfg = undefined
+        } else if (merge) {
+          const merged: PanelConfig = { ...(b.panel_config ?? {}), ...panelConfig }
+          for (const [k, v] of Object.entries(merged)) {
+            if (v === undefined || v === null || v === '') delete merged[k]
+          }
+          nextCfg = Object.keys(merged).length > 0 ? merged : undefined
+        } else {
+          const cleaned: PanelConfig = {}
+          for (const [k, v] of Object.entries(panelConfig)) {
+            if (v !== undefined && v !== null && v !== '') cleaned[k] = v
+          }
+          nextCfg = Object.keys(cleaned).length > 0 ? cleaned : undefined
+        }
+        return { ...b, panel_config: nextCfg }
+      })
+      if (!layerChanged) return l
+      winChanged = true
+      return { ...l, blocks: nextBlocks }
+    })
+    if (!winChanged) return w
+    changed = true
+    return { ...w, layers: nextLayers }
+  })
+
+  if (!changed) return model
+  return {
+    ...model,
+    views: {
+      ...model.views,
+      [sessionId]: { ...view, windows: nextWindows },
+    },
+  }
+}
+
+function makePolymorphicBlockView(opts: {
+  blockId: string
+  flavor: PanelFlavorInput
+  label?: string
+  panelConfig?: PanelConfig
+  hostId?: string
+}): BlockView {
+  const kind = resolvePanelKind({ flavor: opts.flavor })
+  const creator_name =
+    kind === 'file'
+      ? FILE_CREATOR
+      : kind === 'browser'
+        ? BROWSER_CREATOR
+        : kind === 'terminal'
+          ? TERMINAL_CREATOR
+          : CUSTOM_PANEL_CREATOR
+  return {
+    block_id: opts.blockId,
+    label:
+      opts.label ||
+      (kind === 'file'
+        ? opts.panelConfig?.path || 'Files'
+        : kind === 'browser'
+          ? opts.panelConfig?.url || 'Browser'
+          : 'Panel'),
+    creator_name,
+    flavor: canonicalPanelFlavor(opts.flavor),
+    panel_config: opts.panelConfig,
+    host_id: opts.hostId,
+    reachable: true,
+  }
+}
+
+function splitViewLayoutNode(
+  node: ViewLayoutNode,
+  anchorBlockId: string,
+  newBlockId: string,
+  direction: SplitDirection,
+  splitId: string,
+): { node: ViewLayoutNode; inserted: boolean } {
+  if (node.block_id) {
+    if (node.block_id !== anchorBlockId) return { node, inserted: false }
+    const [x, y, w, h] = node.rect
+    const beforeRect: Rect =
+      direction === 'horizontal' ? [x, y, w / 2, h] : [x, y, w, h / 2]
+    const afterRect: Rect =
+      direction === 'horizontal' ? [x + w / 2, y, w / 2, h] : [x, y + h / 2, w, h / 2]
+    return {
+      inserted: true,
+      node: {
+        rect: node.rect,
+        split: {
+          split_id: splitId,
+          direction,
+          ratio: 0.5,
+          before: { rect: beforeRect, block_id: anchorBlockId },
+          after: { rect: afterRect, block_id: newBlockId },
+        },
+      },
+    }
+  }
+  if (!node.split) return { node, inserted: false }
+  const left = splitViewLayoutNode(node.split.before, anchorBlockId, newBlockId, direction, splitId)
+  if (left.inserted) {
+    return {
+      inserted: true,
+      node: { ...node, split: { ...node.split, before: left.node } },
+    }
+  }
+  const right = splitViewLayoutNode(node.split.after, anchorBlockId, newBlockId, direction, splitId)
+  if (right.inserted) {
+    return {
+      inserted: true,
+      node: { ...node, split: { ...node.split, after: right.node } },
+    }
+  }
+  return { node, inserted: false }
+}
+
+function removeBlockFromViewLayout(
+  node: ViewLayoutNode | null,
+  blockId: string,
+): ViewLayoutNode | null {
+  if (!node) return null
+  if (node.block_id) {
+    return node.block_id === blockId ? null : node
+  }
+  if (!node.split) return node
+  const before = removeBlockFromViewLayout(node.split.before, blockId)
+  const after = removeBlockFromViewLayout(node.split.after, blockId)
+  if (!before && !after) return null
+  if (!before) return { ...after!, rect: node.rect }
+  if (!after) return { ...before, rect: node.rect }
+  if (before === node.split.before && after === node.split.after) return node
+  return { ...node, split: { ...node.split, before, after } }
+}
+
+/**
+ * Fallback for legacy daemons that do not yet support non-terminal flavors:
+ * inserts a client-virtual polymorphic Tab directly into the active v2.1 SessionView.
+ */
+export function insertLocalPolymorphicWindow(
+  model: ObjectModelState,
+  opts: {
+    sessionId?: string
+    windowId: string
+    blockId: string
+    layerId: string
+    flavor: PanelFlavorInput
+    label?: string
+    panelConfig?: PanelConfig
+    hostId?: string
+  },
+): ObjectModelState {
+  const sid = opts.sessionId ?? getActiveSessionView(model)?.session_id ?? 'local:session:default'
+  const block = makePolymorphicBlockView(opts)
+  const newWin: WindowView = {
+    window_id: opts.windowId,
+    label: block.label,
+    focused_block_id: opts.blockId,
+    layers: [
+      {
+        layer_id: opts.layerId,
+        kind: 'tiled',
+        bounds: FULL_RECT,
+        layout: { rect: FULL_RECT, block_id: opts.blockId },
+        blocks: [block],
+      },
+    ],
+  }
+  const existingView = model.views[sid]
+  const nextView: SessionView = existingView
+    ? {
+        ...existingView,
+        active_window_id: newWin.window_id,
+        windows: [...existingView.windows, newWin],
+      }
+    : {
+        revision: 0,
+        session_id: sid,
+        label: 'default',
+        active_window_id: newWin.window_id,
+        windows: [newWin],
+      }
+  const hasSession = model.sessions.some((s) => s.session_id === sid)
+  return {
+    ...model,
+    activeSessionId: sid,
+    sessions: hasSession ? model.sessions : [...model.sessions, { session_id: sid, label: nextView.label }],
+    views: { ...model.views, [sid]: nextView },
+  }
+}
+
+/**
+ * Fallback for legacy daemons: splits the anchor block inside the active Tab's SplitTree
+ * with a client-virtual polymorphic panel (`file` / `browser`).
+ */
+export function splitWithLocalPolymorphicBlock(
+  model: ObjectModelState,
+  opts: {
+    sessionId: string
+    windowId: string
+    anchorBlockId?: string
+    blockId: string
+    splitId: string
+    direction: SplitDirection
+    flavor: PanelFlavorInput
+    label?: string
+    panelConfig?: PanelConfig
+    hostId?: string
+  },
+): ObjectModelState {
+  const view = model.views[opts.sessionId]
+  if (!view) return model
+  const block = makePolymorphicBlockView(opts)
+
+  const nextWindows = view.windows.map((w) => {
+    if (w.window_id !== opts.windowId) return w
+    const tiled = getTiledLayer(w)
+    if (!tiled) return w
+    const anchor = opts.anchorBlockId || w.focused_block_id || tiled.blocks[0]?.block_id
+    let nextLayout: ViewLayoutNode
+    if (tiled.layout && anchor) {
+      const res = splitViewLayoutNode(tiled.layout, anchor, opts.blockId, opts.direction, opts.splitId)
+      nextLayout = res.inserted
+        ? res.node
+        : {
+            rect: FULL_RECT,
+            split: {
+              split_id: opts.splitId,
+              direction: opts.direction,
+              ratio: 0.5,
+              before: tiled.layout,
+              after: { rect: FULL_RECT, block_id: opts.blockId },
+            },
+          }
+    } else {
+      nextLayout = { rect: FULL_RECT, block_id: opts.blockId }
+    }
+    return {
+      ...w,
+      focused_block_id: opts.blockId,
+      layers: w.layers.map((l) =>
+        l.layer_id === tiled.layer_id
+          ? { ...l, layout: nextLayout, blocks: [...l.blocks, block] }
+          : l,
+      ),
+    }
+  })
+
+  return {
+    ...model,
+    activeSessionId: opts.sessionId,
+    views: {
+      ...model.views,
+      [opts.sessionId]: { ...view, active_window_id: opts.windowId, windows: nextWindows },
+    },
+  }
+}
+
+export function addLocalFloatingPolymorphicBlock(
+  model: ObjectModelState,
+  opts: {
+    sessionId: string
+    windowId: string
+    layerId: string
+    blockId: string
+    bounds: Rect
+    flavor: PanelFlavorInput
+    label?: string
+    panelConfig?: PanelConfig
+    hostId?: string
+  },
+): ObjectModelState {
+  const view = model.views[opts.sessionId]
+  if (!view) return model
+  const block = makePolymorphicBlockView(opts)
+  const floatLayer: LayerView = {
+    layer_id: opts.layerId,
+    kind: 'floating',
+    bounds: opts.bounds,
+    layout: { rect: opts.bounds, block_id: opts.blockId },
+    blocks: [block],
+    state: 'normal',
+  }
+  const nextWindows = view.windows.map((w) =>
+    w.window_id === opts.windowId
+      ? { ...w, focused_block_id: opts.blockId, layers: [...w.layers, floatLayer] }
+      : w,
+  )
+  return {
+    ...model,
+    activeSessionId: opts.sessionId,
+    views: {
+      ...model.views,
+      [opts.sessionId]: { ...view, active_window_id: opts.windowId, windows: nextWindows },
+    },
+  }
+}
+
+export function closeLocalBlockInModel(
+  model: ObjectModelState,
+  sessionId: string,
+  blockId: string,
+): ObjectModelState {
+  const view = model.views[sessionId]
+  if (!view) return model
+
+  const nextWindows: WindowView[] = []
+  for (const w of view.windows) {
+    const hasBlock = w.layers.some((l) => l.blocks.some((b) => b.block_id === blockId))
+    if (!hasBlock) {
+      nextWindows.push(w)
+      continue
+    }
+    const nextLayers: LayerView[] = []
+    for (const l of w.layers) {
+      const remainingBlocks = l.blocks.filter((b) => b.block_id !== blockId)
+      if (l.kind === 'floating' && remainingBlocks.length === 0) continue
+      const nextLayout = l.layout ? removeBlockFromViewLayout(l.layout, blockId) : null
+      nextLayers.push({ ...l, layout: nextLayout, blocks: remainingBlocks })
+    }
+    const remainingIds = nextLayers.flatMap((l) => l.blocks.map((b) => b.block_id))
+    if (remainingIds.length === 0 && isLocalVirtualId(w.window_id)) {
+      continue
+    }
+    nextWindows.push({
+      ...w,
+      focused_block_id:
+        w.focused_block_id === blockId ? remainingIds[0] ?? null : w.focused_block_id,
+      zoomed_block_id: w.zoomed_block_id === blockId ? null : w.zoomed_block_id,
+      tiled_zoomed_block_id: w.tiled_zoomed_block_id === blockId ? null : w.tiled_zoomed_block_id,
+      layers: nextLayers,
+    })
+  }
+
+  const nextActiveWin =
+    view.active_window_id && nextWindows.some((w) => w.window_id === view.active_window_id)
+      ? view.active_window_id
+      : nextWindows[0]?.window_id ?? null
+
+  return {
+    ...model,
+    views: {
+      ...model.views,
+      [sessionId]: { ...view, active_window_id: nextActiveWin, windows: nextWindows },
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unified 4-Level Hierarchy Selectors:
+// Host Node -> Session (Project) -> Tab (Window) -> Panel (Block)
+// ---------------------------------------------------------------------------
+
+export interface HostNodeGroup {
+  /** Stable identifier for this Host Node row. */
+  nodeKey: string
+  /** Friendly display name for the node. */
+  label: string
+  /** Secondary subtitle (host/endpoint/IP). */
+  subtitle?: string
+  /** Whether this is the primary connected daemon node. */
+  isLocal: boolean
+  /** Live reachability / connection state. */
+  status: 'online' | 'connecting' | 'offline'
+  /** Target host parameter to pass to `createSession({ host })` when creating on this node. */
+  targetHost?: string
+  /** If this entry represents another saved ServerProfile (not currently active). */
+  profileId?: string
+  /** Sessions (Projects) grouped under this Host Node. */
+  sessions: SessionSummary[]
+}
+
+export interface TabPanelDescriptor {
+  blockId: string
+  kind: PanelKind
+  flavor: string
+  program: string
+  label: string
+  focused: boolean
+  isFloating: boolean
+  activityState: ProgramStatusStateKind
+}
+
+function sessionPrimaryRemoteHostId(
+  view: SessionView | undefined,
+  model: Pick<ObjectModelState, 'hosts' | 'serverStatus'>,
+): string | null {
+  if (!view) return null
+  const localHostId = model.serverStatus?.host_id
+  const localNodeId = model.serverStatus?.node_id
+  const counts = new Map<string, number>()
+
+  for (const win of view.windows) {
+    for (const layer of win.layers) {
+      for (const b of layer.blocks) {
+        const nid = b.node_id?.trim() || ''
+        const hid = b.host_id?.trim() || ''
+        if (!nid && !hid) continue
+        if ((localHostId && hid === localHostId) || (localNodeId && nid === localNodeId)) continue
+        const key = nid || hid
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+    }
+  }
+  if (counts.size === 0) return null
+  let bestKey: string | null = null
+  let bestCount = 0
+  for (const [k, c] of counts.entries()) {
+    if (c > bestCount) {
+      bestKey = k
+      bestCount = c
+    }
+  }
+  return bestKey
+}
+
+/**
+ * Group v2.1 Sessions visibly under their Host Nodes (`Host Node -> Session -> Tab -> Panel`).
+ * Includes the primary connected Host Node, any federated peer nodes, and inactive saved ServerProfiles.
+ */
+export function groupSessionsByHostNode(opts: {
+  model: ObjectModelState
+  localLabel: string
+  localSubtitle?: string
+  localStatus: 'online' | 'connecting' | 'offline'
+  savedProfiles?: Array<{ id: string; name: string; baseUrl: string }>
+  activeProfileId?: string | null
+  searchQuery?: string
+}): HostNodeGroup[] {
+  const { model, localLabel, localSubtitle, localStatus } = opts
+  const q = (opts.searchQuery || '').trim().toLowerCase()
+  const localHostId = model.serverStatus?.host_id
+  const localNodeId = model.serverStatus?.node_id
+
+  const matchesSearch = (s: SessionSummary, nodeLabel: string): boolean => {
+    if (!q) return true
+    if (nodeLabel.toLowerCase().includes(q)) return true
+    if ((s.label || s.session_id).toLowerCase().includes(q)) return true
+    const view = model.views[s.session_id]
+    if (!view) return false
+    return view.windows.some(
+      (w) =>
+        (w.label || '').toLowerCase().includes(q) ||
+        w.layers.some((l) =>
+          l.blocks.some((b) => {
+            const meta = model.blockMeta[b.block_id]
+            const cfgPath = typeof b.panel_config?.path === 'string' ? b.panel_config.path : ''
+            const cfgUrl = typeof b.panel_config?.url === 'string' ? b.panel_config.url : ''
+            return `${b.label} ${b.flavor || ''} ${meta?.title || ''} ${meta?.pwd || ''} ${cfgPath} ${cfgUrl}`
+              .toLowerCase()
+              .includes(q)
+          }),
+        ),
+    )
+  }
+
+  const localGroup: HostNodeGroup = {
+    nodeKey: `local:${localNodeId || localHostId || 'self'}`,
+    label: localLabel || 'Local',
+    subtitle: localSubtitle,
+    isLocal: true,
+    status: localStatus,
+    targetHost: undefined,
+    sessions: [],
+  }
+
+  const remoteByKey = new Map<string, HostNodeGroup>()
+
+  // Seed configured federated peer hosts (excluding local)
+  for (const h of model.hosts) {
+    const nid = h.node_id?.trim() || ''
+    const hid = h.host_id?.trim() || ''
+    if ((localNodeId && nid === localNodeId) || (localHostId && hid === localHostId)) continue
+    const key = nid || hid || h.id || h.label
+    if (!key || remoteByKey.has(key)) continue
+    const reachOverride =
+      (nid && nid in model.hostReachability ? model.hostReachability[nid] : undefined) ??
+      (hid && hid in model.hostReachability ? model.hostReachability[hid] : undefined)
+    const online = reachOverride !== undefined ? reachOverride : h.online !== false
+    remoteByKey.set(key, {
+      nodeKey: `remote:${key}`,
+      label: h.label || hid || nid || key,
+      subtitle: h.endpoints?.[0]?.replace(/^https?:\/\//, ''),
+      isLocal: false,
+      status: online ? 'online' : 'offline',
+      targetHost: nid || hid || h.label,
+      sessions: [],
+    })
+  }
+
+  // Place each Session under its Host Node
+  for (const sess of model.sessions) {
+    const view = model.views[sess.session_id]
+    const remoteKey = sessionPrimaryRemoteHostId(view, model)
+    if (remoteKey) {
+      let group = remoteByKey.get(remoteKey)
+      if (!group) {
+        const reach =
+          remoteKey in model.hostReachability ? model.hostReachability[remoteKey] : true
+        group = {
+          nodeKey: `remote:${remoteKey}`,
+          label: remoteKey,
+          isLocal: false,
+          status: reach ? 'online' : 'offline',
+          targetHost: remoteKey,
+          sessions: [],
+        }
+        remoteByKey.set(remoteKey, group)
+      }
+      if (matchesSearch(sess, group.label)) {
+        group.sessions.push(sess)
+      }
+    } else if (matchesSearch(sess, localGroup.label)) {
+      localGroup.sessions.push(sess)
+    }
+  }
+
+  const out: HostNodeGroup[] = []
+  if (!q || localGroup.sessions.length > 0 || localGroup.label.toLowerCase().includes(q)) {
+    out.push(localGroup)
+  }
+
+  for (const group of remoteByKey.values()) {
+    if (!q || group.sessions.length > 0 || group.label.toLowerCase().includes(q)) {
+      out.push(group)
+    }
+  }
+
+  // Append other saved ServerProfiles as quick-switchable Host Nodes right in the tree
+  if (opts.savedProfiles) {
+    for (const prof of opts.savedProfiles) {
+      if (prof.id === opts.activeProfileId) continue
+      if (q && !`${prof.name} ${prof.baseUrl}`.toLowerCase().includes(q)) continue
+      out.push({
+        nodeKey: `profile:${prof.id}`,
+        label: prof.name,
+        subtitle: prof.baseUrl.replace(/^https?:\/\//, '').replace(/\/+$/, ''),
+        isLocal: false,
+        status: 'offline',
+        profileId: prof.id,
+        sessions: [],
+      })
+    }
+  }
+
+  return out
+}
+
+/**
+ * Extract ordered panel descriptors for a Tab (Window) so the sidebar can render
+ * stacked overlapping multi-panel icons (Terminal / Agent / File / Browser) with
+ * dynamic focus/hover z-order.
+ */
+export function describeWindowPanels(
+  win: WindowView,
+  blockMeta: Record<string, BlockRuntimeMeta>,
+  providerByBlockId?: Map<string, string>,
+): TabPanelDescriptor[] {
+  const byId = new Map<string, { block: BlockView; isFloating: boolean }>()
+  for (const layer of win.layers) {
+    for (const b of layer.blocks) {
+      byId.set(b.block_id, { block: b, isFloating: layer.kind === 'floating' })
+    }
+  }
+  const orderedIds = getWindowBlockIds(win)
+  const seen = new Set<string>()
+  const descriptors: TabPanelDescriptor[] = []
+
+  for (const bid of orderedIds) {
+    if (seen.has(bid)) continue
+    seen.add(bid)
+    const entry = byId.get(bid)
+    if (!entry) continue
+    const { block, isFloating } = entry
+    const kind = resolvePanelKind(block)
+    const meta = blockMeta[bid]
+    const program =
+      kind === 'terminal'
+        ? meta?.primaryStatus?.effective_app ||
+          meta?.primaryStatus?.app ||
+          providerByBlockId?.get(bid) ||
+          'shell'
+        : kind
+    const label =
+      kind === 'file'
+        ? block.label || (typeof block.panel_config?.path === 'string' ? block.panel_config.path : 'Files')
+        : kind === 'browser'
+          ? block.label || (typeof block.panel_config?.url === 'string' ? block.panel_config.url : 'Browser')
+          : meta?.title?.trim() || block.label?.trim() || bid.slice(0, 12)
+    descriptors.push({
+      blockId: bid,
+      kind,
+      flavor: block.flavor || canonicalPanelFlavor(kind),
+      program,
+      label,
+      focused: win.focused_block_id === bid,
+      isFloating,
+      activityState: meta?.activityState ?? 'idle',
+    })
+  }
+  return descriptors
 }

@@ -213,6 +213,7 @@ fn mock_block(host_id: &HostId, node_id: &NodeId, tag: usize) -> PreparedBlock {
         node_id: node_id.clone(),
         window_id: None,
         options: None,
+        panel_config: None,
         created_at_ms: now_ms(),
     }
 }
@@ -287,6 +288,9 @@ fn prop_object_model_and_focus_history_invariants() {
                         idempotency_key: None,
                         layout: Some(LayoutSpec::block(TERMINAL_SHELL_FLAVOR)),
                         window_label: Some(format!("w-{step}")),
+                        flavor: None,
+                        panel_config: None,
+                        label: None,
                     };
                     op_new_window(&mut store, &limits, held_count, &req, vec![mock_block(&hid, &nid, step)])
                         .ok()
@@ -368,11 +372,14 @@ fn prop_object_model_and_focus_history_invariants() {
                         anchor_id: None,
                         direction: dir,
                         side,
-                        layout: LayoutSpec::block(TERMINAL_SHELL_FLAVOR),
+                        layout: Some(LayoutSpec::block(TERMINAL_SHELL_FLAVOR)),
                         ratio: Some(0.4),
                         focus: Some(rng.bool()),
                         idempotency_key: None,
                         window_id: None,
+                        flavor: None,
+                        panel_config: None,
+                        label: None,
                     };
                     op_new_split(&mut store, &limits, held_count, &req, vec![mock_block(&hid, &nid, step)])
                         .ok()
@@ -508,10 +515,13 @@ fn prop_object_model_and_focus_history_invariants() {
                     let req = NewLayerRequest {
                         session_id: sid,
                         bounds: BoundsInput::Array([0.1, 0.1, 0.5, 0.5]),
-                        layout: LayoutSpec::block(TERMINAL_SHELL_FLAVOR),
+                        layout: Some(LayoutSpec::block(TERMINAL_SHELL_FLAVOR)),
                         focus: Some(rng.bool()),
                         idempotency_key: None,
                         window_id: None,
+                        flavor: None,
+                        panel_config: None,
+                        label: None,
                     };
                     op_new_layer(&mut store, &limits, held_count, &req, vec![mock_block(&hid, &nid, step)])
                         .ok()

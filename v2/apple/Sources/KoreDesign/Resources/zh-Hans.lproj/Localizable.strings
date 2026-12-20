@@ -1,0 +1,55 @@
+/* Core shared strings for Kore (Simplified Chinese) */
+
+"app.name" = "Kore";
+"app.tagline" = "多机终端与 Agent 协作工作台";
+
+/* Language Picker */
+"language.label" = "语言";
+"language.system" = "跟随系统";
+"language.zhHans" = "简体中文";
+"language.en" = "English";
+"language.instantNote" = "切换后立即在所有窗口生效，无需重启应用。";
+
+/* Common Actions */
+"common.ok" = "好";
+"common.cancel" = "取消";
+"common.save" = "保存";
+"common.delete" = "删除";
+"common.remove" = "移除";
+"common.close" = "关闭";
+"common.done" = "完成";
+"common.edit" = "编辑";
+"common.add" = "添加";
+"common.copy" = "复制";
+"common.copied" = "已复制";
+"common.refresh" = "刷新";
+"common.retry" = "重试";
+"common.connect" = "连接";
+"common.disconnect" = "断开连接";
+"common.search" = "搜索";
+"common.reset" = "重置";
+"common.undo" = "撤销";
+
+/* Connection & Host Status */
+"status.connected" = "已连接";
+"status.connecting" = "正在连接…";
+"status.reconnecting" = "正在重连…";
+"status.disconnected" = "未连接";
+"status.offline" = "离线";
+"status.online" = "在线";
+"status.running" = "运行中";
+"status.idle" = "空闲";
+"status.busy" = "工作中";
+"status.blocked" = "已阻塞";
+"status.attention" = "需关注";
+"status.latencyMs" = "%d ms";
+
+/* Terminal Status */
+"terminal.waitingForOutput" = "等待输出";
+"terminal.scrollToBottomCount" = "回到底部（%d 行）";
+"terminal.pendingInputs" = "待确认输入：%d";
+
+/* Local Storage & Credentials */
+"hosts.storage.macosLocalNote" = "主机配置与令牌以仅当前用户可读（0600）的本地文件保存，不会弹出 macOS 钥匙串密码提示。";
+"hosts.storage.iosKeychainNote" = "仅安全保存在此设备的钥匙串中。";
+"hosts.error.readTokenFailed" = "无法读取已保存的主机令牌：%@";

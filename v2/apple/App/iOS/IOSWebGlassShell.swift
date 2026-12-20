@@ -591,17 +591,17 @@ struct IOSNewTerminalSheet: View {
                     .koreGlassButton(tint: Color(koreHex: KorePalette.ctaFill), prominent: true)
                     .disabled(launching || !model.connected)
 
-                    // Quick Utility Launchers (Files Explorer & Preview Browser)
+                    // Quick Polymorphic Panel Launchers (Files Panel & Browser Panel)
                     HStack(spacing: 10) {
                         Button {
                             let targetPath = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
                             dismiss()
-                            shell.openFiles(path: targetPath.isEmpty ? "~" : targetPath)
+                            shell.openFiles(path: targetPath.isEmpty ? "~" : targetPath, in: model, asNewTab: true)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "folder")
                                     .font(.system(size: 13, weight: .medium))
-                                Text("打开文件浏览器")
+                                Text(ShellL10n.tr("panel.action.new_tab_file"))
                                     .font(.system(size: 13, weight: .medium))
                             }
                             .foregroundStyle(theme.primaryText)
@@ -615,12 +615,12 @@ struct IOSNewTerminalSheet: View {
 
                         Button {
                             dismiss()
-                            shell.openBrowser()
+                            shell.openBrowser(in: model, asNewTab: true)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "globe")
                                     .font(.system(size: 13, weight: .medium))
-                                Text("打开预览浏览器")
+                                Text(ShellL10n.tr("panel.action.new_tab_browser"))
                                     .font(.system(size: 13, weight: .medium))
                             }
                             .foregroundStyle(theme.primaryText)
@@ -739,24 +739,6 @@ struct IOSWebGlassHomeView: View {
                         }
                     }
                 )
-            case .files:
-                RemoteFilesView(
-                    initialPath: shell.filesInitialPath,
-                    onOpenTerminalAtPath: { path in
-                        Task {
-                            if await model.launchTerminal(cwd: path), let bid = model.selectedBlock {
-                                shell.mobileHomeTab = .projects
-                                onSelectBlock(bid)
-                            }
-                        }
-                    },
-                    onClose: { shell.mobileHomeTab = .projects }
-                )
-            case .browser:
-                EmbeddedBrowserView(
-                    initialURL: shell.browserInitialURL,
-                    onClose: { shell.mobileHomeTab = .projects }
-                )
             case .projects:
                 projectsTabBody
             }
@@ -780,15 +762,13 @@ struct IOSWebGlassHomeView: View {
                     KoreLogoMark(size: 22)
 
                     HStack(spacing: 2) {
-                        homeSegment(.projects, title: "项目", showDot: false)
-                        homeSegment(.overview, title: "总览", showDot: needsAttention || doneSomewhere)
-                        homeSegment(.files, title: "文件", showDot: false)
-                        homeSegment(.browser, title: "浏览", showDot: false)
+                        homeSegment(.projects, title: ShellL10n.tr("ios.home.projects"), showDot: false)
+                        homeSegment(.overview, title: ShellL10n.tr("ios.home.overview"), showDot: needsAttention || doneSomewhere)
                     }
                     .padding(2.5)
                     .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
 
-                    Spacer(minLength: 2)
+                    Spacer(minLength: 0)
 
                     Button {
                         Task {
@@ -844,18 +824,18 @@ struct IOSWebGlassHomeView: View {
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 38)
-                .koreGlassSurface(.regular, in: Capsule())
+                .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
+                .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
 
                 HStack(spacing: 8) {
-                    KoreGlassContainer(spacing: 2) {
-                        HStack(spacing: 2) {
-                            modePill(.workspace, label: "工作区", badge: false)
-                            modePill(.activity, label: "活动", badge: needsAttention)
-                            modePill(.project, label: "项目", badge: false)
-                        }
-                        .padding(3)
-                        .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
+                    HStack(spacing: 2) {
+                        modePill(.workspace, label: ShellL10n.tr("sidebar.mode.workspace"), badge: false)
+                        modePill(.activity, label: ShellL10n.tr("sidebar.mode.activity"), badge: needsAttention)
+                        modePill(.project, label: ShellL10n.tr("sidebar.mode.project"), badge: false)
                     }
+                    .padding(3)
+                    .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
+
                     Spacer()
                     Button {
                         pinPathText = "~"
@@ -865,10 +845,10 @@ struct IOSWebGlassHomeView: View {
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(theme.secondaryText)
                             .frame(width: 32, height: 32)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .koreGlassSurface(.interactive(), in: Circle())
                 }
             }
             .padding(.horizontal, 16)
@@ -909,24 +889,31 @@ struct IOSWebGlassHomeView: View {
                 shell.mobileHomeTab = tab
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 2.5) {
                 Text(title)
                     .font(.system(size: 12, weight: active ? .semibold : .medium))
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if showDot {
                     Circle()
                         .fill(needsAttention ? Color.orange : Color.green)
-                        .frame(width: 5, height: 5)
+                        .frame(width: 4.5, height: 4.5)
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 7)
             .frame(height: 27)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+            .background {
+                if active {
+                    Capsule()
+                        .fill(ShellColors.selectedRow(colorScheme))
+                        .overlay(Capsule().strokeBorder(ShellColors.selectedRowBorder(colorScheme), lineWidth: 0.5))
+                        .matchedGeometryEffect(id: "ios-home-active", in: homeNS)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(active ? .regular : .identity, in: Capsule())
-        .koreGlassID("ios-home-\(title)", in: homeNS)
     }
 
     private func modePill(_ mode: IOSSceneShellState.SidebarMode, label: String, badge: Bool) -> some View {
@@ -939,6 +926,8 @@ struct IOSWebGlassHomeView: View {
             HStack(spacing: 4) {
                 Text(label)
                     .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 if badge {
                     Circle().fill(Color.orange).frame(width: 5, height: 5)
                 }
@@ -946,11 +935,17 @@ struct IOSWebGlassHomeView: View {
             .padding(.horizontal, 11)
             .frame(height: 26)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+            .background {
+                if active {
+                    Capsule()
+                        .fill(ShellColors.selectedRow(colorScheme))
+                        .overlay(Capsule().strokeBorder(ShellColors.selectedRowBorder(colorScheme), lineWidth: 0.5))
+                        .matchedGeometryEffect(id: "ios-mode-active", in: modeNS)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(active ? .regular : .identity, in: Capsule())
-        .koreGlassID("ios-mode-\(mode.rawValue)", in: modeNS)
     }
 }
 
@@ -1123,12 +1118,10 @@ struct IOSWebGlassSidebarView: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 7)
 
-            // Compact Top Navigation Strip: 总览 · 文件 · 浏览器 (calm non-glass controls)
+            // Compact Top Strip: Overview + Polymorphic Panel Triggers (Files Panel / Browser Panel)
             let isOverview = isDrawer ? (shell.mobileHomeTab == .overview && shell.navigationPath.isEmpty) : (shell.mainView == .overview)
-            let isFiles = isDrawer ? (shell.mobileHomeTab == .files && shell.navigationPath.isEmpty) : (shell.mainView == .files)
-            let isBrowser = isDrawer ? (shell.mobileHomeTab == .browser && shell.navigationPath.isEmpty) : (shell.mainView == .browser)
             HStack(spacing: 4) {
-                sidebarNavButton(title: "总览", symbol: "square.grid.2x2", active: isOverview, alertDot: needsAttention ? .orange : (doneSomewhere ? .green : nil)) {
+                sidebarNavButton(title: ShellL10n.tr("sidebar.nav.overview"), symbol: "square.grid.2x2", active: isOverview, alertDot: needsAttention ? .orange : (doneSomewhere ? .green : nil)) {
                     withAnimation(.easeOut(duration: 0.16)) {
                         if isDrawer {
                             shell.mobileHomeTab = .overview
@@ -1139,21 +1132,13 @@ struct IOSWebGlassSidebarView: View {
                         }
                     }
                 }
-                sidebarNavButton(title: "文件", symbol: "folder", active: isFiles, alertDot: nil) {
+                sidebarNavButton(title: ShellL10n.tr("sidebar.nav.files"), symbol: "folder", active: false, alertDot: nil) {
                     let cwd = selectedBlockID.flatMap { IOSBlockPresentation.abbreviatedCwd(model.block($0)) }
-                    if isFiles && !isDrawer {
-                        shell.mainView = .workspace
-                    } else {
-                        shell.openFiles(path: cwd)
-                    }
+                    shell.openFiles(path: cwd, in: model)
                 }
                 .disabled(!model.connected)
-                sidebarNavButton(title: "浏览器", symbol: "globe", active: isBrowser, alertDot: nil) {
-                    if isBrowser && !isDrawer {
-                        shell.mainView = .workspace
-                    } else {
-                        shell.openBrowser()
-                    }
+                sidebarNavButton(title: ShellL10n.tr("sidebar.nav.browser"), symbol: "globe", active: false, alertDot: nil) {
+                    shell.openBrowser(in: model)
                 }
                 .disabled(!model.connected)
             }
@@ -1729,7 +1714,7 @@ struct IOSOverviewDashboardView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     // Live `/api/v2/sysinfo` Host Telemetry Card
                     LiveWorkspaceTelemetryCard(
-                        layoutMode: compact ? .compact : .wide,
+                        layoutMode: compact ? .compact : .automatic,
                         onNewTerminal: {
                             shell.newTerminalDefaultCwd = nil
                             shell.showNewTerminalSheet = true
@@ -1788,15 +1773,13 @@ struct IOSOverviewDashboardView: View {
             HStack(spacing: 6) {
                 KoreLogoMark(size: 22)
                 HStack(spacing: 2) {
-                    compactNavPill("项目", active: false) { onSwitchToProjects?() }
-                    compactNavPill("总览", active: true) {}
-                    compactNavPill("文件", active: false) { shell.openFiles() }
-                    compactNavPill("浏览", active: false) { shell.openBrowser() }
+                    compactNavPill(ShellL10n.tr("ios.home.projects"), active: false) { onSwitchToProjects?() }
+                    compactNavPill(ShellL10n.tr("ios.home.overview"), active: true) {}
                 }
                 .padding(2.5)
                 .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
 
-                Spacer(minLength: 2)
+                Spacer(minLength: 0)
 
                 Button {
                     Task {
@@ -1833,14 +1816,21 @@ struct IOSOverviewDashboardView: View {
             Text(title)
                 .font(.system(size: 12, weight: active ? .semibold : .medium))
                 .lineLimit(1)
-                .padding(.horizontal, 9)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 7)
                 .frame(height: 27)
                 .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                .background {
+                    if active {
+                        Capsule()
+                            .fill(ShellColors.selectedRow(colorScheme))
+                            .overlay(Capsule().strokeBorder(ShellColors.selectedRowBorder(colorScheme), lineWidth: 0.5))
+                            .matchedGeometryEffect(id: "ios-ov-active", in: homeNS)
+                    }
+                }
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .koreGlassSurface(active ? .regular : .identity, in: Capsule())
-        .koreGlassID("ios-ov-\(title)", in: homeNS)
     }
 
     private var desktopHeader: some View {

@@ -65,8 +65,9 @@ struct KoreTrustPrompt: Identifiable, Equatable {
     }
 }
 
-/// Saved hosts: adding, pairing, editing, removing and switching. The
-/// store keeps metadata in user defaults and tokens in the Keychain.
+/// Saved hosts: adding, pairing, editing, removing and switching. On macOS,
+/// profiles and tokens live in a local `0600` JSON file inside
+/// `~/Library/Application Support/Kore/hosts.json` (never macOS Keychain).
 extension WorkspaceModel {
     func reloadHosts() { hosts = hostStore.list() }
 
@@ -103,7 +104,7 @@ extension WorkspaceModel {
 
         let savedToken: String
         do { savedToken = try hostStore.token(forHostID: id) ?? "" } catch {
-            fail(id, "Couldn’t read the token from the Keychain: \(error.localizedDescription)"); return
+            fail(id, "Couldn’t read the saved host token: \(error.localizedDescription)"); return
         }
 
         let routes = KoreHostRoute.prioritizedRoutes(for: profile)

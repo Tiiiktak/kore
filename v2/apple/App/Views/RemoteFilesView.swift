@@ -370,8 +370,11 @@ struct RemoteFilesView: View {
     var nodeIP: String = ""
     var initialPath: String = "~"
     var initialSelectedFile: String? = nil
+    var embeddedInPane: Bool = false
     var onOpenTerminalAtPath: ((String) -> Void)? = nil
+    var onPathChanged: ((String) -> Void)? = nil
     var onClose: (() -> Void)? = nil
+    var onShowSidebar: (() -> Void)? = nil
 
     @State private var client: KoreRemoteFSClient?
     @State private var clientKey: String?
@@ -418,6 +421,7 @@ struct RemoteFilesView: View {
     @State private var toastTask: Task<Void, Never>?
 
     @State private var compactShowingPreview = false
+    @State private var containerWidth: CGFloat = 900
 
     #if os(iOS)
     @State private var showFileImporter = false
@@ -434,6 +438,21 @@ struct RemoteFilesView: View {
         #else
         false
         #endif
+    }
+
+    /// True on compact iOS or narrow macOS/iPad Split View containers (< 560pt).
+    private var isSinglePaneLayout: Bool {
+        isCompactLayout || containerWidth < 560
+    }
+
+    /// Drop verbose toolbar button labels below 760pt so breadcrumbs & trailing actions never clip.
+    private var isNarrowToolbar: Bool {
+        isCompactLayout || containerWidth < 760
+    }
+
+    /// Move search capsule to a clean second row below 700pt so breadcrumbs keep generous width.
+    private var showSecondaryToolbarRow: Bool {
+        isCompactLayout || containerWidth < 700
     }
 
     private var parentPath: String {
@@ -476,9 +495,9 @@ struct RemoteFilesView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 #if os(macOS)
-                let topPad: CGFloat = titlebarReserve > 0 ? 40 : 10
+                let topPad: CGFloat = embeddedInPane ? 8 : (titlebarReserve > 0 ? 44 : 10)
                 #else
-                let topPad: CGFloat = 10
+                let topPad: CGFloat = embeddedInPane ? 6 : 10
                 #endif
                 topGlassToolbar
                     .padding(.horizontal, 12)
@@ -527,6 +546,9 @@ struct RemoteFilesView: View {
                 .padding(.bottom, 16)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+            if w > 0 { containerWidth = w }
         }
         .onAppear {
             currentPath = initialPath.isEmpty ? "~" : initialPath
@@ -635,7 +657,20 @@ struct RemoteFilesView: View {
     private var topGlassToolbar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                if isCompactLayout && compactShowingPreview {
+                if let onShowSidebar {
+                    Button(action: onShowSidebar) {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .help("显示工作区栏")
+                }
+
+                if isSinglePaneLayout && compactShowingPreview {
                     Button {
                         withAnimation(.easeOut(duration: 0.18)) {
                             compactShowingPreview = false
@@ -646,6 +681,8 @@ struct RemoteFilesView: View {
                                 .font(.system(size: 12, weight: .semibold))
                             Text("文件列表")
                                 .font(.system(size: 12.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(theme.primaryText)
                         .padding(.horizontal, 10)
@@ -683,18 +720,21 @@ struct RemoteFilesView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "folder.badge.gearshape")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                if !isCompactLayout {
+                                if !isNarrowToolbar {
                                     Text("根目录")
                                         .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                             .foregroundStyle(theme.primaryText)
-                            .padding(.horizontal, 9)
+                            .padding(.horizontal, isNarrowToolbar ? 8 : 9)
                             .frame(height: 28)
                             .background(ShellColors.chromeControl(colorScheme), in: Capsule())
                             .contentShape(Capsule())
                         }
                         .menuStyle(.borderlessButton)
+                        .help("切换根目录")
                     }
                 }
 
@@ -740,17 +780,18 @@ struct RemoteFilesView: View {
                     }
                     .padding(.horizontal, 8)
                 }
+                .frame(minWidth: 72, maxWidth: .infinity)
                 .frame(height: 30)
-                .frame(maxWidth: .infinity)
+                .layoutPriority(1)
                 .background(ShellColors.fieldSurface(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
                 )
 
-                if !isCompactLayout {
+                if !showSecondaryToolbarRow {
                     searchCapsule
-                        .frame(width: 200)
+                        .frame(minWidth: 110, idealWidth: 160, maxWidth: 190)
                 }
 
                 // Calm Finder-style Action Cluster
@@ -819,20 +860,22 @@ struct RemoteFilesView: View {
                     .foregroundStyle(theme.primaryText)
                     .help("上传文件到当前目录")
 
-                    if let onOpenTerminalAtPath {
+                    if let onOpenTerminalAtPath, !showSecondaryToolbarRow {
                         Button {
                             onOpenTerminalAtPath(currentPath)
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: "terminal.fill")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                if !isCompactLayout {
+                                if !isNarrowToolbar {
                                     Text("在此打开终端")
                                         .font(.system(size: 12, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                             .foregroundStyle(Color.white)
-                            .padding(.horizontal, isCompactLayout ? 10 : 12)
+                            .padding(.horizontal, isNarrowToolbar ? 9 : 12)
                             .frame(height: 28)
                             .background(Color.accentColor, in: Capsule())
                             .contentShape(Capsule())
@@ -854,9 +897,10 @@ struct RemoteFilesView: View {
                         .help("关闭文件浏览器")
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
 
-            if isCompactLayout && !compactShowingPreview {
+            if showSecondaryToolbarRow && !compactShowingPreview {
                 HStack(spacing: 8) {
                     searchCapsule
                     if let onOpenTerminalAtPath {
@@ -868,6 +912,8 @@ struct RemoteFilesView: View {
                                     .font(.system(size: 11, weight: .semibold))
                                 Text("在此打开终端")
                                     .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .foregroundStyle(Color.white)
                             .padding(.horizontal, 10)
@@ -876,6 +922,7 @@ struct RemoteFilesView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .help("在 \(currentPath) 打开新终端")
                     }
                 }
             }
@@ -966,8 +1013,7 @@ struct RemoteFilesView: View {
 
     @ViewBuilder
     private var contentArea: some View {
-        if isCompactLayout {
-            #if os(iOS)
+        if isSinglePaneLayout {
             if compactShowingPreview {
                 previewPane
                     .padding(.horizontal, 10)
@@ -979,13 +1025,11 @@ struct RemoteFilesView: View {
                     .padding(.bottom, 10)
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
-            #else
-            fileListPane
-            #endif
         } else {
+            let listMin: CGFloat = containerWidth < 720 ? 210 : 250
             HStack(spacing: 10) {
                 fileListPane
-                    .frame(minWidth: 270, idealWidth: 340, maxWidth: 420)
+                    .frame(minWidth: listMin, idealWidth: 310, maxWidth: 400)
                 previewPane
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1770,6 +1814,7 @@ struct RemoteFilesView: View {
             currentPath = result.resolvedPath
             entries = result.entries
             dirTruncated = result.truncated
+            onPathChanged?(result.resolvedPath)
         } catch {
             dirError = error.localizedDescription
         }
@@ -1810,13 +1855,11 @@ struct RemoteFilesView: View {
         imageData = nil
         previewImage = nil
         imageZoom = 1.0
-        #if os(iOS)
-        if isCompactLayout {
+        if isSinglePaneLayout {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 compactShowingPreview = true
             }
         }
-        #endif
         defer {
             if selectedPath == filePath {
                 loadingFile = false

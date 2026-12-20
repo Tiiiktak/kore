@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { Layers, Plus, RotateCcw, X } from 'lucide-react'
+import { Folder, Globe, Layers, Plus, RotateCcw, Terminal, X } from 'lucide-react'
 import {
   collectLayoutBlockIds,
   getFloatingLayers,
@@ -10,12 +10,14 @@ import {
   type ObjectModelState,
   type UndoCloseBanner,
 } from '@/core/objectModel'
-import type { BlockView, ViewLayoutNode, WindowView } from '@/core/protocol'
+import { resolvePanelKind, type BlockView, type PanelConfig, type ViewLayoutNode, type WindowView } from '@/core/protocol'
 import { appStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { ActivityRecord, PaneTab, SessionBlock } from '@/core/types'
 import { clamp, cn } from '@/core/utils'
 import { FloatingLayerCard } from '@/components/stage/FloatingLayerCard'
 import { PaneLeaf } from '@/components/stage/PaneLeaf'
+import { blockToPaneTab } from '@/components/stage/panelHelpers'
 
 function firstBlockId(node: ViewLayoutNode | null | undefined): string | null {
   if (!node) return null
@@ -59,9 +61,16 @@ export function V21WindowStage({
   onOpenMobileMenu?: () => void
   onOpenSettings?: () => void
   onOpenShare: (s: SessionBlock) => void
-  renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
-  renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
+  renderFiles: (
+    tab: Extract<PaneTab, { kind: 'files' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
+  renderBrowser: (
+    tab: Extract<PaneTab, { kind: 'browser' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
 }) {
+  const { t } = useI18n()
   const stageRef = useRef<HTMLDivElement>(null)
   const [draggingSplitId, setDraggingSplitId] = useState<string | null>(null)
 
@@ -98,7 +107,7 @@ export function V21WindowStage({
         className="border-border bg-popover/95 text-popover-foreground pointer-events-auto inline-flex items-center gap-2 rounded-full border py-1 pr-1.5 pl-3 text-[12px] shadow-xl backdrop-blur-md"
       >
         <span className="text-muted-foreground">
-          已关闭「<span className="text-foreground font-medium">{undoBanner.label}</span>」
+          {t('stage.undoClosed', { label: undoBanner.label })}
         </span>
         <button
           type="button"
@@ -106,13 +115,13 @@ export function V21WindowStage({
           className="bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition-colors cursor-pointer"
         >
           <RotateCcw className="size-3" />
-          <span>撤销</span>
+          <span>{t('stage.undo')}</span>
           <span className="opacity-70 font-mono text-[10px]">⇧⌘Z</span>
         </button>
         <button
           type="button"
           onClick={() => appStore.dismissUndoBanner()}
-          aria-label="忽略撤销提示"
+          aria-label={t('stage.dismissUndo')}
           className="text-muted-foreground hover:text-foreground flex size-5.5 items-center justify-center rounded-full cursor-pointer"
         >
           <X className="size-3" />
@@ -133,19 +142,10 @@ export function V21WindowStage({
     const meta = activeBlockId ? blockMetaMap[activeBlockId] : undefined
     const hostStatus = resolveBlockHostStatus(activeBlock, model)
     const paneId = activeBlockId ? `pane-${activeBlockId}` : 'pane-empty'
-    const tab: Extract<PaneTab, { kind: 'terminal' }> | null = activeBlockId
-      ? {
-          id: paneId,
-          kind: 'terminal',
-          node_ip: live?.node_ip ?? '',
-          name: live?.name ?? activeBlockId,
-          entity_id: activeBlockId,
-          cwd: meta?.pwd || live?.live_cwd || live?.cwd || '',
-          label: meta?.title || activeBlock?.label || live?.title || activeBlockId.slice(0, 12),
-          provider: live?.detected_provider || live?.provider,
-          ephemeral: live?.ephemeral,
-        }
+    const resolved = activeBlockId
+      ? blockToPaneTab({ block: activeBlock, blockId: activeBlockId, live, meta })
       : null
+    const tab = resolved?.tab ?? null
 
     return (
       <div
@@ -161,6 +161,7 @@ export function V21WindowStage({
               v21SessionId={sessionId}
               v21BlockId={activeBlockId}
               v21LayerKind={blockLayerKind.get(activeBlockId) ?? 'tiled'}
+              v21Flavor={activeBlock?.flavor}
               blockMeta={meta}
               remoteHostLabel={hostStatus.hostLabel}
               blockReachable={hostStatus.reachable}
@@ -172,10 +173,11 @@ export function V21WindowStage({
               mobile
               mobileHasAlert={mobileHasAlert}
               multiHost={multiHost}
-              session={live}
-              activity={live ? activityMap.get(`${live.node_ip}/${live.name}`) : undefined}
+              session={tab.kind === 'terminal' ? live : null}
+              activity={tab.kind === 'terminal' && live ? activityMap.get(`${live.node_ip}/${live.name}`) : undefined}
               reloadKey={reloadKeys[paneId] ?? 0}
               onReload={() => onReload(paneId)}
+              onPanelConfigChange={(cfg) => void appStore.setBlockConfig(sessionId, activeBlockId, cfg, true)}
               onOpenMobileMenu={onOpenMobileMenu}
               onOpenSettings={onOpenSettings}
               onOpenShare={onOpenShare}
@@ -184,7 +186,7 @@ export function V21WindowStage({
             />
           ) : (
             <div className="text-muted-foreground flex flex-1 items-center justify-center text-xs">
-              当前窗口暂无终端面板
+              {t('stage.emptyWindow')}
             </div>
           )}
         </div>
@@ -195,7 +197,13 @@ export function V21WindowStage({
               const blk = blockById.get(bid)
               const m = blockMetaMap[bid]
               const isFloat = blockLayerKind.get(bid) === 'floating'
-              const label = m?.title?.trim() || blk?.label?.trim() || `面板 ${idx + 1}`
+              const kind = resolvePanelKind(blk)
+              const label =
+                kind === 'file'
+                  ? blk?.label?.trim() || (typeof blk?.panel_config?.path === 'string' ? blk.panel_config.path : t('flavor.file'))
+                  : kind === 'browser'
+                    ? blk?.label?.trim() || (typeof blk?.panel_config?.url === 'string' ? blk.panel_config.url : t('flavor.browser'))
+                    : m?.title?.trim() || blk?.label?.trim() || `${t('hierarchy.panel')} ${idx + 1}`
               return (
                 <button
                   key={bid}
@@ -208,6 +216,13 @@ export function V21WindowStage({
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
+                  {kind === 'file' ? (
+                    <Folder className="size-3 text-[var(--claude)]" />
+                  ) : kind === 'browser' ? (
+                    <Globe className="size-3 text-[var(--info)]" />
+                  ) : (
+                    <Terminal className="size-3 opacity-75" />
+                  )}
                   {isFloat && <Layers className="size-3 text-[var(--info)]" />}
                   <span className="max-w-[140px] truncate">{label}</span>
                 </button>
@@ -257,7 +272,7 @@ export function V21WindowStage({
         </div>
       ) : (
         <div className="text-muted-foreground flex flex-1 items-center justify-center text-xs">
-          当前平铺层为空
+          {t('stage.emptyTiled')}
         </div>
       )}
 
@@ -288,7 +303,7 @@ export function V21WindowStage({
         <div className="pointer-events-auto absolute right-3 bottom-3 z-40 flex flex-wrap items-center gap-1.5">
           {minimizedFloats.map((layer) => {
             const b = layer.blocks[0]
-            const title = (b && (blockMetaMap[b.block_id]?.title || b.label)) || '浮动终端'
+            const title = (b && (blockMetaMap[b.block_id]?.title || b.label)) || t('stage.floatingFallback')
             return (
               <button
                 key={layer.layer_id}
@@ -303,8 +318,8 @@ export function V21WindowStage({
           })}
           <button
             type="button"
-            title="新建浮动面板"
-            aria-label="新建浮动面板"
+            title={t('stage.newFloatingPanel')}
+            aria-label={t('stage.newFloatingPanel')}
             onClick={() => void appStore.createFloatingLayer({ sessionId, windowId: windowView.window_id })}
             className="border-border bg-popover/95 text-muted-foreground hover:bg-accent hover:text-foreground inline-flex size-7 items-center justify-center rounded-full border shadow-lg backdrop-blur-md transition-colors cursor-pointer"
           >
@@ -362,9 +377,16 @@ function V21SplitNodeView({
   onDraggingChange: (id: string | null) => void
   onReload: (paneId: string) => void
   onOpenShare: (s: SessionBlock) => void
-  renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
-  renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
+  renderFiles: (
+    tab: Extract<PaneTab, { kind: 'files' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
+  renderBrowser: (
+    tab: Extract<PaneTab, { kind: 'browser' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
 }) {
+  const { t } = useI18n()
   const containerRef = useRef<HTMLDivElement>(null)
   const latestRatioRef = useRef(0.5)
 
@@ -375,17 +397,7 @@ function V21SplitNodeView({
     const meta = blockMetaMap[bid]
     const hostStatus = resolveBlockHostStatus(block, model)
     const paneId = `pane-${bid}`
-    const tab: Extract<PaneTab, { kind: 'terminal' }> = {
-      id: paneId,
-      kind: 'terminal',
-      node_ip: live?.node_ip ?? '',
-      name: live?.name ?? bid,
-      entity_id: bid,
-      cwd: meta?.pwd || live?.live_cwd || live?.cwd || '',
-      label: meta?.title || block?.label || live?.title || bid.slice(0, 12),
-      provider: live?.detected_provider || live?.provider,
-      ephemeral: live?.ephemeral,
-    }
+    const { tab } = blockToPaneTab({ block, blockId: bid, live, meta })
     const zoomed = zoomedBlockId === bid
     const otherZoomed = Boolean(zoomedBlockId && zoomedBlockId !== bid)
 
@@ -395,6 +407,7 @@ function V21SplitNodeView({
         v21SessionId={sessionId}
         v21BlockId={bid}
         v21LayerKind="tiled"
+        v21Flavor={block?.flavor}
         blockMeta={meta}
         remoteHostLabel={hostStatus.hostLabel}
         blockReachable={hostStatus.reachable}
@@ -407,10 +420,11 @@ function V21SplitNodeView({
         compactHeader={inLowerSplit && !zoomed}
         mobile={false}
         multiHost={multiHost}
-        session={live}
-        activity={live ? activityMap.get(`${live.node_ip}/${live.name}`) : undefined}
+        session={tab.kind === 'terminal' ? live : null}
+        activity={tab.kind === 'terminal' && live ? activityMap.get(`${live.node_ip}/${live.name}`) : undefined}
         reloadKey={reloadKeys[paneId] ?? 0}
         onReload={() => onReload(paneId)}
+        onPanelConfigChange={(cfg) => void appStore.setBlockConfig(sessionId, bid, cfg, true)}
         onOpenShare={onOpenShare}
         renderFiles={renderFiles}
         renderBrowser={renderBrowser}
@@ -480,9 +494,9 @@ function V21SplitNodeView({
       <div
         role="separator"
         aria-orientation={isRow ? 'vertical' : 'horizontal'}
-        aria-label="调整分屏比例"
+        aria-label={t('stage.resizeSplit')}
         data-on={draggingSplitId === sp.split_id ? '1' : undefined}
-        title="拖拽调整分屏比例 · 双击均分"
+        title={t('stage.resizeSplitHint')}
         onPointerDown={startDrag}
         onDoubleClick={() => void appStore.resizeSplit(sessionId, windowId, sp.split_id, 0.5, true)}
         className={cn(

@@ -682,6 +682,8 @@ struct LiveHostTelemetryCard: View {
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.primaryText)
                     .monospacedDigit()
+                    .contentTransition(.numericText(value: percent))
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: percent)
             }
             animatedBar(percent: percent, tint: tint, height: 6)
         }
@@ -708,6 +710,8 @@ struct LiveHostTelemetryCard: View {
                     .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(tint)
                     .monospacedDigit()
+                    .contentTransition(.numericText(value: percent))
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: percent)
             }
             animatedBar(percent: percent, tint: tint, height: 6)
             Text(secondaryValue)

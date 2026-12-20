@@ -1,26 +1,29 @@
 import { useRef, useState } from 'react'
 import { ArrowDownToLine, GripHorizontal, LayoutPanelLeft, Minus, Server, WifiOff, X } from 'lucide-react'
 import { resolveBlockHostStatus, type BlockRuntimeMeta, type ObjectModelState } from '@/core/objectModel'
-import type { LayerView, Rect } from '@/core/protocol'
+import type { I18nKey } from '@/core/i18n'
+import type { LayerView, PanelConfig, Rect } from '@/core/protocol'
 import { appStore } from '@/core/store'
+import { useI18n } from '@/core/useI18n'
 import type { ActivityRecord, PaneTab, SessionBlock } from '@/core/types'
 import { clamp, cn } from '@/core/utils'
 import { PaneLeaf } from '@/components/stage/PaneLeaf'
+import { blockToPaneTab } from '@/components/stage/panelHelpers'
 
 const MIN_W = 0.2
 const MIN_H = 0.2
 
 type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 
-const RESIZE_HANDLES: Array<{ dir: ResizeDir; className: string; label: string }> = [
-  { dir: 'n', className: 'inset-x-2.5 top-0 h-1.5 cursor-ns-resize', label: '向上调整高度' },
-  { dir: 's', className: 'inset-x-2.5 bottom-0 h-1.5 cursor-ns-resize', label: '向下调整高度' },
-  { dir: 'w', className: 'inset-y-2.5 left-0 w-1.5 cursor-ew-resize', label: '向左调整宽度' },
-  { dir: 'e', className: 'inset-y-2.5 right-0 w-1.5 cursor-ew-resize', label: '向右调整宽度' },
-  { dir: 'nw', className: 'top-0 left-0 size-3 cursor-nwse-resize', label: '左上角调整大小' },
-  { dir: 'ne', className: 'top-0 right-0 size-3 cursor-nesw-resize', label: '右上角调整大小' },
-  { dir: 'sw', className: 'bottom-0 left-0 size-3 cursor-nesw-resize', label: '左下角调整大小' },
-  { dir: 'se', className: 'right-0 bottom-0 size-3.5 cursor-nwse-resize', label: '右下角调整大小' },
+const RESIZE_HANDLES: Array<{ dir: ResizeDir; className: string; labelKey: I18nKey }> = [
+  { dir: 'n', className: 'inset-x-2.5 top-0 h-1.5 cursor-ns-resize', labelKey: 'stage.resizeNorth' },
+  { dir: 's', className: 'inset-x-2.5 bottom-0 h-1.5 cursor-ns-resize', labelKey: 'stage.resizeSouth' },
+  { dir: 'w', className: 'inset-y-2.5 left-0 w-1.5 cursor-ew-resize', labelKey: 'stage.resizeWest' },
+  { dir: 'e', className: 'inset-y-2.5 right-0 w-1.5 cursor-ew-resize', labelKey: 'stage.resizeEast' },
+  { dir: 'nw', className: 'top-0 left-0 size-3 cursor-nwse-resize', labelKey: 'stage.resizeNW' },
+  { dir: 'ne', className: 'top-0 right-0 size-3 cursor-nesw-resize', labelKey: 'stage.resizeNE' },
+  { dir: 'sw', className: 'bottom-0 left-0 size-3 cursor-nesw-resize', labelKey: 'stage.resizeSW' },
+  { dir: 'se', className: 'right-0 bottom-0 size-3.5 cursor-nwse-resize', labelKey: 'stage.resizeSE' },
 ]
 
 export function computeResizedBounds(origin: Rect, dir: ResizeDir, dx: number, dy: number): Rect {
@@ -77,9 +80,16 @@ export function FloatingLayerCard({
   reloadKeys: Record<string, number>
   onReload: (id: string) => void
   onOpenShare: (s: SessionBlock) => void
-  renderFiles: (tab: Extract<PaneTab, { kind: 'files' }>) => React.ReactNode
-  renderBrowser: (tab: Extract<PaneTab, { kind: 'browser' }>) => React.ReactNode
+  renderFiles: (
+    tab: Extract<PaneTab, { kind: 'files' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
+  renderBrowser: (
+    tab: Extract<PaneTab, { kind: 'browser' }>,
+    onConfigChange?: (patch: PanelConfig) => void,
+  ) => React.ReactNode
 }) {
+  const { t } = useI18n()
   const [dragging, setDragging] = useState(false)
   const latestBoundsRef = useRef<Rect>(layer.bounds)
   latestBoundsRef.current = layer.bounds
@@ -93,16 +103,20 @@ export function FloatingLayerCard({
     Array.from(sessionMap.values()).find(
       (s) => s.entity_id === primaryBlock.block_id || s.name === primaryBlock.block_id,
     ) ?? null
-  const tab: Extract<PaneTab, { kind: 'terminal' }> = {
-    id: `pane-${primaryBlock.block_id}`,
-    kind: 'terminal',
-    node_ip: liveSession?.node_ip ?? '',
-    name: liveSession?.name ?? primaryBlock.block_id,
-    entity_id: primaryBlock.block_id,
-    cwd: meta?.pwd || liveSession?.live_cwd || liveSession?.cwd || '',
-    label: meta?.title || primaryBlock.label || primaryBlock.block_id.slice(0, 12),
-    provider: liveSession?.detected_provider || liveSession?.provider,
-  }
+  const { tab } = blockToPaneTab({
+    block: primaryBlock,
+    blockId: primaryBlock.block_id,
+    live: liveSession,
+    meta,
+  })
+  const headerTitle =
+    tab.kind === 'terminal'
+      ? tab.label || primaryBlock.label || primaryBlock.block_id.slice(0, 12)
+      : tab.kind === 'files'
+        ? primaryBlock.label || tab.path || t('flavor.file')
+        : tab.kind === 'browser'
+          ? primaryBlock.label || tab.url || t('flavor.browser')
+          : primaryBlock.label || t('stage.floatingFallback')
 
   const [bx, by, bw, bh] = layer.bounds
   const isFocused = focusedBlockId === primaryBlock.block_id
@@ -175,6 +189,12 @@ export function FloatingLayerCard({
   return (
     <div
       data-floating-layer={layer.layer_id}
+      onPointerEnter={() => appStore.setHoveredBlockId(primaryBlock.block_id)}
+      onPointerLeave={() => {
+        if (appStore.getSnapshot().hoveredBlockId === primaryBlock.block_id) {
+          appStore.setHoveredBlockId(null)
+        }
+      }}
       onPointerDownCapture={() => {
         void appStore.raiseLayer(sessionId, layer.layer_id)
         if (!isFocused) void appStore.focusBlock(sessionId, primaryBlock.block_id)
@@ -201,9 +221,9 @@ export function FloatingLayerCard({
       >
         <div className="text-muted-foreground flex min-w-0 items-center gap-1.5 text-[11px]">
           <GripHorizontal className="size-3.5 shrink-0 opacity-65" />
-          <span className="text-foreground/90 truncate font-medium">{tab.label}</span>
+          <span className="text-foreground/90 truncate font-medium">{headerTitle}</span>
           <span className="bg-foreground/[0.06] shrink-0 rounded-full px-1.5 py-0.2 font-mono text-[9.5px]">
-            浮动
+            {t('stage.floatingBadge')}
           </span>
           {hostStatus.hostLabel && (
             <span
@@ -225,8 +245,8 @@ export function FloatingLayerCard({
         >
           <button
             type="button"
-            title="置底（下移层级）"
-            aria-label="下移浮动层"
+            title={t('stage.lowerFloating')}
+            aria-label={t('stage.lowerFloating')}
             onClick={() => void appStore.lowerLayer(sessionId, layer.layer_id)}
             className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
@@ -234,8 +254,8 @@ export function FloatingLayerCard({
           </button>
           <button
             type="button"
-            title="最小化浮动窗"
-            aria-label="最小化浮动窗"
+            title={t('stage.minimizeFloating')}
+            aria-label={t('stage.minimizeFloating')}
             onClick={() => void appStore.setLayerState(sessionId, layer.layer_id, 'minimized')}
             className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
@@ -243,8 +263,8 @@ export function FloatingLayerCard({
           </button>
           <button
             type="button"
-            title="停靠回平铺层"
-            aria-label="停靠回平铺层"
+            title={t('stage.dockFloating')}
+            aria-label={t('stage.dockFloating')}
             onClick={() => void appStore.unfloatBlock(sessionId, primaryBlock.block_id)}
             className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
@@ -252,8 +272,8 @@ export function FloatingLayerCard({
           </button>
           <button
             type="button"
-            title="关闭浮动窗"
-            aria-label="关闭浮动窗"
+            title={t('stage.closeFloating')}
+            aria-label={t('stage.closeFloating')}
             onClick={() => void appStore.closeLayer(sessionId, layer.layer_id)}
             className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-5.5 items-center justify-center rounded-full transition-colors cursor-pointer"
           >
@@ -269,6 +289,7 @@ export function FloatingLayerCard({
           v21SessionId={sessionId}
           v21BlockId={primaryBlock.block_id}
           v21LayerKind="floating"
+          v21Flavor={primaryBlock.flavor}
           blockMeta={meta}
           remoteHostLabel={hostStatus.hostLabel}
           blockReachable={hostStatus.reachable}
@@ -280,10 +301,11 @@ export function FloatingLayerCard({
           compactHeader
           mobile={false}
           multiHost={multiHost}
-          session={liveSession}
-          activity={liveSession ? activityMap.get(`${liveSession.node_ip}/${liveSession.name}`) : undefined}
+          session={tab.kind === 'terminal' ? liveSession : null}
+          activity={tab.kind === 'terminal' && liveSession ? activityMap.get(`${liveSession.node_ip}/${liveSession.name}`) : undefined}
           reloadKey={reloadKeys[tab.id] ?? 0}
           onReload={() => onReload(tab.id)}
+          onPanelConfigChange={(cfg) => void appStore.setBlockConfig(sessionId, primaryBlock.block_id, cfg, true)}
           onOpenShare={onOpenShare}
           renderFiles={renderFiles}
           renderBrowser={renderBrowser}
@@ -295,7 +317,7 @@ export function FloatingLayerCard({
         <div
           key={h.dir}
           role="separator"
-          aria-label={h.label}
+          aria-label={t(h.labelKey)}
           data-resize-dir={h.dir}
           onPointerDown={startResize(h.dir)}
           className={cn('absolute z-30 touch-none', h.className)}
