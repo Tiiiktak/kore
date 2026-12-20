@@ -61,6 +61,17 @@ pub(crate) fn format_selection_with_extras(
     format_selection_opts(terminal, selection, emit, trim, false, extras)
 }
 
+pub(crate) fn format_selection_with_options(
+    terminal: GhosttyTerminal,
+    selection: Option<GhosttySelection>,
+    emit: GhosttyFormatterFormat,
+    trim: bool,
+    unwrap: bool,
+    extras: GhosttyFormatterExtras,
+) -> String {
+    format_selection_opts(terminal, selection, emit, trim, unwrap, extras)
+}
+
 pub(crate) fn format_selection_opts(
     terminal: GhosttyTerminal,
     selection: Option<GhosttySelection>,

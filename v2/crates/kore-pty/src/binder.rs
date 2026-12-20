@@ -339,3 +339,86 @@ fn extract_resume_id(argv: &[String]) -> String {
     }
     String::new()
 }
+
+fn read_proc_uid(pid: u32) -> i64 {
+    if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(uid) = rest.split_whitespace().next().and_then(|s| s.parse::<i64>().ok()) {
+                    return uid;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn read_proc_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after ')': 0:state, 1:ppid
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Build a v2.1 `ProcessInfo` snapshot for `pid` from `/proc` (Linux).
+pub fn read_process_info(pid: u32) -> Option<kore_proto::object_model::ProcessInfo> {
+    if pid <= 1 || !Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    let comm = read_proc_comm(pid);
+    if comm.is_empty() {
+        return None;
+    }
+    let argv = read_proc_cmdline(pid);
+    let argv0 = argv.first().cloned();
+    let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|p| p.to_str().map(ToString::to_string));
+    let cwd = read_proc_cwd(pid);
+    let user_id = read_proc_uid(pid);
+    Some(kore_proto::object_model::ProcessInfo {
+        pid: i64::from(pid),
+        user_id,
+        name: comm,
+        user: None,
+        path: exe_path,
+        invoked_path: argv0.clone(),
+        argv0,
+        cwd,
+        script: argv.get(1).filter(|s| !s.starts_with('-')).cloned(),
+    })
+}
+
+/// Probe `(foreground, child, ancestors)` for `kore.terminal.process` outside locks.
+pub fn probe_terminal_process(
+    child_pid: u32,
+    fallback_fg_pgid: u32,
+) -> (
+    Option<kore_proto::object_model::ProcessInfo>,
+    Option<kore_proto::object_model::ProcessInfo>,
+    Vec<kore_proto::object_model::ProcessInfo>,
+) {
+    let probe = probe_live_process(child_pid, fallback_fg_pgid, false, None);
+    let child = read_process_info(child_pid);
+    let fg_pid = probe.fg_pid.unwrap_or(child_pid);
+    let foreground = read_process_info(fg_pid).or_else(|| child.clone());
+    let mut ancestors = Vec::new();
+    if let (Some(ref fg), Some(ref ch)) = (&foreground, &child) {
+        if fg.pid != ch.pid {
+            let mut cur = fg_pid;
+            for _ in 0..8 {
+                let Some(ppid) = read_proc_ppid(cur) else {
+                    break;
+                };
+                if ppid <= 1 || ppid == child_pid || ppid == cur {
+                    break;
+                }
+                if let Some(info) = read_process_info(ppid) {
+                    ancestors.push(info);
+                }
+                cur = ppid;
+            }
+        }
+    }
+    (foreground, child, ancestors)
+}

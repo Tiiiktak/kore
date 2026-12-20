@@ -219,6 +219,15 @@ const BUILTIN_TRUST_RULES: &[BuiltinTrustRule] = &[
         except_words: &["-p", "--prompt", "mcp", "extensions"],
     },
     BuiltinTrustRule {
+        name: "agy",
+        program: "agy",
+        resume_flag: "--resume",
+        kept_env: &["GEMINI_CLI_HOME", "AGY_HOME"],
+        value_flags: &["--resume", "--model", "--approval-mode", "--sandbox", "-m"],
+        bool_flags: &["--yolo", "-y"],
+        except_words: &["-p", "--prompt", "mcp", "extensions"],
+    },
+    BuiltinTrustRule {
         name: "opencode",
         program: "opencode",
         resume_flag: "--session",

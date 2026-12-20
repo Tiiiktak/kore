@@ -31,5 +31,5 @@ pub mod tunnels;
 pub mod uds;
 pub mod ws;
 
-pub use kore_pty::vt_engine_version;
+pub use kore_pty::{agent_inject, osc7577, vt_engine_version};
 pub use server::{serve, serve_with_lock, spawn_uds_listener, DaemonConfig, DaemonState, IsLocalUds};

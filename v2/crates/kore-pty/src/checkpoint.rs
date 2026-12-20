@@ -20,8 +20,9 @@ use crate::ring::ByteRing;
 use crate::shim::probe_shim_meta;
 use crate::store::StoredBlockMeta;
 use crate::types::{
-    apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, ManagedBlock, ShimCtrl,
-    ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, SHIM_INPUT_QUEUE_CAP,
+    apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, BellScanner,
+    ManagedBlock, ShimCtrl, ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES,
+    SHIM_INPUT_QUEUE_CAP,
 };
 
 impl PtyManager {
@@ -61,11 +62,13 @@ impl PtyManager {
                         let mut resume_token = String::new();
                         let mut resume_records = Vec::new();
                         let mut home_node_id = meta.home_node_id.clone();
+                        let mut window_id = None;
                         if let Some((cp_meta, snap_opt)) = checkpoints.get(&effective_id) {
                             custom_title = cp_meta.custom_title.clone();
                             title_source = cp_meta.title_source.clone();
                             resume_token = cp_meta.resume_token.clone();
                             resume_records = cp_meta.resume_records.clone();
+                            window_id = cp_meta.window_id.clone();
                             if home_node_id.is_none() {
                                 home_node_id = cp_meta.home_node_id.clone();
                             }
@@ -134,8 +137,11 @@ impl PtyManager {
                             last_output_at: None,
                             resume_token: resume_token.clone(),
                             home_node_id,
+                            window_id,
+                            agent_profile: None,
                             program_status: ProgramStatusState::default(),
                             osc7577: Osc7577Scanner::with_state(resume_token, resume_records),
+                            bell_scanner: BellScanner::default(),
                         };
                         // Insert BEFORE spawning pump so initial AttachAck/Data never race `None`!
                         self.blocks
@@ -245,8 +251,11 @@ impl PtyManager {
                 last_output_at: None,
                 resume_token: meta.resume_token.clone(),
                 home_node_id: meta.home_node_id.clone(),
+                window_id: meta.window_id.clone(),
+                agent_profile: None,
                 program_status: ProgramStatusState::default(),
                 osc7577: Osc7577Scanner::with_state(meta.resume_token, meta.resume_records),
+                bell_scanner: BellScanner::default(),
             };
             self.blocks
                 .lock()
@@ -278,6 +287,7 @@ impl PtyManager {
             resume_token: blk.resume_token.clone(),
             resume_records: blk.osc7577.records().to_vec(),
             home_node_id: blk.home_node_id.clone(),
+            window_id: blk.window_id.clone(),
         };
         let mut snap = blk.vt.viewport_snapshot(blk.info.seq, true);
         apply_shim_canonical_echo(&mut snap, blk.shim_mode_bits);
@@ -376,12 +386,16 @@ mod tests {
         let env = mgr.build_block_env(
             "block:abcd1234",
             "session:01900000-0000-7000-8000-000000000001",
+            Some("window:01900000-0000-7000-8000-000000000002"),
             Some("node-gpu-01"),
             "tok1234567890abcdef",
+            &["/bin/sh".into()],
+            None,
             vec![
                 ("FOO".into(), "bar".into()),
                 ("KORE_BLOCK".into(), "spoofed".into()),
                 ("OSC7577_TOKEN".into(), "spoofed".into()),
+                ("KORE_OSC7577_TOKEN".into(), "spoofed".into()),
             ],
         );
         let map: HashMap<String, String> = env.into_iter().collect();
@@ -391,7 +405,15 @@ mod tests {
             Some(kore_proto::APP_VERSION)
         );
         assert_eq!(map.get("KORE_BLOCK").map(String::as_str), Some("block:abcd1234"));
+        assert_eq!(
+            map.get("KORE_WINDOW").map(String::as_str),
+            Some("window:01900000-0000-7000-8000-000000000002")
+        );
         assert_eq!(map.get("OSC7577_TOKEN").map(String::as_str), Some("tok1234567890abcdef"));
+        assert_eq!(
+            map.get("KORE_OSC7577_TOKEN").map(String::as_str),
+            Some("tok1234567890abcdef")
+        );
         assert_eq!(map.get("KORE_HOST").map(String::as_str), Some("node-gpu-01"));
         assert_eq!(map.get("KORE_SERVER").map(String::as_str), Some("http://198.51.100.5:8198"));
         assert_eq!(
@@ -405,8 +427,11 @@ mod tests {
             .build_block_env(
                 "block:abcd1234",
                 "session:01900000-0000-7000-8000-000000000001",
+                None,
                 Some("hub-node-uuid"),
                 "",
+                &["/bin/sh".into()],
+                None,
                 Vec::new(),
             )
             .into_iter()
@@ -419,7 +444,16 @@ mod tests {
         // Empty host_id preserves existing host_id
         mgr.set_server_env("http://127.0.0.1:8198".into(), String::new());
         let env2: HashMap<String, String> = mgr
-            .build_block_env("block:abcd1234", "session:01900000-0000-7000-8000-000000000001", None, "", Vec::new())
+            .build_block_env(
+                "block:abcd1234",
+                "session:01900000-0000-7000-8000-000000000001",
+                None,
+                None,
+                "",
+                &["/bin/sh".into()],
+                None,
+                Vec::new(),
+            )
             .into_iter()
             .collect();
         assert_eq!(env2.get("KORE_HOST").map(String::as_str), Some("node-gpu-01"));
@@ -471,8 +505,11 @@ mod tests {
             last_output_at: None,
             resume_token: String::new(),
             home_node_id: None,
+            window_id: None,
+            agent_profile: None,
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(String::new()),
+            bell_scanner: BellScanner::default(),
         };
         mgr.blocks.lock().unwrap().insert("block:ephem001".into(), blk);
         assert!(mgr.store.load_all().is_empty());

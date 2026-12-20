@@ -140,6 +140,7 @@ pub struct PreparedBlock {
     pub flavor: String,
     pub host_id: HostId,
     pub node_id: NodeId,
+    pub window_id: Option<WindowId>,
     pub options: Option<serde_json::Value>,
     pub created_at_ms: u64,
 }
@@ -188,6 +189,7 @@ pub fn prepare_block_spec(
         flavor,
         host_id: host_id.clone(),
         node_id: node_id.clone(),
+        window_id: None,
         options: spec.options.clone(),
         created_at_ms: now_ms(),
     })
@@ -936,7 +938,10 @@ pub fn op_session_create(
         .iter()
         .zip(prepared_windows.into_iter())
     {
-        let window_id = mint_window_id();
+        let window_id = blocks
+            .first()
+            .and_then(|b| b.window_id.clone())
+            .unwrap_or_else(mint_window_id);
         limits.check_panes(&window_id, 0, blocks.len())?;
         let block_ids: Vec<BlockId> = blocks.iter().map(|b| b.block_id.clone()).collect();
         let (root, _) = compile_layout_tree(&win_spec.layout, &block_ids)?;
@@ -1157,7 +1162,10 @@ pub fn op_new_window(
     limits.check_windows(store.sessions[sidx].windows.len(), 1)?;
     limits.check_blocks(store.blocks.len() + held_blocks, prepared_blocks.len())?;
 
-    let window_id = mint_window_id();
+    let window_id = prepared_blocks
+        .first()
+        .and_then(|b| b.window_id.clone())
+        .unwrap_or_else(mint_window_id);
     limits.check_panes(&window_id, 0, prepared_blocks.len())?;
 
     let block_ids: Vec<BlockId> = prepared_blocks.iter().map(|b| b.block_id.clone()).collect();

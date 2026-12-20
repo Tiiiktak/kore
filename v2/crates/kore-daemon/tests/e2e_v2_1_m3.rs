@@ -205,6 +205,7 @@ fn mock_block(host_id: &HostId, node_id: &NodeId, tag: usize) -> PreparedBlock {
         flavor: TERMINAL_SHELL_FLAVOR.into(),
         host_id: host_id.clone(),
         node_id: node_id.clone(),
+        window_id: None,
         options: None,
         created_at_ms: now_ms(),
     }

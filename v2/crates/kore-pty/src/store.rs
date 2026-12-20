@@ -41,6 +41,9 @@ pub struct StoredBlockMeta {
     /// `node_id` of the home daemon whose `object_model.json` owns this block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_node_id: Option<String>,
+    /// Optional v2.1 `window:<uuid>` ID preserved across dormant wake for `KORE_WINDOW`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
 }
 
 pub struct VtStore {

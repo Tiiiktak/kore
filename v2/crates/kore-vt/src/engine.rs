@@ -16,7 +16,10 @@ use crate::callbacks::{
     on_semantic_prompt, on_title_changed, on_write_pty, trim_trailing_empty_lines, CallbackState,
     MAX_CWD_CHARS, MAX_TITLE_CHARS,
 };
-use crate::format::{format_capture, format_range_lines, format_restore_ansi, format_text_tail};
+use crate::format::{
+    format_capture, format_range_lines, format_restore_ansi, format_selection_with_options,
+    format_text_tail,
+};
 use crate::sys::*;
 use crate::VtEngine;
 
@@ -874,6 +877,15 @@ impl VtEngine for GhosttyVtEngine {
             self.is_alt_screen(),
             opts,
         )
+    }
+
+    fn format_content(&self, format: &str, trim: bool, unwrap: bool, extras: u32) -> String {
+        let (emit, eff_extras) = match format {
+            "vt" => (GHOSTTY_FORMATTER_FORMAT_VT, extras),
+            "html" => (GHOSTTY_FORMATTER_FORMAT_HTML, GHOSTTY_FORMATTER_EXTRAS_NONE),
+            _ => (GHOSTTY_FORMATTER_FORMAT_PLAIN, GHOSTTY_FORMATTER_EXTRAS_NONE),
+        };
+        format_selection_with_options(self.raw, None, emit, trim, unwrap, eff_extras)
     }
 
     fn take_pending_replies(&mut self) -> Vec<Vec<u8>> {

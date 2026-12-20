@@ -13,11 +13,12 @@ use kore_proto::model::{BlockInfo, BlockStatus, PaneSize};
 use kore_proto::object_model::{parse_full_id, BlockId, IdKind, LocalPty, NodeId};
 use kore_proto::terminal_event::ProgramStatusState;
 use kore_proto::wire::ResizeLeaseAction;
-use kore_proto::APP_VERSION;
 use kore_vt::create_engine;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::agent_inject::{build_injected_env, EnvInjectionContext};
+pub use crate::agent_inject::{validate_user_env_pair, validate_user_env_pairs};
 use crate::binder::probe_live_process;
 use crate::osc7577::{Osc7577Scanner, ProgramResumeRecord};
 use crate::ring::ByteRing;
@@ -29,9 +30,9 @@ use crate::store::VtStore;
 pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
-    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, ManagedBlock, ResizeLease, ServerEnv,
-    ShimCtrl, ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL,
-    SHIM_INPUT_QUEUE_CAP,
+    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, BellScanner, ManagedBlock,
+    ResizeLease, ServerEnv, ShimCtrl, ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES,
+    RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
 };
 
 /// Send a geometry change to a block's shim. While input is backpressured on
@@ -117,48 +118,6 @@ pub struct PtyManager {
     pub(crate) global_tx: broadcast::Sender<GlobalBlockEvent>,
 }
 
-/// Validate a user-supplied environment variable key/value pair before passing
-/// it to a PTY child. Enforces POSIX identifier syntax `[A-Za-z_][A-Za-z0-9_]*`,
-/// rejects `=` and NUL bytes, and blocks Kore-managed reserved variables.
-pub fn validate_user_env_pair(key: &str, value: &str) -> Result<(), String> {
-    if key.is_empty() || key.contains('=') || key.contains('\0') {
-        return Err(format!("invalid env key {key:?}: must match [A-Za-z_][A-Za-z0-9_]*"));
-    }
-    let mut chars = key.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !first_ok || !rest_ok {
-        return Err(format!("invalid env key {key:?}: must match [A-Za-z_][A-Za-z0-9_]*"));
-    }
-    if value.contains('\0') {
-        return Err(format!("invalid env value for {key:?}: NUL byte not allowed"));
-    }
-    let upper = key.to_ascii_uppercase();
-    if matches!(
-        upper.as_str(),
-        "KORE_BLOCK"
-            | "KORE_SESSION"
-            | "KORE_SERVER"
-            | "KORE_HOST"
-            | "TERM_PROGRAM"
-            | "TERM_PROGRAM_VERSION"
-    ) || upper.starts_with("OSC7577_")
-        || upper.starts_with("TERM_PROGRAM")
-    {
-        return Err(format!("env key {key:?} is reserved by Kore"));
-    }
-    Ok(())
-}
-
-pub fn validate_user_env_pairs(pairs: &[(String, String)]) -> Result<(), String> {
-    for (k, v) in pairs {
-        validate_user_env_pair(k, v)?;
-    }
-    Ok(())
-}
-
 impl PtyManager {
     /// Construct a manager around an existing shim binary without probing or
     /// compiling one. Intended for daemon unit tests that do not spawn PTYs.
@@ -226,52 +185,35 @@ impl PtyManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_block_env(
         &self,
         block_id: &str,
         session_id: &str,
+        window_id: Option<&str>,
         home_node_id: Option<&str>,
         resume_token: &str,
+        command: &[String],
+        explicit_agent: Option<&str>,
         extra: Vec<(String, String)>,
     ) -> Vec<(String, String)> {
         let (server_url, host_id) = {
             let env = self.server_env.lock().unwrap_or_else(|e| e.into_inner());
             (env.server_url.clone(), env.host_id.clone())
         };
-        // Per PROTOCOL_V2.md ("Environment of a new shell"):
-        // - Local block (home == this node or unset): KORE_SERVER = local UDS/server_url.
-        // - Remote block (home != this node): KORE_SERVER = relay socket `<runtime_dir>/relay/<home>.sock`.
-        // Auth tokens are NEVER placed in child environments (Q15).
-        let effective_server_url = match home_node_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(home) if !host_id.is_empty() && home != host_id => {
-                format!("unix://{}/relay/{home}.sock", self.runtime_dir.display())
-            }
-            _ => server_url,
-        };
-        let mut out = Vec::with_capacity(extra.len() + 10);
-        out.push(("TERM".into(), "xterm-256color".into()));
-        out.push(("COLORTERM".into(), "truecolor".into()));
-        out.push(("TERM_PROGRAM".into(), "kore".into()));
-        out.push(("TERM_PROGRAM_VERSION".into(), APP_VERSION.into()));
-        if !host_id.is_empty() {
-            out.push(("KORE_HOST".into(), host_id));
-        }
-        if !effective_server_url.is_empty() {
-            out.push(("KORE_SERVER".into(), effective_server_url));
-        }
-        for (k, v) in extra {
-            if validate_user_env_pair(&k, &v).is_ok() {
-                out.push((k, v));
-            }
-        }
-        // Kore-managed terminal identity and OSC 7577 MAC token are placed last so
-        // user `--env` pairs cannot spoof block identity or resume verification.
-        out.push(("KORE_BLOCK".into(), block_id.to_string()));
-        out.push(("KORE_SESSION".into(), session_id.to_string()));
-        if !resume_token.is_empty() {
-            out.push(("OSC7577_TOKEN".into(), resume_token.to_string()));
-        }
-        out
+        build_injected_env(EnvInjectionContext {
+            runtime_dir: &self.runtime_dir,
+            server_url: &server_url,
+            host_id: &host_id,
+            home_node_id,
+            session_id,
+            window_id,
+            block_id,
+            resume_token,
+            command,
+            explicit_agent,
+            extra,
+        })
     }
 
     pub fn subscribe_global_events(&self) -> broadcast::Receiver<GlobalBlockEvent> {
@@ -341,12 +283,23 @@ impl PtyManager {
             created_at: now,
             home_node_id: home_node_id.clone(),
         };
+        let window_id = opts
+            .window_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let agent_profile = opts
+            .agent_profile
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let resume_token = Uuid::new_v4().simple().to_string();
         let env_vars = self.build_block_env(
             &id,
             &session_id,
+            window_id.as_deref(),
             home_node_id.as_deref(),
             &resume_token,
+            &command,
+            agent_profile.as_deref(),
             opts.env,
         );
 
@@ -409,8 +362,11 @@ impl PtyManager {
             last_output_at: None,
             resume_token: resume_token.clone(),
             home_node_id,
+            window_id,
+            agent_profile,
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(resume_token),
+            bell_scanner: BellScanner::default(),
         };
         let initial_cp = if !opts.ephemeral {
             Some(Self::build_checkpoint(&blk))
@@ -736,6 +692,127 @@ impl PtyManager {
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
         Ok(blk.vt.capture(opts))
+    }
+
+    /// Format terminal content via `libghostty-vt` formatter (`text`, `vt`, or `html`)
+    /// for `kore.terminal.format`.
+    pub fn format_terminal(
+        &self,
+        block_id: &str,
+        format: &str,
+        trim: bool,
+        unwrap: bool,
+        extras: u32,
+    ) -> Result<String> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        Ok(blk.vt.format_content(format, trim, unwrap, extras))
+    }
+
+    pub fn terminal_size(&self, block_id: &str) -> Result<PaneSize> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        Ok(blk.info.size)
+    }
+
+    pub fn terminal_title(&self, block_id: &str) -> Result<String> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let t = blk.vt.title();
+        if !t.is_empty() {
+            Ok(t.to_string())
+        } else {
+            Ok(blk.info.title.clone())
+        }
+    }
+
+    pub fn terminal_pwd(&self, block_id: &str) -> Result<String> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let c = blk.vt.cwd();
+        if !c.is_empty() {
+            Ok(c.to_string())
+        } else {
+            Ok(blk.info.cwd.clone())
+        }
+    }
+
+    pub fn terminal_modes(&self, block_id: &str) -> Result<u32> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut bits = blk.vt.mode_bits();
+        if (blk.shim_mode_bits & 0x01) != 0 {
+            bits |= kore_proto::model::mode_bits::CANONICAL_ECHO;
+        }
+        Ok(bits)
+    }
+
+    /// Return `(status, child_pid, fg_pgid)` without performing `/proc` I/O under `self.blocks`.
+    pub fn terminal_process_snapshot(&self, block_id: &str) -> Result<(BlockStatus, Option<u32>, u32)> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        Ok((blk.info.status, blk.info.pid, blk.fg_pgid))
+    }
+
+    pub fn clear_terminal(&self, block_id: &str) -> Result<()> {
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get_mut(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        blk.vt.feed(b"\x1b[2J\x1b[3J\x1b[H");
+        Ok(())
+    }
+
+    pub fn reset_terminal(&self, block_id: &str) -> Result<()> {
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get_mut(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        blk.vt.reset();
+        let removed = blk.program_status.clear_with_ids();
+        if !removed.is_empty() {
+            let _ = self.global_tx.send(GlobalBlockEvent::ProgramStatusRemoved {
+                block_id: block_id.to_string(),
+                block_name: blk.info.name.clone(),
+                ids: removed,
+                reason: "reset",
+                state: blk.program_status.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Force-apply a resize directly (used by v2.1 `kore.terminal.resize` after
+    /// checking authoritative v2.1 `RuntimeState` ownership). Returns `(applied, new_size)`.
+    pub fn apply_v2_1_resize(&self, block_id: &str, size: PaneSize) -> Result<(bool, PaneSize)> {
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get_mut(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let clamped = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
+        let geom_changed = clamped.cols != blk.info.size.cols
+            || clamped.rows != blk.info.size.rows
+            || clamped.pixel_w != blk.info.size.pixel_w
+            || clamped.pixel_h != blk.info.size.pixel_h;
+        if geom_changed {
+            blk.info.size = clamped;
+            blk.vt.resize(clamped);
+            send_shim_resize(blk, clamped);
+            let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
+        }
+        Ok((geom_changed, blk.info.size))
     }
 
     /// Enqueue PTY input synchronously (non-blocking) without waiting for shim write

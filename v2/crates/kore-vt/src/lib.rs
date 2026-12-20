@@ -101,6 +101,17 @@ pub trait VtEngine: Send {
         }
     }
 
+    /// Render the terminal screen/scrollback in `text` (plain), `vt`, or `html`
+    /// format with optional `trim`, `unwrap`, and `GHOSTTY_FORMATTER_EXTRA_*` bitmask
+    /// (`kore.terminal.format`).
+    fn format_content(&self, format: &str, trim: bool, unwrap: bool, extras: u32) -> String {
+        let _ = (trim, unwrap, extras);
+        match format {
+            "vt" => self.ansi_text_tail(usize::MAX, false),
+            _ => self.plain_text_tail(usize::MAX, false),
+        }
+    }
+
     /// Drain any synthetic device query replies (DA1/DA2/DSR/DECRPM) generated while detached.
     fn take_pending_replies(&mut self) -> Vec<Vec<u8>>;
 

@@ -266,6 +266,7 @@ async fn api_create_block(
             size,
             env,
             ephemeral,
+            ..Default::default()
         })
         .await
     {

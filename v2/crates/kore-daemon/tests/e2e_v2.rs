@@ -624,6 +624,7 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
             resume_token: String::new(),
             resume_records: Vec::new(),
             home_node_id: None,
+            window_id: None,
         };
         let snap = ViewportSnapshot {
             size: dormant_size,

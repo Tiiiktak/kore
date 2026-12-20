@@ -127,20 +127,21 @@ impl PtyManager {
                             let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
                             let mut cp_out = None;
                             if let Some(blk) = map.get_mut(&block_id) {
+                                let prev_title = blk.vt.title().to_string();
+                                let prev_cwd = blk.vt.cwd().to_string();
+                                let saw_bell = blk.bell_scanner.feed(&bytes);
                                 blk.vt.feed(&bytes);
                                 let seq = blk.ring.push(&bytes);
                                 blk.info.seq = seq;
                                 blk.info.updated_at = unix_now();
                                 blk.last_output_at = Some(Instant::now());
-                                if blk.info.custom_title.is_empty() {
-                                    let t = blk.vt.title();
-                                    if !t.is_empty() {
-                                        blk.info.title = t.to_string();
-                                    }
+                                let new_title = blk.vt.title().to_string();
+                                let new_cwd = blk.vt.cwd().to_string();
+                                if blk.info.custom_title.is_empty() && !new_title.is_empty() {
+                                    blk.info.title = new_title.clone();
                                 }
-                                let c = blk.vt.cwd();
-                                if !c.is_empty() {
-                                    blk.info.cwd = c.to_string();
+                                if !new_cwd.is_empty() {
+                                    blk.info.cwd = new_cwd.clone();
                                 }
                                 // Drain synthetic VT replies. While replaying historical shim ring
                                 // bytes before `ShimFrame::ReplayDone`, discard all replies so a
@@ -167,6 +168,25 @@ impl PtyManager {
                                     blk.info.pid
                                 };
                                 let fg_owner = owner_pid.and_then(read_process_owner);
+                                if new_title != prev_title {
+                                    let _ = mgr.global_tx.send(GlobalBlockEvent::TitleChanged {
+                                        block_id: block_id.clone(),
+                                        title: new_title,
+                                        owner: fg_owner.clone(),
+                                    });
+                                }
+                                if new_cwd != prev_cwd && !new_cwd.is_empty() {
+                                    let _ = mgr.global_tx.send(GlobalBlockEvent::PwdChanged {
+                                        block_id: block_id.clone(),
+                                        pwd: new_cwd,
+                                        owner: fg_owner.clone(),
+                                    });
+                                }
+                                if saw_bell {
+                                    let _ = mgr.global_tx.send(GlobalBlockEvent::Bell {
+                                        block_id: block_id.clone(),
+                                    });
+                                }
                                 if blk.osc7577.feed_with_context(
                                     &bytes,
                                     blk.info.pid,
@@ -238,6 +258,10 @@ impl PtyManager {
                                             }
                                         }
                                         TerminalMetadataEvent::SemanticPrompt(sp) => {
+                                            let _ = mgr.global_tx.send(GlobalBlockEvent::SemanticPrompt {
+                                                block_id: block_id.clone(),
+                                                event: sp.clone(),
+                                            });
                                             if sp.kind == SemanticPromptKind::PromptStart
                                                 && !blk.program_status.records.is_empty()
                                             {
@@ -265,7 +289,12 @@ impl PtyManager {
                                                 body: notif.body.clone(),
                                             });
                                         }
-                                        TerminalMetadataEvent::Progress(_) => {}
+                                        TerminalMetadataEvent::Progress(prog) => {
+                                            let _ = mgr.global_tx.send(GlobalBlockEvent::ProgressReport {
+                                                block_id: block_id.clone(),
+                                                progress: prog.clone(),
+                                            });
+                                        }
                                     }
                                     let _ = blk.tx.send(BlockEvent::Metadata { seq, event });
                                 }
@@ -298,6 +327,11 @@ impl PtyManager {
                                 if let Some(tx) = blk.ctrl_tx.take() {
                                     let _ = tx.send(ShimCtrl::AckExit);
                                 }
+                                let _ = mgr.global_tx.send(GlobalBlockEvent::ChildExited {
+                                    block_id: block_id.clone(),
+                                    exit_code,
+                                    error: None,
+                                });
                                 let _ = blk.tx.send(BlockEvent::Exited {
                                     exit_code,
                                     seq: blk.info.seq,
@@ -351,6 +385,11 @@ impl PtyManager {
                         state: blk.program_status.clone(),
                     });
                 }
+                let _ = self.global_tx.send(GlobalBlockEvent::ChildExited {
+                    block_id: block_id.to_string(),
+                    exit_code: -1,
+                    error: Some("unexpected shim disconnect".into()),
+                });
                 let _ = blk.tx.send(BlockEvent::Exited {
                     exit_code: -1,
                     seq: blk.info.seq,
@@ -363,6 +402,8 @@ impl PtyManager {
         let (
             name,
             session_id,
+            window_id,
+            agent_profile,
             home_node_id,
             cwd,
             command,
@@ -403,6 +444,8 @@ impl PtyManager {
             (
                 blk.info.name.clone(),
                 blk.info.session_id.clone(),
+                blk.window_id.clone(),
+                blk.agent_profile.clone(),
                 blk.home_node_id.clone(),
                 wake_cwd,
                 wake_cmd,
@@ -427,8 +470,11 @@ impl PtyManager {
         let env_vars = self.build_block_env(
             block_id,
             &session_id,
+            window_id.as_deref(),
             home_node_id.as_deref(),
             &new_token,
+            &command,
+            agent_profile.as_deref(),
             resume_env,
         );
 
