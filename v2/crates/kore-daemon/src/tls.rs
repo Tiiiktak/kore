@@ -114,6 +114,8 @@ impl DaemonTlsIdentity {
 
         let cert_chain: Vec<CertificateDer<'static>> =
             certs_der.into_iter().map(CertificateDer::from).collect();
+        // rustls >=0.23.3x deprecates ring::default_provider (no post-quantum KX); keep ring until the provider is chosen.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
