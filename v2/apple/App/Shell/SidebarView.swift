@@ -191,7 +191,7 @@ private struct SidebarTopRow: View {
     @ObservedObject private var actions = WorkspaceActions.shared
     @Environment(\.koreAppearanceStyle) private var style
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = true
+    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = false
     @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
     @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
     @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
@@ -210,14 +210,27 @@ private struct SidebarTopRow: View {
     }
 
     private var buttonRow: some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(Array(buttons.enumerated()), id: \.element.id) { index, button in
-                let right = SidebarMetrics.topRowTrailing - CGFloat(buttons.count - 1 - index) * SidebarMetrics.topButtonWidth
+        let items = buttons
+        // Place trailing buttons right-to-left from topRowTrailing, using compact
+        // widths when Navigation (< >) is enabled so buttons never overlap Hide Sidebar (x: 92..122).
+        let widths = items.map { ($0.id == "nav-back" || $0.id == "nav-forward") ? CGFloat(20) : SidebarMetrics.topButtonWidth }
+        let centers: [CGFloat] = {
+            var res = Array(repeating: CGFloat(0), count: items.count)
+            var cursor = SidebarMetrics.topRowTrailing
+            for i in stride(from: items.count - 1, through: 0, by: -1) {
+                let w = widths[i]
+                res[i] = cursor - w / 2
+                cursor -= w
+            }
+            return res
+        }()
+        return ZStack(alignment: .topLeading) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, button in
                 ToolbarIconButton(symbol: button.symbol, title: button.label, tooltip: button.tooltip,
-                                  width: SidebarMetrics.topButtonWidth, height: button.height,
+                                  width: widths[index], height: button.height,
                                   value: button.value, action: button.action)
                     .disabled(!button.enabled)
-                    .position(x: right - SidebarMetrics.topButtonWidth / 2, y: SidebarMetrics.topRowCenterY)
+                    .position(x: centers[index], y: SidebarMetrics.topRowCenterY)
             }
         }
     }
