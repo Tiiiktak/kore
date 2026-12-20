@@ -6,15 +6,17 @@ import { CommandPalette } from '@/components/shell/CommandPalette'
 import { Sidebar } from '@/components/shell/Sidebar'
 import { wsHealthMeta } from '@/components/shell/helpers'
 import { SplitStage } from '@/components/stage/SplitStage'
+import { getActiveSessionView, getActiveWindowView } from '@/core/objectModel'
+import { koreRpc } from '@/core/rpc'
 import { appStore, useAppStore } from '@/core/store'
 import type { PaneTab, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
-import { koreWs } from '@/core/ws'
 import { BrowserView } from '@/views/BrowserView'
 import { ConnectScreen } from '@/views/ConnectScreen'
 import { FilesView } from '@/views/FilesView'
 import { HostManagerModal } from '@/views/HostManagerModal'
 import { OverviewView } from '@/views/OverviewView'
+import { PairHostModal } from '@/views/PairHostModal'
 import { SettingsModal } from '@/views/SettingsModal'
 import { ShareModal } from '@/views/ShareModal'
 import { ShareView } from '@/views/ShareView'
@@ -58,6 +60,7 @@ function WorkbenchApp() {
   const mobile = useIsMobile()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [hostsOpen, setHostsOpen] = useState(false)
+  const [pairOpen, setPairOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [mobileHomeTab, setMobileHomeTab] = useState<'projects' | 'overview'>('projects')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
@@ -100,42 +103,90 @@ function WorkbenchApp() {
   }, [])
 
   useEffect(() => {
-    return koreWs.onControl((msg) => {
-      if (msg.t === 'ui_prompt') {
-        const kind = msg.kind === 'confirm' || msg.kind === 'input' ? msg.kind : 'info'
-        setUiPrompt({
-          id: typeof msg.id === 'string' ? msg.id : String(Date.now()),
-          title: typeof msg.title === 'string' && msg.title ? msg.title : 'Kore 提示',
-          message: typeof msg.message === 'string' ? msg.message : '',
-          kind,
-        })
-      } else if (msg.t === 'open_url' && typeof msg.url === 'string' && msg.url.trim()) {
-        const url = msg.url.trim()
-        toast(url, {
-          description: '收到远程打开链接请求',
-          duration: 10_000,
-          action: { label: '打开链接', onClick: () => window.open(url, '_blank', 'noopener,noreferrer') },
-        })
-      }
-    })
+    const onPrompt = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail
+      if (!detail || typeof detail.id !== 'string') return
+      const kind = detail.kind === 'confirm' || detail.kind === 'input' ? detail.kind : 'info'
+      setUiPrompt({
+        id: detail.id,
+        title: typeof detail.title === 'string' && detail.title ? detail.title : 'Kore 提示',
+        message: typeof detail.message === 'string' ? detail.message : '',
+        kind,
+      })
+    }
+    const onPromptEnded = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ id?: string }>).detail
+      setUiPrompt((cur) => (cur && detail?.id === cur.id ? null : cur))
+    }
+    const onDesktopNote = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ title?: string; body?: string }>).detail
+      if (!detail) return
+      const heading = detail.title?.trim() || '终端通知'
+      const body = detail.body?.trim() || ''
+      toast(heading, body ? { description: body } : undefined)
+    }
+    window.addEventListener('kore:ui-prompt', onPrompt)
+    window.addEventListener('kore:ui-prompt-ended', onPromptEnded)
+    window.addEventListener('kore:desktop-notification', onDesktopNote)
+    return () => {
+      window.removeEventListener('kore:ui-prompt', onPrompt)
+      window.removeEventListener('kore:ui-prompt-ended', onPromptEnded)
+      window.removeEventListener('kore:desktop-notification', onDesktopNote)
+    }
   }, [])
 
   useEffect(() => {
     if (!state.authenticated) return
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 'k') {
+      const key = e.key.toLowerCase()
+      if ((mod && !e.shiftKey && key === 'k') || (mod && e.shiftKey && key === 'p')) {
         e.preventDefault()
         setPaletteOpen((v) => !v)
         return
       }
-      if (mod && e.key === '\\') {
+      if ((mod && key === '\\') || (mod && !e.altKey && key === 'd')) {
         e.preventDefault()
-        void appStore.launchTerminal({ split: e.shiftKey ? 'down' : 'right' })
+        const snap = appStore.getSnapshot()
+        const sv = getActiveSessionView(snap.model)
+        const win = getActiveWindowView(snap.model)
+        if (sv && win?.focused_block_id) {
+          void appStore.splitPane(e.shiftKey ? 'vertical' : 'horizontal', win.focused_block_id)
+        } else {
+          void appStore.launchTerminal({ split: e.shiftKey ? 'down' : 'right' })
+        }
         appStore.setMainView('workspace')
         return
       }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') {
+      if (mod && e.shiftKey && e.key === 'Enter') {
+        e.preventDefault()
+        void appStore.toggleZoomBlock()
+        return
+      }
+      if (mod && !e.shiftKey && !e.altKey && key === 'w') {
+        const snap = appStore.getSnapshot()
+        const sv = getActiveSessionView(snap.model)
+        const win = getActiveWindowView(snap.model)
+        if (sv && win?.focused_block_id) {
+          e.preventDefault()
+          void appStore.closeBlock(sv.session_id, win.focused_block_id, true)
+          return
+        }
+      }
+      if (mod && e.shiftKey && !e.altKey && key === 'z') {
+        e.preventDefault()
+        void appStore.undoClose()
+        return
+      }
+      if (mod && !e.shiftKey && !e.altKey && key === 't') {
+        const snap = appStore.getSnapshot()
+        if (snap.v21Ready || snap.model.sessions.length > 0) {
+          e.preventDefault()
+          void appStore.createWindow()
+          return
+        }
+      }
+      if (mod && !e.shiftKey && key === 'b') {
         e.preventDefault()
         appStore.toggleSidebar()
         return
@@ -220,9 +271,11 @@ function WorkbenchApp() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onOpenHosts={() => setHostsOpen(true)}
+        onOpenPair={() => setPairOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
       <HostManagerModal open={hostsOpen} onClose={() => setHostsOpen(false)} />
+      <PairHostModal open={pairOpen} onClose={() => setPairOpen(false)} />
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -261,7 +314,7 @@ function WorkbenchApp() {
                 <button
                   type="button"
                   onClick={() => {
-                    koreWs.sendJson({ t: 'ui_prompt_reply', id: uiPrompt.id, ok: false })
+                    void koreRpc.clientReply(uiPrompt.id, { ok: false }).catch(() => undefined)
                     setUiPrompt(null)
                   }}
                   className="border-border hover:bg-accent h-8 rounded-lg border px-3 text-xs transition-colors"
@@ -272,7 +325,7 @@ function WorkbenchApp() {
               <button
                 type="button"
                 onClick={() => {
-                  koreWs.sendJson({ t: 'ui_prompt_reply', id: uiPrompt.id, ok: true })
+                  void koreRpc.clientReply(uiPrompt.id, { ok: true }).catch(() => undefined)
                   setUiPrompt(null)
                 }}
                 className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 rounded-lg px-3.5 text-xs font-medium transition-colors"
