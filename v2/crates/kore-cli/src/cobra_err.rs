@@ -36,6 +36,8 @@ pub fn resolve_invoked_command(
                         | "--client"
                         | "-T"
                         | "--token"
+                        | "--fp"
+                        | "--tls-fingerprint"
                         | "--timeout"
                         | "--color"
                 ) {

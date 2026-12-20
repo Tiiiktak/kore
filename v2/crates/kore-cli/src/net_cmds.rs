@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::client::{HttpStatusError, KoreClient};
 use crate::exit::{go_quote, CliExitError};
-use crate::hosts::{HostEntry, HostsConfig, ResolvedTarget};
+use crate::hosts::{HostEntry, HostEntryPublic, HostsConfig, ResolvedTarget};
+use kore_proto::endpoint::{normalize_tls_fingerprint, KoreEndpointSpec};
+use kore_proto::pairing::{KorePairingUri, PairClaimRequest, PairClaimResponse};
 
 const READ_CHUNK_SIZE: usize = 65_536;
 const UPLOAD_CHUNK_SIZE: usize = 262_144;
@@ -222,7 +224,15 @@ fn client_for_host_entry(
             let n = entry.node_ip.trim();
             if n.is_empty() { None } else { Some(n.to_string()) }
         });
-    KoreClient::with_options(entry.primary_endpoint(), tok, node, None, timeout, autostart)
+    KoreClient::with_transport(
+        entry.primary_endpoint(),
+        tok,
+        node,
+        None,
+        entry.tls_fingerprint.as_deref(),
+        timeout,
+        autostart,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +496,247 @@ pub async fn cmd_api(
     };
     let resp = client.api(method, path, body.as_ref()).await?;
     println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_hosts_add(
+    cfg: &mut HostsConfig,
+    first: String,
+    second: Option<String>,
+    alias_override: Option<String>,
+    token: Option<String>,
+    tls_fp: Option<String>,
+    node_ip: Option<String>,
+    default: bool,
+    timeout: std::time::Duration,
+    json_out: bool,
+) -> Result<()> {
+    // Mode 1: `kore hosts add kore://pair?...` (claims pairing session and stores pinned token).
+    if first.trim().starts_with("kore://pair?") || first.trim().starts_with("KORE://pair?") {
+        let pairing = KorePairingUri::parse(&first)
+            .map_err(|e| crate::exit::CliExitError::usage(format!("invalid pairing URI: {e}")))?;
+        let claim_req = PairClaimRequest {
+            code: pairing.code.clone(),
+            device_name: std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| Some("kore-cli".into())),
+            client_kind: Some("cli".into()),
+        };
+
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut claimed: Option<(String, PairClaimResponse)> = None;
+        let effective_fp = tls_fp.as_deref().or(pairing.fp.as_deref());
+
+        for addr in &pairing.addrs {
+            let Ok(spec) = KoreEndpointSpec::parse_or_host_port(addr) else {
+                continue;
+            };
+            let KoreEndpointSpec::Http(http_spec) = spec else {
+                continue;
+            };
+            let base = http_spec.base_url();
+            let fp_for_addr = effective_fp.or(http_spec.tls_fingerprint.as_deref());
+            let client = match KoreClient::with_transport(
+                base.clone(),
+                String::new(),
+                None,
+                None,
+                fp_for_addr,
+                timeout,
+                false,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let body = serde_json::to_value(&claim_req)?;
+            match client.api("POST", "/api/v2/pair/claim", Some(&body)).await {
+                Ok(val) => {
+                    let resp: PairClaimResponse = serde_json::from_value(val)
+                        .context("decode /api/v2/pair/claim response")?;
+                    claimed = Some((base, resp));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        let (matched_url, resp) = claimed.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                crate::exit::CliExitError::unreachable(
+                    "no reachable HTTP(S) pairing address succeeded in kore://pair URI",
+                )
+                .into()
+            })
+        })?;
+
+        let alias = alias_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(second.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or(pairing.name.as_deref())
+            .or((!resp.label.trim().is_empty()).then_some(resp.label.as_str()))
+            .unwrap_or(&resp.host_id)
+            .to_string();
+
+        let final_fp = match resp
+            .tls_fingerprint
+            .as_deref()
+            .or(effective_fp)
+        {
+            Some(fp) => Some(
+                normalize_tls_fingerprint(fp)
+                    .map_err(|e| crate::exit::CliExitError::usage(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let endpoints = if resp.endpoints.is_empty() {
+            pairing.addrs.clone()
+        } else {
+            resp.endpoints.clone()
+        };
+        let transport = pairing
+            .transport
+            .map(|t| t.as_str().to_string())
+            .or_else(|| {
+                KoreEndpointSpec::parse_or_host_port(&matched_url)
+                    .ok()
+                    .map(|s| s.transport_kind().as_str().to_string())
+            });
+
+        let entry = HostEntry {
+            alias: alias.clone(),
+            url: matched_url,
+            token: resp.token,
+            node_ip: node_ip.unwrap_or_default(),
+            tls_fingerprint: final_fp,
+            endpoints,
+            host_id: Some(resp.host_id),
+            transport,
+            default,
+            ..Default::default()
+        };
+        cfg.add(entry.clone())?;
+        cfg.save_default()?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&HostEntryPublic::from(&entry))?);
+        } else {
+            println!(
+                "paired and saved host '{}' ({}, token_id={})",
+                alias, entry.url, resp.token_id
+            );
+        }
+        return Ok(());
+    }
+
+    // Mode 2: `kore hosts add <ALIAS> <URL>` or `kore hosts add <URL> --alias <ALIAS>`.
+    let (alias, raw_url) = match second {
+        Some(url) => (alias_override.unwrap_or(first), url),
+        None => {
+            let spec = KoreEndpointSpec::parse_or_host_port(&first).map_err(|e| {
+                crate::exit::CliExitError::usage(format!(
+                    "expected `<ALIAS> <ENDPOINT>` or `kore://pair?...`: {e}"
+                ))
+            })?;
+            let derived = alias_override.unwrap_or_else(|| match &spec {
+                KoreEndpointSpec::Http(h) => h.host.clone(),
+                KoreEndpointSpec::Ssh(s) => s.host.clone(),
+                KoreEndpointSpec::Mosh(m) => m.host.clone(),
+                KoreEndpointSpec::Unix { .. } => "local".to_string(),
+            });
+            (derived, first)
+        }
+    };
+
+    let spec = KoreEndpointSpec::parse_or_host_port(&raw_url).map_err(|e| {
+        crate::exit::CliExitError::usage(format!("invalid host endpoint '{raw_url}': {e}"))
+    })?;
+    let clean_url = match &spec {
+        KoreEndpointSpec::Http(h) => h.base_url(),
+        other => other.to_uri(),
+    };
+    let final_fp = match tls_fp
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| spec.tls_fingerprint())
+    {
+        Some(fp) => Some(
+            normalize_tls_fingerprint(fp)
+                .map_err(|e| crate::exit::CliExitError::usage(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let entry = HostEntry {
+        alias: alias.clone(),
+        url: clean_url.clone(),
+        token: token.unwrap_or_default(),
+        node_ip: node_ip.unwrap_or_default(),
+        tls_fingerprint: final_fp,
+        endpoints: vec![clean_url],
+        host_id: None,
+        transport: Some(spec.transport_kind().as_str().to_string()),
+        default,
+        ..Default::default()
+    };
+    cfg.add(entry.clone())?;
+    cfg.save_default()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&HostEntryPublic::from(&entry))?);
+    } else {
+        println!("saved host '{alias}' ({})", entry.url);
+    }
+    Ok(())
+}
+
+pub async fn cmd_pair(
+    client: &KoreClient,
+    name: Option<String>,
+    ttl_s: Option<u64>,
+    addrs: Vec<String>,
+    transport: Option<String>,
+    json_out: bool,
+) -> Result<()> {
+    let mut body = json!({});
+    if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+        body["name"] = json!(n);
+    }
+    if let Some(ttl) = ttl_s {
+        body["ttl_s"] = json!(ttl);
+    }
+    if !addrs.is_empty() {
+        body["addrs"] = json!(addrs);
+    }
+    if let Some(tr) = transport.filter(|s| !s.trim().is_empty()) {
+        body["transport"] = json!(tr);
+    }
+    let resp = client.api("POST", "/api/v2/pair", Some(&body)).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    if let Some(qr) = resp["qr_text"].as_str().filter(|s| !s.is_empty()) {
+        println!("{qr}");
+    }
+    println!("Pairing URI:  {}", resp["uri"].as_str().unwrap_or(""));
+    println!("Verify code:  {}", resp["verify_code"].as_str().unwrap_or(""));
+    if let Some(fp) = resp["tls_fingerprint"].as_str().filter(|s| !s.is_empty()) {
+        println!("TLS pin:      {fp}");
+    }
+    println!(
+        "Expires in:   {}s (single-use; run `kore hosts add \"<URI>\"` on another device)",
+        resp["ttl_s"].as_u64().unwrap_or(300)
+    );
     Ok(())
 }
 
@@ -858,6 +1109,7 @@ mod tests {
             token: String::new(),
             node_ip: String::new(),
             default: false,
+            ..Default::default()
         });
 
         assert_eq!(

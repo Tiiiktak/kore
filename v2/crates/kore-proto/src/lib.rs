@@ -2,9 +2,12 @@
 //! viewport-first snapshots, and constant-time token authentication.
 
 pub mod auth;
+pub mod endpoint;
 pub mod fs_sec;
 pub mod model;
 pub mod object_model;
+pub mod pairing;
+pub mod qr;
 pub mod terminal_event;
 pub mod snapshot;
 pub mod wire;

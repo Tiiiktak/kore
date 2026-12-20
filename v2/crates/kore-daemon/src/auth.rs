@@ -203,8 +203,27 @@ pub fn authenticate_request(
             },
             principal: Principal {
                 kind: "token".into(),
-                transport: "tcp".into(),
+                transport: if st.tls_enabled { "tls".into() } else { "tcp".into() },
                 display: format!("token:{short}"),
+                ..Principal::default()
+            },
+            share_scope: None,
+        });
+    }
+
+    if st.pairing.verify_client_token(tok) {
+        let hash = sha256_hex(tok);
+        let token_id = hash[..16.min(hash.len())].to_string();
+        let short = &token_id[..8.min(token_id.len())];
+        return Ok(AuthContext {
+            caller: CallerKind::Token,
+            identity: PrincipalIdentity::Token {
+                token_id: token_id.clone(),
+            },
+            principal: Principal {
+                kind: "token".into(),
+                transport: if st.tls_enabled { "tls".into() } else { "tcp".into() },
+                display: format!("paired:{short}"),
                 ..Principal::default()
             },
             share_scope: None,

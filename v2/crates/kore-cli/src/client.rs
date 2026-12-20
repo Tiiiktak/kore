@@ -1,11 +1,15 @@
 //! HTTP + local Unix Domain Socket (`unix://`) REST transport client for Kore v2 `/api/v2/*`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use kore_proto::endpoint::{KoreEndpointSpec, TlsPin};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+use crate::ssh_tunnel::SshTunnelGuard;
 
 const DEFAULT_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -67,7 +71,9 @@ pub struct KoreClient {
     pub client_target: Option<String>,
     pub timeout: Duration,
     pub autostart: bool,
+    pub tls_pin: Option<TlsPin>,
     http: reqwest::Client,
+    _ssh_tunnel: Option<Arc<SshTunnelGuard>>,
 }
 
 impl KoreClient {
@@ -84,19 +90,64 @@ impl KoreClient {
         timeout: Duration,
         autostart: bool,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .build()?;
+        Self::with_transport(base_url, token, default_node, client_target, None, timeout, autostart)
+    }
+
+    pub fn with_transport(
+        base_url: String,
+        token: String,
+        default_node: Option<String>,
+        client_target: Option<String>,
+        tls_fingerprint: Option<&str>,
+        timeout: Duration,
+        autostart: bool,
+    ) -> Result<Self> {
+        let mut effective_url = base_url.trim().trim_end_matches('/').to_string();
+        let mut ssh_tunnel: Option<Arc<SshTunnelGuard>> = None;
+        let mut pin: Option<TlsPin> = match tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fp) => Some(TlsPin::parse(fp).map_err(|e| {
+                crate::exit::CliExitError::usage(format!("invalid TLS fingerprint: {e}"))
+            })?),
+            None => None,
+        };
+
+        if let Ok(spec) = KoreEndpointSpec::parse_or_host_port(&effective_url) {
+            match spec {
+                KoreEndpointSpec::Ssh(ssh_spec) => {
+                    let guard = SshTunnelGuard::establish(&ssh_spec, timeout)?;
+                    effective_url = guard.local_base_url.clone();
+                    ssh_tunnel = Some(Arc::new(guard));
+                }
+                KoreEndpointSpec::Http(http_spec) => {
+                    effective_url = http_spec.base_url();
+                    if pin.is_none() {
+                        if let Some(ref fp) = http_spec.tls_fingerprint {
+                            pin = Some(TlsPin::parse(fp).map_err(|e| {
+                                crate::exit::CliExitError::usage(format!("invalid TLS fingerprint: {e}"))
+                            })?);
+                        }
+                    }
+                }
+                KoreEndpointSpec::Unix { path } => {
+                    effective_url = format!("unix://{path}");
+                }
+                KoreEndpointSpec::Mosh(_) => {
+                    // `mosh://` is handled directly by `kore attach`; REST calls report an actionable error.
+                }
+            }
+        }
+
+        let http = crate::tls_client::build_http_client(timeout, pin)?;
         Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: effective_url,
             token,
             default_node: default_node.filter(|s| !s.trim().is_empty()),
             client_target: client_target.filter(|s| !s.trim().is_empty()),
             timeout,
             autostart,
+            tls_pin: pin,
             http,
+            _ssh_tunnel: ssh_tunnel,
         })
     }
 
@@ -118,6 +169,12 @@ impl KoreClient {
         } else {
             format!("/{path}")
         };
+        if self.base_url.starts_with("mosh://") {
+            return Err(crate::exit::CliExitError::usage(
+                "mosh:// endpoints support interactive `kore attach`; use https://, http://, or ssh:// for REST commands",
+            )
+            .into());
+        }
         let (status, bytes) = if let Some(sock) = self.uds_path() {
             uds_http_request(
                 sock,

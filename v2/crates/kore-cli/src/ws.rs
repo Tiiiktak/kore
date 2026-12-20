@@ -18,7 +18,9 @@ use serde_json::{json, Value};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
-use tokio_tungstenite::{client_async, connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    client_async, connect_async_tls_with_config, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::client::{pct_encode, KoreClient};
 
@@ -124,14 +126,18 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
     } else {
         format!("{ws_base}{path}?token={}", pct_encode(&client.token))
     };
-    let (ws, _) = tokio::time::timeout(client.timeout, connect_async(ws_url.as_str()))
-        .await
-        .map_err(|_| {
-            crate::exit::CliExitError::unreachable(format!("connect WS timed out ({ws_base}{path})"))
-        })?
-        .map_err(|e| {
-            crate::exit::CliExitError::unreachable(format!("connect WS {ws_base}{path}: {e}"))
-        })?;
+    let ws_connector = crate::tls_client::build_ws_connector(client.tls_pin)?;
+    let (ws, _) = tokio::time::timeout(
+        client.timeout,
+        connect_async_tls_with_config(ws_url.as_str(), None, false, ws_connector),
+    )
+    .await
+    .map_err(|_| {
+        crate::exit::CliExitError::unreachable(format!("connect WS timed out ({ws_base}{path})"))
+    })?
+    .map_err(|e| {
+        crate::exit::CliExitError::unreachable(format!("connect WS {ws_base}{path}: {e}"))
+    })?;
     let (sink, strm) = ws.split();
     Ok((WsSink::Tcp(sink), WsStream::Tcp(strm)))
 }

@@ -153,6 +153,7 @@ pub fn cmd_hosts_add(
         token: token.unwrap_or_default(),
         node_ip: node_ip.unwrap_or_default(),
         default,
+        ..Default::default()
     };
     entry.ensure_metadata(&local_hostname(), &now_rfc3339());
     cfg.add(entry)?;
@@ -290,7 +291,7 @@ async fn probe_host(entry: &HostEntry, timeout: Duration) -> HostCheckResult {
         } else {
             format!("http://{ep}")
         };
-        let Ok(client) = KoreClient::with_options(
+        let Ok(client) = KoreClient::with_transport(
             addr,
             entry.token.clone(),
             if entry.node_ip.is_empty() {
@@ -299,6 +300,7 @@ async fn probe_host(entry: &HostEntry, timeout: Duration) -> HostCheckResult {
                 Some(entry.node_ip.clone())
             },
             None,
+            entry.tls_fingerprint.as_deref(),
             timeout,
             false,
         ) else {
@@ -427,6 +429,7 @@ mod tests {
             token: "SUPER_SECRET_BEARER_TOKEN_DO_NOT_LEAK".into(),
             node_ip: "10.0.0.1".into(),
             default: false,
+            ..Default::default()
         });
 
         let out = build_hosts_list_output(&cfg);
