@@ -19,6 +19,8 @@ const dec = new TextDecoder();
 export class ScrollbackPager {
   private lastVp: ViewportSnapshot | null = null;
   private totalLines = 0;
+  private baseLine = 0;
+  private epoch: number | undefined = undefined;
   private chunks = new Map<number, string[]>();
   private collected = 0;
   private fetching = false;
@@ -37,6 +39,8 @@ export class ScrollbackPager {
   reset(vp: ViewportSnapshot): void {
     this.lastVp = vp;
     this.totalLines = vp.scrollback_lines;
+    this.baseLine = vp.scrollback_base_line ?? 0;
+    this.epoch = vp.scrollback_epoch && vp.scrollback_epoch > 0 ? vp.scrollback_epoch : undefined;
     this.chunks.clear();
     this.collected = 0;
     this.fetching = false;
@@ -50,7 +54,8 @@ export class ScrollbackPager {
     if (!vp || subId <= 0) return;
     if (vp.scrollback_lines > 0 && (vp.mode_bits & MODE_ALT_SCREEN) === 0) {
       this.fetching = true;
-      koreWs.requestScrollback(subId, vp.scrollback_lines, SB_PAGE_SIZE);
+      const tailBefore = this.epoch !== undefined ? this.baseLine + vp.scrollback_lines : vp.scrollback_lines;
+      koreWs.requestScrollback(subId, tailBefore, SB_PAGE_SIZE, this.epoch);
     }
   }
 
@@ -78,6 +83,21 @@ export class ScrollbackPager {
     } catch {
       return;
     }
+    const chunkEpoch = chunk.epoch && chunk.epoch > 0 ? chunk.epoch : undefined;
+    if (this.epoch !== undefined && chunkEpoch !== undefined) {
+      if (chunkEpoch < this.epoch) return;
+      if (chunkEpoch > this.epoch) {
+        this.fetching = false;
+        this.chunks.clear();
+        this.collected = 0;
+        this.epoch = chunkEpoch;
+        this.baseLine = chunk.base_line ?? 0;
+        return;
+      }
+    }
+    if (chunk.base_line !== undefined && chunk.base_line > this.baseLine) {
+      this.baseLine = chunk.base_line;
+    }
     if (!Array.isArray(chunk.lines) || chunk.lines.length === 0) {
       this.fetching = false;
       this.flushToTerminal(term, isDisposed);
@@ -88,7 +108,7 @@ export class ScrollbackPager {
       this.chunks.set(chunk.start_line, chunk.lines);
       this.collected += chunk.lines.length;
     }
-    const done = chunk.start_line <= 0 || this.collected >= SB_MAX_LINES;
+    const done = chunk.start_line <= this.baseLine || this.collected >= SB_MAX_LINES;
     if (!this.firstFlushed) {
       this.firstFlushed = true;
       this.flushToTerminal(term, isDisposed);
@@ -98,7 +118,7 @@ export class ScrollbackPager {
       if (this.chunks.size > 1) this.flushToTerminal(term, isDisposed);
     } else {
       const count = Math.min(SB_PAGE_SIZE, SB_MAX_LINES - this.collected);
-      koreWs.requestScrollback(subId, chunk.start_line, count);
+      koreWs.requestScrollback(subId, chunk.start_line, count, this.epoch);
     }
   }
 

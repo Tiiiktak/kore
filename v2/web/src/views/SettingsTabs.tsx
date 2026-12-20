@@ -224,12 +224,16 @@ export function SettingsTabContent({
                 options={[{ value: 'comfortable', label: 'Comfortable' }, { value: 'compact', label: 'Compact' }]}
               />
             </SettingRow>
-            <SettingRow label="侧边栏分组方式" desc="选择会话在侧边栏中按项目目录或按所属主机分组。">
-              <SegmentedControl<'project' | 'node'>
+            <SettingRow label="侧边栏默认视图" desc="选择工作区树（会话与窗口）、活动状态列表或按项目目录分组。">
+              <SegmentedControl<'workspace' | 'activity' | 'project'>
                 ariaLabel="侧边栏分组方式"
-                value={prefs.sidebarGroupBy}
+                value={prefs.sidebarGroupBy === 'node' ? 'project' : prefs.sidebarGroupBy}
                 onChange={(v) => appStore.setPrefs({ sidebarGroupBy: v })}
-                options={[{ value: 'project', label: '按项目' }, { value: 'node', label: '按主机' }]}
+                options={[
+                  { value: 'workspace', label: '工作区' },
+                  { value: 'activity', label: '活动' },
+                  { value: 'project', label: '项目' },
+                ]}
               />
             </SettingRow>
           </SettingSection>

@@ -537,7 +537,7 @@ final class WorkspaceModel: ObservableObject {
         config.waitsForConnectivity = false
         let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
         let stream = KoreTerminalStreamController(endpoint: endpoint,
-                                                  identity: KoreClientIdentity.generate(kind: Self.clientKind),
+                                                  identity: KoreClientIdentity.process(kind: Self.clientKind),
                                                   clientKind: Self.clientKind, session: session,
                                                   frameScheduler: KoreDisplayFrameClock())
         terminalStream = stream

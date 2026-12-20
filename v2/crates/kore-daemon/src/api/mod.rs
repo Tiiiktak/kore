@@ -10,6 +10,7 @@ pub mod fs;
 pub mod layout;
 pub mod net;
 pub mod roster;
+pub mod rpc;
 pub mod state;
 
 use axum::http::{HeaderMap, StatusCode};
@@ -103,5 +104,6 @@ pub fn v2_routes() -> Router<DaemonState> {
         .merge(layout::routes())
         .merge(fs::routes())
         .merge(net::routes())
+        .merge(rpc::routes())
         .merge(state::routes())
 }

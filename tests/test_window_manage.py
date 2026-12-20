@@ -102,19 +102,19 @@ def test_tmux_manage_builds_exact_commands():
     ip = "10.0.0.1"
 
     br.tmux_manage(ip, "work", "rename-window", window=2, title="build")
-    assert fake.cmd == "tmux rename-window -t kore-work:2 'build' 2>&1", fake.cmd
+    assert fake.cmd == "tmux rename-window -t =kore-work:2 -- build 2>&1", fake.cmd
 
     br.tmux_manage(ip, "work", "new-window", title="extra")
-    assert fake.cmd == "tmux new-window -t kore-work -n 'extra' 2>&1", fake.cmd
+    assert fake.cmd == "tmux new-window -t =kore-work -n extra 2>&1", fake.cmd
 
     br.tmux_manage(ip, "work", "kill-window", window=1)
-    assert fake.cmd == "tmux kill-window -t kore-work:1 2>&1", fake.cmd
+    assert fake.cmd == "tmux kill-window -t =kore-work:1 2>&1", fake.cmd
 
     br.tmux_manage(ip, "work", "split-window", window=0, pane=1, direction="v")
-    assert fake.cmd == "tmux split-window -v -t kore-work:0.1 2>&1", fake.cmd
+    assert fake.cmd == "tmux split-window -v -t =kore-work:0.1 2>&1", fake.cmd
 
     br.tmux_manage(ip, "work", "kill-pane", window=0, pane=2)
-    assert fake.cmd == "tmux kill-pane -t kore-work:0.2 2>&1", fake.cmd
+    assert fake.cmd == "tmux kill-pane -t =kore-work:0.2 2>&1", fake.cmd
 
 
 def test_tmux_manage_rejects_bad_name_before_shell():

@@ -416,13 +416,7 @@ public struct KoreBlockView: Codable, Equatable, Sendable {
 
 // MARK: - Listings
 
-/// `{session_id, label}` as `session.list` returns it. Both fields are required.
-public struct KoreSessionSummary: Codable, Equatable, Sendable {
-    public var sessionID: String
-    public var label: String
-    public init(sessionID: String, label: String) { self.sessionID = sessionID; self.label = label }
-    enum CodingKeys: String, CodingKey { case sessionID = "session_id", label }
-}
+// `KoreSessionSummary` (`{session_id, label}`) is declared in Control.swift.
 
 /// A block as `session.list_blocks` and `session.describe_block` return it.
 public struct KoreBlockListing: Codable, Equatable, Sendable {

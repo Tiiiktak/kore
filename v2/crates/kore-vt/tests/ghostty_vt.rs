@@ -29,15 +29,23 @@ fn viewport_snapshot_is_compact_and_preserves_cursor_sgr_and_scrollback() {
     let wire = vp.to_bytes(true).unwrap();
     assert!(wire.len() < 4096, "expected <4 KiB viewport snapshot, got {}", wire.len());
 
-    let (start, total, chunk) = vt.scrollback_slice(None, 50);
-    assert_eq!(total, vt.scrollback_len());
-    assert_eq!(chunk.len(), 50);
-    assert_eq!(start + chunk.len(), total);
+    let chunk = vt.scrollback_slice(None, 50, Some(vp.scrollback_epoch));
+    assert_eq!(chunk.total_lines, vt.scrollback_len());
+    assert_eq!(chunk.base_line, 0);
+    assert_eq!(chunk.epoch, vp.scrollback_epoch);
+    assert_eq!(chunk.lines.len(), 50);
+    assert_eq!(chunk.start_line + chunk.lines.len(), chunk.total_lines);
     assert!(
-        chunk.last().unwrap().contains("line 017"),
+        chunk.lines.last().unwrap().contains("line 017"),
         "expected newest scrollback near line 017x, got {:?}",
-        chunk.last()
+        chunk.lines.last()
     );
+
+    // Legacy epoch-less request returns relative coordinates (base_line=0, epoch=0).
+    let legacy = vt.scrollback_slice(None, 50, None);
+    assert_eq!(legacy.epoch, 0);
+    assert_eq!(legacy.base_line, 0);
+    assert_eq!(legacy.lines, chunk.lines);
 }
 
 #[test]
@@ -101,4 +109,57 @@ fn resize_reflow_graphemes_osc7_da1_and_restore_roundtrip() {
     assert_eq!(vt2.cwd(), "/tmp/my project");
     assert_ne!(vt2.mode_bits() & mode_bits::BRACKETED_PASTE, 0);
     assert!(vt2.plain_text_tail(5, true).contains("TAIL"));
+}
+
+#[test]
+fn capture_formats_trim_unwrap_and_full_scrollback() {
+    use kore_vt::{CaptureFormat, CaptureOptions};
+
+    let mut vt = GhosttyVtEngine::new(PaneSize::clamped(20, 6, 160, 96), 2000);
+    // Emit 240 lines (> old 200-line cap) plus a soft-wrapped 30-char line with color
+    for i in 1..=240 {
+        vt.feed(format!("L{i:03}\r\n").as_bytes());
+    }
+    vt.feed(b"\x1b[31m0123456789abcdefghij0123456789\x1b[0m\r\n");
+
+    let full_text = vt.capture(CaptureOptions {
+        format: CaptureFormat::Text,
+        trim: true,
+        unwrap: false,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(full_text.contains("L001"), "full scrollback missing L001");
+    assert!(full_text.contains("L240"), "full scrollback missing L240");
+
+    let unwrapped = vt.capture(CaptureOptions {
+        format: CaptureFormat::Text,
+        trim: true,
+        unwrap: true,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(
+        unwrapped.contains("0123456789abcdefghij0123456789"),
+        "unwrap did not join soft-wrapped line:\n{unwrapped}"
+    );
+
+    let html = vt.capture(CaptureOptions {
+        format: CaptureFormat::Html,
+        trim: false,
+        unwrap: false,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(html.contains('<') && html.contains("L001") && html.contains("L240"));
+
+    let vt_out = vt.capture(CaptureOptions {
+        format: CaptureFormat::Vt,
+        trim: true,
+        unwrap: false,
+        lines: None,
+        screen_only: false,
+    });
+    assert!(vt_out.contains("\x1b["), "vt capture missing escape sequences");
+    assert!(vt_out.contains("L001") && vt_out.contains("L240"));
 }

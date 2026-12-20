@@ -6,20 +6,38 @@ import FoundationNetworking
 /// An authenticated connection to a Kore daemon. Tokens stay in headers.
 public struct KoreEndpoint: Sendable {
     public let baseURL: URL
+    public let tlsPin: KoreTLSPin?
     private let token: String
 
     public enum EndpointError: Error, Equatable {
         case invalidURL
     }
 
-    public init(baseURL: URL, token: String) throws {
+    public init(baseURL: URL, token: String, tlsPin: KoreTLSPin? = nil) throws {
         guard let scheme = baseURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
               baseURL.host != nil, baseURL.user == nil, baseURL.password == nil,
               baseURL.query == nil, baseURL.fragment == nil else {
             throw EndpointError.invalidURL
         }
+        if tlsPin != nil && scheme != "https" {
+            throw EndpointError.invalidURL
+        }
         self.baseURL = baseURL
+        self.tlsPin = tlsPin
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public init(spec: KoreEndpointSpec, token: String) throws {
+        guard case .http(let http) = spec, let url = http.baseURL else {
+            throw EndpointError.invalidURL
+        }
+        try self.init(baseURL: url, token: token, tlsPin: http.tlsPin)
+    }
+
+    /// Build a `URLSession` honoring `tlsPin` when present, or `.shared` otherwise.
+    public func makeURLSession(configuration: URLSessionConfiguration = .ephemeral) -> URLSession {
+        guard let tlsPin else { return .shared }
+        return KoreTLSDelegate(pin: tlsPin).makeSession(configuration: configuration)
     }
 
     /// Paths are appended beneath any base path, so reverse proxy prefixes remain intact.

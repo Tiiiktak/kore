@@ -37,16 +37,15 @@ Rex has **no** `--version` flag and **no** global `--json`. Verified live agains
 
 | Flag | Value Type | Default | Exists in kore-cli | Semantics |
 | --- | --- | --- | --- | --- |
-| `-T, --token TOKEN` | `string` | env `KORE_TOKEN`, else the host entry's token | yes (`main.rs`), but **not** `global = true`, so it must precede the subcommand | **[Kore-only]** Bearer token for HTTP(S)/WS connections (optional over the local `0600` UDS). |
+| `-T, --token TOKEN` | `string` | env `KORE_TOKEN`, else the host entry's token | yes (`main.rs`, `global = true`) | **[Kore-only]** Bearer token for HTTP(S)/WS connections (optional over the local `0600` UDS). |
 | `--node IP` | `string` | host entry `node_ip` | yes, per subcommand only (not global) | **[Kore-only]** Peer node IP in multi-node federation. Proposal: promote to a global flag. |
 | `--transport MODE` | `enum` (`auto`, `ws`, `mosh`, `ssh`) | `auto` | **no** (proposal) | **[Kore-only]** Transport override for remote interactive links. |
 | `--mosh-port RANGE` | `string` | *(unset)* | **no** (proposal) | **[Kore-only]** UDP port or `START:END` range for `--transport=mosh`. |
 
 **Current Kore CLI status for global options (`main.rs`):**
-- Has: `-S, --server` (global), `--json` (global; Rex defines it per command), `-T, --token` (**[Kore-only]**, root-level only).
-- Differs: Kore adds clap's `-V, --version`; Rex rejects `--version` with exit `2`. Kore's global `--json` is silently accepted by commands that have no `--json` in Rex (for example `send`, `send-key`, `capture`, `kill`).
-- Missing: `-C, --client`, `--autostart`, `--timeout`, `--color`, `-v, --verbose`.
-- Note: Kore's `wait` has its own `--timeout` (seconds) that collides with Rex's global `--timeout`.
+- Has: `-S, --server`, `-C, --client`, `-T, --token` (**[Kore-only]**), `--autostart`, `--timeout`, `--color`, `-v, --verbose` (all `global = true`, grouped under `Global options:`).
+- Matches Rex: `-V, --version` is disabled (`disable_version_flag = true`, rejecting `--version` with exit `2` and `Error: unknown flag: --version`), and there is no global `--json` flag (`--json` is defined per subcommand).
+- `wait` uses `--for DURATION` (keeping `--wait-timeout` only as a hidden/legacy alias) so global `--timeout` never collides with wait duration.
 
 ---
 
@@ -226,7 +225,7 @@ Rex help, the API docs and the agent guide have no general exit-code table. The 
 | Error without a code: HTTP 404, 410 | `3` | not triggered | Kore choice |
 | Error without a code: any other status | `1` | not triggered | Kore choice |
 
-**Kore status (`exit.rs::classify_error` on main; Tiiiktak/kore#9 is changing it to the contract levels above):** HTTP 401/403/408/504, `reqwest` errors and refused/reset/timed-out I/O map to `4`; 404/410 map to `3`; 400/422 map to `2`; everything else maps to `1`. There is also a message-substring fallback ("unauthorized", "timed out", "connection refused" give `4`; "not found" gives `3`). Measured differences from Rex: Kore maps HTTP 400 to `2`, but Rex exits `1` for a server `bad_request` and reserves `2` for errors the CLI finds in its own command line; Kore has no ambiguous-target handling, where Rex exits `3`; Kore has no `130` for an interrupted `events` (Kore's `events` exits `0` on Ctrl+C) and exits `0` when the socket closes (Rex: `4`); Kore's `wait --timeout` expiry is classified `4` through "timed out" (Rex's `wait --for` expiry: `1`); Kore's `hosts rm` of an unknown alias exits `3` (`net_cmds.rs` raises `CliExitError::not_found`), where Rex's `hosts remove` and `hosts edit` exit `1`. Kore matches Rex on HTTP 401/403 → `4` when connecting, HTTP 404 → `3` (Rex's `method_not_found`) and HTTP 409 → `1` (Rex's limit `conflict`); Kore's blanket 403 → `4` would also give `4` for an in-band 403 that Rex exits `1` for. Kore's `wait` does not reduce statuses modulo 256.
+**Kore status (`exit.rs::classify_error`):** Strictly type-driven (`CliExitError`, `HttpStatusError`, `reqwest::Error`, `std::io::Error`) with zero fragile message-substring heuristics, aligned to the Q16 / Rex 1.0.1 contract above: `2` for CLI usage/parse/control-char errors, `3` for `not_found`/`session_not_found`/`method_not_found`/`ambiguous` targets, `4` for unreachable/connect-timeout/401/403/mid-stream server drop and unknown `-S` host addresses, `1` for server runtime errors (`bad_request`, `conflict`, `internal`), `wait --for` expiry, missing local `cp` source, and unknown `hosts remove`/`hosts edit` labels, `130` for interrupted `events`, and `exit_code % 256` (with negative/unknown → `1`) for `run --wait` and `wait`.
 
 ### 1.6 Server Limits
 
@@ -1407,7 +1406,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Rex API Method(s):** `target.resolve` (if `-s`), `session.attach` (`session.attach.txt`, when `-s`) or `session.attach_all` (`session.attach_all.txt`, `event_scope: "session"` or `"all"`).
 - **Kore Equivalent:** `kore events`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`ws.rs` (`stream_events`): `Command::Events` takes no flags of its own (no `-s/--session`, no `--all`); the global Kore `--json` is accepted but ignored. Always prints raw WS `{"t":"events_sub"}` text frames and `TermEvent` binary payloads, one per line (no human-readable default format); does not use Rex event scopes, event names, or the `{ type, payload }` / `session_event` envelope. Exits `0` on Ctrl+C (Rex: `130` with `Error: interrupted`) and `0` on socket close (Rex: `4` with `Error: server went away: ...`, both measured).
+  - Current `main.rs`/`ws.rs` (`stream_events`): `Command::Events` has per-command `--json` (still lacks `-s/--session` and `--all`). Exits `130` with `Error: interrupted` on Ctrl+C and exits `4` when the server socket closes mid-stream (both matching Rex). Still streams v2.0 WS frames until the v2.1 `{ type, payload }` event envelope lands.
 
 ---
 
@@ -1429,7 +1428,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Rex API Method(s):** `target.resolve` (`target.resolve.txt`), `session.attach` / `session.attach_all`, `session.describe_block` (`session.describe_block.txt`), `com.superlogical.terminal.process` (`com.superlogical.terminal.process.txt`).
 - **Kore Equivalent:** `kore wait`
 - **Kore Status:** `exists-but-differs`
-  - Current `main.rs`/`ws.rs` (`wait_block`, `poll_block_exit`): Only waits for a terminal block (not windows or sessions); matches TARGET only by exact block `id` or `name` (no suffix/position/label resolution); uses `--timeout <secs>` (integer seconds, a per-command flag that collides with Rex's global `--timeout DURATION`) instead of `--for DURATION`; lacks `-s`, `-w`; ignores the global Kore `--json` (prints nothing; Rex prints `{"exit_code":N,"error":"exit status N"}`); returns `0` when the block is absent at start or disappears during polling (Rex: `3` / `1`; Rex's `3` for a missing target is measured); a missing `exit_code` defaults to `0` (Rex: `1`); no `% 256` reduction; Ctrl+C returns `interrupted while waiting for '<target>'`, classified `1`; timeout returns an error classified `4` via "timed out" (Rex's `--for` expiry exits `1`, measured). Has **[Kore-only]** `--node`.
+  - Current `main.rs`/`ws.rs` (`wait_block`): Uses `--for DURATION` (Go duration syntax; expiry exits `1`, matching Rex), per-command `--json` emitting `{"exit_code":N,"error":"exit status N"}`, modulo-256 child status normalization (negative/unknown → `1`), and exit `3` for missing/ambiguous targets (`block, window, or session target ... not found: no block, window, or session matched`). Still resolves blocks only until the v2.1 session/window model lands (`-s`, `-w` pending). Has **[Kore-only]** `--node`.
 
 ---
 
@@ -2048,7 +2047,7 @@ Each command inherits the Global Options from §1.1 (not repeated in per-command
 - **Error Cases & Exit Codes:** Missing `LABEL` → `2`. The `hosts.remove` API takes an `id` and returns `{ hash, removed }`. A label no host has → `1`, not `3`, nothing on stdout, `Error: no host has that label: "<label>"` (measured: rex 1.0.1 probe, `e7_server_config_hosts_tools.json:hosts_remove_not_found`). Broken hosts file / unsupported / unreachable: (unverified).
 - **Rex API Method(s):** `hosts.list` (`hosts.list.txt`), `hosts.remove` (`hosts.remove.txt`).
 - **Kore Equivalent:** `kore hosts remove` (keep `rm` as **[Kore-only]** alias)
-- **Kore Status:** `missing` (current Kore only has `kore hosts rm ALIAS`, not `remove`; it matches the alias case-sensitively, exits `3` when absent (Rex: `1`, measured), and mutates local `hosts.json` only).
+- **Kore Status:** `exists-but-differs` (`kore hosts remove LABEL` with `[Kore-only]` alias `rm` matches labels case-insensitively, prints `Removed <label>.`, and exits `1` with `Error: no host has that label: "<label>"` when absent, matching Rex; backed by local `~/.config/kore/hosts.json` pending home-server `hosts.remove` sync).
 
 ##### E.5.5 `rex hosts check`
 - **Usage:** `rex hosts check [LABEL...] [flags]`
@@ -2379,7 +2378,7 @@ All help pages in this group list the standard global options block (§1.1). A b
 - **Error Cases & Exit Codes:** Success → `0`. An unknown topic also exits `0`: verified live, `rex help <nonexistent>` prints the root help to stdout, writes nothing to stderr, and exits `0` (measured: rex 1.0.1 probe, `b_exit_codes.json:help_unknown`).
 - **Rex API Method(s):** None.
 - **Kore Equivalent:** `kore help`
-- **Kore Status:** `exists-but-differs` (clap's built-in `help` subcommand; output differs because Kore's command tree and flags differ, and clap's unknown-topic behavior must be checked against Rex's exit `0`).
+- **Kore Status:** `matches` (`kore help` and `kore help <unknown topic>` both print help to stdout and exit `0`, matching Rex 1.0.1).
 
 ---
 
@@ -2412,7 +2411,7 @@ All help pages in this group list the standard global options block (§1.1). A b
 - **Error Cases & Exit Codes:** Unknown flag → `2`; success → `0`.
 - **Rex API Method(s):** None (local CLI metadata).
 - **Kore Equivalent:** `kore version`
-- **Kore Status:** `missing` (`main.rs` only has clap's `-V/--version` root flag, which Rex does not have; no `version` subcommand, no `--json`, no API revision output).
+- **Kore Status:** `matches` (`-V/--version` root flag is disabled and exits `2` with `Error: unknown flag: --version`; `kore version` prints Rex's 4 lines and `kore version --json` prints `{ kore_version, platform, commit, built_at, dirty, api_revision, ... }`).
 
 ---
 
@@ -2423,10 +2422,10 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | Command | Usage | Exists in kore-cli | Purpose & Notes |
 | --- | --- | --- | --- |
 | `kore daemon` **[Kore-only]** | `kore [-T TOKEN] daemon [--bind ADDR] [--host-id ID] [--label L] [--runtime-dir DIR] [--relay URL] [--relay-token T] [--peer URL]... [--join URL]` | yes | Foreground daemon with multi-node peer federation and relay. `--bind` defaults to `0.0.0.0:8198`; `--host-id`, `--label`, `--runtime-dir`, `--relay`, `--relay-token`, `--join` also read `KORE_HOST_ID`, `KORE_LABEL`, `KORE_RUNTIME_DIR`, `KORE_RELAY_URL`, `KORE_RELAY_TOKEN`, `KORE_JOIN_URL`. Should converge with `kore server run` while keeping federation flags. |
-| `kore relay` **[Kore-only]** | `kore [-T TOKEN] relay [--bind ADDR]` | yes | Stateless edge relay for NAT-traversed multi-host connections. `--bind` defaults to `0.0.0.0:8199`. `-T` is a root flag (not `global`), so it must precede the subcommand; without it a token is generated and printed. |
+| `kore relay` **[Kore-only]** | `kore relay [--bind ADDR]` | yes | Stateless edge relay for NAT-traversed multi-host connections. `--bind` defaults to `0.0.0.0:8199`. `-T` is global; without it a token is generated and printed. |
 | `kore attach` **[Kore-only]** | `kore attach TARGET [--relay-host HOST_ID] [--node IP]` | yes | Interactive raw-TTY attach over WS (`Ctrl-]` detaches) with viewport-first render (`ws.rs`). A `--transport auto\|ws\|mosh` flag is **proposed only**; it does not exist. |
 | `kore wake` **[Kore-only]** | `kore wake TARGET [--node IP]` | yes | Wake a dormant block restored from a VtStore checkpoint. |
-| `kore layout` **[Kore-only]** | `kore layout` (honors Kore's global `--json`) | yes | Print the authoritative split layout tree. |
+| `kore layout` **[Kore-only]** | `kore layout [--json]` | yes | Print the authoritative split layout tree (`--json` is per-command). |
 | `kore hosts default` **[Kore-only]** | `kore hosts default ALIAS` | yes | Mark a host alias as the default in `~/.config/kore/hosts.json`. |
 | `kore __internal` **[Kore-only]** (hidden) | `kore __internal skill` / `kore __internal session-start [--agent NAME]` | yes | Entry points for installed skill stubs and `SessionStart` hooks. |
 | `kore skill hook-env` **[Kore-only]** (hidden) | `kore skill hook-env` | yes | Legacy alias for `kore __internal session-start`. |

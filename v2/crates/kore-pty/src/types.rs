@@ -1,20 +1,29 @@
 //! Shared types, constants, and pure helpers for `PtyManager`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use kore_proto::model::{mode_bits, BlockInfo, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
-use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::terminal_event::{
+    ProgramStatusState, RexProgramStatusRecord, TerminalMetadataEvent,
+};
 use kore_vt::VtEngine;
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::osc7577::{Osc7577Scanner, ProgramResumeSummary};
 
 pub(crate) const DEFAULT_RING_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 pub(crate) const RESIZE_LEASE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const SHIM_INPUT_CHUNK: usize = 64 * 1024;
+/// Bounded per-block shim input queue capacity so slow PTY backpressure reaches
+/// callers and WebSocket `term_input_ack` without unbounded memory growth.
+pub(crate) const SHIM_INPUT_QUEUE_CAP: usize = 16;
 
 /// Live event broadcast to attached clients for a single block.
 #[derive(Debug, Clone)]
@@ -39,11 +48,48 @@ pub enum BlockEvent {
     },
 }
 
+/// Server-wide block status / notification event broadcast regardless of whether
+/// any client is currently attached to that specific pane.
+#[derive(Debug, Clone)]
+pub enum GlobalBlockEvent {
+    ProgramStatusChanged {
+        block_id: String,
+        block_name: String,
+        id: String,
+        record: RexProgramStatusRecord,
+        reason: &'static str,
+        state: ProgramStatusState,
+    },
+    ProgramStatusRemoved {
+        block_id: String,
+        block_name: String,
+        ids: Vec<String>,
+        reason: &'static str,
+        state: ProgramStatusState,
+    },
+    Notification {
+        block_id: String,
+        block_name: String,
+        source: String,
+        title: String,
+        body: String,
+    },
+    ProgramResumeChanged {
+        block_id: String,
+        block_name: String,
+        records: Vec<ProgramResumeSummary>,
+    },
+}
+
 /// Result of attaching to a block: immediate viewport-first snapshot + optional delta + live stream.
 pub struct BlockAttach {
     pub block: BlockInfo,
     /// Present when client cannot delta-resume (`since_seq == 0` or evicted).
     pub viewport: Option<ViewportSnapshot>,
+    /// Optional raw libghostty-vt snapshot bytes captured atomically under the
+    /// exact same `blocks` lock as `viewport` so `GHOSTSNP` metadata `seq` and
+    /// raw VT bytes can never diverge.
+    pub ghostty_raw: Option<Vec<u8>>,
     /// Present when client delta-resumes cleanly from `since_seq` with zero wipe!
     pub resume_delta: Option<(u64, Bytes)>,
     /// True when `since_seq > 0` could not be resumed from the retained byte ring
@@ -56,6 +102,13 @@ pub struct BlockAttach {
 
 #[derive(Debug, Clone, Default)]
 pub struct CreateBlockOpts {
+    /// Optional caller-minted block ID (`block:<uuid>`). When supplied,
+    /// `PtyManager::create_block` validates it via `parse_full_id` and rejects
+    /// duplicates instead of minting a fresh ID.
+    pub block_id: Option<String>,
+    /// `node_id` of the home daemon whose `object_model.json` owns this block.
+    /// Persisted in shim metadata and checkpoint meta for boot step 4/5.
+    pub home_node_id: Option<String>,
     pub name: Option<String>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
@@ -65,11 +118,16 @@ pub struct CreateBlockOpts {
     pub ephemeral: bool,
 }
 
-pub(crate) enum ShimCmd {
-    Input(Bytes),
+pub(crate) struct ShimInput {
+    pub(crate) data: Bytes,
+    pub(crate) done: Option<oneshot::Sender<()>>,
+}
+
+pub(crate) enum ShimCtrl {
     Resize(PaneSize),
     KillAndExit(u32),
     AckExit,
+    Detach,
 }
 
 pub(crate) struct ResizeLease {
@@ -90,12 +148,19 @@ pub(crate) struct ManagedBlock {
     pub(crate) vt: Box<dyn VtEngine>,
     pub(crate) ring: crate::ring::ByteRing,
     pub(crate) tx: broadcast::Sender<BlockEvent>,
-    pub(crate) cmd_tx: Option<mpsc::UnboundedSender<ShimCmd>>,
+    pub(crate) input_tx: Option<mpsc::Sender<ShimInput>>,
+    pub(crate) ctrl_tx: Option<mpsc::UnboundedSender<ShimCtrl>>,
+    /// True while `writer_task` is actively writing `C2S_INPUT` to the shim UDS.
+    pub(crate) input_writing: Arc<AtomicBool>,
     pub(crate) lease: Option<ResizeLease>,
     pub(crate) fg_pgid: u32,
     pub(crate) shim_mode_bits: u8,
     pub(crate) waking: bool,
     pub(crate) last_output_at: Option<Instant>,
+    pub(crate) resume_token: String,
+    pub(crate) home_node_id: Option<String>,
+    pub(crate) program_status: ProgramStatusState,
+    pub(crate) osc7577: Osc7577Scanner,
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -144,15 +209,98 @@ pub(crate) fn apply_shim_canonical_echo(vp: &mut ViewportSnapshot, shim_mode_bit
     }
 }
 
+/// Bound a JSON-serialized string value so `serde_json::to_string(prefix).len()`
+/// (including quotes and JSON escapes like `\"` or `\u001b`) never exceeds
+/// `max_json_bytes`, cutting strictly on a UTF-8 char boundary (L5).
+pub(crate) fn bound_meta_str(s: &str, max_json_bytes: usize) -> String {
+    if serde_json::to_string(s)
+        .map(|j| j.len() <= max_json_bytes)
+        .unwrap_or(false)
+    {
+        return s.to_string();
+    }
+    // Binary search on char-boundary byte offsets in `0..=s.len()`.
+    let mut lo = 0usize;
+    let mut hi = s.len().min(max_json_bytes);
+    while hi > 0 && !s.is_char_boundary(hi) {
+        hi -= 1;
+    }
+    while lo < hi {
+        let mid_raw = lo + (hi - lo + 1) / 2;
+        let mut mid = mid_raw;
+        while mid > lo && !s.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
+            // Try stepping forward to the next char boundary <= hi.
+            let mut next = mid_raw;
+            while next <= hi && !s.is_char_boundary(next) {
+                next += 1;
+            }
+            if next > hi {
+                break;
+            }
+            mid = next;
+        }
+        let fits = serde_json::to_string(&s[..mid])
+            .map(|j| j.len() <= max_json_bytes)
+            .unwrap_or(false);
+        if fits {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+            while hi > lo && !s.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
+    }
+    s[..lo].to_string()
+}
+
 pub(crate) fn bound_meta_command(cmd: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut bytes = 0usize;
+    let mut json_bytes = 2usize; // `[]`
     for arg in cmd {
-        if bytes + arg.len() > 1500 {
+        let encoded_len = serde_json::to_string(arg)
+            .map(|j| j.len())
+            .unwrap_or(usize::MAX);
+        let sep = usize::from(!out.is_empty());
+        if json_bytes.saturating_add(sep).saturating_add(encoded_len) > 1500 {
             break;
         }
-        bytes += arg.len() + 3;
+        json_bytes += sep + encoded_len;
         out.push(arg.clone());
     }
     out
+}
+
+pub(crate) fn bound_meta_cwd(cwd: &str) -> String {
+    bound_meta_str(cwd, 1500)
+}
+
+pub(crate) fn bound_meta_name(name: &str) -> String {
+    bound_meta_str(name, 256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_meta_respects_json_escaped_size_on_quotes_and_controls() {
+        let quotes = "\"".repeat(1500);
+        let bounded_q = bound_meta_cwd(&quotes);
+        let json_q = serde_json::to_string(&bounded_q).unwrap();
+        assert!(json_q.len() <= 1500, "escaped quotes exceeded 1500: {}", json_q.len());
+
+        let ctrls = "\x1b".repeat(800);
+        let bounded_c = bound_meta_cwd(&ctrls);
+        let json_c = serde_json::to_string(&bounded_c).unwrap();
+        assert!(json_c.len() <= 1500, "escaped controls exceeded 1500: {}", json_c.len());
+
+        let cmd: Vec<String> = (0..10).map(|_| "\"".repeat(300)).collect();
+        let bounded_cmd = bound_meta_command(&cmd);
+        let json_cmd = serde_json::to_string(&bounded_cmd).unwrap();
+        assert!(json_cmd.len() <= 1500, "escaped command exceeded 1500: {}", json_cmd.len());
+    }
 }

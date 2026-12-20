@@ -60,12 +60,12 @@ final class TerminalTests: XCTestCase {
         XCTAssertFalse(state.needsFullSnapshot)
         state.observeData(seq: 120, length: 20)
         XCTAssertEqual(state.lastAppliedSeq, 120)
-        XCTAssertTrue(state.observeHello(bootID: "boot_1"))
+        XCTAssertTrue(state.observeBoot(bootID: "boot_1"))
         XCTAssertEqual(state.lastAppliedSeq, 0)
         XCTAssertTrue(state.needsFullSnapshot)
-        XCTAssertFalse(state.observeHello(bootID: "boot_1"))
+        XCTAssertFalse(state.observeBoot(bootID: "boot_1"))
         state.observeViewport(seq: 9)
-        XCTAssertTrue(state.observeHello(bootID: "boot_2"))
+        XCTAssertTrue(state.observeBoot(bootID: "boot_2"))
         XCTAssertEqual(state.bootID, "boot_2")
         XCTAssertEqual(state.lastAppliedSeq, 0)
         XCTAssertTrue(state.needsFullSnapshot)
@@ -224,7 +224,9 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(state.awaitingRetry, [1], "listed once")
         XCTAssertEqual(state.takeRetries().map(\.clientSeq), [1])
         XCTAssertTrue(state.awaitingRetry.isEmpty)
+        XCTAssertEqual(state.retrying, [1], "sent again, but not answered yet")
         XCTAssertEqual(state.acknowledge(1), .accepted(deduped: false))
+        XCTAssertTrue(state.retrying.isEmpty)
         XCTAssertEqual(state.reject(2, error: "block not found"), .rejected("block not found"))
         XCTAssertTrue(state.pending.isEmpty, "other errors still drop the input")
     }
@@ -241,6 +243,33 @@ final class TerminalTests: XCTestCase {
         _ = state.reject(2, error: "in_flight")
         state.discardPending()
         XCTAssertTrue(state.awaitingRetry.isEmpty)
+        XCTAssertTrue(state.retrying.isEmpty)
         XCTAssertTrue(state.takeRetries().isEmpty)
+    }
+
+    func testInFlightForInputNoLongerPendingIsIgnored() {
+        var state = KoreInputTrackingState()
+        state.queue(Data("a".utf8), bulk: false)
+        _ = state.takeSendable()
+        XCTAssertEqual(state.acknowledge(1), .accepted(deduped: false))
+        XCTAssertEqual(state.reject(1, error: "in_flight"), .unknownSequence, "a late duplicate answer")
+        XCTAssertEqual(state.reject(9, error: "in_flight"), .unknownSequence)
+        XCTAssertTrue(state.retrying.isEmpty)
+    }
+
+    func testAnotherErrorEndsARetryAndClearRetriesForgetsAll() {
+        var state = KoreInputTrackingState()
+        state.queue(Data("a".utf8), bulk: false)
+        state.queue(Data("b".utf8), bulk: false)
+        _ = state.takeSendable()
+        _ = state.reject(1, error: "in_flight")
+        _ = state.reject(2, error: "in_flight")
+        XCTAssertEqual(state.reject(1, error: "block not found"), .rejected("block not found"))
+        XCTAssertEqual(state.retrying, [2])
+        XCTAssertEqual(state.awaitingRetry, [2])
+        state.clearRetries()
+        XCTAssertTrue(state.retrying.isEmpty)
+        XCTAssertTrue(state.awaitingRetry.isEmpty)
+        XCTAssertEqual(state.pending.map(\.clientSeq), [2], "clearing retries keeps the input")
     }
 }

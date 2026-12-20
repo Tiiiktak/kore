@@ -4,22 +4,21 @@ import KoreProtocol
 /// The calls `KoreTerminalStreamController` makes on one WebSocket
 /// connection. `KoreWebSocket` conforms; tests substitute a scripted fake.
 public protocol KoreTerminalSocket: AnyObject, Sendable {
-    /// Starts the connection. The first event is the server's hello.
-    func openEvents() async throws -> AsyncThrowingStream<KoreWebSocketEvent, Error>
+    /// Starts the connection with `hello` as its first frame. The first
+    /// event is the daemon's `welcome`.
+    func openEvents(hello: KoreControlHello) async throws -> AsyncThrowingStream<KoreWebSocketEvent, Error>
     /// Closes the connection; the event stream finishes.
     func closeConnection() async
-    /// Requests the identity sent right after the server's first hello.
-    /// Call before `openEvents()` so nothing can be sent ahead of it.
-    func bind(clientID: String, kind: String) async throws
+    /// One control `request`; its `response` arrives as a text event.
+    func sendRequest(_ request: KoreControlRequest) async throws
     func subscribeTerminal(id: String, subID: UInt16, sinceSeq: UInt64) async throws
-    func subscribeLayoutTree(subID: UInt16) async throws
     func unsubscribeTerminal(id: String) async throws
     func focusTerminal(id: String) async throws
     func pauseTerminal(id: String) async throws
     func resumeTerminal(id: String, sinceSeq: UInt64) async throws
     func sendTerminalInput(subID: UInt16, clientSeq: UInt64, bytes: Data) async throws
-    /// `own_block` with action `take`, optionally resizing the PTY.
-    func takeLease(name: String, cols: UInt16?, rows: UInt16?) async throws
+    /// Binary `TERM_RESIZE`: this client's size request for the block on `subID`.
+    func requestSize(subID: UInt16, cols: UInt16, rows: UInt16) async throws
     /// `epoch` is the scrollback epoch the lines are numbered in, when the
     /// daemon reports one.
     func requestHistory(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?) async throws
@@ -28,13 +27,14 @@ public protocol KoreTerminalSocket: AnyObject, Sendable {
 }
 
 extension KoreWebSocket: KoreTerminalSocket {
-    public func openEvents() async throws -> AsyncThrowingStream<KoreWebSocketEvent, Error> { try start() }
+    public func openEvents(hello: KoreControlHello) async throws -> AsyncThrowingStream<KoreWebSocketEvent, Error> {
+        try start(hello: hello)
+    }
     public func closeConnection() async { close() }
-    public func bind(clientID: String, kind: String) async throws { try await bindIdentity(clientID, kind: kind) }
+    public func sendRequest(_ request: KoreControlRequest) async throws { try await self.request(request) }
     public func subscribeTerminal(id: String, subID: UInt16, sinceSeq: UInt64) async throws {
         try await subscribe(id: id, subID: subID, name: id, sinceSeq: sinceSeq, wantScrollback: false)
     }
-    public func subscribeLayoutTree(subID: UInt16) async throws { try await subscribeLayout(id: "__layout__", subID: subID) }
     public func unsubscribeTerminal(id: String) async throws { try await unsubscribe(id: id) }
     public func focusTerminal(id: String) async throws { try await focus(id: id) }
     public func pauseTerminal(id: String) async throws { try await pause(id: id) }
@@ -42,8 +42,8 @@ extension KoreWebSocket: KoreTerminalSocket {
     public func sendTerminalInput(subID: UInt16, clientSeq: UInt64, bytes: Data) async throws {
         try await sendInput(subID: subID, clientSeq: clientSeq, bytes: bytes)
     }
-    public func takeLease(name: String, cols: UInt16?, rows: UInt16?) async throws {
-        try await ownBlock(name: name, action: "take", cols: cols, rows: rows)
+    public func requestSize(subID: UInt16, cols: UInt16, rows: UInt16) async throws {
+        try await sendResize(subID: subID, cols: cols, rows: rows)
     }
     public func requestHistory(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?) async throws {
         try await requestScrollback(subID: subID, beforeLine: beforeLine, count: count, epoch: epoch)

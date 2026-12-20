@@ -2,18 +2,19 @@
 //! single-use pairing codes, and WS broadcast endpoints (`/api/v2/{tunnels,config,notify,remote,ui-prompt,open-url}`, `/pair`).
 
 use axum::extract::{Extension, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use kore_proto::endpoint::TransportKind;
+use kore_proto::pairing::{PairClaimRequest, PairSessionCreateRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 use crate::api::{check_auth, remote_peer_for, TokenQ};
+use crate::pairing::ClaimError;
 use crate::server::{DaemonState, IsLocalUds};
 use crate::sysinfo;
-use crate::ws::BroadcastEvent;
 
 pub fn routes() -> Router<DaemonState> {
     Router::new()
@@ -26,6 +27,10 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/remote/start", post(api_remote_start))
         .route("/api/v2/remote/stop", post(api_remote_stop))
         .route("/api/v2/remote/pair", post(api_remote_pair))
+        .route("/api/v2/pair", post(api_pair_create))
+        .route("/api/v2/pair/claim", post(api_pair_claim))
+        .route("/api/v2/pair/devices", get(api_pair_devices))
+        .route("/api/v2/pair/revoke", post(api_pair_revoke))
         .route("/pair", get(api_pair_redeem))
         .route("/api/v2/ui-prompt", post(api_ui_prompt))
         .route("/api/v2/open-url", post(api_open_url))
@@ -309,33 +314,193 @@ async fn api_pair_redeem(State(st): State<DaemonState>, Query(q): Query<PairRede
     Redirect::temporary(&format!("/?token={}", st.token)).into_response()
 }
 
-async fn api_ui_prompt(
+fn default_daemon_addrs(st: &DaemonState) -> Vec<String> {
+    let scheme = if st.tls_enabled { "https" } else { "http" };
+    let mut addrs = Vec::new();
+    let cfg = st.store.get_config();
+    if let Some(custom) = cfg
+        .pointer("/remote_access/custom_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        addrs.push(custom.trim_end_matches('/').to_string());
+    }
+    if st.bind_port > 0 {
+        let lan = format!("{scheme}://{}:{}", st.self_ip, st.bind_port);
+        if !addrs.contains(&lan) {
+            addrs.push(lan);
+        }
+    }
+    addrs
+}
+
+async fn api_pair_create(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(req): Json<PairSessionCreateRequest>,
+) -> impl IntoResponse {
+    if !is_uds.0 && !st.authorized_master(&headers, q.token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "master token or local UDS required to create pairing session" })),
+        );
+    }
+    let label = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&st.label)
+        .to_string();
+    let mut addrs = req.addrs;
+    if addrs.is_empty() {
+        addrs = default_daemon_addrs(&st);
+    }
+    if addrs.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "no reachable TCP/TLS address configured; pass --bind or addrs" })),
+        );
+    }
+    let transport = req
+        .transport
+        .as_deref()
+        .and_then(TransportKind::parse)
+        .or(Some(if st.tls_enabled {
+            TransportKind::Https
+        } else {
+            TransportKind::Http
+        }));
+    let ttl_s = req.ttl_s.unwrap_or(300);
+    let resp = st.pairing.create_session(
+        &st.host_id,
+        &label,
+        addrs,
+        st.tls_fingerprint.clone(),
+        transport,
+        ttl_s,
+        req.scope,
+    );
+    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or_default()))
+}
+
+async fn api_pair_claim(
+    State(st): State<DaemonState>,
+    headers: HeaderMap,
+    Json(req): Json<PairClaimRequest>,
+) -> Response {
+    let client_key = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| headers.get("user-agent").and_then(|v| v.to_str().ok()))
+        .unwrap_or("direct");
+
+    match st.pairing.claim(
+        client_key,
+        &req,
+        &st.host_id,
+        &st.label,
+        default_daemon_addrs(&st),
+        st.tls_fingerprint.clone(),
+    ) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(ClaimError::RateLimited { retry_after_secs }) => {
+            let mut res = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "ok": false,
+                    "code": "rate_limited",
+                    "error": "too many failed pairing attempts; try again later",
+                    "retry_after_secs": retry_after_secs,
+                })),
+            )
+                .into_response();
+            if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                res.headers_mut().insert("retry-after", hv);
+            }
+            res
+        }
+        Err(ClaimError::InvalidCode) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "code": "invalid_pairing_code",
+                "error": "pairing code invalid, expired, or already used",
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_pair_devices(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "devices": st.pairing.list_devices() })),
+    )
+}
+
+async fn api_pair_revoke(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
+    if !is_uds.0 && !st.authorized_master(&headers, q.token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "master token or local UDS required to revoke devices" })),
+        );
+    }
+    let token_id = body["token_id"].as_str().unwrap_or("").trim();
+    if token_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing token_id" })),
+        );
+    }
+    if st.pairing.revoke_device(token_id) {
+        (StatusCode::OK, Json(json!({ "ok": true, "revoked": token_id })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("device not found: {token_id}") })),
+        )
+    }
+}
+
+async fn api_ui_prompt(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(_body): Json<Value>,
+) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let id = body["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| format!("pr_{}", &Uuid::new_v4().simple().to_string()[..10]));
-    let title = body["title"].as_str().unwrap_or("Kore").to_string();
-    let message = body["message"].as_str().unwrap_or("").to_string();
-    let kind = body["kind"].as_str().unwrap_or("info").to_string();
-    let payload = json!({
-        "t": "ui_prompt",
-        "id": id,
-        "title": title,
-        "message": message,
-        "kind": kind,
-    });
-    let delivered = st.broadcast_tx.send(BroadcastEvent::UiPrompt(payload)).unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "ok": true, "id": id, "delivered": delivered })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "code": "not_supported",
+            "error": "/api/v2/ui-prompt is not supported in v2.1 M2; use v2.1 client.prompt control RPC (M3/M4)"
+        })),
+    )
 }
 
 async fn api_open_url(
@@ -343,16 +508,17 @@ async fn api_open_url(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
+    Json(_body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let url = body["url"].as_str().unwrap_or("").trim().to_string();
-    if url.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "missing url" })));
-    }
-    let payload = json!({ "t": "open_url", "url": url });
-    let delivered = st.broadcast_tx.send(BroadcastEvent::OpenUrl(payload)).unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "ok": true, "url": url, "delivered": delivered })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "code": "not_supported",
+            "error": "/api/v2/open-url is not supported in v2.1 M2; use v2.1 client.perform/open control RPC (M3/M4)"
+        })),
+    )
 }

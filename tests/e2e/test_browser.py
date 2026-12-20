@@ -6,6 +6,7 @@ The terminal is a canvas, so its text is not in the DOM; assertions read the tmu
 
 import http.server
 import os
+import re
 import socketserver
 import threading
 import urllib.request
@@ -30,8 +31,20 @@ def chrome():
         br.close()
 
 
-def open_page(chrome, b, path="/", **kw):
+# The sidebar shows auto titles ("<cwd> · <process>") by default; these tests find sessions by
+# their tmux name, so pin the display setting that renders the name itself.
+NAME_TITLES = "localStorage.setItem('kore.ui.autoTitleMode', 'off')"
+NEW_SESSION = "新建终端或会话"  # aria-label of the sidebar "+" (was a "新建会话" button)
+
+
+def new_page(chrome, **kw):
     pg = chrome.new_page(viewport={"width": 1400, "height": 900}, **kw)
+    pg.add_init_script(NAME_TITLES)
+    return pg
+
+
+def open_page(chrome, b, path="/", **kw):
+    pg = new_page(chrome, **kw)
     errs = []
     pg.on("pageerror", lambda e: errs.append(str(e)))
     pg.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
@@ -74,7 +87,7 @@ def test_new_session_dialog_dirpicker_browses_and_refuses_secrets(chrome):
         os.makedirs(os.path.join(work, "alpha"))
         os.makedirs(os.path.join(work, ".ssh"))
         pg, errs = open_page(chrome, b)
-        pg.get_by_role("button", name="新建会话").first.click()
+        pg.get_by_role("button", name=NEW_SESSION).first.click()
         pg.wait_for_timeout(800)
         # the picker talks to /fs/roots?cwd=1 — assert on the traffic, not on fragile labels
         urls = []
@@ -96,12 +109,20 @@ class _StripPrefix(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        self._forward(None)
+
+    def do_POST(self):  # the workbench POSTs client telemetry and commands through the prefix too
+        n = int(self.headers.get("Content-Length") or 0)
+        self._forward(self.rfile.read(n) if n else b"")
+
+    def _forward(self, body):
         if not self.path.startswith(self.prefix):
             self.send_response(404); self.end_headers(); return
         up = self.upstream + (self.path[len(self.prefix):] or "/")
         try:
-            req = urllib.request.Request(up, headers={k: v for k, v in self.headers.items()
-                                                      if k.lower() not in ("host", "accept-encoding")})
+            req = urllib.request.Request(up, data=body, method="GET" if body is None else "POST",
+                                         headers={k: v for k, v in self.headers.items()
+                                                  if k.lower() not in ("host", "accept-encoding", "content-length")})
             with urllib.request.urlopen(req, timeout=20) as r:
                 body = r.read()
                 self.send_response(r.status)
@@ -125,7 +146,7 @@ def test_dashboard_works_behind_a_subpath_proxy(chrome):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             pport = srv.server_address[1]
-            pg = chrome.new_page(viewport={"width": 1400, "height": 900})
+            pg = new_page(chrome)
             bad = []
             pg.on("response", lambda r: bad.append((r.status, r.url)) if r.status >= 400 and "favicon" not in r.url else None)
             pg.goto(f"http://127.0.0.1:{pport}/gw/job/7/?token={b.token}")
@@ -166,7 +187,7 @@ def test_sidebar_dropdown_menu_never_displaces_on_hover(chrome):
 
         # Also check NewSessionDialog does not duplicate the local node label ("本机 本机")
         pg.keyboard.press("Escape")
-        pg.get_by_role("button", name="新建会话").first.click()
+        pg.get_by_role("button", name=NEW_SESSION).first.click()
         dialog = pg.locator("[role='dialog']").first
         dialog.wait_for(timeout=5000)
         dialog_txt = dialog.inner_text()
@@ -198,7 +219,7 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
     2. After ChatView loads a large transcript's tail, waiting >2.5s across WS
        chat_sub ticks must NEVER regress the cursor back to byte 0 or append
        old head messages beneath the tail.
-    3. Splitting right and spawning an ephemeral Native PTY (term-1) auto-groups it
+    3. Splitting right and spawning a new Native PTY shell (t-<hex>) auto-groups it
        into the active Workspace row in the sidebar (2分屏), and switching to another
        Workspace in the sidebar atomically swaps the ENTIRE right-hand stage (and
        switching back restores the full Left Chat + Right Terminal split intact)."""
@@ -333,8 +354,8 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         ws_count_before = pg.locator("aside [data-workspace-row]").count()
 
         # Regression: clicking the direct 向右分屏 visual SVG button & 新开 Shell spawns a
-        # BRAND-NEW ephemeral Native PTY (term-1) on the right, auto-groups it into uni1's
-        # Workspace row in the sidebar (2分屏 + term-1 chip), and keeps left Chat intact.
+        # BRAND-NEW Native PTY shell (t-<hex>) on the right, auto-groups it into uni1's
+        # Workspace row in the sidebar (2分屏 + t-<hex> chip), and keeps left Chat intact.
         pg.get_by_role("button", name="向右分屏", exact=True).first.click()
         pg.get_by_text("空工作面板").first.wait_for(timeout=5000)
         pg.locator("button:has-text('新开 Shell')").first.click()
@@ -342,19 +363,23 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
 
         assert pg.locator("[data-pane-card]").count() == 2
         header_texts = [t.strip() for t in pg.locator("[data-pane-header]").all_inner_texts()]
-        assert any("term-1" in t for t in header_texts), f"expected term-1 pane header, got {header_texts}"
-        assert pg.get_by_text("临时终端").first.is_visible(), "expected ephemeral terminal badge in unified header"
+        # Ephemeral shells are auto-named `t-<8hex>` (koreops.mint_session_name).
+        eph = re.compile(r"\bt-[0-9a-f]{8}\b")
+        assert any(eph.search(t) for t in header_texts), f"expected t-<hex> pane header, got {header_texts}"
+        # Since c166be6 a split-pane shell is a persistent session (quick terminals default to
+        # ephemeral=False), so it carries no 临时终端 badge and needs no 固定到侧栏 promotion.
+        assert pg.get_by_text("临时终端").count() == 0
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").first.is_visible(), (
             "opening new terminal in right split pane hijacked the left Chat pane!"
         )
 
         # Auto-grouped inside uni1's workspace row in sidebar (same total workspace count!)
         assert pg.locator("aside [data-workspace-row]").count() == ws_count_before, (
-            "ephemeral split terminal should be grouped into active workspace, not spawn a separate row"
+            "split-pane shell should be grouped into active workspace, not spawn a separate row"
         )
         uni1_row_txt = uni1_ws.inner_text()
-        assert "2分屏" in uni1_row_txt and "term-1" in uni1_row_txt, (
-            f"expected uni1 workspace row to auto-group term-1 (2分屏), got: {uni1_row_txt!r}"
+        assert "2分屏" in uni1_row_txt and eph.search(uni1_row_txt), (
+            f"expected uni1 workspace row to auto-group the t-<hex> shell (2分屏), got: {uni1_row_txt!r}"
         )
 
         # Atomic workspace switching: clicking uni2 swaps the ENTIRE right stage
@@ -362,17 +387,11 @@ def test_unified_session_tab_and_stable_chat_cursor(chrome):
         pg.wait_for_timeout(300)
         assert pg.locator("[data-pane-card]").count() == 1, "switching to uni2 must replace entire right stage"
         assert pg.get_by_text("LATEST-TAIL-MARKER-999").count() == 0
-        assert pg.get_by_text("临时终端").count() == 0
 
-        # Switching back to uni1 atomically restores BOTH left Chat AND right term-1 split!
+        # Switching back to uni1 atomically restores BOTH left Chat AND right shell split!
         uni1_ws.click()
         pg.get_by_text("LATEST-TAIL-MARKER-999").first.wait_for(timeout=10000)
         pg.locator(".xterm:visible").first.wait_for(timeout=10000)
         assert pg.locator("[data-pane-card]").count() == 2, "switching back to uni1 must restore 2-pane split"
-        assert pg.get_by_text("临时终端").first.is_visible()
-
-        # Promoting the ephemeral terminal turns it into a persistent session (badge disappears)
-        pg.get_by_role("button", name="固定到侧栏").first.click()
-        pg.get_by_text("临时终端").wait_for(state="hidden", timeout=10000)
         assert [e for e in errs if "favicon" not in e] == []
         pg.close()

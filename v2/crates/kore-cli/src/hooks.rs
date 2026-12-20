@@ -1,7 +1,7 @@
 //! Agent `SessionStart` hook management & runtime `kore __internal session-start` emitter.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -32,36 +32,6 @@ impl HookState {
             Self::DanglingSymlink => "dangling",
         }
     }
-}
-
-pub struct AgentHookTarget {
-    pub agent: &'static str,
-    pub path: PathBuf,
-    pub create_parent: bool,
-    pub mode_0600: bool,
-}
-
-pub fn candidate_hook_targets_in(home: &Path) -> Vec<AgentHookTarget> {
-    vec![
-        AgentHookTarget {
-            agent: "claude",
-            path: home.join(".claude").join("settings.json"),
-            create_parent: true,
-            mode_0600: false,
-        },
-        AgentHookTarget {
-            agent: "codex",
-            path: home.join(".codex").join("hooks.json"),
-            create_parent: false,
-            mode_0600: true,
-        },
-        AgentHookTarget {
-            agent: "gemini",
-            path: home.join(".gemini").join("settings.json"),
-            create_parent: false,
-            mode_0600: false,
-        },
-    ]
 }
 
 pub fn is_dangling_symlink(path: &Path) -> bool {

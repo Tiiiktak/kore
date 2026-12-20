@@ -3,19 +3,148 @@
 
 use std::ffi::{c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kore_proto::model::{mode_bits, CursorState, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::wire::ScrollbackChunk;
 
 use crate::callbacks::{
     on_desktop_notification, on_program_status, on_progress_report, on_pwd_changed, on_reset,
     on_semantic_prompt, on_title_changed, on_write_pty, trim_trailing_empty_lines, CallbackState,
     MAX_CWD_CHARS, MAX_TITLE_CHARS,
 };
-use crate::format::{format_range_lines, format_text_tail};
+use crate::format::{format_capture, format_range_lines, format_restore_ansi, format_text_tail};
 use crate::sys::*;
 use crate::VtEngine;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecscusrScan {
+    Ground,
+    Esc,
+    CsiParam,
+    CsiSpace,
+    CsiBang,
+    Osc,
+    OscEsc,
+}
+
+/// Tracks whether the running program has explicitly set a non-default DECSCUSR
+/// cursor style (`CSI Ps SP q`, `Ps` in `1..=6`) vs. default (`0` / unset / RIS).
+#[derive(Debug, Clone, Copy)]
+struct DecscusrTracker {
+    state: DecscusrScan,
+    param: u16,
+    has_digit: bool,
+    explicit: bool,
+}
+
+impl Default for DecscusrTracker {
+    fn default() -> Self {
+        Self {
+            state: DecscusrScan::Ground,
+            param: 0,
+            has_digit: false,
+            explicit: false,
+        }
+    }
+}
+
+impl DecscusrTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.state {
+                DecscusrScan::Ground => {
+                    if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    }
+                }
+                DecscusrScan::Esc => match b {
+                    b'[' => {
+                        self.param = 0;
+                        self.has_digit = false;
+                        self.state = DecscusrScan::CsiParam;
+                    }
+                    b']' => {
+                        self.state = DecscusrScan::Osc;
+                    }
+                    b'c' => {
+                        // RIS (Full Reset) clears explicit DECSCUSR back to user default.
+                        self.explicit = false;
+                        self.state = DecscusrScan::Ground;
+                    }
+                    0x1b => self.state = DecscusrScan::Esc,
+                    _ => self.state = DecscusrScan::Ground,
+                },
+                DecscusrScan::CsiParam => {
+                    if b.is_ascii_digit() {
+                        self.param = self
+                            .param
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(b - b'0'));
+                        self.has_digit = true;
+                    } else if b == b' ' {
+                        self.state = DecscusrScan::CsiSpace;
+                    } else if b == b'!' && !self.has_digit {
+                        self.state = DecscusrScan::CsiBang;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    } else {
+                        self.state = DecscusrScan::Ground;
+                    }
+                }
+                DecscusrScan::CsiBang => {
+                    if b == b'p' {
+                        // DECSTR (Soft Terminal Reset) clears explicit DECSCUSR back to user default.
+                        self.explicit = false;
+                        self.state = DecscusrScan::Ground;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    } else {
+                        self.state = DecscusrScan::Ground;
+                    }
+                }
+                DecscusrScan::CsiSpace => {
+                    if b == b'q' {
+                        let ps = if self.has_digit { self.param } else { 0 };
+                        self.explicit = (1..=6).contains(&ps);
+                        self.state = DecscusrScan::Ground;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::Esc;
+                    } else {
+                        self.state = DecscusrScan::Ground;
+                    }
+                }
+                DecscusrScan::Osc => {
+                    if b == 0x07 {
+                        self.state = DecscusrScan::Ground;
+                    } else if b == 0x1b {
+                        self.state = DecscusrScan::OscEsc;
+                    }
+                }
+                DecscusrScan::OscEsc => {
+                    if b == b'\\' {
+                        self.state = DecscusrScan::Ground;
+                    } else if b == b'[' {
+                        self.param = 0;
+                        self.has_digit = false;
+                        self.state = DecscusrScan::CsiParam;
+                    } else if b == b']' {
+                        self.state = DecscusrScan::Osc;
+                    } else {
+                        self.state = DecscusrScan::Osc;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Safe, `Send` wrapper over a `libghostty-vt` `GhosttyTerminal` instance.
 pub struct GhosttyVtEngine {
@@ -23,6 +152,18 @@ pub struct GhosttyVtEngine {
     cb: Box<CallbackState>,
     size: PaneSize,
     max_scrollback: usize,
+    decscusr: DecscusrTracker,
+    /// Monotonic scrollback coordinate epoch (starts at 1; bumps on cols reflow,
+    /// clear scrollback, RIS/reset, checkpoint restore, or full-buffer eviction).
+    scrollback_epoch: u64,
+    /// Monotonic 0-based index of the oldest retained scrollback row within
+    /// `scrollback_epoch` (resets to 0 whenever `scrollback_epoch` increments).
+    scrollback_base_line: u64,
+    /// Single tracked Ghostty grid ref pinned to the newest primary scrollback row
+    /// so exact eviction counts are measured in O(1) via `ghostty_tracked_grid_ref_point`.
+    scrollback_anchor: Option<GhosttyTrackedGridRef>,
+    /// Monotonic line index corresponding to `scrollback_anchor` within `scrollback_epoch`.
+    scrollback_anchor_abs: u64,
 }
 
 // SAFETY: `GhosttyTerminal` and `Box<CallbackState>` are exclusively owned by
@@ -41,6 +182,38 @@ pub fn libghostty_version() -> &'static str {
     }
 }
 
+/// Monotonic JS-safe (<= 52-bit) scrollback epoch namespace allocator.
+/// High 36 bits encode 16ms monotonic wall-clock ticks since 2020-01-01 (forced
+/// strictly increasing across instances within the same process via `LAST_NS`),
+/// leaving the low 16 bits (65,535 bumps) for in-lifetime epoch increments.
+/// Even after a SIGKILL crash following post-checkpoint epoch bumps, the next
+/// daemon process / restored engine lands in a disjoint epoch namespace.
+const EPOCH_2020_SECS: u64 = 1_577_836_800;
+const EPOCH_COUNTER_BITS: u32 = 16;
+const EPOCH_MAX_JS_SAFE: u64 = (1u64 << 52) - 1;
+
+fn next_scrollback_epoch_base() -> u64 {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs().saturating_sub(EPOCH_2020_SECS);
+    let ticks_16ms = secs
+        .saturating_mul(64)
+        .saturating_add(u64::from(dur.subsec_millis() / 16));
+    let ns = loop {
+        let prev = LAST_NS.load(Ordering::Relaxed);
+        let cand = ticks_16ms.max(prev.saturating_add(1)).max(1);
+        if LAST_NS
+            .compare_exchange_weak(prev, cand, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break cand;
+        }
+    };
+    ((ns << EPOCH_COUNTER_BITS) | 1).min(EPOCH_MAX_JS_SAFE)
+}
+
 impl GhosttyVtEngine {
     pub fn new(size: PaneSize, max_scrollback: usize) -> Self {
         let sz = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
@@ -53,6 +226,11 @@ impl GhosttyVtEngine {
             cb: Box::new(CallbackState::new()),
             size: sz,
             max_scrollback,
+            decscusr: DecscusrTracker::default(),
+            scrollback_epoch: next_scrollback_epoch_base(),
+            scrollback_base_line: 0,
+            scrollback_anchor: None,
+            scrollback_anchor_abs: 0,
         };
         engine.install_callbacks_and_limits();
         engine.apply_pixel_size(sz);
@@ -197,6 +375,116 @@ impl GhosttyVtEngine {
         rc == GHOSTTY_SUCCESS && val
     }
 
+    fn clear_scrollback_anchor(&mut self) {
+        if let Some(anchor) = self.scrollback_anchor.take() {
+            unsafe { ghostty_tracked_grid_ref_free(anchor) };
+        }
+        self.scrollback_anchor_abs = 0;
+    }
+
+    fn bump_scrollback_epoch(&mut self) {
+        self.clear_scrollback_anchor();
+        self.scrollback_epoch = self.scrollback_epoch.saturating_add(1);
+        self.scrollback_base_line = 0;
+    }
+
+    fn repin_scrollback_anchor(&mut self) {
+        if self.is_alt_screen() {
+            return;
+        }
+        let len = self.scrollback_len();
+        if len == 0 {
+            self.clear_scrollback_anchor();
+            return;
+        }
+        let last_y = (len - 1) as u32;
+        let pt = GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, 0, last_y);
+        let rc = if let Some(anchor) = self.scrollback_anchor {
+            unsafe { ghostty_tracked_grid_ref_set(anchor, self.raw, pt) }
+        } else {
+            let mut handle: GhosttyTrackedGridRef = ptr::null_mut();
+            let r = unsafe { ghostty_terminal_grid_ref_track(self.raw, pt, &mut handle) };
+            if r == GHOSTTY_SUCCESS && !handle.is_null() {
+                self.scrollback_anchor = Some(handle);
+            }
+            r
+        };
+        if rc == GHOSTTY_SUCCESS {
+            self.scrollback_anchor_abs = self.scrollback_base_line.saturating_add(u64::from(last_y));
+        } else {
+            self.clear_scrollback_anchor();
+        }
+    }
+
+    fn update_scrollback_tracking(&mut self, before_len: usize, allow_active_pull: bool) {
+        if self.cb.reset_seen {
+            self.cb.reset_seen = false;
+            self.bump_scrollback_epoch();
+            self.repin_scrollback_anchor();
+            return;
+        }
+        if self.is_alt_screen() {
+            return;
+        }
+        let after_len = self.scrollback_len();
+        if after_len == 0 {
+            if allow_active_pull {
+                if let Some(anchor) = self.scrollback_anchor {
+                    let mut pt = GhosttyPointCoordinate { x: 0, y: 0 };
+                    let ok = unsafe {
+                        ghostty_tracked_grid_ref_has_value(anchor)
+                            && ghostty_tracked_grid_ref_point(
+                                anchor,
+                                GHOSTTY_POINT_TAG_SCREEN,
+                                &mut pt,
+                            ) == GHOSTTY_SUCCESS
+                    };
+                    if ok && u64::from(pt.y) <= self.scrollback_anchor_abs {
+                        let new_base = self.scrollback_anchor_abs - u64::from(pt.y);
+                        if new_base >= self.scrollback_base_line {
+                            // Rows-only grow pulled all scrollback rows into the active
+                            // viewport; preserve anchor, base_line, and epoch so a later
+                            // shrink returns those rows with identical coordinates.
+                            self.scrollback_base_line = new_base;
+                            return;
+                        }
+                    }
+                }
+            }
+            if before_len > 0 || self.scrollback_anchor.is_some() || self.scrollback_base_line > 0 {
+                self.bump_scrollback_epoch();
+            } else {
+                self.clear_scrollback_anchor();
+            }
+            return;
+        }
+        if let Some(anchor) = self.scrollback_anchor {
+            let mut pt = GhosttyPointCoordinate { x: 0, y: 0 };
+            let ok = unsafe {
+                ghostty_tracked_grid_ref_has_value(anchor)
+                    && ghostty_tracked_grid_ref_point(anchor, GHOSTTY_POINT_TAG_SCREEN, &mut pt)
+                        == GHOSTTY_SUCCESS
+            };
+            // On a rows-only grow resize, Ghostty pulls the newest scrollback rows
+            // into the active viewport so `pt.y >= after_len` while the anchor
+            // remains valid and `pt.y <= scrollback_anchor_abs` — NOT an eviction.
+            let in_range = (pt.y as usize) < after_len || allow_active_pull;
+            if ok && in_range && u64::from(pt.y) <= self.scrollback_anchor_abs {
+                let new_base = self.scrollback_anchor_abs - u64::from(pt.y);
+                if new_base >= self.scrollback_base_line {
+                    self.scrollback_base_line = new_base;
+                } else {
+                    // Coordinate shrank unexpectedly (e.g. clear/reflow); start fresh epoch.
+                    self.bump_scrollback_epoch();
+                }
+            } else {
+                // Anchor itself was evicted or cleared (CSI 3 J / >max_scrollback single burst).
+                self.bump_scrollback_epoch();
+            }
+        }
+        self.repin_scrollback_anchor();
+    }
+
     /// Query `libghostty-vt` memory accounting (without decompressing scrollback pages).
     pub fn memory_usage(&self) -> Option<GhosttyTerminalMemoryUsage> {
         let mut usage = GhosttyTerminalMemoryUsage {
@@ -227,6 +515,56 @@ impl GhosttyVtEngine {
         res
     }
 
+    /// Query the live cursor shape + blink state from `libghostty-vt` and map it
+    /// to standard DECSCUSR parameter `1..=6` (1/2 block, 3/4 underline, 5/6 bar;
+    /// odd = blinking, even = steady). Returns `0` (user default) when the
+    /// program has not explicitly selected a non-default DECSCUSR style.
+    fn cursor_decscusr_style(&self) -> u8 {
+        if !self.decscusr.explicit {
+            return 0;
+        }
+        let mut rs: GhosttyRenderState = ptr::null_mut();
+        unsafe {
+            if ghostty_render_state_new(ptr::null(), &mut rs) != GHOSTTY_SUCCESS || rs.is_null() {
+                return 0;
+            }
+            struct Guard(GhosttyRenderState);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    unsafe { ghostty_render_state_free(self.0) };
+                }
+            }
+            let _guard = Guard(rs);
+            if ghostty_render_state_update(rs, self.raw) != GHOSTTY_SUCCESS {
+                return 0;
+            }
+            let mut visual_style: GhosttyCursorStyle = GHOSTTY_CURSOR_STYLE_BLOCK;
+            let mut blinking = false;
+            if ghostty_render_state_get(
+                rs,
+                GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
+                (&mut visual_style as *mut GhosttyCursorStyle).cast(),
+            ) != GHOSTTY_SUCCESS
+            {
+                return 0;
+            }
+            let _ = ghostty_render_state_get(
+                rs,
+                GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING,
+                (&mut blinking as *mut bool).cast(),
+            );
+            match (visual_style, blinking) {
+                (GHOSTTY_CURSOR_STYLE_BLOCK | GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW, true) => 1,
+                (GHOSTTY_CURSOR_STYLE_BLOCK | GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW, false) => 2,
+                (GHOSTTY_CURSOR_STYLE_UNDERLINE, true) => 3,
+                (GHOSTTY_CURSOR_STYLE_UNDERLINE, false) => 4,
+                (GHOSTTY_CURSOR_STYLE_BAR, true) => 5,
+                (GHOSTTY_CURSOR_STYLE_BAR, false) => 6,
+                _ => 0,
+            }
+        }
+    }
+
     /// Borrow the underlying raw `GhosttyTerminal` handle (read-only FFI / diagnostics).
     pub fn raw_handle(&self) -> GhosttyTerminal {
         self.raw
@@ -249,6 +587,9 @@ impl Drop for GhosttyVtEngine {
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_RESET, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
+            if let Some(anchor) = self.scrollback_anchor.take() {
+                ghostty_tracked_grid_ref_free(anchor);
+            }
             ghostty_terminal_free(self.raw);
         }
     }
@@ -257,16 +598,28 @@ impl Drop for GhosttyVtEngine {
 impl VtEngine for GhosttyVtEngine {
     fn feed(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
+            self.decscusr.feed(bytes);
+            let before_len = if self.is_alt_screen() { 0 } else { self.scrollback_len() };
             unsafe {
                 ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
+            self.update_scrollback_tracking(before_len, false);
         }
     }
 
     fn resize(&mut self, size: PaneSize) {
         let sz = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
+        let cols_changed = sz.cols != self.size.cols;
+        let before_len = if self.is_alt_screen() { 0 } else { self.scrollback_len() };
         self.apply_pixel_size(sz);
         self.size = sz;
+        if cols_changed {
+            // Horizontal resize reflows wrapped scrollback rows, invalidating prior indices.
+            self.bump_scrollback_epoch();
+            self.repin_scrollback_anchor();
+        } else {
+            self.update_scrollback_tracking(before_len, true);
+        }
     }
 
     fn size(&self) -> PaneSize {
@@ -278,7 +631,7 @@ impl VtEngine for GhosttyVtEngine {
             x: self.get_u16(GHOSTTY_TERMINAL_DATA_CURSOR_X),
             y: self.get_u16(GHOSTTY_TERMINAL_DATA_CURSOR_Y),
             visible: self.get_bool(GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE),
-            style: 0,
+            style: self.cursor_decscusr_style(),
         }
     }
 
@@ -371,40 +724,100 @@ impl VtEngine for GhosttyVtEngine {
             String::new()
         };
 
+        let restore_ansi = format_restore_ansi(self.raw);
+
         ViewportSnapshot {
             size: self.size,
             cursor: self.cursor(),
             mode_bits: self.mode_bits(),
             seq,
             scrollback_lines: sb_len,
+            scrollback_base_line: self.scrollback_base_line,
+            scrollback_epoch: self.scrollback_epoch,
             title: self.cb.title.clone(),
             cwd: self.cb.cwd.clone(),
             viewport_ansi,
             scrollback_ansi,
+            restore_ansi,
         }
+    }
+
+    fn ghostty_snapshot_raw(&self) -> Option<Vec<u8>> {
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            ghostty_snapshot_encode_alloc(self.raw, ptr::null(), &mut out_ptr, &mut out_len)
+        };
+        if rc != GHOSTTY_SUCCESS || out_ptr.is_null() || out_len == 0 {
+            if !out_ptr.is_null() {
+                unsafe { ghostty_free(ptr::null(), out_ptr, out_len) };
+            }
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() };
+        unsafe { ghostty_free(ptr::null(), out_ptr, out_len) };
+        Some(bytes)
     }
 
     fn scrollback_slice(
         &self,
         before_line: Option<usize>,
         count: usize,
-    ) -> (usize, usize, Vec<String>) {
+        req_epoch: Option<u64>,
+    ) -> ScrollbackChunk {
+        let base_u64 = self.scrollback_base_line;
+        let epoch = self.scrollback_epoch;
+        let base = usize::try_from(base_u64).unwrap_or(usize::MAX);
+        let legacy = req_epoch.is_none();
         if self.is_alt_screen() {
-            return (0, 0, Vec::new());
+            return ScrollbackChunk {
+                start_line: if legacy { 0 } else { base },
+                total_lines: 0,
+                base_line: if legacy { 0 } else { base_u64 },
+                epoch: if legacy { 0 } else { epoch },
+                lines: Vec::new(),
+            };
         }
         let total = self.scrollback_len();
-        let end = before_line.unwrap_or(total).min(total);
-        let start = end.saturating_sub(count.clamp(1, 2000));
-        if start >= end {
-            return (start, total, Vec::new());
+        if req_epoch.is_some_and(|e| e != epoch) {
+            return ScrollbackChunk {
+                start_line: base,
+                total_lines: total,
+                base_line: base_u64,
+                epoch,
+                lines: Vec::new(),
+            };
         }
-        let want = end - start;
+        let abs_end_max = base.saturating_add(total);
+        // Modern clients (`req_epoch: Some(e)`) speak monotonic absolute indices in
+        // `[base, base + total]`. Legacy clients (`req_epoch: None`) speak relative
+        // indices in `0..=total` for BOTH `before_line` and returned `start_line`,
+        // so walking backward via `before_line = prev.start_line` paginates cleanly
+        // down to `0` even after `base_line > 0`.
+        let abs_end = match (req_epoch, before_line) {
+            (Some(_), Some(b)) => b.clamp(base, abs_end_max),
+            (None, Some(rel)) => base.saturating_add(rel.min(total)),
+            (_, None) => abs_end_max,
+        };
+        let abs_start = abs_end.saturating_sub(count.clamp(1, 2000)).max(base);
+        let rel_start = abs_start - base;
+        if abs_start >= abs_end {
+            return ScrollbackChunk {
+                start_line: if legacy { rel_start } else { abs_start },
+                total_lines: total,
+                base_line: if legacy { 0 } else { base_u64 },
+                epoch: if legacy { 0 } else { epoch },
+                lines: Vec::new(),
+            };
+        }
+        let rel_end = abs_end - base;
+        let want = rel_end - rel_start;
         let mut lines = format_range_lines(
             self.raw,
             self.size.cols,
             GHOSTTY_POINT_TAG_SCREEN,
-            start as u32,
-            (end - 1) as u32,
+            rel_start as u32,
+            (rel_end - 1) as u32,
             GHOSTTY_FORMATTER_FORMAT_VT,
             false,
         );
@@ -414,7 +827,13 @@ impl VtEngine for GhosttyVtEngine {
         while lines.len() < want {
             lines.push(String::new());
         }
-        (start, total, lines)
+        ScrollbackChunk {
+            start_line: if legacy { rel_start } else { abs_start },
+            total_lines: total,
+            base_line: if legacy { 0 } else { base_u64 },
+            epoch: if legacy { 0 } else { epoch },
+            lines,
+        }
     }
 
     fn plain_text_tail(&self, lines: usize, screen_only: bool) -> String {
@@ -442,6 +861,18 @@ impl VtEngine for GhosttyVtEngine {
             lines,
             screen_only,
             true,
+        )
+    }
+
+    fn capture(&self, opts: crate::CaptureOptions) -> String {
+        format_capture(
+            self.raw,
+            self.size.cols,
+            self.size.rows,
+            self.get_usize(GHOSTTY_TERMINAL_DATA_TOTAL_ROWS),
+            self.get_usize(GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS),
+            self.is_alt_screen(),
+            opts,
         )
     }
 
@@ -477,44 +908,54 @@ impl VtEngine for GhosttyVtEngine {
             self.feed(b"\x1b[0m\x1b[H\x1b[2J");
             self.feed(snap.viewport_ansi.as_bytes());
         }
-        let cx = snap.cursor.x.min(self.size.cols.saturating_sub(1));
-        let cy = snap.cursor.y.min(self.size.rows.saturating_sub(1));
-        self.feed(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
+        if !snap.restore_ansi.is_empty() {
+            self.feed(snap.restore_ansi.as_bytes());
+            self.set_mode(MODE_CURSOR_VISIBLE, snap.cursor.visible);
+        } else {
+            let cx = snap.cursor.x.min(self.size.cols.saturating_sub(1));
+            let cy = snap.cursor.y.min(self.size.rows.saturating_sub(1));
+            self.feed(format!("\x1b[{};{}H", cy + 1, cx + 1).as_bytes());
 
-        self.set_mode(MODE_CURSOR_VISIBLE, snap.cursor.visible);
-        self.set_mode(
-            MODE_BRACKETED_PASTE,
-            (snap.mode_bits & mode_bits::BRACKETED_PASTE) != 0,
-        );
-        self.set_mode(
-            MODE_CURSOR_KEYS,
-            (snap.mode_bits & mode_bits::APP_CURSOR_KEYS) != 0,
-        );
-        self.set_mode(
-            MODE_FOCUS_EVENT,
-            (snap.mode_bits & mode_bits::FOCUS_EVENTS) != 0,
-        );
-        self.set_mode(
-            MODE_SYNCHRONIZED_OUTPUT,
-            (snap.mode_bits & mode_bits::SYNC_OUTPUT) != 0,
-        );
-        self.set_mode(
-            MODE_MOUSE_FORMAT_SGR,
-            (snap.mode_bits & mode_bits::MOUSE_SGR) != 0,
-        );
-        self.set_mode(
-            MODE_WRAPAROUND,
-            (snap.mode_bits & mode_bits::AUTO_WRAP) != 0,
-        );
-        if (snap.mode_bits & mode_bits::MOUSE_ANY) != 0 {
-            self.set_mode(MODE_MOUSE_EVENT_NORMAL, true);
+            self.set_mode(MODE_CURSOR_VISIBLE, snap.cursor.visible);
+            self.set_mode(
+                MODE_BRACKETED_PASTE,
+                (snap.mode_bits & mode_bits::BRACKETED_PASTE) != 0,
+            );
+            self.set_mode(
+                MODE_CURSOR_KEYS,
+                (snap.mode_bits & mode_bits::APP_CURSOR_KEYS) != 0,
+            );
+            self.set_mode(
+                MODE_FOCUS_EVENT,
+                (snap.mode_bits & mode_bits::FOCUS_EVENTS) != 0,
+            );
+            self.set_mode(
+                MODE_SYNCHRONIZED_OUTPUT,
+                (snap.mode_bits & mode_bits::SYNC_OUTPUT) != 0,
+            );
+            self.set_mode(
+                MODE_MOUSE_FORMAT_SGR,
+                (snap.mode_bits & mode_bits::MOUSE_SGR) != 0,
+            );
+            self.set_mode(
+                MODE_WRAPAROUND,
+                (snap.mode_bits & mode_bits::AUTO_WRAP) != 0,
+            );
+            if (snap.mode_bits & mode_bits::MOUSE_ANY) != 0 {
+                self.set_mode(MODE_MOUSE_EVENT_NORMAL, true);
+            }
+            // KITTY_KEYBOARD only says the flags were non-zero. Push the
+            // disambiguate flag (1), the base level every kitty-aware program
+            // requests; it lands on the active screen's stack. Same as the Apple
+            // client's KoreVTEngine.apply.
+            if (snap.mode_bits & mode_bits::KITTY_KEYBOARD) != 0 {
+                self.feed(b"\x1b[>1u");
+            }
         }
-        // KITTY_KEYBOARD only says the flags were non-zero. Push the
-        // disambiguate flag (1), the base level every kitty-aware program
-        // requests; it lands on the active screen's stack. Same as the Apple
-        // client's KoreVTEngine.apply.
-        if (snap.mode_bits & mode_bits::KITTY_KEYBOARD) != 0 {
-            self.feed(b"\x1b[>1u");
+        if (1..=6).contains(&snap.cursor.style) {
+            self.feed(format!("\x1b[{} q", snap.cursor.style).as_bytes());
+        } else {
+            self.decscusr.explicit = false;
         }
 
         if !snap.title.is_empty() {
@@ -547,17 +988,32 @@ impl VtEngine for GhosttyVtEngine {
         }
         self.cb.replies.clear();
         self.cb.events.clear();
+        self.cb.reset_seen = false;
+        // Allocate a fresh unique epoch namespace so even restoring a stale
+        // checkpoint after a SIGKILL crash never collides with live epochs that
+        // clients saw before the crash.
+        let fresh = next_scrollback_epoch_base();
+        self.scrollback_epoch = fresh
+            .max(self.scrollback_epoch.saturating_add(1))
+            .max(snap.scrollback_epoch.saturating_add(1));
+        self.scrollback_base_line = 0;
+        self.clear_scrollback_anchor();
+        self.repin_scrollback_anchor();
     }
 
     fn reset(&mut self) {
+        self.clear_scrollback_anchor();
         unsafe {
             ghostty_terminal_reset(self.raw);
         }
         self.apply_scrollback_limits();
+        self.decscusr.reset();
         self.cb.title.clear();
         self.cb.cwd.clear();
         self.cb.replies.clear();
         self.cb.events.clear();
+        self.cb.reset_seen = false;
+        self.bump_scrollback_epoch();
     }
 }
 
@@ -727,6 +1183,8 @@ mod tests {
             mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
             seq: 42,
             scrollback_lines: 6,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: String::new(),
             viewport_ansi: "top\r\nnow".to_string(),
@@ -734,14 +1192,16 @@ mod tests {
                 .map(|i| format!("old {i}"))
                 .collect::<Vec<_>>()
                 .join("\r\n"),
+            restore_ansi: String::new(),
         };
         let mut engine = GhosttyVtEngine::new(PaneSize::default(), 100);
         engine.restore_snapshot(&snap);
 
         assert_eq!(engine.scrollback_len(), 6);
-        let (start, total, lines) = engine.scrollback_slice(None, 6);
-        assert_eq!((start, total), (0, 6));
-        let plain: Vec<String> = lines
+        let chunk = engine.scrollback_slice(None, 6, None);
+        assert_eq!((chunk.start_line, chunk.total_lines), (0, 6));
+        let plain: Vec<String> = chunk
+            .lines
             .iter()
             .map(|line| strip_ansi(line).trim_end().to_string())
             .collect();
@@ -780,10 +1240,13 @@ mod tests {
             mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
             seq: 1,
             scrollback_lines: 2,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: String::new(),
             viewport_ansi: String::new(),
             scrollback_ansi: "plain\r\n\x1b[44mblue".to_string(),
+            restore_ansi: String::new(),
         };
         let mut engine = GhosttyVtEngine::new(PaneSize::default(), 100);
         engine.restore_snapshot(&snap);
@@ -824,10 +1287,13 @@ mod tests {
             mode_bits: bits,
             seq: 1,
             scrollback_lines: 0,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: String::new(),
             viewport_ansi: "x".to_string(),
             scrollback_ansi: String::new(),
+            restore_ansi: String::new(),
         };
         // The flags live on each screen's own stack; the bit must survive
         // a restore on either screen.
@@ -843,6 +1309,84 @@ mod tests {
         engine.feed(b"\x1b[>1u");
         engine.restore_snapshot(&snapshot(mode_bits::CURSOR_VISIBLE));
         assert_eq!(engine.mode_bits() & mode_bits::KITTY_KEYBOARD, 0);
+    }
+
+    #[test]
+    fn cursor_style_reports_real_decscusr_and_roundtrips() {
+        for expected in 1u8..=6 {
+            let mut src = GhosttyVtEngine::new(PaneSize::clamped(20, 5, 160, 80), 100);
+            src.feed(format!("\x1b[{expected} qhello").as_bytes());
+            assert_eq!(
+                src.cursor().style,
+                expected,
+                "DECSCUSR {expected} should report real style"
+            );
+
+            let snap = src.viewport_snapshot(10, false);
+            assert_eq!(snap.cursor.style, expected);
+
+            let mut dst = GhosttyVtEngine::new(PaneSize::clamped(20, 5, 160, 80), 100);
+            dst.restore_snapshot(&snap);
+            assert_eq!(
+                dst.cursor().style,
+                expected,
+                "DECSCUSR {expected} should survive snapshot restore"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_ansi_preserves_scroll_region_kitty_flags_and_modes() {
+        let mut src = GhosttyVtEngine::new(PaneSize::clamped(24, 6, 192, 96), 100);
+        // Set DECSTBM scroll region (rows 2..5), mouse any-event (1003) + SGR (1006),
+        // grapheme cluster mode (2027), Kitty keyboard flags 15, and red SGR pen.
+        src.feed(b"header\r\n\x1b[2;5r\x1b[?1003h\x1b[?1006h\x1b[?2027h\x1b[>15u\x1b[3;2H\x1b[31m");
+        let snap = src.viewport_snapshot(77, false);
+        assert!(
+            !snap.restore_ansi.is_empty(),
+            "restore_ansi must capture non-default VT state"
+        );
+        assert!(
+            snap.restore_ansi.contains("\x1b[2;5r"),
+            "DECSTBM missing from restore_ansi: {:?}",
+            snap.restore_ansi
+        );
+        assert!(
+            snap.restore_ansi.contains("\x1b[?1003h"),
+            "mouse 1003 missing from restore_ansi: {:?}",
+            snap.restore_ansi
+        );
+        assert!(
+            snap.restore_ansi.contains("\x1b[=15;1u"),
+            "exact kitty flags missing from restore_ansi: {:?}",
+            snap.restore_ansi
+        );
+
+        let mut dst = GhosttyVtEngine::new(PaneSize::clamped(24, 6, 192, 96), 100);
+        dst.restore_snapshot(&snap);
+        assert_eq!(dst.cursor().x, src.cursor().x);
+        assert_eq!(dst.cursor().y, src.cursor().y);
+        assert_eq!(dst.mode_bits(), src.mode_bits());
+        // Verify exact kitty keyboard flags (15, not just 1) survived restore!
+        let mut kitty_flags: u8 = 0;
+        let rc = unsafe {
+            ghostty_terminal_get(
+                dst.raw_handle(),
+                GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS,
+                (&mut kitty_flags as *mut u8).cast(),
+            )
+        };
+        assert_eq!(rc, GHOSTTY_SUCCESS);
+        assert_eq!(kitty_flags, 15, "exact kitty flags must survive restore_ansi");
+
+        // Verify DECSTBM scroll region is active: writing 6 newlines at row 5 scrolls
+        // inside rows 2..5 without disturbing row 1 ("header").
+        dst.feed(b"\x1b[5;1HlineA\r\nlineB\r\nlineC\r\nlineD\r\nlineE");
+        let screen = dst.plain_text_tail(6, true);
+        assert!(
+            screen.starts_with("header"),
+            "row 1 header should stay pinned above DECSTBM scroll region: {screen:?}"
+        );
     }
 
     fn strip_ansi(value: &str) -> String {
@@ -873,5 +1417,137 @@ mod tests {
         engine.feed(b"\x1b]9;4;1;10\x1b\\");
         engine.reset();
         assert!(engine.take_pending_events().is_empty());
+    }
+
+    #[test]
+    fn cursor_style_reports_zero_when_default_and_resets_on_zero_or_ris() {
+        let mut engine = engine();
+        engine.feed(b"hello world");
+        assert_eq!(engine.cursor().style, 0, "fresh terminal must report default cursor style 0");
+
+        engine.feed(b"\x1b[5 q");
+        assert_eq!(engine.cursor().style, 5);
+
+        // DECSCUSR 0 resets back to user default (0), NOT steady block (2).
+        engine.feed(b"\x1b[0 q");
+        assert_eq!(engine.cursor().style, 0);
+
+        // Chunked DECSCUSR across feeds
+        engine.feed(b"\x1b[");
+        engine.feed(b"6 ");
+        engine.feed(b"q");
+        assert_eq!(engine.cursor().style, 6);
+
+        // RIS resets back to 0
+        engine.feed(b"\x1bc");
+        assert_eq!(engine.cursor().style, 0);
+
+        // DECSTR (CSI ! p soft reset) also resets back to 0
+        engine.feed(b"\x1b[4 q");
+        assert_eq!(engine.cursor().style, 4);
+        engine.feed(b"\x1b[!p");
+        assert_eq!(engine.cursor().style, 0, "DECSTR must reset cursor style back to 0");
+
+        // Restoring a snapshot with style=0 must keep style=0
+        let snap = engine.viewport_snapshot(1, false);
+        assert_eq!(snap.cursor.style, 0);
+        let mut dst = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 200);
+        dst.restore_snapshot(&snap);
+        assert_eq!(dst.cursor().style, 0);
+    }
+
+    #[test]
+    fn scrollback_base_line_tracks_eviction_and_epoch_bumps_on_reflow_and_clear() {
+        // Use a multi-page scrollback cap (800 lines, >2 Ghostty pages at 120 cols)
+        // so page-granularity pruning keeps newer scrollback pages intact — just like
+        // production's 10,000-line cap.
+        let mut engine = GhosttyVtEngine::new(PaneSize::clamped(120, 4, 960, 64), 800);
+        for i in 0..20 {
+            engine.feed(format!("L{i:04}\r\n").as_bytes());
+        }
+        let vp1 = engine.viewport_snapshot(10, false);
+        let e0 = vp1.scrollback_epoch;
+        assert!(e0 >= 1 && e0 <= EPOCH_MAX_JS_SAFE);
+        assert_eq!(vp1.scrollback_base_line, 0);
+        assert!(vp1.scrollback_lines >= 15);
+        // Record the exact line content at monotonic index 10 before eviction.
+        let before = engine.scrollback_slice(Some(11), 1, Some(e0));
+        assert_eq!(before.epoch, e0);
+        assert_eq!(before.base_line, 0);
+        assert_eq!(before.start_line, 10);
+        let line_at_10 = strip_ansi(&before.lines[0]).trim_end().to_string();
+        assert_eq!(line_at_10, "L0010");
+
+        // Feed enough wide lines in small chunks to span multiple Ghostty pages and
+        // force real page-granularity scrollback pruning while keeping our tracked anchor alive.
+        for i in 20..3000 {
+            engine.feed(format!("L{i:04}\r\n").as_bytes());
+        }
+        let vp2 = engine.viewport_snapshot(20, false);
+        assert_eq!(
+            vp2.scrollback_epoch, e0,
+            "incremental eviction should stay in epoch {e0} and advance base_line"
+        );
+        assert!(
+            vp2.scrollback_base_line > 0,
+            "expected base_line > 0 after multi-page ring eviction (sb_lines={}), got {}",
+            vp2.scrollback_lines,
+            vp2.scrollback_base_line
+        );
+        let tail = engine.scrollback_slice(None, 5, Some(e0));
+        assert_eq!(tail.epoch, e0);
+        assert_eq!(tail.base_line, vp2.scrollback_base_line);
+        assert_eq!(tail.lines.len(), 5);
+        // Verify monotonic coordinate matches the exact printed line number!
+        for (idx, raw) in tail.lines.iter().enumerate() {
+            let abs_line = tail.start_line + idx;
+            let text = strip_ansi(raw).trim_end().to_string();
+            assert_eq!(
+                text,
+                format!("L{abs_line:04}"),
+                "monotonic scrollback index {abs_line} drifted after eviction"
+            );
+        }
+
+        // Horizontal resize (cols change) MUST bump scrollback_epoch and reset base_line to 0.
+        engine.resize(PaneSize::clamped(60, 4, 480, 64));
+        let vp3 = engine.viewport_snapshot(30, false);
+        assert_eq!(vp3.scrollback_epoch, e0 + 1);
+        assert_eq!(vp3.scrollback_base_line, 0);
+
+        // Requesting with stale epoch e0 returns empty lines and advertises e0 + 1.
+        let stale = engine.scrollback_slice(None, 5, Some(e0));
+        assert_eq!(stale.epoch, e0 + 1);
+        assert!(stale.lines.is_empty());
+
+        // CSI 3 J (clear scrollback) MUST bump scrollback_epoch.
+        engine.feed(b"\x1b[3J");
+        let vp4 = engine.viewport_snapshot(40, false);
+        assert_eq!(vp4.scrollback_epoch, e0 + 2);
+        assert_eq!(vp4.scrollback_base_line, 0);
+        assert_eq!(vp4.scrollback_lines, 0);
+    }
+
+    #[test]
+    fn ghostty_snapshot_raw_roundtrips_through_decoder() {
+        let mut src = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 200);
+        src.feed(b"\x1b[31mGHOST_HELLO\x1b[0m\r\n");
+        let raw = src
+            .ghostty_snapshot_raw()
+            .expect("ghostty_snapshot_encode_alloc should succeed");
+        assert!(!raw.is_empty());
+
+        let mut dec: GhosttySnapshotDecoder = ptr::null_mut();
+        let rc = unsafe {
+            ghostty_snapshot_decoder_new_buf(ptr::null(), &mut dec, raw.as_ptr(), raw.len())
+        };
+        assert_eq!(rc, GHOSTTY_SUCCESS);
+        let mut decoded_term: GhosttyTerminal = ptr::null_mut();
+        let rc = unsafe { ghostty_snapshot_decoder_ready(dec, &mut decoded_term) };
+        assert_eq!(rc, GHOSTTY_SUCCESS);
+        let _ = unsafe { ghostty_snapshot_decoder_next(dec) };
+        unsafe { ghostty_snapshot_decoder_free(dec) };
+        assert!(!decoded_term.is_null());
+        unsafe { ghostty_terminal_free(decoded_term) };
     }
 }

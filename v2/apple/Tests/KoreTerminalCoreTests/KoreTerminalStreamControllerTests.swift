@@ -6,26 +6,30 @@ import KoreProtocol
 /// server events.
 final class FakeTerminalSocket: KoreTerminalSocket, @unchecked Sendable {
     enum Call: Equatable {
-        case bind(String)
         case open
         case close
+        case request(String)
         case sub(String, subID: UInt16, since: UInt64)
-        case layout(UInt16)
         case unsub(String)
         case focus(String)
         case pause(String)
         case resume(String, since: UInt64)
         case input(subID: UInt16, clientSeq: UInt64, bytes: Data)
-        case lease(String, cols: UInt16?, rows: UInt16?)
+        case size(subID: UInt16, cols: UInt16, rows: UInt16)
         case history(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?)
         case ping
     }
 
     private let lock = NSLock()
     private var recorded: [Call] = []
+    private var sentHellos: [KoreControlHello] = []
+    private var sentRequests: [KoreControlRequest] = []
     private var continuation: AsyncThrowingStream<KoreWebSocketEvent, Error>.Continuation?
 
     var calls: [Call] { lock.withLock { recorded } }
+    /// The `hello` this connection opened with.
+    var hello: KoreControlHello? { lock.withLock { sentHellos.first } }
+    var requests: [KoreControlRequest] { lock.withLock { sentRequests } }
 
     private func record(_ call: Call) { lock.withLock { recorded.append(call) } }
 
@@ -36,7 +40,11 @@ final class FakeTerminalSocket: KoreTerminalSocket, @unchecked Sendable {
     /// The server closes the connection.
     func finish() { lock.withLock { continuation }?.finish() }
 
-    func openEvents() async throws -> AsyncThrowingStream<KoreWebSocketEvent, Error> {
+    /// The connection fails, as a server close code does.
+    func fail(_ error: Error) { lock.withLock { continuation }?.finish(throwing: error) }
+
+    func openEvents(hello: KoreControlHello) async throws -> AsyncThrowingStream<KoreWebSocketEvent, Error> {
+        lock.withLock { sentHellos.append(hello) }
         record(.open)
         let (stream, continuation) = AsyncThrowingStream<KoreWebSocketEvent, Error>.makeStream()
         lock.withLock { self.continuation = continuation }
@@ -48,9 +56,11 @@ final class FakeTerminalSocket: KoreTerminalSocket, @unchecked Sendable {
         finish()
     }
 
-    func bind(clientID: String, kind: String) async throws { record(.bind(clientID)) }
+    func sendRequest(_ request: KoreControlRequest) async throws {
+        lock.withLock { sentRequests.append(request) }
+        record(.request(request.method))
+    }
     func subscribeTerminal(id: String, subID: UInt16, sinceSeq: UInt64) async throws { record(.sub(id, subID: subID, since: sinceSeq)) }
-    func subscribeLayoutTree(subID: UInt16) async throws { record(.layout(subID)) }
     func unsubscribeTerminal(id: String) async throws { record(.unsub(id)) }
     func focusTerminal(id: String) async throws { record(.focus(id)) }
     func pauseTerminal(id: String) async throws { record(.pause(id)) }
@@ -58,7 +68,7 @@ final class FakeTerminalSocket: KoreTerminalSocket, @unchecked Sendable {
     func sendTerminalInput(subID: UInt16, clientSeq: UInt64, bytes: Data) async throws {
         record(.input(subID: subID, clientSeq: clientSeq, bytes: bytes))
     }
-    func takeLease(name: String, cols: UInt16?, rows: UInt16?) async throws { record(.lease(name, cols: cols, rows: rows)) }
+    func requestSize(subID: UInt16, cols: UInt16, rows: UInt16) async throws { record(.size(subID: subID, cols: cols, rows: rows)) }
     func requestHistory(subID: UInt16, beforeLine: Int?, count: Int, epoch: UInt64?) async throws {
         record(.history(subID: subID, beforeLine: beforeLine, count: count, epoch: epoch))
     }
@@ -84,13 +94,16 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
 
     private var socket: FakeTerminalSocket { sockets.last! }
 
-    private func makeController(reflowResyncDelay: TimeInterval = 0.05) -> KoreTerminalStreamController {
+    private func makeController(reflowResyncDelay: TimeInterval = 0.05, layout: FakeLayoutSource? = nil,
+                                reconnectDelay: @escaping (Int) -> TimeInterval = { _ in 0 },
+                                layoutRefreshInterval: TimeInterval = 3600) -> KoreTerminalStreamController {
         sockets = []
         scheduler = ManualFrameScheduler()
         return KoreTerminalStreamController(identity: identity, clientKind: "macos", frameScheduler: scheduler,
-                                            reconnectDelay: { _ in 0 }, heartbeatInterval: 3600,
-                                            layoutRefreshInterval: 3600,
-                                            reflowResyncDelay: reflowResyncDelay) { [unowned self] in
+                                            reconnectDelay: reconnectDelay, heartbeatInterval: 3600,
+                                            layoutRefreshInterval: layoutRefreshInterval,
+                                            reflowResyncDelay: reflowResyncDelay,
+                                            layoutFetcher: layout?.fetcher) { [unowned self] in
             let socket = FakeTerminalSocket()
             self.sockets.append(socket)
             return socket
@@ -114,32 +127,31 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         for _ in 0..<20 { try? await Task.sleep(nanoseconds: 1_000_000) }
     }
 
-    private func hello(clientID: String, bootID: String? = "boot-1") -> KoreWebSocketEvent {
-        var object: [String: Any] = ["version": "2", "host_id": "h", "node_ip": "127.0.0.1", "proto": 2,
-                                     "client_id": clientID]
-        if let bootID { object["boot_id"] = bootID }
-        let data = try! JSONSerialization.data(withJSONObject: object)
-        return .hello(try! JSONDecoder().decode(KoreWebSocketHello.self, from: data))
+    /// The welcome that resumes the previous connection's client and
+    /// replays its events.
+    private func resumedWelcome(_ socket: FakeTerminalSocket, bootID: String = "boot-1") -> KoreWebSocketEvent {
+        let last = socket.hello?.lastSeq ?? 0
+        return welcomeEvent(bootID: bootID, resumed: true, replayed: true, nextSeq: last + 1, token: "tok-\(sockets.count)")
     }
 
     private func subs(_ socket: FakeTerminalSocket) -> [FakeTerminalSocket.Call] {
         socket.calls.filter { if case .sub = $0 { return true } else { return false } }
     }
 
-    private func layouts(_ socket: FakeTerminalSocket) -> Int {
-        socket.calls.filter { if case .layout = $0 { return true } else { return false } }.count
+    private func bootstraps(_ socket: FakeTerminalSocket) -> [KoreControlRequest] {
+        socket.requests.filter { $0.method == "session.bootstrap" }
     }
 
     private func inputs(_ socket: FakeTerminalSocket) -> [UInt64] {
         socket.calls.compactMap { if case let .input(_, seq, _) = $0 { return seq } else { return nil } }
     }
 
-    /// Starts the controller and completes the bound handshake.
+    /// Starts the controller and completes the handshake.
     private func connect(_ controller: KoreTerminalStreamController, bootID: String = "boot-1") async {
         controller.start()
         await waitUntil("the socket to open") { sockets.last?.calls.contains(.open) == true }
-        socket.emit(hello(clientID: identity.clientID, bootID: bootID))
-        await waitUntil("the bound state") { controller.state == .open }
+        socket.emit(welcomeEvent(bootID: bootID))
+        await waitUntil("the open state") { controller.state == .open }
     }
 
     private func snapshotFrame(subID: UInt16, seq: UInt64, ansi: String, extra: [String: Any] = [:]) -> Data {
@@ -180,41 +192,50 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
 
     // MARK: Tests
 
-    func testBindsFirstAndSubscribesOnlyAfterTheBoundHello() async {
+    func testHelloIsSentFirstAndSubscriptionsWaitForTheWelcome() async throws {
         let controller = makeController()
         controller.setTrackedBlocks(["b1"])
         controller.start()
         await waitUntil("the socket to open") { sockets.last?.calls.contains(.open) == true }
-        XCTAssertEqual(Array(socket.calls.prefix(2)), [.bind(identity.clientID), .open],
-                       "the identity is requested before the connection starts")
-
-        socket.emit(hello(clientID: "ws_7f3a"))
+        XCTAssertEqual(socket.calls.first, .open, "the connection opens with hello, before anything else")
+        let hello = try XCTUnwrap(socket.hello)
+        XCTAssertEqual(hello.client.instanceID, identity.clientID)
+        XCTAssertEqual(hello.client.kind, "app")
+        XCTAssertEqual(hello.client.platform, "macos")
+        XCTAssertEqual(hello.apiRevision, 1)
+        XCTAssertEqual(hello.apiMinRevision, 1)
+        XCTAssertNil(hello.reconnectToken, "a first connection has nothing to resume")
+        XCTAssertNil(hello.lastSeq)
         await settle()
-        XCTAssertTrue(subs(socket).isEmpty, "the daemon's unbound greeting starts nothing")
-        XCTAssertEqual(layouts(socket), 0)
+        XCTAssertEqual(socket.calls, [.open], "nothing is sent before the welcome")
         XCTAssertNotEqual(controller.state, .open)
 
-        socket.emit(hello(clientID: identity.clientID))
+        socket.emit(welcomeEvent())
         await waitUntil("the subscription") { !subs(socket).isEmpty }
-        socket.emit(hello(clientID: identity.clientID))
+        socket.emit(welcomeEvent())
         await settle()
         XCTAssertEqual(subs(socket), [.sub("b1", subID: subID(controller, "b1"), since: 0)], "one sub per connection")
-        XCTAssertEqual(layouts(socket), 1)
+        XCTAssertEqual(bootstraps(socket).count, 1, "a new client bootstraps once")
         XCTAssertEqual(controller.lastBootID, "boot-1")
+        XCTAssertEqual(controller.control.reconnectToken, "tok-1")
+        XCTAssertEqual(controller.control.clientID, "client:test")
     }
 
     func testUnchangedTrackingAndLayoutSendNothing() async {
-        let controller = makeController()
-        controller.setTrackedBlocks(["b1", "b2"])
-        await connect(controller)
-        await waitUntil("both subscriptions") { subs(socket).count == 2 }
+        let layout = FakeLayoutSource(layoutTree(revision: 3, block: "b1"))
+        let controller = makeController(layout: layout)
         var published = 0
         let observer = controller.$layoutTree.dropFirst().sink { _ in published += 1 }
         defer { observer.cancel() }
-
-        let tree = #"{"t":"layout_tree","tree":{"revision":3,"root":{"type":"leaf","block_id":"b1"}}}"#
-        for _ in 0..<5 { socket.emit(.text(tree)) }
+        controller.setTrackedBlocks(["b1", "b2"])
+        await connect(controller)
+        await waitUntil("both subscriptions") { subs(socket).count == 2 }
         await waitUntil("the layout tree") { controller.layoutTree != nil }
+        // Layout events refetch the same tree.
+        for seq in 1...5 { socket.emit(eventText(seq: UInt64(seq))) }
+        socket.emit(bootstrapResponse(id: bootstraps(socket)[0].id, seq: 0))
+        await waitUntil("the refetches") { layout.fetches >= 2 }
+        await settle()
         let before = socket.calls.count
         controller.setTrackedBlocks(["b1", "b2"])
         controller.setTrackedBlocks(["b1", "b2", "b1"])
@@ -315,7 +336,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         let first = socket
         first.finish()
         await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID))
+        socket.emit(resumedWelcome(socket))
         await waitUntil("the resubscribe") { subs(socket).count == 1 }
         controller.sendText("d", blockID: "b1")
         await waitUntil("the next input") { inputs(socket).contains(4) }
@@ -339,14 +360,13 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
 
         socket.finish()
         await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        XCTAssertEqual(Array(socket.calls.prefix(2)), [.bind(identity.clientID), .open])
-        socket.emit(hello(clientID: "ws_9"))
-        socket.emit(hello(clientID: identity.clientID))
+        XCTAssertEqual(socket.hello?.reconnectToken, "tok-1", "the reconnect resumes the client")
+        socket.emit(resumedWelcome(socket))
         await waitUntil("the replay") { !inputs(socket).isEmpty }
         let tail = socket.calls.drop { if case .sub = $0 { return false } else { return true } }
         XCTAssertEqual(Array(tail.prefix(3)), [
             .sub("b1", subID: sub, since: 12),
-            .lease("b1", cols: 100, rows: 30),
+            .size(subID: sub, cols: 100, rows: 30),
             .input(subID: sub, clientSeq: 2, bytes: Data("y".utf8)),
         ])
         XCTAssertEqual(controller.connectionsOpened, 2)
@@ -398,7 +418,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
 
         socket.finish()
         await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID, bootID: "boot-2"))
+        socket.emit(welcomeEvent(bootID: "boot-2", resumed: false))
         await waitUntil("the subscription") { subs(socket).count == 1 }
         await settle()
         XCTAssertEqual(subs(socket), [.sub("b1", subID: sub, since: 0)])
@@ -414,7 +434,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         await waitUntil("the second connection") { sockets.count == 2 && socket.calls.contains(.open) }
         socket.finish()
         await waitUntil("the third connection") { sockets.count == 3 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID))
+        socket.emit(welcomeEvent(resumed: true, replayed: false))
         await waitUntil("the subscription") { subs(socket).count == 1 }
         XCTAssertEqual(controller.state, .open)
     }
@@ -451,7 +471,8 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         controller.restart()
         XCTAssertGreaterThan(scheduler.invalidations, 0)
         await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID))
+        XCTAssertNil(socket.hello?.reconnectToken, "restart starts a new control client")
+        socket.emit(welcomeEvent())
         await waitUntil("the subscription") { subs(socket).count == 1 }
         XCTAssertEqual(subs(socket), [.sub("b1", subID: sub, since: 0)], "restart takes a full snapshot")
         socket.emit(.binary(snapshotFrame(subID: sub, seq: 20, ansi: "new")))
@@ -687,8 +708,8 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         XCTAssertEqual(histories(socket).last, .history(subID: sub, beforeLine: 100, count: 50, epoch: 1))
     }
 
-    private func leases(_ socket: FakeTerminalSocket) -> [FakeTerminalSocket.Call] {
-        socket.calls.filter { if case .lease = $0 { return true } else { return false } }
+    private func sizes(_ socket: FakeTerminalSocket) -> [FakeTerminalSocket.Call] {
+        socket.calls.filter { if case .size = $0 { return true } else { return false } }
     }
 
     /// Pages lines `range` of a daemon history and returns the document
@@ -740,7 +761,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
                                           extra: ["size": ["cols": 80, "rows": 4], "scrollback_lines": 100,
                                                   "scrollback_epoch": 1])))
         await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
-        // A window drag: the lease resizes the PTY several times in a row.
+        // A window drag: the size request resizes the PTY several times in a row.
         for cols in [90, 100, 110, 120] {
             socket.emit(.binary(resizeFrame(subID: sub, cols: cols, rows: 4)))
             try? await Task.sleep(nanoseconds: 20_000_000)
@@ -751,8 +772,8 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertEqual(subs(socket).count, 2, "exactly one resubscribe for the burst")
         XCTAssertEqual(subs(socket).last, .sub("b1", subID: sub, since: 0))
-        XCTAssertEqual(leases(socket).last, .lease("b1", cols: 120, rows: 4),
-                       "the PTY has this view's size, so the lease is taken again")
+        XCTAssertEqual(sizes(socket).last, .size(subID: sub, cols: 120, rows: 4),
+                       "the PTY has this view's size, so the size is requested again")
         XCTAssertEqual(controller.panes["b1"]?.scrollback.reflowsSinceSnapshot, 4)
         XCTAssertEqual(controller.panes["b1"]?.scrollback.epochFloor, 5)
 
@@ -775,11 +796,11 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         let sub = subID(controller, "b1")
         socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "live")))
         await waitUntil("the snapshot") { controller.paneStream(for: "b1")?.resumeSinceSeq == 10 }
-        let leasesBefore = leases(socket).count
+        let sizesBefore = sizes(socket).count
         socket.emit(.binary(resizeFrame(subID: sub, cols: 132, rows: 4)))
         await waitUntil("the resubscribe") { subs(socket).count == 2 }
         await settle()
-        XCTAssertEqual(leases(socket).count, leasesBefore, "the other client's size is left alone")
+        XCTAssertEqual(sizes(socket).count, sizesBefore, "the other client's size is left alone")
     }
 
     func testSoftWrappedHistoryIsContiguousAfterAReflow() async throws {
@@ -904,7 +925,7 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
 
         controller.restart()
         await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID, bootID: "boot-2"))
+        socket.emit(welcomeEvent(bootID: "boot-2"))
         await waitUntil("the subscription") { subs(socket).count == 1 }
         await settle()
         XCTAssertTrue(inputs(socket).isEmpty, "keystrokes for the old daemon are not replayed into the new one")
@@ -922,24 +943,176 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         controller.restart()
         XCTAssertEqual(controller.lastBootID, "boot-1", "restart keeps the boot ID")
         await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID, bootID: "boot-1"))
+        socket.emit(welcomeEvent(bootID: "boot-1"))
         await waitUntil("the replay") { inputs(socket) == [1] }
     }
 
-    func testAHelloWithoutBootIDAfterAKnownOneIsARestart() async {
+    // MARK: v2.1 control handshake
+
+    func testReconnectResumesWithTokenAndLastSeqAndSkipsTheBootstrap() async throws {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the bootstrap") { bootstraps(socket).count == 1 }
+        socket.emit(bootstrapResponse(id: bootstraps(socket)[0].id, seq: 0, sessions: ["session:1", "session:2"]))
+        for seq in 1...3 { socket.emit(eventText(seq: UInt64(seq), type: "client_connected", payload: "{}")) }
+        await waitUntil("the sessions and events") { controller.sessions.count == 2 && controller.control.lastSeq == 3 }
+
+        socket.finish()
+        await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        let hello = try XCTUnwrap(socket.hello)
+        XCTAssertEqual(hello.reconnectToken, "tok-1")
+        XCTAssertEqual(hello.lastSeq, 3)
+        XCTAssertEqual(hello.client.instanceID, identity.clientID)
+        socket.emit(welcomeEvent(resumed: true, replayed: true, nextSeq: 4, token: "tok-2"))
+        await waitUntil("the resubscribe") { subs(socket).count == 1 }
+        socket.emit(eventText(seq: 4, type: "client_connected", payload: "{}"))
+        await waitUntil("the replayed event") { controller.control.lastSeq == 4 }
+        await settle()
+        XCTAssertTrue(bootstraps(socket).isEmpty, "a replay continues the event stream")
+        XCTAssertEqual(controller.sessions.count, 2)
+        XCTAssertEqual(controller.control.reconnectToken, "tok-2")
+    }
+
+    func testReplayedFalseBootstrapsAgainAndKeepsTerminalPositions() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        socket.emit(bootstrapResponse(id: bootstraps(socket)[0].id, seq: 0))
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "ab")))
+        controller.sendText("x", blockID: "b1")
+        await waitUntil("the input") { inputs(socket) == [1] }
+        socket.emit(eventText(seq: 1))
+        await waitUntil("the event") { controller.control.lastSeq == 1 }
+
+        socket.finish()
+        await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        XCTAssertEqual(socket.hello?.lastSeq, 1)
+        socket.emit(welcomeEvent(resumed: true, replayed: false, token: "tok-2"))
+        await waitUntil("the bootstrap") { bootstraps(socket).count == 1 }
+        await waitUntil("the resubscribe") { subs(socket).count == 1 }
+        XCTAssertEqual(controller.control.lastSeq, 0, "seq restarts at 1")
+        XCTAssertEqual(subs(socket), [.sub("b1", subID: sub, since: 10)], "the same boot: terminals resume")
+        await waitUntil("the replay") { inputs(socket) == [1] }
+        XCTAssertEqual(socket.calls.firstIndex(of: .request("session.bootstrap")), 1,
+                       "the bootstrap is the first request after the welcome")
+    }
+
+    func testANewBootIDDropsUnackedInputEvenWhenResumed() async {
         let controller = makeController()
         controller.setTrackedBlocks(["b1"])
         await connect(controller, bootID: "boot-1")
         await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        socket.emit(.binary(snapshotFrame(subID: sub, seq: 10, ansi: "ab")))
         controller.sendText("x", blockID: "b1")
-        await waitUntil("the input") { inputs(socket).count == 1 }
-        socket.finish()
-        await waitUntil("the new connection") { sockets.count == 2 && socket.calls.contains(.open) }
-        socket.emit(hello(clientID: identity.clientID, bootID: nil))
-        await waitUntil("the subscription") { subs(socket).count == 1 }
+        controller.sendText("y", blockID: "b1")
+        await waitUntil("the inputs") { inputs(socket) == [1, 2] }
+        socket.emit(.text(#"{"t":"term_input_ack","id":"b1","client_seq":2,"ok":false,"error":"in_flight"}"#))
         await settle()
-        XCTAssertTrue(inputs(socket).isEmpty)
-        XCTAssertTrue(controller.panes["b1"]?.input.pending.isEmpty ?? false)
+
+        socket.finish()
+        await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(welcomeEvent(bootID: "boot-2", resumed: true, replayed: true, nextSeq: 1, token: "tok-2"))
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(subs(socket), [.sub("b1", subID: sub, since: 0)], "a new boot takes a full snapshot")
+        XCTAssertTrue(inputs(socket).isEmpty, "neither the pending nor the in_flight input is retried")
+        XCTAssertEqual(controller.inFlightInputCount(blockID: "b1"), 0)
+        XCTAssertEqual(bootstraps(socket).count, 1)
+        XCTAssertEqual(controller.lastBootID, "boot-2")
+        controller.sendText("z", blockID: "b1")
+        await waitUntil("new input") { inputs(socket) == [3] }
+    }
+
+    func testAPolicyCloseReconnectsWithBackoff() async {
+        let recorder = ReconnectRecorder()
+        let controller = makeController(reconnectDelay: recorder.delay)
+        controller.setTrackedBlocks(["b1"])
+        controller.start()
+        for n in 1...3 {
+            await waitUntil("connection \(n)") { sockets.count == n && socket.calls.contains(.open) }
+            socket.fail(KoreWebSocketError.serverClosed(code: 1008, reason: "hello timeout"))
+        }
+        await waitUntil("connection 4") { sockets.count == 4 && socket.calls.contains(.open) }
+        XCTAssertEqual(recorder.attempts, [0, 1, 2], "each failed handshake backs off further")
+        XCTAssertEqual(controller.state, .connecting, "never .failed while the handshake is retried")
+        socket.emit(welcomeEvent())
+        await waitUntil("open") { controller.state == .open }
+        socket.fail(KoreWebSocketError.serverClosed(code: 1008, reason: "event backlog exceeded"))
+        await waitUntil("connection 5") { sockets.count == 5 && socket.calls.contains(.open) }
+        XCTAssertEqual(recorder.attempts.last, 0, "a welcome resets the backoff")
+        XCTAssertEqual(KoreTerminalStreamController.defaultReconnectDelay(0) < KoreTerminalStreamController.defaultReconnectDelay(5), true)
+    }
+
+    func testUnknownFramesAndControlErrorsNeverFailTheController() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller)
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let id = bootstraps(socket)[0].id
+        socket.emit(.text(#"{"t":"something_new","x":1}"#))
+        socket.emit(.text(#"{"t":"layout_tree","tree":{"revision":9}}"#))
+        socket.emit(.text(#"{"no_t":true}"#))
+        socket.emit(.text("not json"))
+        socket.emit(.text(#"{"t":"err","id":"","error":"message \"own_block\" was removed in v2.1","code":"bad_request"}"#))
+        socket.emit(.text(#"{"t":"event","seq":1,"payload":{"type":"brand_new_event","payload":{"x":1}}}"#))
+        socket.emit(.text(#"{"t":"response","id":"\#(id)","seq":1,"error":{"code":"internal","message":"boom","status":500}}"#))
+        socket.emit(.text(#"{"t":"response","id":"unrelated","seq":1,"payload":{}}"#))
+        await waitUntil("the bootstrap failure") { controller.lastControlError?.contains("boom") == true }
+        await settle()
+        XCTAssertEqual(controller.state, .open)
+        XCTAssertEqual(sockets.count, 1, "no reconnect")
+        XCTAssertEqual(controller.control.lastSeq, 1, "an unknown event type still counts")
+        XCTAssertNil(controller.layoutTree, "the removed layout_tree message is ignored")
+        XCTAssertNil(controller.panes["b1"]?.lastError)
+        // The terminal keeps working.
+        controller.sendText("x", blockID: "b1")
+        await waitUntil("input") { inputs(socket) == [1] }
+    }
+
+    func testAnEventGapReconnectsWithoutLastSeq() async throws {
+        let controller = makeController()
+        await connect(controller)
+        await waitUntil("the bootstrap") { bootstraps(socket).count == 1 }
+        socket.emit(bootstrapResponse(id: bootstraps(socket)[0].id, seq: 0))
+        socket.emit(eventText(seq: 1))
+        socket.emit(eventText(seq: 3))
+        await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        let hello = try XCTUnwrap(socket.hello)
+        XCTAssertEqual(hello.reconnectToken, "tok-1")
+        XCTAssertNil(hello.lastSeq, "the stream starts over")
+        socket.emit(welcomeEvent(resumed: true, replayed: false, token: "tok-2"))
+        await waitUntil("the bootstrap") { bootstraps(socket).count == 1 }
+    }
+
+    func testLayoutComesFromTheFetcherAndFollowsEvents() async {
+        let layout = FakeLayoutSource(layoutTree(revision: 1, block: "b1"))
+        let controller = makeController(layout: layout)
+        await connect(controller)
+        await waitUntil("the first tree") { controller.layoutTree?.revision == 1 }
+        socket.emit(bootstrapResponse(id: bootstraps(socket)[0].id, seq: 0))
+        await waitUntil("the post-bootstrap read") { layout.fetches >= 2 }
+        let afterBootstrap = layout.fetches
+
+        // A client event does not touch the layout.
+        socket.emit(eventText(seq: 1, type: "client_connected", payload: "{}"))
+        await settle()
+        XCTAssertEqual(layout.fetches, afterBootstrap)
+
+        layout.tree = layoutTree(revision: 2, block: "b2")
+        socket.emit(eventText(seq: 2, type: "block_created", payload: #"{"block_id":"b2"}"#))
+        await waitUntil("the new tree") { controller.layoutTree?.revision == 2 }
+
+        // A failed read keeps the tree and the connection.
+        layout.tree = nil
+        socket.emit(eventText(seq: 3, type: "block_closed", payload: #"{"block_id":"b2"}"#))
+        await waitUntil("the failed read") { layout.fetches > afterBootstrap + 1 }
+        await settle()
+        XCTAssertEqual(controller.layoutTree?.revision, 2)
+        XCTAssertEqual(controller.state, .open)
     }
 
     private static func crc32(_ data: Data) -> UInt32 {

@@ -1,12 +1,13 @@
 {
   "name": "kore-web-v2",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --test src/core/__tests__/*.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {
