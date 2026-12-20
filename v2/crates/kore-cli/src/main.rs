@@ -426,7 +426,7 @@ enum Command {
         #[command(subcommand)]
         action: ApiAction,
     },
-    /// Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code
+    /// [Kore-only] Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code
     Pair {
         /// Display name embedded in the pairing URI (defaults to daemon label)
         #[arg(long)]
@@ -440,6 +440,7 @@ enum Command {
         /// Preferred transport hint (https, http, ssh, mosh)
         #[arg(long)]
         transport: Option<String>,
+        /// Output the pairing session as JSON
         #[arg(long)]
         json: bool,
     },
