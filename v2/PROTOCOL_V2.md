@@ -6,10 +6,20 @@ All 4 layers (`kore-proto`, `kore-daemon`, `kore-cli`, `web/`) MUST adhere stric
 
 ## 1. Transport & Auth
 
-- **HTTP + WS Endpoint**: TCP `--bind 0.0.0.0:8198` (default) AND local `0600` Unix Domain Socket `<runtime_dir>/daemon.sock`.
+- **HTTP(S) + WS(S) Endpoint**: Local `0600` Unix Domain Socket `<runtime_dir>/daemon.sock` (default) AND optional TCP `--bind <addr:port>` supporting TLS (`--tls`, self-signed ECDSA P-256 certificate persisted in `<runtime_dir>/tls/{cert,key}.pem`, or custom `--tls-cert`/`--tls-key`) for HTTPS + WSS.
+- **Unified Multi-Transport Endpoint Spec (`KoreEndpointSpec`)**:
+  - `unix:///path/to/daemon.sock` — local Unix Domain Socket (`0600`, peer-credential UID verified).
+  - `http://host[:port][/prefix]` & `https://host[:port][/prefix][?fp=<pin>]` (`ws://` & `wss://` normalized to the same model) — optional SHA-256 TLS pinning (`sha256:<64-hex>` leaf DER cert or `spki-sha256:<64-hex>` leaf SubjectPublicKeyInfo DER, verified in constant time). Embedded `user:pass@` authority credentials are rejected.
+  - `ssh://[user@]host[:port][?socket=/remote/daemon.sock|port=8198][&identity=/path/to/key]` — OpenSSH local port/socket tunnel (`-N -T -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3`) torn down on client exit.
+  - `mosh://[user@]host[:port][?udp_port=<p|start:end>&ssh_port=<p>&identity=<key>&block=<id>]` — Mosh UDP roaming attach transport for lossy cross-network links.
+- **Rex-Aligned Pairing (`kore://pair`)**:
+  - URI grammar: `kore://pair?addrs=<ep1,ep2>&code=<one-time-code>[&host=<host_id>][&fp=<tls_pin>][&name=<label>][&transport=<kind>][&exp=<epoch>]`.
+  - `POST /api/v2/pair` (auth required: local UDS or master Bearer token): creates a short-lived single-use pairing session (default 300s, clamped 60..=1800s) and returns `{ ok, session_id, code, verify_code, uri, qr_text, expires_at, ttl_s, addrs, tls_fingerprint? }`.
+  - `POST /api/v2/pair/claim` (unauthenticated, rate-limited with HTTP 429, constant-time code check, strictly single-use): body `{ code, device_name?, client_kind? }` -> mints a scoped 256-bit client bearer token (daemon persists only SHA-256 hash in `state/paired_clients.json`), returning `{ ok, token, token_id, scope, host_id, label, endpoints, tls_fingerprint? }`.
+  - `GET /api/v2/pair/devices` & `POST /api/v2/pair/revoke` (auth required): inspect and revoke paired client tokens (raw tokens and hashes are never returned).
 - **Auth**:
-  - Over TCP: `Authorization: Bearer <token>` (RFC 9110 case-insensitive) OR `?token=<token>` (for WS / SSE / download / img). Constant-time comparison (`ct_eq`).
-  - Over local `0600` UDS (`daemon.sock`): implicitly trusted (OS file-mode auth; token optional).
+  - Over TCP/TLS: `Authorization: Bearer <token>` (RFC 9110 case-insensitive) OR `?token=<token>` (for WS / SSE / download / img). Constant-time comparison (`ct_eq`) against the daemon master token or SHA-256 hash of any active paired client token.
+  - Over local `0600` UDS (`daemon.sock`): implicitly trusted (OS peer-credential UID check; token optional).
 - **Multi-Host Routing**: Any endpoint accepting `node_ip` (query param or JSON field) transparently proxies to the matching online peer in `ClusterRegistry` when `node_ip` is non-empty and `!= self_ip`.
 
 ---
