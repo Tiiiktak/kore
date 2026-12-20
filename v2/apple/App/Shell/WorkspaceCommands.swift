@@ -27,7 +27,9 @@ struct WorkspaceCommands: Commands {
         // Hide/Show, Quit.
         CommandGroup(after: .appInfo) {
             Divider()
-            Button("Check for Updates...") {}.disabled(true)
+            Button("About & Version Info…") {
+                KoreSettingsWindowController.shared.show(tab: .general)
+            }
         }
         CommandGroup(replacing: .appSettings) {
             item("client.settings")

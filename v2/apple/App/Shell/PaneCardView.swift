@@ -239,10 +239,15 @@ struct PaneMoveHandle: View {
         let isFloating = block?.layerKind == .floating
         let title = PaneTitle.headerTitle(block, fallback: id)
         HStack(spacing: PaneHeaderMetrics.titleGap) {
-            Image(systemName: hovering || dragging ? "arrow.up.and.down.and.arrow.left.and.right" : PaneTitle.glyph(block))
-                .font(.system(size: hovering || dragging ? 11 : 13, weight: .regular))
-                .foregroundStyle(.secondary)
-                .frame(width: 16, height: 16)
+            if hovering || dragging {
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+            } else {
+                KoreAgentBrandIcon(block: block, size: 14)
+                    .frame(width: 16, height: 16)
+            }
             Text(title)
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)

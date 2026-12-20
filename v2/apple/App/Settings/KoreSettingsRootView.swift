@@ -288,11 +288,13 @@ struct KoreSettingsRootView: View {
 
     private func tabFormView(for tab: KoreSettingsTab) -> some View {
         let groups = KoreSettingsSchema.groups(in: tab)
-        let placeholders = KoreSettingsPlaceholderCatalog.sections(in: tab)
         let query = viewModel.trimmedQuery
 
         return ScrollViewReader { proxy in
             Form {
+                if tab == .general {
+                    KoreSettingsGeneralView(highlightQuery: query, spotlightID: viewModel.spotlightID)
+                }
                 if tab == .remoteHosts {
                     RemoteHostsSettingsSection()
                 }
@@ -301,6 +303,12 @@ struct KoreSettingsRootView: View {
                 }
                 if tab == .themes {
                     ThemesGallerySettingsSection()
+                }
+                if tab == .integrations {
+                    KoreSettingsIntegrationsView(highlightQuery: query, spotlightID: viewModel.spotlightID)
+                }
+                if tab == .developer {
+                    KoreSettingsDeveloperView(highlightQuery: query, spotlightID: viewModel.spotlightID)
                 }
 
                 ForEach(groups) { group in
@@ -320,18 +328,14 @@ struct KoreSettingsRootView: View {
                 if tab == .interface {
                     AdvancedAppearanceSettingsSection()
                 }
-
-                ForEach(placeholders) { section in
-                    Section(section.title) {
-                        ForEach(section.rows) { row in
-                            KoreSettingsPlaceholderRowView(
-                                row: row,
-                                highlightQuery: query,
-                                isSpotlighted: viewModel.spotlightID == row.id
-                            )
-                            .id(row.id)
-                        }
-                    }
+                if tab == .terminal {
+                    KoreSettingsTrustedLinksSection()
+                }
+                if tab == .notifications {
+                    KoreSettingsNotificationsExtraSection()
+                }
+                if tab == .remoteHosts {
+                    KoreSettingsRemoteExtraViews(spotlightID: viewModel.spotlightID)
                 }
             }
             .formStyle(.grouped)
@@ -348,10 +352,10 @@ struct KoreSettingsRootView: View {
     private var searchResultsView: some View {
         let query = viewModel.trimmedQuery
         let settingMatches = KoreSettingsSchema.search(query)
-        let placeholderMatches = KoreSettingsPlaceholderCatalog.search(query)
+        let liveSectionMatches = KoreSettingsLiveSectionIndex.search(query)
 
         return Group {
-            if settingMatches.isEmpty && placeholderMatches.isEmpty {
+            if settingMatches.isEmpty && liveSectionMatches.isEmpty {
                 ContentUnavailableView(
                     "No Results",
                     systemImage: "magnifyingglass",
@@ -362,8 +366,8 @@ struct KoreSettingsRootView: View {
                 Form {
                     ForEach(KoreSettingsTab.allCases) { tab in
                         let tabSettings = settingMatches.filter { $0.tab == tab }
-                        let tabPlaceholders = placeholderMatches.filter { $0.section.tab == tab }
-                        if !tabSettings.isEmpty || !tabPlaceholders.isEmpty {
+                        let tabLiveSections = liveSectionMatches.filter { $0.tab == tab }
+                        if !tabSettings.isEmpty || !tabLiveSections.isEmpty {
                             Section {
                                 ForEach(tabSettings) { descriptor in
                                     VStack(alignment: .leading, spacing: 4) {
@@ -386,25 +390,26 @@ struct KoreSettingsRootView: View {
                                         )
                                     }
                                 }
-                                ForEach(tabPlaceholders, id: \.row.id) { item in
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
-                                            Text(item.section.title)
-                                                .font(.caption2)
+                                ForEach(tabLiveSections) { entry in
+                                    HStack(spacing: 10) {
+                                        Image(systemName: entry.systemImage)
+                                            .foregroundStyle(Color.accentColor)
+                                            .frame(width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(koreHighlightedText(entry.title, query: query))
+                                                .font(.body)
+                                            Text(koreHighlightedText(entry.description, query: query))
+                                                .font(.caption)
                                                 .foregroundStyle(.secondary)
-                                            Spacer()
-                                            Button("Show in \(tab.title)") {
-                                                viewModel.reveal(id: item.row.id, in: tab)
-                                            }
-                                            .buttonStyle(.link)
-                                            .font(.caption)
                                         }
-                                        KoreSettingsPlaceholderRowView(
-                                            row: item.row,
-                                            highlightQuery: query,
-                                            isSpotlighted: false
-                                        )
+                                        Spacer()
+                                        Button("Open in \(tab.title)") {
+                                            viewModel.reveal(id: entry.id, in: tab)
+                                        }
+                                        .buttonStyle(.link)
+                                        .font(.caption)
                                     }
+                                    .padding(.vertical, 2)
                                 }
                             } header: {
                                 Label(tab.title, systemImage: tab.systemImage)
@@ -420,12 +425,49 @@ struct KoreSettingsRootView: View {
 
     private func searchMatchCount(in tab: KoreSettingsTab, query: String) -> Int {
         let settingsCount = KoreSettingsSchema.search(query).filter { $0.tab == tab }.count
-        let placeholderCount = KoreSettingsPlaceholderCatalog.search(query).filter { $0.section.tab == tab }.count
-        return settingsCount + placeholderCount
+        let liveCount = KoreSettingsLiveSectionIndex.search(query).filter { $0.tab == tab }.count
+        return settingsCount + liveCount
     }
 
     private func totalSearchMatchCount(for query: String) -> Int {
-        KoreSettingsSchema.search(query).count + KoreSettingsPlaceholderCatalog.search(query).count
+        KoreSettingsSchema.search(query).count + KoreSettingsLiveSectionIndex.search(query).count
+    }
+}
+
+/// Search index for live custom SwiftUI Settings sections across all 9 tabs.
+private struct KoreSettingsLiveSectionEntry: Identifiable {
+    let id: String
+    let tab: KoreSettingsTab
+    let title: String
+    let description: String
+    let keywords: String
+    let systemImage: String
+}
+
+private enum KoreSettingsLiveSectionIndex {
+    static let all: [KoreSettingsLiveSectionEntry] = [
+        KoreSettingsLiveSectionEntry(id: "general.startup.login", tab: .general, title: "Open Kore at Login", description: "Manage Launch at Login with macOS ServiceManagement (SMAppService).", keywords: "startup login launch boot", systemImage: "power"),
+        KoreSettingsLiveSectionEntry(id: "general.identity.device_label", tab: .general, title: "Device Label", description: "Custom client label sent to connected daemons via client.set_label.", keywords: "identity name client label", systemImage: "laptopcomputer"),
+        KoreSettingsLiveSectionEntry(id: "general.devices.ios", tab: .general, title: "Companion Devices (QR Pairing)", description: "Mint a single-use pairing QR code and 6-digit verify code for iOS & iPadOS.", keywords: "qr pair iphone ipad companion", systemImage: "qrcode"),
+        KoreSettingsLiveSectionEntry(id: "general.about.version", tab: .general, title: "Version, Build & Update Channel", description: "App version, daemon version, libghostty-vt engine, update channel, and Copy Version Info.", keywords: "about version update stable beta copy", systemImage: "info.circle"),
+        KoreSettingsLiveSectionEntry(id: "terminal.trusted_links.list", tab: .terminal, title: "Trusted Link Schemes", description: "Allowlist of URL schemes that open directly from OSC 8 terminal hyperlinks.", keywords: "links urls schemes osc8", systemImage: "link"),
+        KoreSettingsLiveSectionEntry(id: "notifications.test", tab: .notifications, title: "Test Notifications & Webhooks", description: "Send a live macOS test notification or test daemon webhook channels.", keywords: "test notification banner webhook sound", systemImage: "bell.badge"),
+        KoreSettingsLiveSectionEntry(id: "remote.paired.qr", tab: .remoteHosts, title: "Pairing QR & Paired Devices", description: "Generate QR pairing links and inspect or revoke paired client devices.", keywords: "pair qr devices revoke token", systemImage: "qrcode"),
+        KoreSettingsLiveSectionEntry(id: "remote.tunnels", tab: .remoteHosts, title: "Active Port Forwards (Tunnels)", description: "Create, inspect, and remove live TCP port forwards on the connected daemon.", keywords: "tunnel port forward tcp listen", systemImage: "arrow.left.arrow.right"),
+        KoreSettingsLiveSectionEntry(id: "remote.server.status", tab: .remoteHosts, title: "Server & Network Status", description: "Live daemon PID, listeners, TLS fingerprint, pairing window, and Tailscale state.", keywords: "server status listeners tls tailscale uptime", systemImage: "server.rack"),
+        KoreSettingsLiveSectionEntry(id: "integrations.agents.install", tab: .integrations, title: "Coding Agents (Skills, Hooks & ACP)", description: "Live check for Claude, Codex, Gemini, Universal Skill, and one-click kore skill setup.", keywords: "claude codex gemini skill hooks acp agent", systemImage: "cpu"),
+        KoreSettingsLiveSectionEntry(id: "integrations.permissions.privacy", tab: .integrations, title: "macOS Privacy Permissions", description: "Live Accessibility, Screen Recording, ~/.ssh, and Camera permission status.", keywords: "privacy accessibility screen recording ssh camera permissions", systemImage: "hand.raised"),
+        KoreSettingsLiveSectionEntry(id: "developer.diagnostics.tools", tab: .developer, title: "Live Telemetry & Debug Report", description: "WebSocket state, RTT ms, last_seq, kore.toml Reveal in Finder, Copy Debug Report, Reset Caches.", keywords: "telemetry ws rtt seq debug report kore.toml reset reconnect", systemImage: "wrench.and.screwdriver"),
+    ]
+
+    static func search(_ query: String) -> [KoreSettingsLiveSectionEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let terms = trimmed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        return all.filter { entry in
+            let haystack = "\(entry.tab.title) \(entry.title) \(entry.description) \(entry.keywords)".lowercased()
+            return terms.allSatisfy { haystack.contains($0) }
+        }
     }
 }
 #endif

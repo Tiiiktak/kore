@@ -315,48 +315,4 @@ struct KoreSettingRowView: View {
         return String(format: "#%02X%02X%02X", r, g, b)
     }
 }
-
-/// Renders one placeholder row for sections not yet wired to runtime features.
-struct KoreSettingsPlaceholderRowView: View {
-    let row: KoreSettingsPlaceholderRow
-    let highlightQuery: String
-    let isSpotlighted: Bool
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: row.systemImage)
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(koreHighlightedText(row.title, query: highlightQuery))
-                        .font(.body)
-                    Text("Wired Later")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                }
-                Text(koreHighlightedText(row.description, query: highlightQuery))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 2)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSpotlighted ? Color.accentColor.opacity(0.14) : Color.clear)
-                .padding(.horizontal, -6)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isSpotlighted ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
-                .padding(.horizontal, -6)
-        )
-    }
-}
 #endif

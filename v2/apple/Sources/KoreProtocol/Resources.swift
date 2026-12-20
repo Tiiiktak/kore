@@ -26,13 +26,51 @@ public enum KoreJSONValue: Codable, Equatable, Sendable {
 }
 
 /// REST models follow the daemon's JSON rather than its separate protocol layout model.
-public struct KoreHost: Codable, Sendable {
+public struct KoreHost: Codable, Equatable, Sendable {
     public let hostID: String, label: String, hostname: String, version: String
     public let online: Bool, blocks: Int, uptimeS: UInt64
+    public var nodeID: String?
+    public var v21HostID: String?
+    public var selfIP: String?
     public var extensions: [String: KoreJSONValue] = [:]
-    enum CodingKeys: String, CodingKey, CaseIterable { case hostID = "host_id", label, hostname, version, online, blocks, uptimeS = "uptime_s" }
-    public init(from decoder: Decoder) throws { let c = try decoder.container(keyedBy: CodingKeys.self); hostID = try c.decode(String.self, forKey: .hostID); label = try c.decode(String.self, forKey: .label); hostname = try c.decode(String.self, forKey: .hostname); version = try c.decode(String.self, forKey: .version); online = try c.decode(Bool.self, forKey: .online); blocks = try c.decode(Int.self, forKey: .blocks); uptimeS = try c.decode(UInt64.self, forKey: .uptimeS); extensions = try KoreCoding.extensions(decoder, allowing: Set(CodingKeys.allCases.map(\.stringValue))) }
-    public func encode(to encoder: Encoder) throws { var c = encoder.container(keyedBy: CodingKeys.self); try c.encode(hostID, forKey: .hostID); try c.encode(label, forKey: .label); try c.encode(hostname, forKey: .hostname); try c.encode(version, forKey: .version); try c.encode(online, forKey: .online); try c.encode(blocks, forKey: .blocks); try c.encode(uptimeS, forKey: .uptimeS); try KoreCoding.encode(extensions, to: encoder, excluding: Set(CodingKeys.allCases.map(\.stringValue))) }
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case hostID = "host_id", label, hostname, version, online, blocks, uptimeS = "uptime_s"
+        case nodeID = "node_id", v21HostID = "v2_1_host_id", selfIP = "self_ip"
+    }
+    public init(hostID: String, label: String, hostname: String, version: String, online: Bool, blocks: Int, uptimeS: UInt64, nodeID: String? = nil, v21HostID: String? = nil, selfIP: String? = nil, extensions: [String: KoreJSONValue] = [:]) {
+        self.hostID = hostID; self.label = label; self.hostname = hostname; self.version = version
+        self.online = online; self.blocks = blocks; self.uptimeS = uptimeS
+        self.nodeID = nodeID; self.v21HostID = v21HostID; self.selfIP = selfIP
+        self.extensions = extensions
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostID = try c.decode(String.self, forKey: .hostID)
+        label = try c.decode(String.self, forKey: .label)
+        hostname = try c.decode(String.self, forKey: .hostname)
+        version = try c.decode(String.self, forKey: .version)
+        online = try c.decode(Bool.self, forKey: .online)
+        blocks = try c.decode(Int.self, forKey: .blocks)
+        uptimeS = try c.decode(UInt64.self, forKey: .uptimeS)
+        nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID)
+        v21HostID = try c.decodeIfPresent(String.self, forKey: .v21HostID)
+        selfIP = try c.decodeIfPresent(String.self, forKey: .selfIP)
+        extensions = try KoreCoding.extensions(decoder, allowing: Set(CodingKeys.allCases.map(\.stringValue)))
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostID, forKey: .hostID)
+        try c.encode(label, forKey: .label)
+        try c.encode(hostname, forKey: .hostname)
+        try c.encode(version, forKey: .version)
+        try c.encode(online, forKey: .online)
+        try c.encode(blocks, forKey: .blocks)
+        try c.encode(uptimeS, forKey: .uptimeS)
+        try c.encodeIfPresent(nodeID, forKey: .nodeID)
+        try c.encodeIfPresent(v21HostID, forKey: .v21HostID)
+        try c.encodeIfPresent(selfIP, forKey: .selfIP)
+        try KoreCoding.encode(extensions, to: encoder, excluding: Set(CodingKeys.allCases.map(\.stringValue)))
+    }
 }
 public struct KoreAgentBinding: Codable, Sendable {
     public let provider: String
@@ -189,27 +227,52 @@ public struct KoreBlockCapture: Decodable, Sendable {
     }
 }
 
-public struct KoreFSItem: Decodable, Sendable {
+public struct KoreFSItem: Codable, Equatable, Sendable {
     public let name: String
     public let kind: String
     public let size: UInt64
     public let mtime: UInt64
     public let target: String?
     public let broken: Bool
+
+    public init(name: String, kind: String, size: UInt64 = 0, mtime: UInt64 = 0, target: String? = nil, broken: Bool = false) {
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.mtime = mtime
+        self.target = target
+        self.broken = broken
+    }
 }
 
-public struct KoreFSListing: Decodable, Sendable {
+public struct KoreFSListing: Codable, Equatable, Sendable {
     public let path: String
     public let entries: [KoreFSItem]
     public let truncated: Bool
+
+    public init(path: String, entries: [KoreFSItem], truncated: Bool = false) {
+        self.path = path
+        self.entries = entries
+        self.truncated = truncated
+    }
 }
 
-public struct KoreFileContent: Decodable, Sendable {
+public struct KoreFileContent: Codable, Equatable, Sendable {
     public let path: String
     public let content: String
     public let size: UInt64
     public let truncated: Bool
     public let binary: Bool?
+    public let mtime: UInt64?
+
+    public init(path: String, content: String, size: UInt64, truncated: Bool = false, binary: Bool? = false, mtime: UInt64? = nil) {
+        self.path = path
+        self.content = content
+        self.size = size
+        self.truncated = truncated
+        self.binary = binary
+        self.mtime = mtime
+    }
 }
 public struct KoreCreateBlock: Encodable, Sendable {
     public var name: String?, cwd: String?, provider: String?, binary: String?, model: String?, resumeID: String?, permissionMode: String?, nodeIP: String?, clientRequestID: String?
@@ -277,7 +340,14 @@ public struct KoreClientInfo: Codable, Equatable, Sendable {
 public struct KoreResources: Sendable {
     public let http: KoreHTTPClient
     public init(http: KoreHTTPClient) { self.http = http }
-    public func host() async throws -> KoreHost { try JSONDecoder().decode(HostResponse.self, from: await http.send(path: "/api/v2/host")).host }
+    public func host() async throws -> KoreHost {
+        let resp = try JSONDecoder().decode(HostResponse.self, from: await http.send(path: "/api/v2/host"))
+        var host = resp.host
+        if host.nodeID == nil { host.nodeID = resp.nodeID }
+        if host.v21HostID == nil { host.v21HostID = resp.v21HostID }
+        if host.selfIP == nil { host.selfIP = resp.selfIP }
+        return host
+    }
     public func blocks(nodeIP: String? = nil) async throws -> [KoreBlock] {
         var components = URLComponents(); components.path = "/api/v2/blocks"
         if let nodeIP = nodeIP { components.queryItems = [URLQueryItem(name: "node_ip", value: nodeIP)] }
@@ -381,7 +451,18 @@ private enum KoreCoding {
         for (key, value) in extras where !known.contains(key) { try c.encode(value, forKey: KoreAnyKey(stringValue: key)!) }
     }
 }
-private struct HostResponse: Decodable { let host: KoreHost }
+private struct HostResponse: Decodable {
+    let host: KoreHost
+    let nodeID: String?
+    let v21HostID: String?
+    let selfIP: String?
+    enum CodingKeys: String, CodingKey {
+        case host
+        case nodeID = "node_id"
+        case v21HostID = "v2_1_host_id"
+        case selfIP = "self_ip"
+    }
+}
 private struct BlocksResponse: Decodable { let blocks: [KoreBlock] }
 private struct TreeResponse: Decodable { let tree: KoreLayoutTree }
 private struct CreateResponse: Decodable { let block: KoreBlock }

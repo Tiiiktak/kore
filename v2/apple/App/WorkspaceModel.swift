@@ -85,11 +85,11 @@ struct KoreAgentPreset: Identifiable, Hashable {
 
     static let all: [KoreAgentPreset] = [
         KoreAgentPreset(id: "shell", label: "Shell", driver: "shell", command: nil, symbol: "terminal", tint: .secondary),
-        KoreAgentPreset(id: "claude", label: "Claude", driver: "claude", command: ["claude"], symbol: "sun.max.fill", tint: Color(red: 215/255, green: 119/255, blue: 87/255)),
-        KoreAgentPreset(id: "codex", label: "Codex", driver: "codex", command: ["codex"], symbol: "cube.fill", tint: Color(red: 242/255, green: 167/255, blue: 27/255)),
-        KoreAgentPreset(id: "agy", label: "AGY", driver: "antigravity", command: ["agy"], symbol: "sparkles", tint: Color(red: 74/255, green: 123/255, blue: 255/255)),
-        KoreAgentPreset(id: "gemini", label: "Gemini", driver: "gemini", command: ["gemini"], symbol: "sparkle", tint: Color(red: 74/255, green: 123/255, blue: 255/255)),
-        KoreAgentPreset(id: "opencode", label: "OpenCode", driver: "opencode", command: ["opencode"], symbol: "chevron.left.forwardslash.chevron.right", tint: Color(red: 56/255, green: 181/255, blue: 74/255)),
+        KoreAgentPreset(id: "claude", label: "Claude", driver: "claude", command: ["claude"], symbol: "sun.max.fill", tint: KoreAgentBrand.claude.brandColor),
+        KoreAgentPreset(id: "codex", label: "Codex", driver: "codex", command: ["codex"], symbol: "cube.fill", tint: KoreAgentBrand.codex.brandColor),
+        KoreAgentPreset(id: "agy", label: "AGY", driver: "antigravity", command: ["agy"], symbol: "sparkles", tint: KoreAgentBrand.antigravity.brandColor),
+        KoreAgentPreset(id: "gemini", label: "Gemini", driver: "gemini", command: ["gemini"], symbol: "sparkle", tint: KoreAgentBrand.gemini.brandColor),
+        KoreAgentPreset(id: "opencode", label: "OpenCode", driver: "opencode", command: ["opencode"], symbol: "chevron.left.forwardslash.chevron.right", tint: KoreAgentBrand.opencode.brandColor),
     ]
 }
 
@@ -103,6 +103,9 @@ final class WorkspaceModel: ObservableObject {
     /// Target host ID when connecting via a `relay://` endpoint (`/api/relay/{host_id}/...`, `/ws/client/{host_id}`).
     var relayHostID: String?
     @Published var host: KoreHost?
+    @Published private(set) var serverStatus: KoreServerStatus?
+    @Published private(set) var serverVersion: KoreServerVersion?
+    @Published private(set) var rosterNodeLabels: [String: String] = [:]
     /// `session.list`, in the server's order.
     @Published private(set) var sessionList: [KoreSessionSummary] = []
     /// `session.view` per session; the highest revision seen wins.
@@ -314,11 +317,129 @@ final class WorkspaceModel: ObservableObject {
                             hostID: block.hostID.isEmpty ? nil : block.hostID)
     }
 
-    /// Returns a display badge name when `blockID` is a federated remote pane hosted on a different daemon.
+    /// Exposes the active REST/RPC object API for Settings views (pairing, tunnels, server status, etc.).
+    var objectAPI: KoreObjectAPI? { api }
+
+    /// Live control-plane telemetry from the active WebSocket stream.
+    var controlLastSeq: UInt64 { terminalStream?.control.lastSeq ?? 0 }
+    var controlClientID: String? { terminalStream?.control.clientID }
+    var controlBootID: String? { terminalStream?.control.bootID ?? terminalStream?.lastBootID ?? serverStatus?.bootID }
+
+    static let deviceLabelDefaultsKey = "kore.client.deviceLabel"
+
+    static var defaultDeviceLabel: String {
+        #if os(macOS)
+        Host.current().localizedName ?? "Mac"
+        #else
+        UIDevice.current.name
+        #endif
+    }
+
+    static var configuredDeviceLabel: String {
+        let saved = UserDefaults.standard.string(forKey: deviceLabelDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return saved.isEmpty ? defaultDeviceLabel : saved
+    }
+
+    /// Updates and persists the device label, pushing `client.set_label` to the connected daemon.
+    func setClientLabel(_ rawLabel: String) async throws {
+        let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? Self.defaultDeviceLabel : trimmed
+        UserDefaults.standard.set(effective, forKey: Self.deviceLabelDefaultsKey)
+        if let stream = terminalStream {
+            let response = try await stream.callControl(method: "client.set_label", payload: ["label": .string(effective)])
+            if let err = response.error {
+                throw err
+            }
+            return
+        }
+        if let api {
+            try await api.setClientLabel(effective)
+        }
+    }
+
+    /// Returns whether `rawHostID` identifies the currently connected daemon (matching its
+    /// v2.0 `host_id`, v2.1 `v2_1_host_id`, federation `node_id`, `self_ip`, or active profile).
+    func isLocalDaemonHostID(_ rawHostID: String) -> Bool {
+        let needle = rawHostID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return true }
+        if needle == "local" || needle == "localhost" { return true }
+        let localIDs: [String?] = [
+            host?.hostID,
+            host?.nodeID,
+            host?.v21HostID,
+            host?.selfIP,
+            host?.hostname,
+            serverStatus?.hostID,
+            serverStatus?.nodeID,
+            activeHost?.hostID,
+            activeHost?.id,
+        ]
+        if localIDs.compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }).contains(needle) {
+            return true
+        }
+        if let urlHost = URL(string: address)?.host?.lowercased(), urlHost == needle {
+            return true
+        }
+        return false
+    }
+
+    /// Maps any daemon `host_id` / `node_id` / `self_ip` to a friendly human-readable host name
+    /// (saved profile name → daemon label → hostname), never surfacing raw UUIDs like `03d23c11-502`
+    /// when a friendly name exists.
+    func friendlyHostLabel(for hostID: String?) -> String? {
+        let trimmed = hostID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty || isLocalDaemonHostID(trimmed) {
+            if let profileLabel = activeHost?.label.trimmingCharacters(in: .whitespacesAndNewlines), !profileLabel.isEmpty {
+                return profileLabel
+            }
+            if let daemonLabel = host?.label.trimmingCharacters(in: .whitespacesAndNewlines),
+               !daemonLabel.isEmpty, !Self.looksLikeUUID(daemonLabel) {
+                return daemonLabel
+            }
+            if let hostname = host?.hostname.trimmingCharacters(in: .whitespacesAndNewlines), !hostname.isEmpty {
+                return hostname
+            }
+            if let urlHost = URL(string: address)?.host, !urlHost.isEmpty {
+                return urlHost
+            }
+            return nil
+        }
+
+        if let pooled = hostPool.friendlyDisplayName(forDaemonHostID: trimmed, profiles: hosts), !pooled.isEmpty {
+            return pooled
+        }
+        if let rosterName = rosterNodeLabels[trimmed] ?? rosterNodeLabels[trimmed.lowercased()], !rosterName.isEmpty {
+            return rosterName
+        }
+        if let active = activeHost?.label.trimmingCharacters(in: .whitespacesAndNewlines),
+           !active.isEmpty, Self.looksLikeUUID(trimmed), hosts.count <= 1 {
+            // Single-host workspace where a block carries the daemon's own UUID before `server.status` resolved.
+            return active
+        }
+        if let daemonLabel = host?.label.trimmingCharacters(in: .whitespacesAndNewlines),
+           !daemonLabel.isEmpty, !Self.looksLikeUUID(daemonLabel), Self.looksLikeUUID(trimmed), hosts.count <= 1 {
+            return daemonLabel
+        }
+        return Self.looksLikeUUID(trimmed) ? (host?.hostname ?? String(trimmed.prefix(8))) : trimmed
+    }
+
+    private static func looksLikeUUID(_ value: String) -> Bool {
+        let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if UUID(uuidString: s) != nil { return true }
+        // Also detect truncated hyphenated UUID prefixes like "03d23c11-502"
+        let parts = s.split(separator: "-")
+        guard parts.count >= 2, parts[0].count == 8 else { return false }
+        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
+        return parts.allSatisfy { !$0.isEmpty && $0.unicodeScalars.allSatisfy(hex.contains) }
+    }
+
+    /// Returns a display badge name ONLY when `blockID` is a federated remote pane hosted on a
+    /// different daemon than the active one. Local daemon panes return `nil` (never a raw UUID).
     func remoteHostBadge(for blockID: String) -> String? {
         guard let info = block(blockID), let remoteID = info.hostID, !remoteID.isEmpty else { return nil }
-        if let localHostID = host?.hostID, remoteID == localHostID { return nil }
-        return hostPool.displayName(forDaemonHostID: remoteID, profiles: hosts)
+        if isLocalDaemonHostID(remoteID) { return nil }
+        return friendlyHostLabel(for: remoteID)
     }
 
     /// Whether `blockID`'s owning daemon is currently reachable.
@@ -375,8 +496,25 @@ final class WorkspaceModel: ObservableObject {
                 if let view = try? await client.view(session: summary.sessionID) { read[summary.sessionID] = view }
             }
             let newHost = try? await resources.host()
+            let newStatus = try? await client.serverStatus()
+            let newVersion = try? await client.serverVersion()
+            let newRoster = try? await client.roster()
             guard generation == current else { return }
-            host = newHost; sessionList = list; views = read
+            host = newHost
+            serverStatus = newStatus
+            serverVersion = newVersion
+            if let newRoster {
+                var map: [String: String] = [:]
+                for (ip, entry) in newRoster.labels.nodes where !entry.name.isEmpty {
+                    map[ip] = entry.name
+                    map[ip.lowercased()] = entry.name
+                }
+                for node in newRoster.nodes where !node.hostname.isEmpty && map[node.nodeIP] == nil {
+                    map[node.nodeIP] = node.hostname
+                }
+                rosterNodeLabels = map
+            }
+            sessionList = list; views = read
             activeEndpoint = endpoint
             api = client; self.resources = resources; connected = true
             if let activeID = activeHostID ?? connectingHostID, let profile = hostStore.host(id: activeID) {
@@ -386,6 +524,7 @@ final class WorkspaceModel: ObservableObject {
                     api: client,
                     resources: resources,
                     hostInfo: newHost,
+                    serverStatus: newStatus,
                     sessions: list,
                     views: read
                 )
@@ -461,7 +600,9 @@ final class WorkspaceModel: ObservableObject {
     /// Drops the current connection: its reads, event stream and terminal
     /// stream. The address, token and tunnel stay.
     func tearDownConnection() {
-        generation += 1; activeEndpoint = nil; api = nil; resources = nil; host = nil; sessionList = []; views = [:]
+        generation += 1; activeEndpoint = nil; api = nil; resources = nil; host = nil
+        serverStatus = nil; serverVersion = nil; rosterNodeLabels = [:]
+        sessionList = []; views = [:]
         pollTask?.cancel(); pollTask = nil
         terminalStream?.stop()
         terminalStream = nil
@@ -1622,6 +1763,23 @@ final class WorkspaceModel: ObservableObject {
 
     func reconnectTerminal() {
         terminalStream?.restart()
+    }
+
+    /// Clears local UI caches (recent directories, unread/muted tab state) and reconnects cleanly.
+    func clearLocalCachesAndReconnect() async {
+        recentDirsByHost.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.recentDirsDefaultsKey)
+        mutedTabs.removeAll()
+        unreadTabs.removeAll()
+        focusBackStack.removeAll()
+        focusForwardStack.removeAll()
+        updateFocusNavigationFlags()
+        if let activeHostID {
+            await connect(toHost: activeHostID)
+        } else if connected {
+            reconnectTerminal()
+            await refresh()
+        }
     }
 
     func openURL(_ url: URL) {

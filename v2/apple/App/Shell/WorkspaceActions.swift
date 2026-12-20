@@ -279,7 +279,7 @@ final class WorkspaceActions: ObservableObject {
             return connected && model?.selectedSession != nil
         case "session.next", "session.previous":
             return connected && (model?.sessions.count ?? 0) > 1
-        case "client.host.add", "client.debug.copy":
+        case "client.host.add", "client.debug.copy", "client.diagnostics":
             return true
         case "client.sidebar.toggle", "client.sidebar.activity.toggle", "client.palette.toggle",
              "client.settings", "client.window.close", "client.window.fullscreen.toggle",
@@ -436,6 +436,8 @@ final class WorkspaceActions: ObservableObject {
         case "client.debug.copy":
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(debugInfo(model), forType: .string)
+        case "client.diagnostics":
+            KoreSettingsWindowController.shared.show(tab: .developer)
         case "client.settings":
             KoreSettingsWindowController.shared.show()
         case "client.window.new":

@@ -142,9 +142,11 @@ struct NewTerminalPopoverView: View {
                                 }
                             } label: {
                                 HStack(spacing: 5) {
-                                    Image(systemName: preset.symbol)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(isSelected ? Color.white : preset.tint)
+                                    KoreAgentBrandIcon(
+                                        provider: preset.driver,
+                                        size: 13,
+                                        monochromeColor: isSelected ? .white : nil
+                                    )
                                     Text(preset.label)
                                         .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                                         .foregroundStyle(isSelected ? Color.white : theme.primaryText)
@@ -192,8 +194,7 @@ struct NewTerminalPopoverView: View {
                             if launching {
                                 ProgressView().controlSize(.mini)
                             } else {
-                                Image(systemName: activePreset.driver == "shell" ? "terminal" : activePreset.symbol)
-                                    .font(.system(size: 11, weight: .semibold))
+                                KoreAgentBrandIcon(provider: activePreset.driver, size: 12, monochromeColor: .white)
                             }
                             Text(submitLabel)
                                 .font(.system(size: 12, weight: .semibold))
@@ -284,9 +285,7 @@ struct NewTerminalPopoverView: View {
                                     onDismiss()
                                 } label: {
                                     HStack(spacing: 8) {
-                                        Image(systemName: PaneTitle.glyph(item.block))
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(theme.secondaryText)
+                                        KoreAgentBrandIcon(block: item.block, size: 14)
                                             .frame(width: 16)
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(item.title)

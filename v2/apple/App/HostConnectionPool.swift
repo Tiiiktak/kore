@@ -69,22 +69,57 @@ final class HostConnectionPool: ObservableObject {
         pool[profileID]
     }
 
-    /// Looks up a pooled session by the daemon's reported `host_id` (for federated panes).
+    /// Looks up a pooled session by the daemon's reported `host_id`, `node_id`, `v2_1_host_id`, or `self_ip`.
     func session(forDaemonHostID daemonHostID: String) -> HostSession? {
-        guard let profileID = daemonHostIDToProfileID[daemonHostID] else { return nil }
+        let key = daemonHostID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let profileID = daemonHostIDToProfileID[key] ?? daemonHostIDToProfileID[daemonHostID] else { return nil }
         return pool[profileID]
+    }
+
+    /// Friendly display name for a remote pane's `host_id` badge, returning `nil` if unknown.
+    func friendlyDisplayName(forDaemonHostID daemonHostID: String, profiles: [KoreHostProfile]) -> String? {
+        let needle = daemonHostID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return nil }
+        if let profileID = daemonHostIDToProfileID[needle] ?? daemonHostIDToProfileID[daemonHostID],
+           let session = pool[profileID] {
+            if !session.profile.label.isEmpty { return session.profile.label }
+            if let lbl = session.hostInfo?.label, !lbl.isEmpty { return lbl }
+            if let hn = session.hostInfo?.hostname, !hn.isEmpty { return hn }
+        }
+        if let match = profiles.first(where: { profile in
+            if let hid = profile.hostID, hid.lowercased() == needle { return true }
+            if profile.id.lowercased() == needle { return true }
+            return profile.endpoints.contains { ep in
+                URL(string: ep)?.host?.lowercased() == needle
+            }
+        }) {
+            return match.label
+        }
+        return nil
     }
 
     /// Friendly display name for a remote pane's `host_id` badge.
     func displayName(forDaemonHostID daemonHostID: String, profiles: [KoreHostProfile]) -> String {
-        if let profileID = daemonHostIDToProfileID[daemonHostID],
-           let session = pool[profileID] {
-            return session.profile.label
-        }
-        if let match = profiles.first(where: { $0.hostID == daemonHostID }) {
-            return match.label
+        if let friendly = friendlyDisplayName(forDaemonHostID: daemonHostID, profiles: profiles) {
+            return friendly
         }
         return daemonHostID.count > 12 ? String(daemonHostID.prefix(12)) : daemonHostID
+    }
+
+    private func indexHostIdentifiers(profile: KoreHostProfile, hostInfo: KoreHost?, serverStatus: KoreServerStatus? = nil) {
+        let candidates: [String?] = [
+            hostInfo?.hostID,
+            hostInfo?.nodeID,
+            hostInfo?.v21HostID,
+            hostInfo?.selfIP,
+            serverStatus?.hostID,
+            serverStatus?.nodeID,
+            profile.hostID,
+        ]
+        for raw in candidates.compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }) where !raw.isEmpty {
+            daemonHostIDToProfileID[raw] = profile.id
+            daemonHostIDToProfileID[raw.lowercased()] = profile.id
+        }
     }
 
     /// Records the primary workspace's already-established connection in the pool so
@@ -95,6 +130,7 @@ final class HostConnectionPool: ObservableObject {
         api: KoreObjectAPI,
         resources: KoreResources,
         hostInfo: KoreHost?,
+        serverStatus: KoreServerStatus? = nil,
         sessions: [KoreSessionSummary],
         views: [String: KoreSessionView]
     ) {
@@ -111,10 +147,8 @@ final class HostConnectionPool: ObservableObject {
         states[profile.id] = .connected
         if let hostInfo {
             hostInfos[profile.id] = hostInfo
-            daemonHostIDToProfileID[hostInfo.hostID] = profile.id
-        } else if let savedHostID = profile.hostID {
-            daemonHostIDToProfileID[savedHostID] = profile.id
         }
+        indexHostIdentifiers(profile: profile, hostInfo: hostInfo, serverStatus: serverStatus)
     }
 
     /// Connects a secondary/background host into the pool using multi-endpoint failover
@@ -177,10 +211,8 @@ final class HostConnectionPool: ObservableObject {
                 states[profile.id] = .connected
                 if let hostInfo {
                     hostInfos[profile.id] = hostInfo
-                    daemonHostIDToProfileID[hostInfo.hostID] = profile.id
-                } else if let savedHostID = profile.hostID {
-                    daemonHostIDToProfileID[savedHostID] = profile.id
                 }
+                indexHostIdentifiers(profile: profile, hostInfo: hostInfo)
                 return
             } catch {
                 entry.stopTransports()

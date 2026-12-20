@@ -458,10 +458,6 @@ extension WorkspaceModel {
     }
 
     static var deviceName: String {
-        #if os(macOS)
-        return Host.current().localizedName ?? "Mac"
-        #else
-        return UIDevice.current.name
-        #endif
+        configuredDeviceLabel
     }
 }
