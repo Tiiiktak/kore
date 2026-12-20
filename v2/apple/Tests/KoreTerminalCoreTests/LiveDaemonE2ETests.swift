@@ -58,9 +58,13 @@ final class LiveDaemonE2ETests: XCTestCase {
         let firstGrid = try XCTUnwrap(live.lastGrid)
         XCTAssertEqual(firstGrid.cols, 80)
         XCTAssertEqual(firstGrid.rows, 24)
-        XCTAssertEqual(live.boundHellos, [live.controller.identity.clientID], "only our binding was taken")
-        XCTAssertGreaterThan(live.unboundHellos, 0, "the daemon's unbound greeting arrived and was ignored")
-        log("(a) ok: \(live.unboundHellos) unbound hello ignored, bound as \(live.controller.identity.clientID), boot \(live.controller.lastBootID ?? "?"), snapshot seq \(live.stream.sync.snapshotSeq ?? 0), grid \(firstGrid.cols)x\(firstGrid.rows) gen \(firstGrid.generation)")
+        let welcome = try XCTUnwrap(live.welcomes.first)
+        XCTAssertEqual(live.welcomes.count, 1, "one welcome per connection")
+        XCTAssertEqual(welcome.protocolName, KoreControl.protocolName)
+        XCTAssertFalse(welcome.client.resumed, "a first connection is a new client")
+        XCTAssertTrue(welcome.bootID.hasPrefix("boot_"))
+        try await live.wait("session.bootstrap answered", timeout: 10) { !live.controller.control.bootstrapOwed }
+        log("(a) ok: welcome as \(welcome.client.id), instance \(live.controller.identity.clientID), boot \(welcome.bootID), features \(welcome.features), sessions \(live.controller.sessions.count), control error \(live.controller.lastControlError ?? "none"), snapshot seq \(live.stream.sync.snapshotSeq ?? 0), grid \(firstGrid.cols)x\(firstGrid.rows) gen \(firstGrid.generation)")
 
         // (b) TERM_INPUT, then wait for the output in a published grid.
         let printSeq = live.send("printf 'kore-e2e-%s\\n' 42\r")
@@ -91,6 +95,11 @@ final class LiveDaemonE2ETests: XCTestCase {
         let connections = live.controller.connectionsOpened
         live.controller.dropConnectionForTesting()
         try await live.wait("reconnect", timeout: 15) { live.controller.connectionsOpened > connections && live.controller.state == .open }
+        let resumedWelcome = try XCTUnwrap(live.welcomes.last)
+        XCTAssertTrue(resumedWelcome.client.resumed, "the reconnect token kept the client")
+        XCTAssertEqual(resumedWelcome.client.id, welcome.client.id)
+        XCTAssertEqual(resumedWelcome.bootID, welcome.bootID)
+        log("(d) welcome resumed=\(resumedWelcome.client.resumed) replayed=\(resumedWelcome.client.replayed.map(String.init) ?? "nil") next_seq=\(resumedWelcome.client.nextSeq.map(String.init) ?? "nil")")
         try await live.wait("resume ack", timeout: 10) { !live.resumeAcks.isEmpty }
         let resume = try XCTUnwrap(live.resumeAcks.last)
         try await live.wait("resume marker", timeout: 30) { live.gridLines().contains("kore-resume-42") }
@@ -128,7 +137,7 @@ final class LiveDaemonE2ETests: XCTestCase {
         XCTAssertEqual(runs, 1, "the replayed input must not run again")
         log("(e) ok: client_seq \(dedupSeq) replayed by the controller after reconnect -> ack deduped=true, kore-dedup-42 printed \(runs) time(s), next client_seq \(afterSeq)")
 
-        // (f) Resize through the lease, as the app does on layout changes.
+        // (f) Resize through TERM_RESIZE, as the app does on layout changes.
         live.controller.reportViewportSize(blockID: block.id, cols: 100, rows: 30)
         try await live.wait("grid 100x30", timeout: 10) { live.lastGrid?.cols == 100 && live.lastGrid?.rows == 30 }
         live.send("echo size=$(stty size) kore-size-$((40+2))\r")
@@ -303,7 +312,7 @@ final class LiveDaemonE2ETests: XCTestCase {
         let unit = "kore-paste-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ!"
         let big = String(String(repeating: unit, count: pasteSize / unit.utf8.count + 1).utf8.prefix(pasteSize))!
         XCTAssertEqual(big.utf8.count, pasteSize)
-        let hellosBefore = live.boundHellos.count
+        let hellosBefore = live.welcomes.count
         let acksBefore = Set(live.acks.keys)
         let pasteStart = Date()
         XCTAssertTrue(controller.sendPaste(blockID: id, big), "10 MiB paste accepted")
@@ -331,7 +340,7 @@ final class LiveDaemonE2ETests: XCTestCase {
         XCTAssertEqual(live.allLines().last { $0.hasPrefix("WC:") }, "WC:\(pasteSize)", "every pasted byte arrived")
         XCTAssertLessThanOrEqual(peakInFlight, KoreTerminalStreamController.maxInFlightBulkInputs)
         XCTAssertLessThanOrEqual(peakInFlightBytes, KoreTerminalStreamController.maxInFlightInputBytes)
-        XCTAssertEqual(live.boundHellos.count, hellosBefore, "the connection survived the paste (no reconnect)")
+        XCTAssertEqual(live.welcomes.count, hellosBefore, "the connection survived the paste (no reconnect)")
         let pasteAcks = live.acks.filter { !acksBefore.contains($0.key) }.map(\.value)
         XCTAssertGreaterThanOrEqual(pasteAcks.count, pasteSize / KoreTerminalStreamController.maxInputChunkBytes)
         XCTAssertTrue(pasteAcks.allSatisfy(\.ok), "every chunk was accepted")
@@ -420,8 +429,7 @@ private final class LiveSession {
     let blockID: String
     let controller: KoreTerminalStreamController
     var acks: [UInt64: Ack] = [:]
-    private(set) var boundHellos: [String] = []
-    private(set) var unboundHellos = 0
+    private(set) var welcomes: [KoreControlWelcome] = []
     private(set) var snapshots = 0
     private(set) var dataFrames = 0
     private(set) var heldFrames = 0
@@ -528,9 +536,8 @@ private final class LiveSession {
 
     private func observe(_ event: KoreWebSocketEvent) {
         switch event {
-        case let .hello(hello):
-            let bound = hello.dedupClientID ?? hello.clientID
-            if bound == controller.identity.clientID { boundHellos.append(bound) } else { unboundHellos += 1 }
+        case let .welcome(welcome):
+            welcomes.append(welcome)
         case let .text(text):
             guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
                   let type = object["t"] as? String else { return }

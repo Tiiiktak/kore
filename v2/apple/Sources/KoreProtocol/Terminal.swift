@@ -1,11 +1,12 @@
 import Foundation
 
-/// Stable identity for `(client_id, block_id)` input deduplication.
+/// The client's `hello.client.instance_id`: with the principal, the key of
+/// the daemon's input dedup cache (`(InputDedupKey, block_id)`).
 ///
-/// The identifier is persisted by the caller (for example in UserDefaults) so
-/// reconnecting apps replay unacked inputs under the same daemon-side key. A
-/// new identifier must be minted for a fresh client installation/process when
-/// the caller intentionally wants a new dedup namespace.
+/// One identity must keep one `client_seq` counter per block for as long as
+/// it is used, or the daemon takes new input for a duplicate of old input.
+/// `process(kind:)` gives one identity per process, paired with
+/// `KoreClientSeqLedger.process`.
 public struct KoreClientIdentity: Codable, Equatable, Sendable {
     public let clientID: String
 
@@ -25,6 +26,19 @@ public struct KoreClientIdentity: Codable, Equatable, Sendable {
         return KoreClientIdentity(clientID: "\(prefix)-\(raw.prefix(12))")
     }
 
+    private static let processLock = NSLock()
+    nonisolated(unsafe) private static var processIdentities: [String: KoreClientIdentity] = [:]
+
+    /// One identity per `kind` for the life of the process, so every
+    /// connection of this app instance shares one dedup key.
+    public static func process(kind: String) -> KoreClientIdentity {
+        processLock.lock(); defer { processLock.unlock() }
+        if let identity = processIdentities[kind] { return identity }
+        let identity = generate(kind: kind)
+        processIdentities[kind] = identity
+        return identity
+    }
+
     public static func loadOrCreate(kind: String, defaults: UserDefaults = .standard, key: String = "kore.clientIdentity.v2") -> KoreClientIdentity {
         if let data = defaults.data(forKey: key),
            let stored = try? JSONDecoder().decode(KoreClientIdentity.self, from: data),
@@ -38,9 +52,40 @@ public struct KoreClientIdentity: Codable, Equatable, Sendable {
         return identity
     }
 
+    /// Usable as `hello.client.instance_id` (at most 64 bytes).
     public static func isValidClientID(_ value: String) -> Bool {
         let permitted = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
-        return !value.isEmpty && value.utf8.count <= 128 && value.unicodeScalars.allSatisfy(permitted.contains)
+        return !value.isEmpty && value.utf8.count <= KoreControl.instanceIDMaxBytes
+            && value.unicodeScalars.allSatisfy(permitted.contains)
+    }
+}
+
+/// The next `client_seq` per `(instance_id, block_id)`. Values only grow,
+/// so a pane rebuilt under the same identity never reuses a sequence the
+/// daemon's dedup window still holds.
+public final class KoreClientSeqLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: [String: UInt64] = [:]
+
+    public init() {}
+
+    /// Shared by every controller of this process; use it with
+    /// `KoreClientIdentity.process(kind:)`.
+    public static let process = KoreClientSeqLedger()
+
+    private static func key(_ instanceID: String, _ blockID: String) -> String { "\(instanceID)\u{0}\(blockID)" }
+
+    /// The next unused `client_seq`, 1 for a block never seen.
+    public func nextClientSeq(instanceID: String, blockID: String) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return next[Self.key(instanceID, blockID)] ?? 1
+    }
+
+    /// Records that every value below `value` is taken.
+    public func reserve(upTo value: UInt64, instanceID: String, blockID: String) {
+        lock.lock(); defer { lock.unlock() }
+        let key = Self.key(instanceID, blockID)
+        next[key] = max(next[key] ?? 1, value)
     }
 }
 
@@ -308,10 +353,11 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
 
     public init() {}
 
-    /// Returns `true` when the daemon restarted and the caller must discard any
-    /// queued inputs and terminal state associated with the previous boot.
+    /// Takes `welcome.boot_id`. Returns `true` when the daemon restarted and
+    /// the caller must discard any queued inputs and terminal state
+    /// associated with the previous boot.
     @discardableResult
-    public mutating func observeHello(bootID: String?) -> Bool {
+    public mutating func observeBoot(bootID: String?) -> Bool {
         let restarted = bootID != nil && bootID != self.bootID
         if let bootID { self.bootID = bootID }
         if restarted {

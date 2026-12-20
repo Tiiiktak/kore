@@ -68,22 +68,27 @@ public final class KoreTerminalPaneScreen: ObservableObject {
     }
 }
 
-/// Owns the v2 WebSocket lifecycle for one workspace connection: binds the
-/// client identity, keeps the server's layout tree, subscribes the tracked
-/// terminal blocks, replays their output into per-pane VT engines, and
-/// sends input with an at-most-once retry queue keyed by `client_seq`.
+/// Owns the v2.1 WebSocket lifecycle for one workspace connection: the
+/// control handshake and its event stream, the layout tree, the tracked
+/// terminal blocks' subscriptions, their output replayed into per-pane VT
+/// engines, and input with an at-most-once retry queue keyed by `client_seq`.
 ///
 /// Connection rules (each one a fix for a bug seen on the app path):
-/// - The identity is requested before the socket starts, so it is the first
-///   thing the daemon receives. The daemon's first, unbound `ws_*` hello is
-///   ignored; subscriptions start once the bound hello arrives, once per
-///   connection.
+/// - Every connection starts with `hello` (`identity` as its `instance_id`,
+///   plus the last welcome's reconnect token and the last event `seq`).
+///   Nothing else is sent until the daemon's `welcome` arrives.
+/// - A welcome that does not replay the event stream (a new client,
+///   `replayed: false`, a new `boot_id`) is followed by `session.bootstrap`;
+///   a replay continues it. Events keep `sessions` current and refresh the
+///   layout tree, which comes from `layoutFetcher` (M2 has no layout event).
 /// - A block is subscribed once per connection. Tracking the same set again,
 ///   an unchanged layout tree, or resuming a pane that is not paused sends
 ///   nothing.
-/// - `client_seq` keeps counting per block for the life of the controller,
-///   across pane rebuilds and reconnects, so the daemon's dedup cache never
-///   swallows new input. Give each process its own client identity.
+/// - `client_seq` keeps counting per block for as long as `identity` is used
+///   (`clientSeqs`), across pane rebuilds and reconnects, so the daemon's
+///   dedup cache never swallows new input.
+/// - An `err` or failed request that names no pane, or a method M2 does not
+///   implement, never fails the controller: it is kept in `lastControlError`.
 /// - No `TERM_INPUT` carries more than `maxInputChunkBytes`, and sequenced
 ///   input is paced per pane (`maxInFlightInputs`, `maxInFlightBulkInputs`,
 ///   `maxInFlightInputBytes`), so a large paste can neither exceed the
@@ -113,9 +118,19 @@ public final class KoreTerminalStreamController: ObservableObject {
     @Published public private(set) var lastBootID: String?
     @Published public private(set) var lastRTTms: Int?
     @Published public private(set) var selectedBlock: String?
+    /// The daemon's sessions, from `session.bootstrap` and the event stream.
+    @Published public private(set) var sessions: [KoreSessionSummary] = []
+    /// The last control-plane error that named no pane; informational.
+    @Published public private(set) var lastControlError: String?
 
     public let identity: KoreClientIdentity
     public let clientKind: String
+    /// The control stream's client state across connections.
+    public private(set) var control = KoreControlState()
+    private let clientSeqs: KoreClientSeqLedger
+    private let layoutFetcher: (@Sendable () async throws -> KoreLayoutTree)?
+    private var layoutFetchTask: Task<Void, Never>?
+    private var layoutFetchAgain = false
     private let makeSocket: () throws -> KoreTerminalSocket
     private let frames: KoreFrameScheduler
     private let reconnectDelay: (Int) -> TimeInterval
@@ -151,13 +166,10 @@ public final class KoreTerminalStreamController: ObservableObject {
     private var streams: [String: KoreTerminalPaneStream] = [:]
     private var screens: [String: KoreTerminalPaneScreen] = [:]
     private var desiredSizes: [String: (cols: Int, rows: Int)] = [:]
-    /// Next `client_seq` per block; outlives the pane.
-    private var nextClientSeqs: [String: UInt64] = [:]
     /// Blocks subscribed on the current connection.
     private var subscribed: Set<String> = []
     /// Blocks with a history page request in flight.
     private var historyLoading: Set<String> = []
-    private var layoutSubID: UInt16 = 0
     private var lastLayoutRevision: UInt64 = 0
     private var nextSubID: UInt16 = 1
 
@@ -179,9 +191,13 @@ public final class KoreTerminalStreamController: ObservableObject {
                 layoutRefreshInterval: TimeInterval = 15,
                 resumeDeltaTimeout: TimeInterval = 3,
                 reflowResyncDelay: TimeInterval = 0.25,
+                clientSeqs: KoreClientSeqLedger = KoreClientSeqLedger(),
+                layoutFetcher: (@Sendable () async throws -> KoreLayoutTree)? = nil,
                 makeSocket: @escaping () throws -> KoreTerminalSocket) {
         self.identity = identity
         self.clientKind = clientKind
+        self.clientSeqs = clientSeqs
+        self.layoutFetcher = layoutFetcher
         let frameScheduler = frameScheduler ?? KoreMainQueueFrameScheduler()
         self.frames = frameScheduler
         self.reconnectDelay = reconnectDelay
@@ -193,10 +209,15 @@ public final class KoreTerminalStreamController: ObservableObject {
         frameScheduler.onFrame = { [weak self] in self?.publishFrame() }
     }
 
-    /// Connects with `KoreWebSocket` over `session`.
+    /// Connects with `KoreWebSocket` over `session` and reads the layout
+    /// tree over REST. `client_seq` counters are the process-wide ones, so
+    /// pass `KoreClientIdentity.process(kind:)` or an identity no other
+    /// controller of this process uses with another ledger.
     public convenience init(endpoint: KoreEndpoint, identity: KoreClientIdentity, clientKind: String,
                             session: URLSession, frameScheduler: KoreFrameScheduler? = nil) {
-        self.init(identity: identity, clientKind: clientKind, frameScheduler: frameScheduler) {
+        let resources = KoreResources(http: KoreHTTPClient(endpoint: endpoint, session: session))
+        self.init(identity: identity, clientKind: clientKind, frameScheduler: frameScheduler,
+                  clientSeqs: .process, layoutFetcher: { try await resources.layoutTree() }) {
             try KoreWebSocket(endpoint: endpoint, session: session)
         }
     }
@@ -210,6 +231,7 @@ public final class KoreTerminalStreamController: ObservableObject {
         reconnectTask?.cancel()
         pingTask?.cancel()
         layoutRefreshTask?.cancel()
+        layoutFetchTask?.cancel()
     }
 
     // MARK: - Lifecycle
@@ -233,14 +255,18 @@ public final class KoreTerminalStreamController: ObservableObject {
         inputRetryTasks.values.forEach { $0.cancel() }
         inputRetryTasks.removeAll()
         inputRetryAttempts.removeAll()
+        layoutFetchTask?.cancel()
+        layoutFetchTask = nil
+        layoutFetchAgain = false
         hasBoundOnce = false
         state = .idle
     }
 
-    /// Reconnects from scratch: every tracked pane takes a full snapshot.
-    /// Tracking, sizes, pending input and `client_seq` counters are kept,
-    /// and so is the daemon's boot ID: pending input is only replayed into
-    /// the same boot, whose dedup cache knows it.
+    /// Reconnects from scratch: a new control client, and every tracked
+    /// pane takes a full snapshot. Tracking, sizes, pending input and
+    /// `client_seq` counters are kept, and so is the daemon's boot ID:
+    /// pending input is only replayed into the same boot, whose dedup cache
+    /// knows it.
     public func restart() {
         stop()
         intentionalClose = false
@@ -248,6 +274,8 @@ public final class KoreTerminalStreamController: ObservableObject {
         lastRTTms = nil
         layoutTree = nil
         lastLayoutRevision = 0
+        control.forgetClient()
+        sessions = []
         for id in trackedOrder {
             streams[id]?.restart()
             panes[id]?.scrollback.reset()
@@ -289,7 +317,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             subIDs[id] = subID
             blockForSubID[subID] = id
             panes[id] = KoreTerminalPaneState(blockID: id, subID: subID,
-                                              input: KoreInputTrackingState(nextClientSeq: nextClientSeqs[id] ?? 1))
+                                              input: KoreInputTrackingState(nextClientSeq: clientSeqs.nextClientSeq(instanceID: identity.clientID, blockID: id)))
             streams[id] = KoreTerminalPaneStream(render: Self.usesEngine ? KoreTerminalPaneRenderState() : nil)
             screens[id] = KoreTerminalPaneScreen(blockID: id)
             if isBound { subscribe(id) }
@@ -379,7 +407,7 @@ public final class KoreTerminalStreamController: ObservableObject {
         guard isBound, subscribed.contains(id), var pane = panes[id], !pane.input.outgoing.isEmpty else { return }
         let items = pane.input.takeSendable(window: Self.inputWindow)
         guard !items.isEmpty else { return }
-        nextClientSeqs[id] = pane.input.nextClientSeq
+        clientSeqs.reserve(upTo: pane.input.nextClientSeq, instanceID: identity.clientID, blockID: id)
         panes[id] = pane
         let subID = pane.subID
         enqueue { socket in
@@ -457,14 +485,14 @@ public final class KoreTerminalStreamController: ObservableObject {
         sendInput(blockID: blockID, bytes: Data(text.utf8))
     }
 
-    /// The size a pane's view fits. Sent with the resize lease now and again
-    /// whenever the block is subscribed.
+    /// The size a pane's view fits. Sent as this client's size request
+    /// (`TERM_RESIZE`) now and again whenever the block is subscribed.
     public func reportViewportSize(blockID: String, cols: Int, rows: Int) {
-        guard cols > 0, rows > 0, panes[blockID] != nil else { return }
+        guard cols > 0, rows > 0, let subID = panes[blockID]?.subID else { return }
         if let current = desiredSizes[blockID], current == (cols, rows) { return }
         desiredSizes[blockID] = (cols, rows)
         guard subscribed.contains(blockID) else { return }
-        enqueue { try await $0.takeLease(name: blockID, cols: UInt16(clamping: cols), rows: UInt16(clamping: rows)) }
+        enqueue { try await $0.requestSize(subID: subID, cols: UInt16(clamping: cols), rows: UInt16(clamping: rows)) }
     }
 
     // MARK: - History
@@ -791,10 +819,7 @@ public final class KoreTerminalStreamController: ObservableObject {
             let socket = try makeSocket()
             self.socket = socket
             connectionsOpened += 1
-            // Before the socket starts, so the binding precedes anything
-            // else the daemon could see from this connection.
-            try await socket.bind(clientID: identity.clientID, kind: clientKind)
-            let events = try await socket.openEvents()
+            let events = try await socket.openEvents(hello: control.hello(client: helloClient))
             guard generation == connectionGeneration else { await socket.closeConnection(); return }
             readerTask = Task { [weak self] in
                 await self?.consume(events, generation: generation)
@@ -813,7 +838,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                 guard generation == connectionGeneration else { return }
                 onEvent?(event)
                 switch event {
-                case let .hello(hello): handleHello(hello)
+                case let .welcome(welcome): handleWelcome(welcome)
                 case let .text(text): handleText(text)
                 case let .binary(data): handleBinary(data)
                 }
@@ -825,27 +850,30 @@ public final class KoreTerminalStreamController: ObservableObject {
         handleDisconnect(message: failure ?? "connection closed")
     }
 
-    private func handleHello(_ hello: KoreWebSocketHello) {
-        let bound = hello.dedupClientID ?? hello.clientID
-        // The daemon greets every connection with a temporary `ws_*`
-        // identity before it reads ours; only the echo of our binding counts.
-        // Daemons without boot_id predate binding and never echo it.
-        guard bound == identity.clientID || hello.bootID == nil else { return }
+    /// What this app says about itself in `hello`.
+    private var helloClient: KoreControlHello.Client {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return KoreControlHello.Client(clientKind: clientKind, name: "kore-apple", version: version,
+                                       instanceID: identity.clientID)
+    }
+
+    private func handleWelcome(_ welcome: KoreControlWelcome) {
         guard !isBound else { return }
+        let outcome = control.observe(welcome: welcome)
         isBound = true
         hasBoundOnce = true
         attempt = 0
         state = .open
+        lastBootID = welcome.bootID
 
-        // A missing boot ID after a known one is a different daemon too.
-        let restarted = lastBootID != nil && hello.bootID != lastBootID
-        lastBootID = hello.bootID
-        if restarted {
-            // The daemon's streams and dedup cache are gone with its boot.
+        if outcome.bootChanged {
+            // The daemon's streams and dedup cache are gone with its boot
+            // (PROTOCOL_V2.md §2.1.1): drop unacked input, never retry it.
             for id in trackedOrder {
                 streams[id]?.restart()
                 if streams[id]?.needsPublish == true { coalescer.markDirty(id) }
                 panes[id]?.input.discardPending(reason: "daemon_restarted")
+                cancelInputRetry(id)
                 screens[id]?.selection = nil
                 panes[id]?.viewport = KoreTerminalViewport()
                 panes[id]?.scrollback.reset()
@@ -854,13 +882,19 @@ public final class KoreTerminalStreamController: ObservableObject {
                 panes[id]?.lastSemanticPrompt = nil
                 panes[id]?.notifications.removeAll()
             }
+            lastLayoutRevision = 0
         }
+        if sessions != control.sessions { sessions = control.sessions }
 
+        // The first request on a connection that does not continue the
+        // event stream; a replay sends it again only if it never answered.
+        if outcome.needsBootstrap {
+            let request = control.beginBootstrap()
+            enqueue { try await $0.sendRequest(request) }
+        }
         startHeartbeat()
-        if layoutSubID == 0 { layoutSubID = allocateSubID() }
-        let layoutSub = layoutSubID
-        enqueue { try await $0.subscribeLayoutTree(subID: layoutSub) }
-        scheduleLayoutRefresh(subID: layoutSub)
+        refreshLayout()
+        scheduleLayoutRefresh()
         for id in trackedOrder where !subscribed.contains(id) {
             // A pane whose history waits for a snapshot (a reflow resubscribe
             // was pending when the connection dropped) takes one now
@@ -872,7 +906,7 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// Sends `sub` for a block on the current connection, then its size,
     /// the input in flight (same `client_seq`s) and focus, then as much
     /// queued input as the window allows.
-    private func subscribe(_ id: String, resync: Bool = false, takeLease: Bool = true) {
+    private func subscribe(_ id: String, resync: Bool = false, sendSize: Bool = true) {
         guard isBound, let subID = subIDs[id], let stream = streams[id] else { return }
         if resync { stream.beginResync() }
         stream.beginAttach()
@@ -889,9 +923,8 @@ public final class KoreTerminalStreamController: ObservableObject {
         let focus = selectedBlock == id
         enqueue { socket in
             try await socket.subscribeTerminal(id: id, subID: subID, sinceSeq: since)
-            if takeLease {
-                try await socket.takeLease(name: id, cols: size.map { UInt16(clamping: $0.cols) },
-                                           rows: size.map { UInt16(clamping: $0.rows) })
+            if sendSize, let size {
+                try await socket.requestSize(subID: subID, cols: UInt16(clamping: size.cols), rows: UInt16(clamping: size.rows))
             }
             for item in pending {
                 try await socket.sendTerminalInput(subID: subID, clientSeq: item.clientSeq, bytes: item.bytes)
@@ -923,13 +956,32 @@ public final class KoreTerminalStreamController: ObservableObject {
         guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               let type = object["t"] as? String else { return }
         switch type {
-        case "layout_tree":
-            guard let treeData = try? JSONSerialization.data(withJSONObject: object["tree"] ?? [:]),
-                  let tree = try? JSONDecoder().decode(KoreLayoutTree.self, from: treeData),
-                  tree.revision >= lastLayoutRevision else { return }
-            lastLayoutRevision = tree.revision
-            // Publish only a change: every publish re-synchronizes tracking.
-            if tree != layoutTree { layoutTree = tree }
+        case "event":
+            guard let event = KoreControlEvent(json: object) else { return }
+            switch control.receive(event) {
+            case .apply:
+                applyControlEvents([event])
+            case .deferred, .stale:
+                break
+            case let .gap(expected, got):
+                // The gapless contract broke: reconnect without `last_seq`,
+                // so the daemon restarts the stream and we bootstrap again.
+                lastControlError = "event gap: expected seq \(expected), got \(got)"
+                handleDisconnect(message: "event gap")
+            }
+        case "response":
+            guard let response = KoreControlResponse(json: object),
+                  let outcome = control.receive(response) else { return }
+            switch outcome {
+            case let .bootstrapped(released):
+                applyControlEvents(released)
+            case let .bootstrapFailed(error, released):
+                // Terminals keep working without the event stream.
+                lastControlError = "\(KoreControlState.bootstrapMethod): \(error.code): \(error.message)"
+                applyControlEvents(released)
+            }
+            if sessions != control.sessions { sessions = control.sessions }
+            refreshLayout()
         case "term_input_ack":
             guard let id = object["id"] as? String, var pane = panes[id],
                   let seq = (object["client_seq"] as? NSNumber)?.uint64Value,
@@ -971,7 +1023,9 @@ public final class KoreTerminalStreamController: ObservableObject {
                 panes[id]?.lastError = message
                 if historyLoading.remove(id) != nil { panes[id]?.scrollback.cancelLoadPage() }
             } else {
-                state = .failed(message)
+                // Not about a pane (a refused control message, say): the
+                // connection stays usable, so the controller stays open.
+                lastControlError = message
             }
         case "pong":
             recordPong()
@@ -1128,9 +1182,9 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// Resubscribes `id` with `since_seq = 0` once no width change came for
     /// `reflowResyncDelay`. The snapshot has no scrollback, so the engine
     /// holds only the screen and the daemon's history lines up with it
-    /// exactly. The lease is taken again only when the PTY already has the
-    /// size this view wants (re-`sub` drops it); a size set by another
-    /// client is left alone, so two windows never fight over it.
+    /// exactly. The size is requested again only when the PTY already has
+    /// the size this view wants; a size set by another client is left
+    /// alone, so two windows never fight over it.
     private func scheduleReflowResync(_ id: String) {
         guard streams[id]?.render != nil else { return }
         reflowTasks[id]?.cancel()
@@ -1142,7 +1196,7 @@ public final class KoreTerminalStreamController: ObservableObject {
                   self.subscribed.contains(id), let render = self.streams[id]?.render else { return }
             self.reflowTasks[id] = nil
             let ownsSize = self.desiredSizes[id].map { $0.cols == render.cols && $0.rows == render.rows } ?? false
-            self.subscribe(id, resync: true, takeLease: ownsSize)
+            self.subscribe(id, resync: true, sendSize: ownsSize)
         }
     }
 
@@ -1239,23 +1293,55 @@ public final class KoreTerminalStreamController: ObservableObject {
         lastPingSentAt = nil
     }
 
-    /// Re-requests the layout tree now and then, in case a broadcast was
-    /// missed. An unchanged tree publishes nothing.
-    private func scheduleLayoutRefresh(subID: UInt16) {
+    /// Republishes the session list and refreshes the layout tree when an
+    /// event can have changed it.
+    private func applyControlEvents(_ events: [KoreControlEvent]) {
+        if sessions != control.sessions { sessions = control.sessions }
+        if events.contains(where: \.affectsLayout) { refreshLayout() }
+    }
+
+    /// Reads the layout tree with `layoutFetcher`; one read at a time, and
+    /// one more after it when asked again meanwhile. A failed read keeps
+    /// the tree the controller has.
+    private func refreshLayout() {
+        guard let fetch = layoutFetcher, !intentionalClose else { return }
+        guard layoutFetchTask == nil else { layoutFetchAgain = true; return }
+        layoutFetchTask = Task { [weak self] in
+            let tree = try? await fetch()
+            guard !Task.isCancelled, let self else { return }
+            self.layoutFetchTask = nil
+            if let tree { self.applyLayoutTree(tree) }
+            if self.layoutFetchAgain {
+                self.layoutFetchAgain = false
+                self.refreshLayout()
+            }
+        }
+    }
+
+    private func applyLayoutTree(_ tree: KoreLayoutTree) {
+        guard tree.revision >= lastLayoutRevision else { return }
+        lastLayoutRevision = tree.revision
+        // Publish only a change: every publish re-synchronizes tracking.
+        if tree != layoutTree { layoutTree = tree }
+    }
+
+    /// Reads the layout tree again now and then: M2 sends no layout events,
+    /// so this is how changes made elsewhere arrive.
+    private func scheduleLayoutRefresh() {
         layoutRefreshTask?.cancel()
+        guard layoutFetcher != nil else { return }
         let interval = layoutRefreshInterval
         layoutRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.isBound else { return }
-                self.enqueue { try await $0.subscribeLayoutTree(subID: subID) }
+                self.refreshLayout()
             }
         }
     }
 
     private func allocateSubID() -> UInt16 {
-        var used = Set(subIDs.values)
-        if layoutSubID != 0 { used.insert(layoutSubID) }
+        let used = Set(subIDs.values)
         for _ in 0..<65534 {
             let candidate = nextSubID
             nextSubID = nextSubID == 65534 ? 1 : nextSubID + 1

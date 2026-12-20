@@ -52,9 +52,7 @@ final class KoreDisplayFrameClockTests: XCTestCase {
         controller.setTrackedBlocks(["b1"])
         controller.start()
         await waitUntil("the socket") { socket.calls.contains(.open) }
-        let hello = try JSONDecoder().decode(KoreWebSocketHello.self, from: Data(
-            #"{"version":"2","host_id":"h","node_ip":"127.0.0.1","proto":2,"client_id":"macos-clock","boot_id":"b"}"#.utf8))
-        socket.emit(.hello(hello))
+        socket.emit(welcomeEvent(bootID: "b"))
         await waitUntil("bound") { controller.state == .open }
         let sub = try XCTUnwrap(controller.panes["b1"]?.subID)
         let screen = try XCTUnwrap(controller.screen(for: "b1"))

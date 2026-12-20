@@ -40,11 +40,11 @@ final class KoreInputFlowControllerTests: XCTestCase {
         for _ in 0..<20 { try? await Task.sleep(nanoseconds: 1_000_000) }
     }
 
+    /// The welcome for the current connection: a resumed replay of the
+    /// last one in the same boot, a new client otherwise.
     private func hello(bootID: String = "boot-1") -> KoreWebSocketEvent {
-        let object: [String: Any] = ["version": "2", "host_id": "h", "node_ip": "127.0.0.1", "proto": 2,
-                                     "client_id": identity.clientID, "boot_id": bootID]
-        let data = try! JSONSerialization.data(withJSONObject: object)
-        return .hello(try! JSONDecoder().decode(KoreWebSocketHello.self, from: data))
+        guard let last = socket.hello, last.reconnectToken != nil else { return welcomeEvent(bootID: bootID) }
+        return welcomeEvent(bootID: bootID, resumed: true, replayed: true, nextSeq: (last.lastSeq ?? 0) + 1)
     }
 
     private func subCount(_ socket: FakeTerminalSocket) -> Int {
