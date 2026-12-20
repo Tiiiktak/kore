@@ -1,4 +1,5 @@
 import SwiftUI
+import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
@@ -99,7 +100,7 @@ struct TerminalStatusBadge: View {
             if let pane, !pane.input.pending.isEmpty {
                 Label("\(pane.input.pending.count)", systemImage: "arrow.triangle.2.circlepath")
                     .labelStyle(.iconOnly)
-                    .help("有 \(pane.input.pending.count) 个输入等待确认")
+                    .help("Pending input acknowledgements: \(pane.input.pending.count)")
             }
             Circle()
                 .fill(pane?.started == true ? .green : .orange)
@@ -107,7 +108,7 @@ struct TerminalStatusBadge: View {
         }
         .font(.caption)
         .padding(8)
-        .background(.regularMaterial, in: Capsule())
+        .koreGlassSurface(.interactive(), in: .capsule)
         .padding(8)
         .allowsHitTesting(false)
     }
@@ -418,6 +419,11 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         stopAutoscroll()
         if isSelecting {
             isSelecting = false
+            if KoreSettingsWindowController.shared.store.bool(forKey: "terminal.selection.copy_on_select"),
+               let text = pointer?.selectedText(), !text.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
         } else {
             release(.left, event)
         }

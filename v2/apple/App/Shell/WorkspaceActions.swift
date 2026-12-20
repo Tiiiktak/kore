@@ -29,6 +29,10 @@ final class WorkspaceActions: ObservableObject {
     @Published private(set) var activeMode: String?
     /// What building the keymap reported (Rex: `ConfigDiagnosticNotices`).
     @Published private(set) var diagnostics: [KoreKeymapDiagnostic] = []
+    /// User-recorded shortcut overrides keyed by action name (`"cmd+shift+k"`).
+    @Published private(set) var userOverrides: [String: String] = [:]
+
+    private static let overridesDefaultsKey = "kore.keymap.userOverrides.v1"
 
     weak var model: WorkspaceModel?
     /// Opens another workspace window (SwiftUI's `openWindow`).
@@ -43,13 +47,57 @@ final class WorkspaceActions: ObservableObject {
     static let sequenceTimeout: TimeInterval = 2
 
     init() {
-        let map = (try? KoreKeymap()) ?? (try! KoreKeymap(defaults: [], actions: nil))
+        let saved = UserDefaults.standard.dictionary(forKey: Self.overridesDefaultsKey) as? [String: String] ?? [:]
+        userOverrides = saved
+        let map = Self.buildKeymap(overrides: saved)
         keymap = map
         diagnostics = map.diagnostics
         router = KoreKeyRouter(keymap: map, sequenceTimeout: Self.sequenceTimeout)
         router.isAvailable = { invocation in
             MainActor.assumeIsolated { WorkspaceActions.shared.canPerform(invocation) }
         }
+    }
+
+    private static func buildKeymap(overrides: [String: String]) -> KoreKeymap {
+        var overrideBindings: [KoreBinding] = []
+        var removals: [KoreKeyRemoval] = []
+        let baseMap = (try? KoreKeymap()) ?? (try! KoreKeymap(defaults: [], actions: nil))
+        for (action, spelling) in overrides.sorted(by: { $0.key < $1.key }) {
+            for existing in baseMap.effectiveKeys(for: action) {
+                removals.append(KoreKeyRemoval(keys: existing, action: action))
+            }
+            if !spelling.isEmpty {
+                overrideBindings.append(KoreBinding(config: spelling, action: action, source: "user"))
+            }
+        }
+        let layer = KoreKeymapLayer(name: "user-overrides", bindings: overrideBindings, removals: removals)
+        return (try? KoreKeymap(defaults: [KoreDefaultKeymap.layer], overrides: [layer]))
+            ?? baseMap
+    }
+
+    func setUserShortcut(_ spelling: String, forAction action: String) {
+        userOverrides[action] = spelling
+        persistAndRebuildKeymap()
+    }
+
+    func resetUserShortcut(forAction action: String) {
+        userOverrides.removeValue(forKey: action)
+        persistAndRebuildKeymap()
+    }
+
+    func resetAllUserShortcuts() {
+        userOverrides.removeAll()
+        persistAndRebuildKeymap()
+    }
+
+    private func persistAndRebuildKeymap() {
+        UserDefaults.standard.set(userOverrides, forKey: Self.overridesDefaultsKey)
+        let map = Self.buildKeymap(overrides: userOverrides)
+        keymap = map
+        diagnostics = map.diagnostics
+        router.replaceKeymap(map)
+        syncRouterState()
+        objectWillChange.send()
     }
 
     // MARK: Windows
@@ -204,8 +252,18 @@ final class WorkspaceActions: ObservableObject {
             return connected
         case "client.navigation.forward":
             return connected && model?.canNavigateForward == true
-        case "client.tab.close", "client.tab.move.backward", "client.tab.move.forward":
+        case "client.tab.close", "client.tab.move.backward", "client.tab.move.forward",
+             "client.tab.mute", "client.tab.unread":
             return connected && model?.selectedTab != nil
+        case "client.tab.close_others":
+            guard connected, let tab = model?.selectedTab else { return false }
+            return (model?.windows(in: tab.sessionID).count ?? 0) > 1
+        case "client.tab.move_to_new_window":
+            return connected && model?.selectedTab != nil && openWindow != nil
+        case "client.tab.move_to_previous_session", "client.tab.move_to_next_session":
+            return connected && model?.selectedTab != nil && (model?.sessions.count ?? 0) > 1
+        case "client.theme.change":
+            return true
         case "pane.rename", "pane.insert_path", "client.find.open":
             return pane
         case "client.find.next", "client.find.previous":
@@ -261,6 +319,28 @@ final class WorkspaceActions: ObservableObject {
             if let tab = model.selectedTab { Task { await model.closeTab(tab) } }
         case "client.tab.move.backward", "client.tab.move.forward":
             if let tab = model.selectedTab { model.moveTab(tab, by: resolved.action == "client.tab.move.forward" ? 1 : -1) }
+        case "client.tab.mute":
+            if let tab = model.selectedTab { model.toggleMute(tab: tab) }
+        case "client.tab.unread":
+            if let tab = model.selectedTab { model.toggleUnread(tab: tab) }
+        case "client.tab.close_others":
+            if let tab = model.selectedTab { Task { await model.closeOtherTabs(except: tab) } }
+        case "client.tab.move_to_new_window":
+            if let tab = model.selectedTab {
+                Task {
+                    await model.newSession()
+                    if let newSessionID = model.selectedSession, newSessionID != tab.sessionID {
+                        model.moveTab(tab, to: newSessionID)
+                    }
+                    openWindow?()
+                }
+            }
+        case "client.tab.move_to_previous_session":
+            if let tab = model.selectedTab { model.moveTabToAdjacentSession(tab, step: -1) }
+        case "client.tab.move_to_next_session":
+            if let tab = model.selectedTab { model.moveTabToAdjacentSession(tab, step: 1) }
+        case "client.theme.change":
+            KoreSettingsWindowController.shared.show(tab: .themes)
         case "pane.float":
             if let id = selected { Task { await model.toggleFloat(block: id) } }
         case "pane.new_floating":

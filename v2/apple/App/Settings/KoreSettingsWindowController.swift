@@ -57,5 +57,16 @@ public final class KoreSettingsWindowController: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    /// Opens Settings directly to Shortcuts and begins recording a binding for `actionID`
+    /// (wired from Command Palette's `⌘↩` Change Keybinding).
+    public func showShortcutEditor(forAction actionID: String) {
+        viewModel.selectTab(.shortcuts)
+        viewModel.editingShortcutActionID = actionID
+        viewModel.spotlightID = "shortcut.\(actionID)"
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 }
 #endif

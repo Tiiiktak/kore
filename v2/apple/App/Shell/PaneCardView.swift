@@ -17,6 +17,7 @@ import KoreTerminalCore
 /// on unfocused cards.
 struct PaneCardView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject private var themes = KoreThemeSelectionStore.shared
     @Environment(\.korePaneDensity) private var density
     @Environment(\.korePaneHeaderVisibility) private var headerVisibility
     @Environment(\.colorScheme) private var scheme
@@ -27,7 +28,7 @@ struct PaneCardView: View {
     private var isFocused: Bool { model.selectedBlock == id }
     private var block: KorePaneInfo? { model.block(id) }
     private var glass: Bool { fill.terminalIsClear }
-    private var radius: CGFloat { density.paneRadius }
+    private var radius: CGFloat { fill.cornerRadiusOverride ?? density.paneRadius }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -420,6 +421,16 @@ struct PaneHeaderDragArea: NSViewRepresentable {
     }
 }
 
+/// Keys for Customize View > Pane Buttons.
+enum PaneButtonVisibility {
+    static let splitRightKey = "kore.pane.buttons.splitRight"
+    static let splitDownKey = "kore.pane.buttons.splitDown"
+    static let floatKey = "kore.pane.buttons.float"
+    static let zoomKey = "kore.pane.buttons.zoom"
+    static let minimizeKey = "kore.pane.buttons.minimize"
+    static let closeKey = "kore.pane.buttons.close"
+}
+
 /// Rex's pane header actions, left to right: Split Right, Split Down,
 /// Float/Dock, Minimize (when floating), Zoom, Close. With one pane in the tab
 /// Float (when tiled), Zoom and Close are disabled; a floating pane's Float
@@ -427,6 +438,12 @@ struct PaneHeaderDragArea: NSViewRepresentable {
 /// Restore Pane (selected) and Close.
 struct PaneHeaderButtons: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @AppStorage(PaneButtonVisibility.splitRightKey) private var showSplitRight = true
+    @AppStorage(PaneButtonVisibility.splitDownKey) private var showSplitDown = true
+    @AppStorage(PaneButtonVisibility.floatKey) private var showFloat = true
+    @AppStorage(PaneButtonVisibility.zoomKey) private var showZoom = true
+    @AppStorage(PaneButtonVisibility.minimizeKey) private var showMinimize = true
+    @AppStorage(PaneButtonVisibility.closeKey) private var showClose = true
     let id: String
 
     var body: some View {
@@ -434,11 +451,13 @@ struct PaneHeaderButtons: View {
         let floating = model.block(id)?.layerKind == .floating
         HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
             if !zoomed {
-                button(.splitRight, "rectangle.split.2x1")
-                button(.splitDown, "rectangle.split.1x2")
-                button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
-                       floating: floating, selected: floating)
-                if floating {
+                if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
+                if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
+                if showFloat {
+                    button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
+                           floating: floating, selected: floating)
+                }
+                if floating && showMinimize {
                     PaneHeaderButton(
                         command: .float,
                         symbol: "minus",
@@ -451,11 +470,11 @@ struct PaneHeaderButtons: View {
                         WorkspaceActions.shared.perform("pane.minimize_floating")
                     }
                 }
-                button(.zoom, "arrow.up.left.and.arrow.down.right")
+                if showZoom { button(.zoom, "arrow.up.left.and.arrow.down.right") }
             } else {
                 button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true, selected: true)
             }
-            button(.close, "xmark")
+            if showClose { button(.close, "xmark") }
         }
     }
 

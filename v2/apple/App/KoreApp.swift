@@ -63,10 +63,8 @@ struct KoreApp: App {
     @ViewBuilder private var root: some View {
         #if os(macOS)
         WorkspaceShellView()
-        #elseif os(iOS)
-        IOSWorkspaceRootView()
         #else
-        WorkspaceView()
+        IOSWorkspaceRootView()
         #endif
     }
 }

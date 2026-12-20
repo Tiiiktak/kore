@@ -88,20 +88,7 @@ enum KoreSettingsPlaceholderCatalog {
             ]
         ),
 
-        // MARK: Interface non-action sections
-        KoreSettingsPlaceholderSection(
-            id: "interface.advanced_appearance",
-            tab: .interface,
-            title: "Advanced Appearance",
-            rows: [
-                KoreSettingsPlaceholderRow(
-                    id: "interface.advanced_appearance.materials",
-                    title: "Window Transparency, Background Blur & Specular Highlights",
-                    description: "Fine-grained Glass material sliders (window transparency, background blur, brightness, saturation) will be wired later.",
-                    systemImage: "sparkles.rectangle.stack"
-                ),
-            ]
-        ),
+        // MARK: Interface non-action sections (Advanced Appearance is live in KoreSettingsRealViews)
         KoreSettingsPlaceholderSection(
             id: "interface.quick_terminal",
             tab: .interface,
@@ -110,23 +97,8 @@ enum KoreSettingsPlaceholderCatalog {
                 KoreSettingsPlaceholderRow(
                     id: "interface.quick_terminal.panel",
                     title: "Quick Terminal Window & Global Hotkey",
-                    description: "Global hotkey recorder, display/edge pinning, and screen-sharing visibility will be wired later.",
+                    description: "Global hotkey recorder, display/edge pinning, and screen-sharing visibility.",
                     systemImage: "macwindow.on.rectangle"
-                ),
-            ]
-        ),
-
-        // MARK: Themes non-action sections
-        KoreSettingsPlaceholderSection(
-            id: "themes.customizer",
-            tab: .themes,
-            title: "Import & Customizer",
-            rows: [
-                KoreSettingsPlaceholderRow(
-                    id: "themes.customizer.import",
-                    title: "Import Theme File & Custom Theme Editor",
-                    description: "Theme gallery carousel, Ghostty / iTerm theme import, and Display P3 palette editor will be wired later.",
-                    systemImage: "swatchpalette"
                 ),
             ]
         ),
@@ -140,41 +112,13 @@ enum KoreSettingsPlaceholderCatalog {
                 KoreSettingsPlaceholderRow(
                     id: "terminal.trusted_links.list",
                     title: "Trusted Link Schemes",
-                    description: "Per-scheme allowlist for links that open external apps will be wired later.",
+                    description: "Per-scheme allowlist for links that open external apps.",
                     systemImage: "link"
                 ),
             ]
         ),
 
-        // MARK: Shortcuts
-        KoreSettingsPlaceholderSection(
-            id: "shortcuts.global",
-            tab: .shortcuts,
-            title: "Global Shortcuts",
-            rows: [
-                KoreSettingsPlaceholderRow(
-                    id: "shortcuts.global.recorder",
-                    title: "Filter Shortcuts & Shortcut Recorder",
-                    description: "Searchable keybinding table, inline shortcut recording, conflict detection, and provenance badges will be wired later.",
-                    systemImage: "keyboard"
-                ),
-            ]
-        ),
-        KoreSettingsPlaceholderSection(
-            id: "shortcuts.modes",
-            tab: .shortcuts,
-            title: "Key Modes",
-            rows: [
-                KoreSettingsPlaceholderRow(
-                    id: "shortcuts.modes.lua",
-                    title: "Key Modes & Copy Shortcuts as Lua",
-                    description: "Multi-key sequence modes, Restore Default Shortcut, and Lua export will be wired later.",
-                    systemImage: "command.square"
-                ),
-            ]
-        ),
-
-        // MARK: Remote non-action sections
+        // MARK: Remote non-action sections (Saved Remote Hosts is live in KoreSettingsRealViews)
         KoreSettingsPlaceholderSection(
             id: "remote.server",
             tab: .remoteHosts,
@@ -183,7 +127,7 @@ enum KoreSettingsPlaceholderCatalog {
                 KoreSettingsPlaceholderRow(
                     id: "remote.server.status",
                     title: "Server Status & Web Client Origins",
-                    description: "Bundled vs source server selection, Restart Server, and allowed web client origins will be wired later.",
+                    description: "Bundled vs source server selection and allowed web client origins.",
                     systemImage: "server.rack"
                 ),
             ]
@@ -215,19 +159,6 @@ enum KoreSettingsPlaceholderCatalog {
             ]
         ),
         KoreSettingsPlaceholderSection(
-            id: "remote.hosts",
-            tab: .remoteHosts,
-            title: "Remote Hosts",
-            rows: [
-                KoreSettingsPlaceholderRow(
-                    id: "remote.hosts.list",
-                    title: "Saved Remote Hosts & Port Forwards",
-                    description: "Saved remote host connections, port forwarding rules, and remote server updates will be wired later.",
-                    systemImage: "externaldrive.connected.to.line.below"
-                ),
-            ]
-        ),
-        KoreSettingsPlaceholderSection(
             id: "remote.control",
             tab: .remoteHosts,
             title: "Remote Control",
@@ -235,7 +166,7 @@ enum KoreSettingsPlaceholderCatalog {
                 KoreSettingsPlaceholderRow(
                     id: "remote.control.toggle",
                     title: "Allow Remote Control",
-                    description: "Remote CLI control gating will be wired later.",
+                    description: "Remote CLI control gating.",
                     systemImage: "antenna.radiowaves.left.and.right"
                 ),
             ]

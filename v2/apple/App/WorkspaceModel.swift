@@ -74,6 +74,10 @@ final class WorkspaceModel: ObservableObject {
     @Published var unsafePaste: KoreUnsafePaste?
     @Published private(set) var lastOpenURL: URL?
     @Published private(set) var terminalNotifications: [KoreTerminalNotification] = []
+    /// Tabs muted by the user (suppresses notification toasts & unread badges).
+    @Published var mutedTabs: Set<KoreTabRef> = []
+    /// Tabs marked unread manually or by background notifications.
+    @Published var unreadTabs: Set<KoreTabRef> = []
     /// Per-window focus navigation history (`focus_history.reverse` + local forward stack).
     @Published private(set) var canNavigateBack = false
     @Published private(set) var canNavigateForward = false
@@ -353,6 +357,8 @@ final class WorkspaceModel: ObservableObject {
         pendingPrompt = nil
         lastOpenURL = nil
         terminalNotifications = []
+        mutedTabs.removeAll()
+        unreadTabs.removeAll()
         focusBackStack.removeAll()
         focusForwardStack.removeAll()
         focusReverseCursor = nil
@@ -483,6 +489,7 @@ final class WorkspaceModel: ObservableObject {
     /// (`session.focus_window`: focus is shared session state).
     func select(tab: KoreTabRef) {
         let previous = currentFocusPlace
+        unreadTabs.remove(tab)
         selectedSession = tab.sessionID
         if var view = views[tab.sessionID], view.activeWindowID != tab.windowID {
             view.activeWindowID = tab.windowID
@@ -1025,13 +1032,93 @@ final class WorkspaceModel: ObservableObject {
         mutate(tab.sessionID) { try await $0.moveWindow(session: tab.sessionID, window: tab.windowID, before: before) }
     }
 
+    /// Reorders `tab` before `target` (same session) or transfers it into `target.sessionID`
+    /// and places it before `target.windowID` (cross-session drag & drop).
+    func dropTab(_ source: KoreTabRef, onto target: KoreTabRef) {
+        guard source != target else { return }
+        if source.sessionID == target.sessionID {
+            mutate(source.sessionID) { try await $0.moveWindow(session: source.sessionID, window: source.windowID, before: target.windowID) }
+        } else {
+            mutate(source.sessionID) { [weak self] api in
+                try await api.transferWindow(session: source.sessionID, window: source.windowID, to: target.sessionID)
+                try? await api.moveWindow(session: target.sessionID, window: source.windowID, before: target.windowID)
+                await self?.readView(target.sessionID)
+                self?.select(tab: KoreTabRef(sessionID: target.sessionID, windowID: source.windowID))
+            }
+        }
+    }
+
     /// Move to Session: `session.transfer_window`.
     func moveTab(_ tab: KoreTabRef, to session: String) {
+        guard tab.sessionID != session else { return }
         mutate(tab.sessionID) { [weak self] api in
             try await api.transferWindow(session: tab.sessionID, window: tab.windowID, to: session)
             await self?.readView(session)
             self?.select(session: session)
         }
+    }
+
+    func moveTabToAdjacentSession(_ tab: KoreTabRef, step: Int) {
+        let list = sessions
+        guard list.count > 1, let idx = list.firstIndex(of: tab.sessionID) else { return }
+        let target = list[(idx + step + list.count) % list.count]
+        moveTab(tab, to: target)
+    }
+
+    func closeOtherTabs(except tab: KoreTabRef) async {
+        let others = windows(in: tab.sessionID)
+            .map(\.windowID)
+            .filter { $0 != tab.windowID }
+        for wid in others {
+            await closeTab(KoreTabRef(sessionID: tab.sessionID, windowID: wid))
+        }
+    }
+
+    func toggleMute(tab: KoreTabRef) {
+        if mutedTabs.contains(tab) { mutedTabs.remove(tab) } else { mutedTabs.insert(tab) }
+    }
+
+    func toggleUnread(tab: KoreTabRef) {
+        if unreadTabs.contains(tab) { unreadTabs.remove(tab) } else { unreadTabs.insert(tab) }
+    }
+
+    func sessionLink(for sessionID: String) -> String {
+        if let url = URL(string: address), let host = url.host, !host.isEmpty {
+            let portPart = url.port.map { ":\($0)" } ?? ""
+            return "kore://session/\(sessionID)?host=\(host)\(portPart)"
+        }
+        return "kore://session/\(sessionID)"
+    }
+
+    /// Active OSC 9;4 progress state among blocks in `tab`, if any.
+    func tabProgress(for tab: KoreTabRef) -> KoreTerminalProgressState? {
+        guard let win = window(tab) else { return nil }
+        for bid in win.blockIDs {
+            if let prog = terminalPanes[bid]?.progress, let state = prog.state, state != .remove {
+                return prog
+            }
+        }
+        return nil
+    }
+
+    /// Most recent OSC 133 command-end exit code among blocks in `tab`, if any.
+    func tabExitCode(for tab: KoreTabRef) -> Int32? {
+        guard let win = window(tab) else { return nil }
+        for bid in win.blockIDs {
+            if let prompt = terminalPanes[bid]?.lastSemanticPrompt,
+               prompt.kind == .commandEnd, prompt.hasExitCode {
+                return prompt.exitCode
+            }
+        }
+        return nil
+    }
+
+    /// Whether any block in `tab` has unread OSC 9/777 notifications or manual unread flag.
+    func tabHasUnread(_ tab: KoreTabRef) -> Bool {
+        if mutedTabs.contains(tab) { return false }
+        if unreadTabs.contains(tab) { return true }
+        guard selectedTab != tab, let win = window(tab) else { return false }
+        return win.blockIDs.contains { terminalPanes[$0]?.notifications.isEmpty == false }
     }
 
     /// Move Session Up/Down: `session.move` one step.

@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Combine
 import SwiftUI
 import KoreDesign
 import KoreWorkbench
@@ -220,7 +221,7 @@ enum PaletteContent {
             .map(\.element.0)
         }
         return matched.map { action, title in
-            PaletteRow(id: action, title: title) { actions.perform(action) }
+            PaletteRow(id: action, title: title, detail: actions.shortcutLabel(action)) { actions.perform(action) }
         }
     }
 
@@ -317,8 +318,33 @@ final class PalettePanelController: NSObject, NSWindowDelegate {
 
     let state = PaletteState()
     private var panel: PaletteNSPanel?
+    private var hostingView: NSHostingView<AnyView>?
+    private var appliedStyle: KoreAppearanceStyle?
+    private var appliedReduceTransparency: Bool?
+    private var appearanceCancellable: AnyCancellable?
+    private var workspaceObserver: NSObjectProtocol?
     private weak var parent: NSWindow?
     private var dismissing = false
+
+    override init() {
+        super.init()
+        appearanceCancellable = KoreSettingsWindowController.shared.store.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshAppearanceIfNeeded()
+                }
+            }
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshAppearanceIfNeeded()
+            }
+        }
+    }
 
     var isVisible: Bool { panel?.isVisible == true }
     var mode: PaletteMode? { isVisible ? state.mode : nil }
@@ -336,6 +362,7 @@ final class PalettePanelController: NSObject, NSWindowDelegate {
         if let old = parent, old !== window { old.removeChildWindow(panel) }
         parent = window
         panel.appearance = Self.appearance(for: window)
+        refreshAppearanceIfNeeded()
         state.reset(mode)
         relayout()
         if panel.parent == nil { window.addChildWindow(panel, ordered: .above) }
@@ -381,13 +408,40 @@ final class PalettePanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.dismiss() }
 
+        let style = Self.style
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let root = PalettePanelView(state: state)
-            .environment(\.koreAppearanceStyle, Self.style)
+            .environment(\.koreAppearanceStyle, style)
         let hosting = NSHostingView(rootView: AnyView(root))
         hosting.sizingOptions = []
-        panel.contentView = Self.background(hosting: hosting)
+        self.hostingView = hosting
+        self.appliedStyle = style
+        self.appliedReduceTransparency = reduce
+        panel.contentView = Self.background(hosting: hosting, style: style, reduceTransparency: reduce)
         self.panel = panel
         return panel
+    }
+
+    /// Reactively updates the SwiftUI `.koreAppearanceStyle` and rebuilds the
+    /// `NSGlassEffectView` vs `NSVisualEffectView` container whenever
+    /// `interface.appearance.style` or Reduce Transparency changes.
+    func refreshAppearanceIfNeeded() {
+        guard let panel, let hosting = hostingView else { return }
+        if let parent {
+            panel.appearance = Self.appearance(for: parent)
+        }
+        let style = Self.style
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        guard style != appliedStyle || reduce != appliedReduceTransparency else { return }
+        appliedStyle = style
+        appliedReduceTransparency = reduce
+        hosting.rootView = AnyView(
+            PalettePanelView(state: state)
+                .environment(\.koreAppearanceStyle, style)
+        )
+        hosting.removeFromSuperview()
+        hosting.translatesAutoresizingMaskIntoConstraints = true
+        panel.contentView = Self.background(hosting: hosting, style: style, reduceTransparency: reduce)
     }
 
     /// The Color Scheme setting (Auto follows the workspace window).
@@ -405,9 +459,8 @@ final class PalettePanelController: NSObject, NSWindowDelegate {
 
     /// Liquid Glass on macOS 26 (Glass style, transparency allowed); a
     /// popover material otherwise.
-    private static func background(hosting: NSView) -> NSView {
-        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        if #available(macOS 26.0, *), style == .glass, !reduce {
+    private static func background(hosting: NSView, style: KoreAppearanceStyle, reduceTransparency: Bool) -> NSView {
+        if #available(macOS 26.0, *), style == .glass, !reduceTransparency {
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = PaletteMetrics.cornerRadius
@@ -497,10 +550,14 @@ struct PalettePanelView: View {
                 .onKeyPress(.upArrow) { state.move(-1); return .handled }
                 .onKeyPress(.escape) { PalettePanelController.shared.dismiss(); return .handled }
                 .onKeyPress(keys: [.return]) { press in
-                    // ⌘↩ is Rex's Change Keybinding; Kore has no shortcut
-                    // editor yet.
-                    guard press.modifiers.contains(.command) else { return .ignored }
-                    NSSound.beep()
+                    guard press.modifiers.contains(.command), state.mode == .commands else { return .ignored }
+                    let all = state.rows + state.pinned
+                    guard all.indices.contains(state.highlighted) else { return .handled }
+                    let actionID = all[state.highlighted].id
+                    PalettePanelController.shared.dismiss()
+                    DispatchQueue.main.async {
+                        KoreSettingsWindowController.shared.showShortcutEditor(forAction: actionID)
+                    }
                     return .handled
                 }
         }

@@ -48,6 +48,8 @@ private struct TerminalMetalScreenView: View {
     @EnvironmentObject private var model: WorkspaceModel
     #if os(macOS)
     @EnvironmentObject private var shell: ShellState
+    @ObservedObject private var settings = KoreSettingsWindowController.shared.store
+    @ObservedObject private var themes = KoreThemeSelectionStore.shared
     #endif
     let id: String
     @ObservedObject private var screen: KoreTerminalPaneScreen
@@ -90,7 +92,7 @@ private struct TerminalMetalScreenView: View {
     var body: some View {
         ZStack {
             KoreMetalTerminalView(
-                grid: Self.themed(screen.grid ?? Self.emptyGrid, scheme),
+                grid: themed(screen.grid ?? Self.emptyGrid, scheme),
                 selection: screen.selection,
                 hoveredLink: hoveredLink,
                 findHighlights: findHighlights,
@@ -98,7 +100,7 @@ private struct TerminalMetalScreenView: View {
                 preedit: preedit,
                 fontName: font.name,
                 fontSize: font.size,
-                theme: Self.renderTheme(scheme),
+                theme: renderTheme(scheme),
                 // In Glass the card behind draws the tinted background.
                 drawsOpaqueBackground: !clearBackground,
                 onLayoutChange: { next in
@@ -168,19 +170,38 @@ private struct TerminalMetalScreenView: View {
         #endif
     }
 
-    private static func themed(_ grid: KoreTerminalGrid, _ scheme: ColorScheme) -> KoreTerminalGrid {
+    private func themed(_ grid: KoreTerminalGrid, _ scheme: ColorScheme) -> KoreTerminalGrid {
         #if os(macOS)
-        PaneTheme.recolor(grid, for: scheme)
+        var out = PaneTheme.recolor(grid, for: scheme)
+        let forceCursor = settings.bool(forKey: "terminal.cursor.force")
+        let configuredStyle = settings.choice(forKey: "terminal.cursor.style")
+        if forceCursor || out.cursor.shape == .block {
+            switch configuredStyle {
+            case "bar": out.cursor.shape = .bar
+            case "underline": out.cursor.shape = .underline
+            case "block": out.cursor.shape = .block
+            default: break
+            }
+        }
+        let configuredBlink = settings.bool(forKey: "terminal.cursor.blink")
+        if forceCursor {
+            out.cursor.blinking = configuredBlink
+        } else if configuredBlink {
+            out.cursor.blinking = true
+        }
+        return out
         #else
-        grid
+        return grid
         #endif
     }
 
-    private static func renderTheme(_ scheme: ColorScheme) -> KoreRenderTheme {
+    private func renderTheme(_ scheme: ColorScheme) -> KoreRenderTheme {
         #if os(macOS)
-        PaneTheme.renderTheme(scheme)
+        _ = themes.darkThemeID
+        _ = themes.lightThemeID
+        return PaneTheme.renderTheme(scheme)
         #else
-        .standard
+        return .standard
         #endif
     }
 
