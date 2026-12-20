@@ -708,9 +708,13 @@ struct TerminalInputBridge: UIViewRepresentable {
     let isActive: Bool
     let keyboard: TerminalKeyboardConfig
     var pointer: TerminalPointerConfig? = nil
+    var stickyModifiers: IOSStickyModifierState? = nil
+
+    @Environment(\.koreIOSStickyModifiers) private var envStickyModifiers
 
     func makeUIView(context: Context) -> TerminalInputUIView {
         let view = TerminalInputUIView()
+        view.stickyModifiers = stickyModifiers ?? envStickyModifiers
         view.blockID = blockID
         view.keyboard = keyboard
         view.pointer = pointer
@@ -719,16 +723,19 @@ struct TerminalInputBridge: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TerminalInputUIView, context: Context) {
+        uiView.stickyModifiers = stickyModifiers ?? envStickyModifiers
         uiView.blockID = blockID
         uiView.keyboard = keyboard
         uiView.pointer = pointer
-        let deactivated = !isActive && uiView.isActive
+        let wasActive = uiView.isActive
         uiView.isActive = isActive
-        // The keyboard comes up on an explicit tap on the terminal only;
-        // selecting a pane some other way does not raise it, and later view
-        // updates never bring back a keyboard the user dismissed.
-        if deactivated, uiView.isFirstResponder {
-            DispatchQueue.main.async { uiView.resignFirstResponder() }
+        // Hand off first responder cleanly to the newly active pane whenever the
+        // outgoing pane held focus or a hardware keyboard is attached; otherwise
+        // keep the tap-to-raise software keyboard behavior.
+        if wasActive && !isActive, uiView.isFirstResponder {
+            IOSTerminalFocusCoordinator.shared.noteDeactivatedFirstResponder(uiView)
+        } else if !wasActive && isActive {
+            IOSTerminalFocusCoordinator.shared.noteActivated(uiView)
         }
     }
 }
@@ -753,13 +760,43 @@ final class TerminalTextRange: UITextRange {
 /// committed text is sent as is (never as a paste), and hardware keys go
 /// through `pressesBegan`/`pressesEnded` and the key encoder.
 final class TerminalInputUIView: UIView, UITextInput {
-    /// Changing it drops an unfinished composition (pane reuse).
+    private let fallbackStickyModifiers = IOSStickyModifierState()
+    var stickyModifiers: IOSStickyModifierState? {
+        didSet {
+            guard stickyModifiers !== oldValue else { return }
+            if let accessory = loadedAccessoryView {
+                accessory.stickyModifiers = activeStickyModifiers
+            }
+        }
+    }
+    private var activeStickyModifiers: IOSStickyModifierState {
+        stickyModifiers ?? fallbackStickyModifiers
+    }
+
+    /// Changing it drops an unfinished composition (pane reuse). Only clears sticky Ctrl
+    /// when this view actually owned focus (never on initial mount or inactive pane updates).
     var blockID = "" {
-        didSet { if blockID != oldValue { endComposition() } }
+        didSet {
+            if blockID != oldValue {
+                endComposition()
+                stopKeyRepeat()
+                if !oldValue.isEmpty, isFirstResponder {
+                    activeStickyModifiers.clear()
+                }
+            }
+        }
     }
     var keyboard: TerminalKeyboardConfig?
     var isActive = false {
-        didSet { if !isActive, oldValue { endComposition() } }
+        didSet {
+            if !isActive, oldValue {
+                endComposition()
+                stopKeyRepeat()
+                if isFirstResponder {
+                    activeStickyModifiers.clear()
+                }
+            }
+        }
     }
     /// Setting a config installs the touch gestures (tap to focus, pan to
     /// scroll, long-press drag to select, edit menu to copy).
@@ -767,11 +804,137 @@ final class TerminalInputUIView: UIView, UITextInput {
         didSet { if pointer != nil, editMenu == nil { installGestures() } }
     }
     private var editMenu: UIEditMenuInteraction?
+    private var scrollPan: UIPanGestureRecognizer?
+    private lazy var scrollPanDelegate = ScrollPanDelegate(view: self)
     private var scrollRemainder: CGFloat = 0
     private var lastPanY: CGFloat = 0
     /// Presses the encoder handled, so their releases go to it too.
     private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
+    /// Presses consumed by `KoreKeyRouter`, so repeats route and releases don't leak to `super`.
+    private var routedPresses: [ObjectIdentifier: UIKey] = [:]
+    /// Presses whose action already ran via `UIKeyCommand`, kept only so changes/releases don't leak to `super`.
+    private var suppressedCommandPresses: Set<ObjectIdentifier> = []
+    private enum RepeatTarget {
+        case encoded(KoreKeyEvent)
+        case routed(UIKey)
+
+        var modifiers: KoreKeyModifiers {
+            switch self {
+            case .encoded(let event): return event.modifiers
+            case .routed(let key): return TerminalInputUIView.modifiers(key.modifierFlags)
+            }
+        }
+    }
+    private var repeatingPressID: ObjectIdentifier?
+    private var repeatingTarget: RepeatTarget?
+    private var repeatDelayTimer: Timer?
+    private var repeatIntervalTimer: Timer?
+    private var loadedAccessoryView: IOSTerminalInputAccessoryView?
+    private lazy var glassAccessoryView: IOSTerminalInputAccessoryView = {
+        let bar = IOSTerminalInputAccessoryView(pasteTarget: self, stickyModifiers: activeStickyModifiers)
+        bar.onKey = { [weak self] event in
+            guard let self, self.isActive else { return }
+            self.keyboard?.onKey(event)
+        }
+        bar.onText = { [weak self] text in
+            guard let self, self.isActive else { return }
+            self.keyboard?.onText(text)
+        }
+        bar.onPaste = { [weak self] in
+            self?.paste(nil)
+        }
+        bar.onDismissKeyboard = { [weak self] in
+            _ = self?.resignFirstResponder()
+        }
+        bar.onSwipeUpComposer = { [weak self] in
+            NotificationCenter.default.post(name: .koreIOSOpenComposer, object: self?.window?.windowScene)
+        }
+        loadedAccessoryView = bar
+        return bar
+    }()
+    override var inputAccessoryView: UIView? { glassAccessoryView }
     override var canBecomeFirstResponder: Bool { true }
+
+    /// Exposes Rex's keymap shortcuts to the iPadOS Cmd-hold discoverability HUD with
+    /// `wantsPriorityOverSystemBehavior` and labels taken from the keymap.
+    override var keyCommands: [UIKeyCommand]? {
+        IOSWorkspaceActions.shared.discoverableKeyCommands(
+            action: #selector(handleDiscoverableKeyCommand(_:)),
+            in: window?.windowScene
+        )
+    }
+
+    @objc private func handleDiscoverableKeyCommand(_ command: UIKeyCommand) {
+        if let input = command.input, hasHeldRoutedPress(input: input, modifiers: command.modifierFlags) {
+            return
+        }
+        IOSWorkspaceActions.shared.performKeyCommand(command, in: window?.windowScene)
+    }
+
+    private func hasHeldRoutedPress(input: String, modifiers: UIKeyModifierFlags) -> Bool {
+        let relevantMask: UIKeyModifierFlags = [.command, .control, .alternate, .shift]
+        let targetMods = modifiers.intersection(relevantMask)
+        for key in routedPresses.values {
+            guard let press = KoreIOSKeyChord.press(for: key),
+                  let mapped = KoreIOSKeyChord.uiKeyCommandInput(press.chord) else { continue }
+            if mapped.input == input && mapped.modifiers.intersection(relevantMask) == targetMods {
+                return true
+            }
+        }
+        return false
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        pasteConfiguration = UIPasteConfiguration(forAccepting: String.self)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(handleAppResignActive(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleAppResignActive(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleSceneWillDeactivate(_:)), name: UIScene.willDeactivateNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleWindowDidResignKey(_:)), name: UIWindow.didResignKeyNotification, object: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        repeatDelayTimer?.invalidate()
+        repeatIntervalTimer?.invalidate()
+    }
+
+    @objc private func handleAppResignActive(_ note: Notification) {
+        stopKeyRepeat()
+    }
+
+    @objc private func handleSceneWillDeactivate(_ note: Notification) {
+        if let scene = note.object as? UIScene, let myScene = window?.windowScene, scene !== myScene {
+            return
+        }
+        stopKeyRepeat()
+    }
+
+    @objc private func handleWindowDidResignKey(_ note: Notification) {
+        if let resigned = note.object as? UIWindow, let myWindow = window, resigned !== myWindow {
+            return
+        }
+        stopKeyRepeat()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            IOSTerminalFocusCoordinator.shared.register(self)
+            if isActive {
+                IOSTerminalFocusCoordinator.shared.noteActivated(self)
+            }
+        } else {
+            stopKeyRepeat()
+            IOSTerminalFocusCoordinator.shared.unregister(self)
+        }
+    }
 
     private(set) lazy var composer = KoreTextInputComposer { [weak self] output in
         self?.deliver(output)
@@ -799,6 +962,8 @@ final class TerminalInputUIView: UIView, UITextInput {
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.maximumNumberOfTouches = 1
+        pan.delegate = scrollPanDelegate
+        scrollPan = pan
         addGestureRecognizer(pan)
         let press = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         press.minimumPressDuration = 0.35
@@ -868,15 +1033,42 @@ final class TerminalInputUIView: UIView, UITextInput {
         keyboard?.onPaste(text)
     }
 
-    override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        // Leave vertical drags to an enclosing scroll view when the pane has
-        // no history to scroll.
-        if gesture is UIPanGestureRecognizer, pointer?.acceptsWheel() == false { return false }
-        return super.gestureRecognizerShouldBegin(gesture)
+    override func paste(itemProviders: [NSItemProvider]) {
+        guard isActive else { return }
+        for provider in itemProviders where provider.canLoadObject(ofClass: String.self) {
+            _ = provider.loadObject(ofClass: String.self) { [weak self] object, _ in
+                guard let text = object, !text.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.isActive else { return }
+                    self.keyboard?.onPaste(text)
+                }
+            }
+            return
+        }
+    }
+
+    /// Limits the horizontal-pan / no-scrollback veto strictly to this view's own `scrollPan`
+    /// recognizer so enclosing paging scroll views (`TabView(.page)`) are never blocked.
+    private final class ScrollPanDelegate: NSObject, UIGestureRecognizerDelegate {
+        weak var view: TerminalInputUIView?
+        init(view: TerminalInputUIView) { self.view = view }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let view, gestureRecognizer === view.scrollPan,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                return true
+            }
+            let velocity = pan.velocity(in: view)
+            if abs(velocity.x) > abs(velocity.y) { return false }
+            if view.pointer?.acceptsWheel() == false { return false }
+            return true
+        }
     }
 
     override func resignFirstResponder() -> Bool {
         endComposition()
+        stopKeyRepeat()
+        activeStickyModifiers.clear()
         return super.resignFirstResponder()
     }
 
@@ -900,32 +1092,164 @@ final class TerminalInputUIView: UIView, UITextInput {
 
     private var optionAsAlt: KoreOptionAsAlt { keyboard?.optionAsAlt() ?? .none }
 
-    private func route(_ key: UIKey, action: KoreKeyAction) -> KoreHardwareKeyRouting.Route {
+    private func route(_ key: UIKey, action: KoreKeyAction, charactersOverride: String? = nil) -> KoreHardwareKeyRouting.Route {
         guard let physical = KorePhysicalKey(hidUsage: key.keyCode.rawValue) else { return .textSystem }
         return KoreHardwareKeyRouting.route(
             action: action, key: physical, modifiers: Self.modifiers(key.modifierFlags),
-            characters: key.characters, charactersIgnoringModifiers: key.charactersIgnoringModifiers,
+            characters: charactersOverride ?? key.characters,
+            charactersIgnoringModifiers: key.charactersIgnoringModifiers,
             composing: composer.hasMarkedText, inputLanguage: textInputMode?.primaryLanguage, optionAsAlt: optionAsAlt
         )
+    }
+
+    private static let keyRepeatInitialDelay: TimeInterval = 0.40
+    private static let keyRepeatInterval: TimeInterval = 0.033
+
+    private func startKeyRepeat(for pressID: ObjectIdentifier, target: RepeatTarget) {
+        stopKeyRepeat()
+        repeatingPressID = pressID
+        repeatingTarget = target
+        repeatDelayTimer = Timer.scheduledTimer(withTimeInterval: Self.keyRepeatInitialDelay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.repeatingPressID == pressID else { return }
+                self.fireKeyRepeat()
+                self.repeatIntervalTimer = Timer.scheduledTimer(withTimeInterval: Self.keyRepeatInterval, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.repeatingPressID == pressID else { return }
+                        self.fireKeyRepeat()
+                    }
+                }
+            }
+        }
+    }
+
+    private func fireKeyRepeat() {
+        guard isActive,
+              isFirstResponder,
+              !composer.hasMarkedText,
+              let window,
+              window.isKeyWindow,
+              UIApplication.shared.applicationState == .active,
+              window.windowScene == nil || window.windowScene?.activationState == .foregroundActive,
+              let target = repeatingTarget else {
+            stopKeyRepeat()
+            return
+        }
+        switch target {
+        case .encoded(var event):
+            event.action = .repeat
+            keyboard?.onKey(event)
+        case .routed(let key):
+            guard case .consumed(shouldRepeat: true) = IOSWorkspaceActions.shared.handleHardwareKey(key, in: window.windowScene, isRepeat: true) else {
+                stopKeyRepeat()
+                return
+            }
+        }
+    }
+
+    private func stopKeyRepeat() {
+        repeatDelayTimer?.invalidate()
+        repeatDelayTimer = nil
+        repeatIntervalTimer?.invalidate()
+        repeatIntervalTimer = nil
+        repeatingPressID = nil
+        repeatingTarget = nil
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         guard isActive, let keyboard else { super.pressesBegan(presses, with: event); return }
         var passOn = Set<UIPress>()
         for press in presses {
+            let pressID = ObjectIdentifier(press)
+            if !composer.hasMarkedText, let key = press.key {
+                switch IOSWorkspaceActions.shared.handleHardwareKey(key, in: window?.windowScene, isRepeat: false) {
+                case .forwarded:
+                    break
+                case .suppressedByCommand:
+                    activeStickyModifiers.clear()
+                    suppressedCommandPresses.insert(pressID)
+                    continue
+                case .consumed(let shouldRepeat):
+                    activeStickyModifiers.clear()
+                    routedPresses[pressID] = key
+                    let isModifier = KorePhysicalKey(hidUsage: key.keyCode.rawValue)?.isModifier ?? false
+                    if shouldRepeat && !isModifier {
+                        startKeyRepeat(for: pressID, target: .routed(key))
+                    }
+                    continue
+                }
+            }
             guard let key = press.key, case let .encode(keyEvent) = route(key, action: .press) else {
                 passOn.insert(press)
                 continue
             }
-            encodedPresses[ObjectIdentifier(press)] = keyEvent
+            activeStickyModifiers.clear()
+            encodedPresses[pressID] = keyEvent
             keyboard.onKey(keyEvent)
+            if !keyEvent.key.isModifier {
+                startKeyRepeat(for: pressID, target: .encoded(keyEvent))
+            }
         }
         if !passOn.isEmpty { super.pressesBegan(passOn, with: event) }
     }
 
     override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let passOn = presses.filter { encodedPresses[ObjectIdentifier($0)] == nil }
+        updateKeyRepeatForChangedPresses(presses)
+        let passOn = presses.filter {
+            let id = ObjectIdentifier($0)
+            return encodedPresses[id] == nil && routedPresses[id] == nil && !suppressedCommandPresses.contains(id)
+        }
         if !passOn.isEmpty { super.pressesChanged(passOn, with: event) }
+    }
+
+    /// Keeps repeat in sync when a modifier (e.g. Shift or Cmd) changes while a key is held:
+    /// an encoded repeat switches to the unmodified key when all modifiers are released, and
+    /// stops on any other modifier change so a modified key is never repeated after release.
+    private func updateKeyRepeatForChangedPresses(_ presses: Set<UIPress>) {
+        guard let activePressID = repeatingPressID else { return }
+        for press in presses {
+            guard let target = repeatingTarget else { return }
+            let pressID = ObjectIdentifier(press)
+            if pressID == activePressID {
+                guard let key = press.key else {
+                    stopKeyRepeat()
+                    return
+                }
+                let newMods = Self.modifiers(key.modifierFlags)
+                switch target {
+                case .encoded(let oldEvent):
+                    guard newMods != oldEvent.modifiers else { continue }
+                    if newMods.isEmpty,
+                       case let .encode(updatedEvent) = route(
+                           key,
+                           action: .press,
+                           charactersOverride: key.charactersIgnoringModifiers
+                       ),
+                       !updatedEvent.key.isModifier {
+                        encodedPresses[pressID] = updatedEvent
+                        repeatingTarget = .encoded(updatedEvent)
+                    } else {
+                        stopKeyRepeat()
+                        return
+                    }
+                case .routed(let oldKey):
+                    if newMods != Self.modifiers(oldKey.modifierFlags) {
+                        stopKeyRepeat()
+                        return
+                    }
+                }
+            } else if let key = press.key,
+                      let physical = KorePhysicalKey(hidUsage: key.keyCode.rawValue),
+                      physical.isModifier {
+                let flag = Self.modifierFlag(for: physical)
+                if !flag.isEmpty,
+                   target.modifiers.contains(flag),
+                   !Self.modifiers(key.modifierFlags).contains(flag) {
+                    stopKeyRepeat()
+                    return
+                }
+            }
+        }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -937,18 +1261,48 @@ final class TerminalInputUIView: UIView, UITextInput {
     }
 
     /// Releases of encoded presses go to the encoder (bytes only in kitty
-    /// report-events mode); the rest are passed on.
+    /// report-events mode); routed presses stop repeating; releasing a modifier
+    /// carried by the active repeat target stops repeating so a modified key
+    /// never keeps firing after Shift/Cmd/Ctrl/Option is lifted; the rest are passed on.
     private func endPresses(_ presses: Set<UIPress>, passOn: (Set<UIPress>) -> Void) {
         var rest = Set<UIPress>()
         for press in presses {
-            if var keyEvent = encodedPresses.removeValue(forKey: ObjectIdentifier(press)) {
+            let pressID = ObjectIdentifier(press)
+            if repeatingPressID == pressID {
+                stopKeyRepeat()
+            } else if let target = repeatingTarget {
+                let physicalKey = encodedPresses[pressID]?.key
+                    ?? press.key.flatMap { KorePhysicalKey(hidUsage: $0.keyCode.rawValue) }
+                if let physicalKey, physicalKey.isModifier {
+                    let releasedMod = Self.modifierFlag(for: physicalKey)
+                    if !releasedMod.isEmpty, target.modifiers.contains(releasedMod) {
+                        stopKeyRepeat()
+                    }
+                }
+            }
+            if var keyEvent = encodedPresses.removeValue(forKey: pressID) {
                 keyEvent.action = .release
                 keyboard?.onKey(keyEvent)
+            } else if routedPresses.removeValue(forKey: pressID) != nil {
+                continue
+            } else if suppressedCommandPresses.remove(pressID) != nil {
+                continue
             } else {
                 rest.insert(press)
             }
         }
         if !rest.isEmpty { passOn(rest) }
+    }
+
+    private static func modifierFlag(for physicalKey: KorePhysicalKey) -> KoreKeyModifiers {
+        switch physicalKey {
+        case .shiftLeft, .shiftRight: return .shift
+        case .controlLeft, .controlRight: return .control
+        case .altLeft, .altRight: return .option
+        case .metaLeft, .metaRight: return .command
+        case .capsLock: return .capsLock
+        default: return []
+        }
     }
 
     private static func modifiers(_ flags: UIKeyModifierFlags) -> KoreKeyModifiers {
@@ -981,24 +1335,46 @@ final class TerminalInputUIView: UIView, UITextInput {
                 }
             }
         }
+        // Consume sticky Ctrl unconditionally on any non-composing insert so it
+        // never leaks onto a subsequent keystroke.
+        let hadStickyCtrl = !wasMarked ? activeStickyModifiers.consumeCtrl() : false
+        let stickyMods: KoreKeyModifiers = hadStickyCtrl ? .control : []
+
         // Return and Tab from the software keyboard are keys, so kitty
-        // modes and the encoder see them.
+        // modes and the encoder see them (with sticky Ctrl applied if latched).
         if !wasMarked, text == "\n" || text == "\r" {
-            keyboard?.onKey(KoreKeyEvent(key: .enter))
+            keyboard?.onKey(KoreKeyEvent(key: .enter, modifiers: stickyMods))
             return
         }
         if !wasMarked, text == "\t" {
-            keyboard?.onKey(KoreKeyEvent(key: .tab))
+            keyboard?.onKey(KoreKeyEvent(key: .tab, modifiers: stickyMods))
+            return
+        }
+        // Sticky Ctrl from the software keyboard accessory row turns the next
+        // single ASCII character into a Ctrl-modified KoreKeyEvent.
+        if hadStickyCtrl, text.count == 1, let ch = text.lowercased().first,
+           let physical = Self.physicalKey(forASCIICharacter: ch) {
+            keyboard?.onKey(KoreKeyEvent(key: physical, modifiers: .control, text: String(ch)))
             return
         }
         composer.insertText(text)
+    }
+
+    private static func physicalKey(forASCIICharacter ch: Character) -> KorePhysicalKey? {
+        for key in KorePhysicalKey.allCases {
+            if let scalar = key.usCharacter, Character(scalar) == ch {
+                return key
+            }
+        }
+        return nil
     }
 
     func deleteBackward() {
         guard isActive else { return }
         // An input method edits its own marked text through setMarkedText.
         if composer.hasMarkedText { return }
-        keyboard?.onKey(KoreKeyEvent(key: .backspace))
+        let mods: KoreKeyModifiers = activeStickyModifiers.consumeCtrl() ? .control : []
+        keyboard?.onKey(KoreKeyEvent(key: .backspace, modifiers: mods))
     }
 
     // MARK: UITextInput
