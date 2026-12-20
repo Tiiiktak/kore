@@ -16,6 +16,14 @@ struct KoreApp: App {
     /// connecting at launch see `KoreAutoConnect`.
     private let showMetalDemo = UserDefaults.standard.bool(forKey: "KoreMetalDemo")
 
+    #if os(macOS)
+    init() {
+        // Before the first window: Rex has no window tabs (no Show Tab
+        // Bar, Show All Tabs or Merge All Windows).
+        MenuBarFixups.shared.install()
+    }
+    #endif
+
     var body: some Scene {
         WindowGroup(id: "workspace") {
             if showMetalDemo {

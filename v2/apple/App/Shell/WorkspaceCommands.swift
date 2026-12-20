@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import SwiftUI
 import KoreDesign
 import KoreWorkbench
@@ -25,6 +26,7 @@ struct WorkspaceCommands: Commands {
         // Rex: About Rex, Check for Updates..., Settings… ⌘,, Services,
         // Hide/Show, Quit.
         CommandGroup(after: .appInfo) {
+            Divider()
             Button("Check for Updates...") {}.disabled(true)
         }
         CommandGroup(replacing: .appSettings) {
@@ -51,12 +53,11 @@ struct WorkspaceCommands: Commands {
         // Edit: the standard Undo…Select All stay AppKit's (`copy:`,
         // `paste:`, `selectAll:`) so they also work in text fields; the
         // terminal answers them for the focused pane.
+        // Paste and Match Style ⌥⇧⌘V is AppKit's `pasteAsPlainText:`, added
+        // between Paste and Delete by `MenuBarFixups`.
         CommandGroup(after: .pasteboard) {
             Divider()
             item("pane.insert_path")
-        }
-
-        CommandGroup(replacing: .textEditing) {
             Menu("Find") {
                 item("client.find.open")
                 Divider()
@@ -64,6 +65,7 @@ struct WorkspaceCommands: Commands {
                 item("client.find.previous")
             }
         }
+        CommandGroup(replacing: .textEditing) {}
 
         // View
         CommandGroup(replacing: .sidebar) {
@@ -103,7 +105,7 @@ struct WorkspaceCommands: Commands {
             item("client.font.increase")
             item("client.font.decrease")
             Divider()
-            item("client.sidebar.toggle")
+            item("client.sidebar.toggle", title: actions.shell?.sidebarVisible == false ? "Show Sidebar" : "Hide Sidebar")
             item("client.sidebar.activity.toggle",
                  title: actions.shell?.showsActivity == true ? "Hide Activity" : "Show Activity")
             item("client.sidebar.filter.focus")
@@ -132,7 +134,7 @@ struct WorkspaceCommands: Commands {
         // Rex's Help menu has only the search field and "Rex Help", with no
         // shortcut.
         CommandGroup(replacing: .help) {
-            Button("Kore Help") {}.disabled(true)
+            Button("Kore Help") { NSApp.showHelp(nil) }
         }
     }
 

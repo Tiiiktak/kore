@@ -17,19 +17,44 @@ import KoreDesign
 /// 82% over it gives 251,241,236 and 242,249,233 there. Tinting the glass
 /// itself instead either keeps too much colour or washes out to white
 /// (`research/rex-ui-compare/kore-1[0-3]-*.png`).
+///
+/// Rex's Light Glass canvas behind the pane cards is a neutral grey
+/// (226,226,225 over yellow, 216,216,217 over dark blue, 214,214,215 over
+/// purple), about 30 levels darker than its near-white sidebar (252–254),
+/// with almost no colour from the backdrop
+/// (`research/rex-ui-compare/interaction-inventory.md`, Scenario 9). So in
+/// Light Glass the backdrop has two parts: the sidebar's veil, and right of
+/// it a desaturated glass under a grey veil.
 struct WindowBackdrop: View {
+    @EnvironmentObject private var shell: ShellState
     @Environment(\.koreAppearanceStyle) private var style
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         if style == .glass, !reduceTransparency {
-            // The glass blurs and lifts what is behind; the canvas laid over
-            // it at most of its opacity keeps text contrast and leaves a
-            // tinge of the desktop, as Rex measures.
-            ZStack {
-                GlassBackdropRepresentable()
-                ShellColors.canvas(scheme).opacity(Self.veil(scheme))
+            if scheme == .dark {
+                // The glass blurs and lifts what is behind; the canvas laid
+                // over it at most of its opacity keeps text contrast and
+                // leaves a tinge of the desktop.
+                ZStack {
+                    GlassBackdropRepresentable()
+                    ShellColors.canvas(scheme).opacity(Self.veil(scheme))
+                }
+            } else {
+                HStack(spacing: 0) {
+                    if shell.sidebarVisible {
+                        ZStack {
+                            GlassBackdropRepresentable().saturation(Self.sidebarSaturation)
+                            Self.sidebarTone.opacity(Self.veil(scheme))
+                        }
+                        .frame(width: shell.sidebarWidth)
+                    }
+                    ZStack {
+                        GlassBackdropRepresentable().saturation(0)
+                        Self.glassCanvas.opacity(Self.canvasVeil)
+                    }
+                }
             }
         } else {
             ShellColors.canvas(scheme)
@@ -38,8 +63,34 @@ struct WindowBackdrop: View {
 }
 
 extension WindowBackdrop {
-    /// Opacity of the canvas over the window glass.
-    static func veil(_ scheme: ColorScheme) -> Double { scheme == .dark ? 0.78 : 0.82 }
+    /// Opacity of the canvas over the window glass (the sidebar in Light).
+    static func veil(_ scheme: ColorScheme) -> Double {
+        scheme == .dark ? 0.78 : tuning("KoreSidebarVeil", 0.96)
+    }
+
+    /// Light Glass: the grey behind the pane cards and its opacity over the
+    /// desaturated glass.
+    static var glassCanvas: Color {
+        let grey = tuning("KoreCanvasGrey", 218) / 255
+        return Color(red: grey, green: grey, blue: grey)
+    }
+    static var canvasVeil: Double { tuning("KoreCanvasVeil", 0.86) }
+    /// Light Glass sidebar: near-white (Rex 252–254, measured 251)
+    /// of the backdrop's colour.
+    static var sidebarTone: Color {
+        let tone = tuning("KoreSidebarTone", 255) / 255
+        return Color(red: tone, green: tone, blue: tone)
+    }
+    static var sidebarSaturation: Double { tuning("KoreSidebarSaturation", 1) }
+
+    /// Debug builds take `-KoreCanvasGrey 218 -KoreCanvasVeil 0.86
+    /// -KoreSidebarVeil 0.9` for measuring against Rex.
+    private static func tuning(_ key: String, _ value: Double) -> Double {
+        #if DEBUG
+        if UserDefaults.standard.object(forKey: key) != nil { return UserDefaults.standard.double(forKey: key) }
+        #endif
+        return value
+    }
 }
 
 private struct GlassBackdropRepresentable: NSViewRepresentable {

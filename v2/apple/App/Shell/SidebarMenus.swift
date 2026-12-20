@@ -1,0 +1,177 @@
+#if os(macOS)
+import SwiftUI
+import KoreDesign
+import KoreWorkbench
+
+/// Rex's sidebar context menus, item for item
+/// (`research/rex-ui-compare/rex-ax-08-*.txt`): the tab row, the session
+/// header and the empty sidebar. Items run through
+/// `WorkspaceActions.perform`, so they show the live shortcut and are
+/// enabled exactly when the action can run; items Kore has no backend for
+/// stay visible and disabled.
+enum SidebarMenus {
+    /// Tab row: Rename Tab…, Mute Tab, Mark as Unread ⌥⌘U, —, Move Tab Up
+    /// ⌃⇧↑, Move Tab Down ⌃⇧↓, Move to Session ▸, —, Close Tab ⌥⌘W. Rex
+    /// runs them on the clicked row, so the row is selected first.
+    struct TabRow: View {
+        @EnvironmentObject private var model: WorkspaceModel
+        let blockID: String
+
+        var body: some View {
+            let select = { model.select(block: blockID) }
+            ActionItem("client.tab.rename", title: "Rename Tab…", before: select)
+            ActionItem("client.tab.mute", title: "Mute Tab", before: select)
+            ActionItem("client.tab.unread", title: "Mark as Unread", before: select)
+            Divider()
+            ActionItem("client.tab.move.backward", title: "Move Tab Up", before: select)
+            ActionItem("client.tab.move.forward", title: "Move Tab Down", before: select)
+            Menu("Move to Session") {
+                let own = model.block(blockID)?.sessionID
+                ForEach(model.sessions.filter { $0 != own }, id: \.self) { session in
+                    // `client.tab.move` with a session target has no
+                    // backend in v2.0 (one block per session).
+                    Button(SidebarText.sessionLabel(session, in: model)) {}.disabled(true)
+                }
+            }
+            Divider()
+            ActionItem("client.tab.close", title: "Close Tab", before: select)
+        }
+    }
+
+    /// Session header: New Tab in Session, —, Rename Session…, Copy Session
+    /// Link, —, Move Session Up, Move Session Down, —, Close Session.
+    struct SessionHeader: View {
+        @EnvironmentObject private var model: WorkspaceModel
+        let session: String
+
+        var body: some View {
+            let select = { model.select(session: session) }
+            ActionItem("client.tab.new", title: "New Tab in Session", before: select, showsShortcut: false)
+            Divider()
+            ActionItem("session.rename", title: "Rename Session…", before: select)
+            Button("Copy Session Link") {}.disabled(true)
+            Divider()
+            Button("Move Session Up") {}.disabled(true)
+            Button("Move Session Down") {}.disabled(true)
+            Divider()
+            ActionItem("session.close", title: "Close Session", before: select)
+        }
+    }
+
+    /// Empty sidebar: New Tab ⌘T, —, Rename Session…, Close Session, —, New
+    /// Session ⌘N, Add Remote Host…, —, Customize View ▸.
+    struct EmptySidebar: View {
+        @EnvironmentObject private var model: WorkspaceModel
+        @EnvironmentObject private var shell: ShellState
+        let session: String?
+
+        var body: some View {
+            ActionItem("client.tab.new", title: "New Tab")
+            Divider()
+            ActionItem("session.rename", title: "Rename Session…")
+            ActionItem("session.close", title: "Close Session")
+            Divider()
+            Button("New Session") { Task { await shell.newSession(model) } }
+                .keyboardShortcut(WorkspaceActions.shared.shortcut("session.new"))
+                .disabled(!WorkspaceActions.shared.canPerform(KoreActionInvocation(action: "session.new")))
+            ActionItem("client.host.add", title: "Add Remote Host…")
+            Divider()
+            CustomizeViewMenu()
+        }
+    }
+
+    /// One action as a menu item.
+    struct ActionItem: View {
+        let action: String
+        let title: String
+        var before: (() -> Void)?
+        var showsShortcut = true
+
+        init(_ action: String, title: String, before: (() -> Void)? = nil, showsShortcut: Bool = true) {
+            self.action = action
+            self.title = title
+            self.before = before
+            self.showsShortcut = showsShortcut
+        }
+
+        var body: some View {
+            let actions = WorkspaceActions.shared
+            Button(title) {
+                before?()
+                actions.perform(action)
+            }
+            .keyboardShortcut(showsShortcut ? actions.shortcut(action) : nil)
+            .disabled(!actions.canPerform(KoreActionInvocation(action: action)))
+        }
+    }
+}
+
+/// View > Customize View as the empty-sidebar menu shows it: the View
+/// menu's items plus Tab Buttons and Pane Buttons.
+struct CustomizeViewMenu: View {
+    @ObservedObject private var settings = KoreSettingsWindowController.shared.store
+    @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
+    @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
+    @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
+
+    var body: some View {
+        Menu("Customize View") {
+            SidebarMenus.ActionItem("client.theme.change", title: "Change Theme…")
+            Divider()
+            Menu("Color Scheme") {
+                choice("interface.appearance.scheme", [("auto", "Auto")])
+                Divider()
+                choice("interface.appearance.scheme", [("light", "Light"), ("dark", "Dark")])
+            }
+            Menu("Toolbar Layout") {
+                choice("interface.toolbar.layout", [("above", "Above"), ("left", "Left"), ("right", "Right")])
+                Button("Below") {}.disabled(true)
+                Divider()
+                choice("interface.toolbar.auto_hide_toolbar",
+                       [("always_show", "Always Show"), ("on_hover", "Show on Hover"), ("hidden", "Hidden")])
+            }
+            Menu("Pane Style") {
+                choice("interface.panes.density", [("comfortable", "Comfortable"), ("compact", "Compact")])
+                Divider()
+                Menu("Pane Headers") {
+                    choice("interface.panes.headers",
+                           [("always_show", "Always Show"), ("on_hover", "Show on Hover"), ("hidden", "Hidden")])
+                }
+            }
+            Menu("Interface Style") {
+                choice("interface.appearance.style", [("classic", "Classic"), ("glass", "Glass")])
+                Divider()
+                Toggle("Tint with theme", isOn: Binding(
+                    get: { settings.bool(forKey: "interface.appearance.tint") },
+                    set: { settings.setBool($0, forKey: "interface.appearance.tint") }))
+            }
+            Divider()
+            Menu("Tab Buttons") {
+                // Kore has no back/forward navigation buttons yet.
+                Toggle("Navigation", isOn: .constant(false)).disabled(true)
+                Divider()
+                Toggle("Activity", isOn: $showActivity)
+                Toggle("Command Palette", isOn: $showPalette)
+                Toggle("New Tab", isOn: $showNewTab)
+            }
+            Menu("Pane Buttons") {
+                // The pane header doesn't read these yet; shown as Rex's
+                // defaults, all on.
+                ForEach(["Split Right", "Split Down", "Float Pane", "Zoom Pane", "Minimize Floating Window", "Close Pane"],
+                        id: \.self) { title in
+                    Toggle(title, isOn: .constant(true)).disabled(true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func choice(_ key: String, _ options: [(value: String, title: String)]) -> some View {
+        ForEach(options, id: \.value) { option in
+            Toggle(option.title, isOn: Binding(
+                get: { settings.choice(forKey: key) == option.value },
+                set: { if $0 { settings.setChoice(option.value, forKey: key) } }))
+        }
+    }
+}
+#endif

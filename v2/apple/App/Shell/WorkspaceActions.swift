@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Combine
 import SwiftUI
 import KoreDesign
 import KoreProtocol
@@ -54,10 +55,18 @@ final class WorkspaceActions: ObservableObject {
     // MARK: Windows
 
     private struct WeakShell { weak var shell: ShellState? }
+    private var shellObservers: [ObjectIdentifier: AnyCancellable] = [:]
 
     func register(_ shell: ShellState) {
         shells.removeAll { $0.shell == nil || $0.shell === shell }
         shells.append(WeakShell(shell: shell))
+        // The menu bar reads the sidebar and activity state for its
+        // titles ("Hide Sidebar" / "Show Sidebar"); republish their changes.
+        shellObservers[ObjectIdentifier(shell)] = shell.$sidebarVisible.removeDuplicates().map { _ in () }
+            .merge(with: shell.$showsActivity.removeDuplicates().map { _ in () },
+                   shell.$fontSizeOffset.removeDuplicates().map { _ in () })
+            .dropFirst(3)
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.objectWillChange.send() } }
     }
 
     /// The shell of the frontmost workspace window.
@@ -176,19 +185,29 @@ final class WorkspaceActions: ObservableObject {
              "client.scroll.top", "client.scroll.bottom", "client.scroll.page_up", "client.scroll.page_down",
              "client.scroll.lines", "client.tab.close":
             return pane
+        case "pane.rename", "client.tab.rename", "pane.insert_path", "client.find.open":
+            return pane
         case "client.close":
             return !pane
         case "client.tab.new", "session.new", "session.refresh", "client.tab.next", "client.tab.previous",
-             "client.tab.goto", "client.host.disconnect":
+             "client.tab.goto", "client.host.disconnect", "session.switch":
             return connected
+        case "session.close":
+            return connected && model?.selectedSession != nil
+        case "session.next", "session.previous":
+            return connected && (model?.sessions.count ?? 0) > 1
+        case "client.host.add", "client.debug.copy":
+            return true
         case "session.undo_close":
             return connected && model?.undoCloseEntries.isEmpty == false
         case "client.sidebar.toggle", "client.sidebar.activity.toggle", "client.palette.toggle",
              "client.settings", "client.window.close", "client.window.fullscreen.toggle",
-             "client.font.increase", "client.font.decrease", "client.font.reset", "client.host.connect",
+             "client.font.increase", "client.font.decrease", "client.host.connect",
              "client.version.copy", "client.mode.enter", "client.mode.exit", "client.mode.exit_all",
              "client.key.forward":
             return true
+        case "client.font.reset":
+            return (shell?.fontSizeOffset ?? 0) != 0
         case "client.window.new":
             return openWindow != nil
         default:
@@ -260,7 +279,33 @@ final class WorkspaceActions: ObservableObject {
         case "client.sidebar.activity.toggle":
             shell?.showsActivity.toggle()
         case "client.palette.toggle":
-            shell?.paletteVisible.toggle()
+            presentPalette(.commands, toggle: true)
+        case "session.switch":
+            presentPalette(.sessions, toggle: true)
+        case "client.host.add":
+            presentPalette(.address)
+        case "pane.rename":
+            if let id = selected { presentRename(blockID: id, kind: .pane) }
+        case "client.tab.rename":
+            if let id = selected { presentRename(blockID: id, kind: .tab) }
+        case "session.close":
+            guard let session = model.selectedSession else { return }
+            let ids = model.blocks.filter { $0.sessionID == session }.map(\.id)
+            Task { for id in ids { await model.closeBlock(id) } }
+        case "session.next", "session.previous":
+            let sessions = model.sessions
+            guard !sessions.isEmpty else { return }
+            let index = model.selectedSession.flatMap(sessions.firstIndex(of:)) ?? 0
+            let step = resolved.action == "session.next" ? 1 : sessions.count - 1
+            switchSession(to: sessions[(index + step) % sessions.count])
+        case "pane.insert_path":
+            if let id = selected { insertPath(into: id) }
+        case "client.find.open":
+            // Kore's terminal has no find bar yet.
+            NSSound.beep()
+        case "client.debug.copy":
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(debugInfo(model), forType: .string)
         case "client.settings":
             KoreSettingsWindowController.shared.show()
         case "client.window.new":
@@ -320,6 +365,77 @@ final class WorkspaceActions: ObservableObject {
                 _ = try? KoreSettingsWindowController.shared.store.perform(action: resolved.action, args: object)
             }
         }
+    }
+
+    // MARK: Palette panel (entry points for the rest of the shell)
+
+    /// Opens Rex's palette panel over the frontmost workspace window:
+    /// `.commands` (⇧⌘P), `.sessions` (⌘K), `.address` (Add Remote Host).
+    /// With `toggle`, a second call with the same mode closes it.
+    func presentPalette(_ mode: PaletteMode, toggle: Bool = false) {
+        let window = shell?.window
+        if toggle {
+            PalettePanelController.shared.toggle(mode, over: window)
+        } else {
+            PalettePanelController.shared.present(mode, over: window)
+        }
+    }
+
+    /// Rex's Rename Pane / Rename Tab palette for a block: typing a title
+    /// and Return renames it; the "Restore Default Title" row clears the
+    /// custom title. Both go through `WorkspaceModel.renameBlock`.
+    func presentRename(blockID: String, kind: PaletteRenameKind = .pane) {
+        presentPalette(.rename(blockID: blockID, kind: kind))
+    }
+
+    /// Change Session: shows the session in the window, focusing its first
+    /// pane.
+    func switchSession(to session: String) {
+        guard let model, model.sessions.contains(session) else { return }
+        model.select(session: session)
+    }
+
+    /// Insert Path…: picks files or folders and types their paths, quoted
+    /// for the shell, into the pane.
+    private func insertPath(into id: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Insert"
+        let window = shell?.window
+        let insert: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            let text = panel.urls.map { Self.shellQuoted($0.path) }.joined(separator: " ")
+            self?.model?.sendTerminalText(blockID: id, text)
+        }
+        if let window { panel.beginSheetModal(for: window, completionHandler: insert) } else { insert(panel.runModal()) }
+    }
+
+    static func shellQuoted(_ path: String) -> String {
+        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/._-+,:@%~="))
+        if !path.isEmpty, path.unicodeScalars.allSatisfy(safe.contains) { return path }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Copy Debug Info: the version, the system and the connection, never
+    /// the token.
+    private func debugInfo(_ model: WorkspaceModel) -> String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        var lines = ["Kore \(short) (\(build))",
+                     "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"]
+        if model.connected, let url = URL(string: model.address) {
+            var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            parts?.user = nil; parts?.password = nil; parts?.query = nil
+            lines.append("Server: \(parts?.string ?? "?") (\(model.host?.version ?? "?"))")
+            lines.append("Sessions: \(model.sessions.count), panes: \(model.blocks.count)")
+            lines.append("Terminal stream: \(model.terminalState)")
+        } else {
+            lines.append("Server: not connected")
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: Helpers

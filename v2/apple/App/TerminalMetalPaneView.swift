@@ -52,6 +52,8 @@ private struct TerminalMetalScreenView: View {
     @State private var markedText = ""
     @State private var markedCaret: Int?
     @Environment(\.koreTerminalFont) private var font
+    /// Light draws the grid in the light palette (`PaneTheme`).
+    @Environment(\.colorScheme) private var scheme
     #if os(macOS)
     @Environment(\.korePaneFill) private var fill
     private var clearBackground: Bool { fill.terminalIsClear }
@@ -83,12 +85,13 @@ private struct TerminalMetalScreenView: View {
     var body: some View {
         ZStack {
             KoreMetalTerminalView(
-                grid: screen.grid ?? Self.emptyGrid,
+                grid: Self.themed(screen.grid ?? Self.emptyGrid, scheme),
                 selection: screen.selection,
                 isFocused: isActive,
                 preedit: preedit,
                 fontName: font.name,
                 fontSize: font.size,
+                theme: Self.renderTheme(scheme),
                 // In Glass the card behind draws the tinted background.
                 drawsOpaqueBackground: !clearBackground,
                 onLayoutChange: { next in
@@ -132,6 +135,22 @@ private struct TerminalMetalScreenView: View {
                 .padding(8)
             }
         }
+    }
+
+    private static func themed(_ grid: KoreTerminalGrid, _ scheme: ColorScheme) -> KoreTerminalGrid {
+        #if os(macOS)
+        PaneTheme.recolor(grid, for: scheme)
+        #else
+        grid
+        #endif
+    }
+
+    private static func renderTheme(_ scheme: ColorScheme) -> KoreRenderTheme {
+        #if os(macOS)
+        PaneTheme.renderTheme(scheme)
+        #else
+        .standard
+        #endif
     }
 
     /// The marked text placed at the cursor of the published grid, so it

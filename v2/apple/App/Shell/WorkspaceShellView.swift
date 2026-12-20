@@ -12,6 +12,17 @@ final class ShellState: ObservableObject {
     @Published var paletteVisible = false
     @Published var showConnection = false
     @Published var collapsedSessions: Set<String> = []
+    /// The footer's Filter field (Rex turns the footer into it from Filter
+    /// Hosts) and the hosts popover's choice.
+    @Published var filterActive = false
+    @Published var filterText = ""
+    @Published var hostsPopover = false
+    @Published var hostScope: HostScope = .all
+    /// A session opened from New Session: the window shows it as its only
+    /// pane, as Rex switches the window to the new session, until another
+    /// tab is selected. (The v2.0 daemon keeps one layout tree per host, so
+    /// the new block is also in the shared split.)
+    @Published var soloBlock: String?
     /// Points added to the terminal font size by `client.font.increase` and
     /// `client.font.decrease`; `client.font.reset` clears it.
     @Published var fontSizeOffset: Double = 0
@@ -19,7 +30,17 @@ final class ShellState: ObservableObject {
     /// commands to the frontmost workspace.
     weak var window: NSWindow?
 
+    enum HostScope { case all, online }
+
     func toggleSidebar() { sidebarVisible.toggle() }
+
+    /// Rex's New Session: create a session and switch the window to it,
+    /// alone.
+    func newSession(_ model: WorkspaceModel) async {
+        let before = Set(model.blocks.map(\.id))
+        await model.createBlock()
+        if let id = model.selectedBlock, !before.contains(id) { soloBlock = id }
+    }
     func toggleCollapsed(_ session: String) {
         if collapsedSessions.contains(session) { collapsedSessions.remove(session) } else { collapsedSessions.insert(session) }
     }
@@ -43,44 +64,38 @@ struct WorkspaceShellView: View {
                     .overlay(alignment: .trailing) { SidebarResizeHandle(width: $shell.sidebarWidth) }
                     .transition(.move(edge: .leading))
             }
-            VStack(spacing: 0) {
-                if !shell.sidebarVisible {
-                    collapsedTopRow
-                }
-                content
-                    .padding(.vertical, ShellMetrics.cardInset)
-                    .padding(.trailing, ShellMetrics.cardInset)
-                    .padding(.leading, shell.sidebarVisible ? 0 : ShellMetrics.cardInset)
-            }
+            // Rex keeps the pane header inline with the traffic lights when
+            // the sidebar hides: the card keeps its 8 pt inset and only Show
+            // Sidebar stays, over the header's leading end.
+            content
+                .padding(.vertical, ShellMetrics.cardInset)
+                .padding(.trailing, ShellMetrics.cardInset)
+                .padding(.leading, shell.sidebarVisible ? 0 : ShellMetrics.cardInset)
+                .environment(\.shellTitlebarReserve, shell.sidebarVisible ? 0 : ShellTitlebarReserve.hiddenSidebar)
+        }
+        .overlay(alignment: .topLeading) {
+            SidebarToggleButton()
+                .offset(x: SidebarMetrics.hideSidebarFrame.minX, y: SidebarMetrics.hideSidebarFrame.minY)
         }
         .background(WindowBackdrop().ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .animation(KoreAnimationStyle.snappy.animation(reduceMotion: reduceMotion), value: shell.sidebarVisible)
         .background(WorkspaceWindowChrome { window in
             shell.window = window
+            window.title = SidebarText.windowTitle(model)
             WorkspaceActions.shared.register(shell)
         })
+        .onChange(of: SidebarText.windowTitle(model)) { _, title in shell.window?.title = title }
+        .onChange(of: model.selectedBlock) { _, selected in
+            if let solo = shell.soloBlock, selected != solo { shell.soloBlock = nil }
+        }
         .environmentObject(shell)
         .environment(\.koreTheme, scheme == .dark ? .koreDark : .merinoLight)
         .modifier(ShellSettingsEnvironment(settings: settings, fontSizeOffset: shell.fontSizeOffset))
         .sheet(isPresented: $shell.showConnection) { ConnectionView() }
         .overlay(alignment: .top) { banners }
-        .overlay { if shell.paletteVisible { CommandPaletteView(shell: shell).transition(.opacity) } }
         .overlay(alignment: .bottom) { SequenceHintView() }
         .frame(minWidth: 520, minHeight: 360)
-    }
-
-    private var collapsedTopRow: some View {
-        HStack(spacing: 2) {
-            Color.clear.frame(width: ShellMetrics.trafficLightsWidth)
-            ToolbarIconButton(symbol: "sidebar.left", title: "Toggle Sidebar") { shell.toggleSidebar() }
-            ToolbarIconButton(symbol: "command", title: "Command Palette") { shell.paletteVisible.toggle() }
-            ToolbarIconButton(symbol: "plus", title: "New Tab") { Task { await model.createBlock() } }
-            Spacer()
-        }
-        .padding(.horizontal, 8)
-        .frame(height: ShellMetrics.titlebarRowHeight - ShellMetrics.cardInset)
-        .background(WindowDragArea())
     }
 
     @ViewBuilder private var content: some View {
@@ -102,6 +117,8 @@ struct WorkspaceShellView: View {
                     Button("New Session") { Task { await model.createBlock() } }.koreGlassButton(prominent: true)
                 }
             }
+        } else if let solo = shell.soloBlock, model.selectedBlock == solo, model.block(solo) != nil {
+            PaneCardView(id: solo)
         } else if let window = model.objectModel?.view.windows.first,
                   let selected = model.selectedBlock, window.layers.contains(where: { $0.layout?.contains(selected) == true }) {
             WindowLayoutView(window: window)
@@ -152,6 +169,27 @@ private struct Notice: View {
         .padding(.horizontal, 12).padding(.vertical, 7)
         .koreGlassSurface(.regular, in: Capsule())
         .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+    }
+}
+
+/// How much of a pane header's leading end the window chrome covers. With
+/// the sidebar hidden, the traffic lights and Show Sidebar sit over the
+/// top-left card's header: Rex moves that header's Move handle from card
+/// x+6 to x+122 (title at x=451 in a window at 321, card at 329). The
+/// header of the card at the window's top-left corner adds this much
+/// leading space.
+enum ShellTitlebarReserve {
+    static let hiddenSidebar: CGFloat = 116
+}
+
+private struct ShellTitlebarReserveKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var shellTitlebarReserve: CGFloat {
+        get { self[ShellTitlebarReserveKey.self] }
+        set { self[ShellTitlebarReserveKey.self] = newValue }
     }
 }
 
