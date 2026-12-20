@@ -4,15 +4,18 @@ import {
   Folder,
   Globe,
   LayoutGrid,
+  LayoutPanelLeft,
   Maximize2,
   Menu,
   Minimize2,
+  PictureInPicture2,
   RotateCw,
   Server,
   Settings,
   Share2,
   X,
 } from 'lucide-react'
+import type { BlockRuntimeMeta } from '@/core/objectModel'
 import { appStore } from '@/core/store'
 import type { ActivityRecord, PaneTab, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
@@ -75,6 +78,10 @@ function SplitDownSvg({ className }: { className?: string }) {
 
 export function PaneLeaf({
   tab,
+  v21SessionId,
+  v21BlockId,
+  v21LayerKind,
+  blockMeta,
   focused,
   visible,
   zoomed,
@@ -96,6 +103,10 @@ export function PaneLeaf({
   renderBrowser,
 }: {
   tab: PaneTab
+  v21SessionId?: string
+  v21BlockId?: string
+  v21LayerKind?: 'tiled' | 'floating'
+  blockMeta?: BlockRuntimeMeta
   focused: boolean
   visible: boolean
   zoomed: boolean
@@ -120,20 +131,55 @@ export function PaneLeaf({
   const nodeIp = 'node_ip' in tab ? tab.node_ip || '' : ''
   const nodeLabel = nodeIp ? appStore.nodeLabel(nodeIp) : ''
   const liveCwd = isTerminal
-    ? session?.live_cwd || session?.cwd || tab.cwd || '~'
+    ? blockMeta?.pwd || session?.live_cwd || session?.cwd || tab.cwd || '~'
     : tab.kind === 'files'
       ? tab.path
       : ''
   const projName = liveCwd ? basenameOf(liveCwd) : ''
-  const prog = isTerminal ? activity?.app || sessionProvider(session) || tab.provider || 'shell' : ''
-  const effState = isTerminal ? effectiveSessionState(session, activity) : 'idle'
+  const prog = isTerminal
+    ? blockMeta?.primaryStatus?.effective_app ||
+      blockMeta?.primaryStatus?.app ||
+      activity?.app ||
+      sessionProvider(session) ||
+      tab.provider ||
+      'shell'
+    : ''
+  const v21ActivityState = blockMeta?.activityState
+  const effState = isTerminal
+    ? v21ActivityState === 'blocked'
+      ? 'waiting'
+      : v21ActivityState === 'error'
+        ? 'error'
+        : v21ActivityState === 'working'
+          ? 'busy'
+          : v21ActivityState === 'done'
+            ? 'done'
+            : effectiveSessionState(session, activity)
+    : 'idle'
   const showDot = isTerminal && isSignalState(effState)
   const isEphemeral = isTerminal && Boolean(tab.ephemeral ?? session?.ephemeral)
+  const progressValue =
+    blockMeta?.primaryStatus?.progress ??
+    blockMeta?.progress?.progress ??
+    null
+  const progressIndeterminate = blockMeta?.progress?.state === 'indeterminate'
+  const exitCode = blockMeta?.lastExit?.exit_code ?? blockMeta?.semanticPrompt?.exitCode
+  const oscStatusLabel =
+    v21ActivityState === 'blocked'
+      ? `等待${blockMeta?.primaryStatus?.kind && blockMeta.primaryStatus.kind !== 'none' ? ` · ${blockMeta.primaryStatus.kind}` : ''}`
+      : v21ActivityState === 'error'
+        ? '错误'
+        : v21ActivityState === 'done'
+          ? '完成'
+          : v21ActivityState === 'working'
+            ? '运行中'
+            : null
 
   const title = isTerminal
-    ? session
-      ? humanSessionTitle(session, appStore.sessionTitle(session))
-      : tab.label || shortCwd(tab.cwd) || 'Terminal'
+    ? blockMeta?.title?.trim() ||
+      (session
+        ? humanSessionTitle(session, appStore.sessionTitle(session))
+        : tab.label || shortCwd(tab.cwd) || 'Terminal')
     : tab.kind === 'files'
       ? tab.selectedFile
         ? basenameOf(tab.selectedFile)
@@ -162,7 +208,11 @@ export function PaneLeaf({
       data-active-pane={focused ? '' : undefined}
       data-single-pane={paneCount <= 1 ? '' : undefined}
       data-pane-zoomed={zoomed ? '' : undefined}
-      onPointerDownCapture={() => !focused && appStore.focusPane(tab.id)}
+      onPointerDownCapture={() => {
+        if (focused) return
+        if (v21SessionId && v21BlockId) void appStore.focusBlock(v21SessionId, v21BlockId)
+        else appStore.focusPane(tab.id)
+      }}
       className={cn(
         'group/pane relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden',
         mobile ? 'bg-background rounded-none border-0' : 'bg-transparent',
@@ -302,6 +352,36 @@ export function PaneLeaf({
               {title}
             </span>
 
+            {isTerminal && oscStatusLabel && (
+              <span
+                className={cn(
+                  'hidden shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium sm:inline-flex',
+                  v21ActivityState === 'blocked'
+                    ? 'bg-[var(--st-waiting-bg)] text-[var(--st-waiting)]'
+                    : v21ActivityState === 'error'
+                      ? 'bg-[var(--st-dead-bg)] text-[var(--st-dead)]'
+                      : v21ActivityState === 'done'
+                        ? 'bg-[var(--st-done-bg)] text-[var(--st-done)]'
+                        : 'bg-[var(--st-busy-bg)] text-[var(--st-busy)]',
+                )}
+              >
+                <span>{oscStatusLabel}</span>
+                {progressValue !== null && <span className="font-mono tabular-nums">{progressValue}%</span>}
+              </span>
+            )}
+
+            {isTerminal && !oscStatusLabel && (progressValue !== null || progressIndeterminate) && (
+              <span className="bg-foreground/[0.07] text-muted-foreground hidden shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums sm:inline-flex">
+                {progressValue !== null ? `${progressValue}%` : '…'}
+              </span>
+            )}
+
+            {isTerminal && typeof exitCode === 'number' && exitCode !== 0 && (
+              <span className="bg-[var(--bad-bg)] text-[var(--bad)] hidden shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums sm:inline-flex">
+                exit {exitCode}
+              </span>
+            )}
+
             {isEphemeral ? (
               <span className="ml-1 hidden shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-300/90 xl:inline-flex">
                 <span>临时终端</span>
@@ -316,7 +396,7 @@ export function PaneLeaf({
             ) : null}
           </div>
 
-          {/* Right ghost controls */}
+          {/* Right ghost controls — Rex's 5 pane controls inside Antigravity Onyx chrome */}
           <div className="flex shrink-0 items-center gap-0.5" data-pane-layout-controls="">
             {isTerminal && session && (
               <button
@@ -344,41 +424,77 @@ export function PaneLeaf({
 
             <button
               type="button"
-              onClick={() =>
-                void appStore.launchTerminal({
-                  node_ip: nodeIp || undefined,
-                  cwd: liveCwd || '~',
-                  split: 'down',
-                })
-              }
-              title="向下分屏 (⌘⇧\)"
-              aria-label="向下分屏"
-              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
-            >
-              <SplitDownSvg className="size-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                void appStore.launchTerminal({
-                  node_ip: nodeIp || undefined,
-                  cwd: liveCwd || '~',
-                  split: 'right',
-                })
-              }
-              title="向右分屏 (⌘\)"
+              onClick={() => {
+                if (v21SessionId && v21BlockId) {
+                  void appStore.splitPane('horizontal', v21BlockId, { cwd: liveCwd || undefined })
+                } else {
+                  void appStore.launchTerminal({
+                    node_ip: nodeIp || undefined,
+                    cwd: liveCwd || '~',
+                    split: 'right',
+                  })
+                }
+              }}
+              title="向右分屏 (⌘D)"
               aria-label="向右分屏"
               className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
             >
               <SplitRightSvg className="size-4" />
             </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                if (v21SessionId && v21BlockId) {
+                  void appStore.splitPane('vertical', v21BlockId, { cwd: liveCwd || undefined })
+                } else {
+                  void appStore.launchTerminal({
+                    node_ip: nodeIp || undefined,
+                    cwd: liveCwd || '~',
+                    split: 'down',
+                  })
+                }
+              }}
+              title="向下分屏 (⇧⌘D)"
+              aria-label="向下分屏"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+            >
+              <SplitDownSvg className="size-4" />
+            </button>
+
+            {v21SessionId && v21BlockId && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (v21LayerKind === 'floating') {
+                    void appStore.unfloatBlock(v21SessionId, v21BlockId)
+                  } else {
+                    void appStore.floatBlock(v21SessionId, v21BlockId)
+                  }
+                }}
+                title={v21LayerKind === 'floating' ? '取消浮动并停靠' : '浮动为独立窗口'}
+                aria-label={v21LayerKind === 'floating' ? '取消浮动' : '浮动窗口'}
+                className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground flex size-7 items-center justify-center rounded-full transition-colors"
+              >
+                {v21LayerKind === 'floating' ? (
+                  <LayoutPanelLeft className="size-3.5" />
+                ) : (
+                  <PictureInPicture2 className="size-3.5" />
+                )}
+              </button>
+            )}
+
             {(paneCount > 1 || zoomed) && (
               <button
                 type="button"
-                onClick={() => appStore.toggleZoomPane(tab.id)}
-                title={zoomed ? '还原分屏' : '最大化面板'}
+                onClick={() => {
+                  if (v21SessionId && v21BlockId) {
+                    void appStore.toggleZoomBlock(v21SessionId, v21BlockId)
+                  } else {
+                    appStore.toggleZoomPane(tab.id)
+                  }
+                }}
+                title={zoomed ? '还原分屏 (⇧⌘↩)' : '最大化面板 (⇧⌘↩)'}
                 aria-label={zoomed ? '还原分屏' : '最大化面板'}
                 className={cn(
                   'flex size-7 items-center justify-center rounded-full transition-colors',
@@ -393,8 +509,14 @@ export function PaneLeaf({
 
             <button
               type="button"
-              onClick={() => appStore.closePane(tab.id)}
-              title="关闭面板"
+              onClick={() => {
+                if (v21SessionId && v21BlockId) {
+                  void appStore.closeBlock(v21SessionId, v21BlockId, true)
+                } else {
+                  appStore.closePane(tab.id)
+                }
+              }}
+              title="关闭面板 (⌘W)"
               aria-label="关闭面板"
               className="text-muted-foreground hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] flex size-7 items-center justify-center rounded-full transition-colors"
             >
@@ -418,6 +540,7 @@ export function PaneLeaf({
             <TerminalPane
               nodeIp={tab.node_ip}
               name={tab.name}
+              blockId={v21BlockId || tab.entity_id}
               cwd={liveCwd}
               paneId={tab.id}
               focused={focused}

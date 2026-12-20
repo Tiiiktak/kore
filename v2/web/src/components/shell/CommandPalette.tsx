@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AppWindow,
   Columns2,
   FolderOpen,
+  History,
   LayoutGrid,
+  Link2,
   Maximize2,
   Moon,
+  PictureInPicture2,
   Plus,
+  RotateCcw,
   Rows2,
   Scale,
   Search,
@@ -13,7 +18,9 @@ import {
   Settings,
   Sun,
   Terminal,
+  X,
 } from 'lucide-react'
+import { findBlockLocation, getActiveSessionView, getActiveWindowView } from '@/core/objectModel'
 import { appStore, useAppStore } from '@/core/store'
 import { cn } from '@/core/utils'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
@@ -28,7 +35,7 @@ import {
 
 interface PaletteItem {
   id: string
-  group: '会话' | '操作' | '服务器'
+  group: '窗口' | '会话' | '操作' | '服务器'
   title: string
   subtitle?: string
   keywords: string
@@ -41,11 +48,13 @@ export function CommandPalette({
   open,
   onClose,
   onOpenHosts,
+  onOpenPair,
   onOpenSettings,
 }: {
   open: boolean
   onClose: () => void
   onOpenHosts: () => void
+  onOpenPair?: () => void
   onOpenSettings: () => void
 }) {
   const snap = useAppStore()
@@ -83,6 +92,29 @@ export function CommandPalette({
     const after = (fn: () => void) => () => {
       fn()
       onClose()
+    }
+
+    const activeV21Session = getActiveSessionView(snap.model)
+    const activeV21Window = getActiveWindowView(snap.model)
+    const activeV21BlockId = activeV21Window?.focused_block_id ?? null
+    const activeBlockLoc = activeV21BlockId ? findBlockLocation(snap.model, activeV21BlockId) : null
+
+    // v2.1 Windows (Tabs) across sessions
+    for (const summary of snap.model.sessions) {
+      const view = snap.model.views[summary.session_id]
+      if (!view) continue
+      view.windows.forEach((win, idx) => {
+        const label = win.label?.trim() || `窗口 ${idx + 1}`
+        items.push({
+          id: `win:${summary.session_id}:${win.window_id}`,
+          group: '窗口',
+          title: label,
+          subtitle: `${summary.label || 'default'} · ${win.layers.reduce((n, l) => n + l.blocks.length, 0)} 面板`,
+          keywords: `window tab 窗口 ${label} ${summary.label} ${win.window_id}`,
+          icon: <AppWindow className="size-4 text-[var(--claude)]" />,
+          run: after(() => void appStore.focusWindow(summary.session_id, win.window_id)),
+        })
+      })
     }
 
     for (const s of sessions) {
@@ -137,12 +169,115 @@ export function CommandPalette({
     }
 
     const actions: Array<Omit<PaletteItem, 'group'>> = [
-      { id: 'split-r', title: '向右分屏', subtitle: '在当前目录新建右侧终端', keywords: 'split right 向右分屏', shortcut: '⌘\\', icon: <Columns2 className="size-4 text-muted-foreground" />, run: after(() => void appStore.launchTerminal({ node_ip: activeNodeIp || undefined, cwd: activeCwd, split: 'right' })) },
-      { id: 'split-d', title: '向下分屏', subtitle: '在当前目录新建下方终端', keywords: 'split down 向下分屏', shortcut: '⌘⇧\\', icon: <Rows2 className="size-4 text-muted-foreground" />, run: after(() => void appStore.launchTerminal({ node_ip: activeNodeIp || undefined, cwd: activeCwd, split: 'down' })) },
-      { id: 'zoom', title: '切换面板最大化', keywords: 'zoom maximize 最大化', icon: <Maximize2 className="size-4 text-muted-foreground" />, run: after(() => appStore.toggleZoomPane()) },
+      {
+        id: 'new-window',
+        title: '新建窗口 (Tab)',
+        subtitle: '在当前会话创建新窗口',
+        keywords: 'new window tab 新建窗口',
+        shortcut: '⌘T',
+        icon: <AppWindow className="size-4 text-[var(--claude)]" />,
+        run: after(() => void appStore.createWindow({ cwd: activeCwd })),
+      },
+      {
+        id: 'new-session',
+        title: '新建会话 (Session)',
+        subtitle: '创建新的独立工作会话',
+        keywords: 'new session workspace 新建会话',
+        icon: <Plus className="size-4 text-[var(--claude)]" />,
+        run: after(() => void appStore.createSession({ cwd: activeCwd })),
+      },
+      {
+        id: 'split-r',
+        title: '向右分屏',
+        subtitle: '在当前目录新建右侧终端',
+        keywords: 'split right horizontal 向右分屏',
+        shortcut: '⌘D',
+        icon: <Columns2 className="size-4 text-muted-foreground" />,
+        run: after(() =>
+          activeV21Session && activeV21BlockId
+            ? void appStore.splitPane('horizontal', activeV21BlockId, { cwd: activeCwd })
+            : void appStore.launchTerminal({ node_ip: activeNodeIp || undefined, cwd: activeCwd, split: 'right' }),
+        ),
+      },
+      {
+        id: 'split-d',
+        title: '向下分屏',
+        subtitle: '在当前目录新建下方终端',
+        keywords: 'split down vertical 向下分屏',
+        shortcut: '⇧⌘D',
+        icon: <Rows2 className="size-4 text-muted-foreground" />,
+        run: after(() =>
+          activeV21Session && activeV21BlockId
+            ? void appStore.splitPane('vertical', activeV21BlockId, { cwd: activeCwd })
+            : void appStore.launchTerminal({ node_ip: activeNodeIp || undefined, cwd: activeCwd, split: 'down' }),
+        ),
+      },
+      ...(activeV21Session && activeV21BlockId
+        ? [
+            {
+              id: 'float-toggle',
+              title: activeBlockLoc?.layerKind === 'floating' ? '停靠当前浮动面板' : '将当前面板设为浮动窗',
+              keywords: 'float unfloat layer 浮动 停靠',
+              icon: <PictureInPicture2 className="size-4 text-muted-foreground" />,
+              run: after(() =>
+                activeBlockLoc?.layerKind === 'floating'
+                  ? void appStore.unfloatBlock(activeV21Session.session_id, activeV21BlockId)
+                  : void appStore.floatBlock(activeV21Session.session_id, activeV21BlockId),
+              ),
+            },
+            {
+              id: 'close-pane',
+              title: '关闭当前面板（可撤销）',
+              keywords: 'close pane block 关闭面板',
+              shortcut: '⌘W',
+              icon: <X className="size-4 text-muted-foreground" />,
+              run: after(() => void appStore.closeBlock(activeV21Session.session_id, activeV21BlockId, true)),
+            },
+          ]
+        : []),
+      {
+        id: 'zoom',
+        title: '切换面板最大化',
+        keywords: 'zoom maximize 最大化',
+        shortcut: '⇧⌘↩',
+        icon: <Maximize2 className="size-4 text-muted-foreground" />,
+        run: after(() => void appStore.toggleZoomBlock()),
+      },
+      {
+        id: 'undo-close',
+        title: '撤销上次关闭',
+        subtitle: '恢复最近关闭的面板、窗口或会话',
+        keywords: 'undo close restore 撤销关闭',
+        shortcut: '⇧⌘Z',
+        icon: <RotateCcw className="size-4 text-[var(--claude)]" />,
+        run: after(() => void appStore.undoClose()),
+      },
+      {
+        id: 'focus-prev',
+        title: '返回上一个聚焦面板',
+        keywords: 'focus history back previous 返回',
+        shortcut: '⌥←',
+        icon: <History className="size-4 text-muted-foreground" />,
+        run: after(() => void appStore.focusHistoryBack()),
+      },
       { id: 'balance', title: '均分所有分屏', keywords: 'balance splits reset 均分分屏', icon: <Scale className="size-4 text-muted-foreground" />, run: after(() => appStore.balanceSplits()) },
       { id: 'overview', title: '打开集群总览', keywords: 'overview cluster 总览', icon: <LayoutGrid className="size-4 text-muted-foreground" />, run: after(() => appStore.setMainView('overview')) },
       { id: 'files', title: '打开文件浏览器', subtitle: activeNodeIp ? `${appStore.nodeLabel(activeNodeIp)} · ${shortCwd(activeCwd)}` : undefined, keywords: 'files fs 文件', icon: <FolderOpen className="size-4 text-muted-foreground" />, run: after(() => activeNodeIp && appStore.openFiles(activeNodeIp, activeCwd)) },
+      ...(onOpenPair
+        ? [
+            {
+              id: 'pair-host',
+              title: '通过 kore://pair 配对新主机',
+              subtitle: '粘贴配对 URI 快速接入服务器',
+              keywords: 'pair uri connect host 配对 主机',
+              icon: <Link2 className="size-4 text-[var(--claude)]" />,
+              run: () => {
+                onClose()
+                onOpenPair()
+              },
+            },
+          ]
+        : []),
       { id: 'hosts', title: '管理节点与端口转发', subtitle: 'Peers / Tunnels / Relay / 通知', keywords: 'hosts peers tunnels relay 节点 端口转发', icon: <Server className="size-4 text-muted-foreground" />, run: () => { onClose(); onOpenHosts() } },
       { id: 'settings', title: '打开设置', keywords: 'settings config 设置', icon: <Settings className="size-4 text-muted-foreground" />, run: () => { onClose(); onOpenSettings() } },
       { id: 'theme', title: snap.prefs.theme === 'dark' ? '切换为浅色主题' : '切换为深色主题', keywords: 'theme dark light 主题 浅色 深色', icon: snap.prefs.theme === 'dark' ? <Sun className="size-4 text-[var(--warn)]" /> : <Moon className="size-4 text-[var(--info)]" />, run: after(() => appStore.setPrefs({ theme: snap.prefs.theme === 'dark' ? 'light' : 'dark' })) },
@@ -162,7 +297,7 @@ export function CommandPalette({
       })
     }
     return items
-  }, [snap.roster?.sessions, snap.roster?.nodes, snap.profiles, snap.activeProfileId, snap.prefs.defaultCwd, snap.prefs.theme, activeNodeIp, activeCwd, onClose, onOpenHosts, onOpenSettings])
+  }, [snap.model, snap.roster?.sessions, snap.roster?.nodes, snap.profiles, snap.activeProfileId, snap.prefs.defaultCwd, snap.prefs.theme, activeNodeIp, activeCwd, onClose, onOpenHosts, onOpenPair, onOpenSettings])
 
   const filtered = useMemo(() => {
     const q = query.trim()

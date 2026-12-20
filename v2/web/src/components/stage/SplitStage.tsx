@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { getActiveSessionView, getActiveWindowView } from '@/core/objectModel'
 import { appStore, useAppStore } from '@/core/store'
 import type { ActivityRecord, PaneTab, SessionBlock, UiSplitNode, Workspace } from '@/core/types'
 import { cn, collectPaneIds } from '@/core/utils'
 import { basenameOf, humanSessionTitle } from '@/components/shell/helpers'
 import { PaneLeaf } from '@/components/stage/PaneLeaf'
 import { SplitPaneLanding } from '@/components/stage/SplitPaneLanding'
+import { V21WindowStage } from '@/components/stage/V21WindowStage'
 
 const MAX_MOUNTED_WORKSPACES = 6
 
@@ -64,7 +66,20 @@ export function SplitStage({
 
   const multiHost = (snap.roster?.nodes ?? []).length > 1
   const activeWs = snap.workspaces.find((w) => w.id === snap.activeWorkspaceId)
-  const hasActivePanes = Boolean(activeWs && Object.keys(activeWs.panes).length > 0)
+  const activeLocalFocused = activeWs ? activeWs.panes[activeWs.focusedPaneId] : null
+  const activeIsLocalUtility = Boolean(
+    activeLocalFocused && (activeLocalFocused.kind === 'files' || activeLocalFocused.kind === 'browser'),
+  )
+  const activeV21Session = getActiveSessionView(snap.model)
+  const activeV21Window = getActiveWindowView(snap.model)
+  const useV21Stage = Boolean(
+    !mobile &&
+      snap.mainView === 'workspace' &&
+      !activeIsLocalUtility &&
+      activeV21Session &&
+      activeV21Window,
+  )
+  const hasActivePanes = Boolean(activeWs && Object.keys(activeWs.panes).length > 0) || useV21Stage
 
   const mountedWorkspaces = useMemo(() => {
     const byId = new Map(snap.workspaces.map((w) => [w.id, w]))
@@ -169,41 +184,60 @@ export function SplitStage({
       <div className="relative flex size-full flex-col">
         {!hasActivePanes && <SplitPaneLanding mobile={false} reserveLeftSpacer={!sidebarOpen} />}
 
-        {mountedWorkspaces.map((ws) => {
-          const isActiveWs = ws.id === snap.activeWorkspaceId && snap.mainView === 'workspace'
-          const paneCount = Object.keys(ws.panes).length
-          const topLeftId = ws.zoomedPaneId || findTopLeftPaneId(ws.root)
-          return (
-            <div
-              key={ws.id}
-              aria-hidden={!isActiveWs}
-              className={cn(
-                'absolute inset-0 flex min-h-0 min-w-0',
-                isActiveWs ? 'visible z-10' : 'pointer-events-none invisible z-0',
-              )}
-            >
-              <SplitNodeView
-                node={ws.root}
-                ws={ws}
-                isActiveWs={isActiveWs}
-                paneCount={paneCount}
-                topLeftPaneId={topLeftId}
-                sidebarOpen={sidebarOpen}
-                inLowerSplit={false}
-                multiHost={multiHost}
-                sessionMap={sessionMap}
-                activityMap={activityMap}
-                reloadKeys={reloadKeys}
-                draggingId={draggingId}
-                onDraggingChange={setDraggingId}
-                onReload={bumpReload}
-                onOpenShare={onOpenShare}
-                renderFiles={renderFiles}
-                renderBrowser={renderBrowser}
-              />
-            </div>
-          )
-        })}
+        {useV21Stage && activeV21Session && activeV21Window ? (
+          <V21WindowStage
+            key={`${activeV21Session.session_id}:${activeV21Window.window_id}`}
+            sessionId={activeV21Session.session_id}
+            windowView={activeV21Window}
+            sidebarOpen={sidebarOpen}
+            multiHost={multiHost}
+            sessionMap={sessionMap}
+            activityMap={activityMap}
+            blockMetaMap={snap.model.blockMeta}
+            undoBanner={snap.model.undoCloseBanner}
+            reloadKeys={reloadKeys}
+            onReload={bumpReload}
+            onOpenShare={onOpenShare}
+            renderFiles={renderFiles}
+            renderBrowser={renderBrowser}
+          />
+        ) : (
+          mountedWorkspaces.map((ws) => {
+            const isActiveWs = ws.id === snap.activeWorkspaceId && snap.mainView === 'workspace'
+            const paneCount = Object.keys(ws.panes).length
+            const topLeftId = ws.zoomedPaneId || findTopLeftPaneId(ws.root)
+            return (
+              <div
+                key={ws.id}
+                aria-hidden={!isActiveWs}
+                className={cn(
+                  'absolute inset-0 flex min-h-0 min-w-0',
+                  isActiveWs ? 'visible z-10' : 'pointer-events-none invisible z-0',
+                )}
+              >
+                <SplitNodeView
+                  node={ws.root}
+                  ws={ws}
+                  isActiveWs={isActiveWs}
+                  paneCount={paneCount}
+                  topLeftPaneId={topLeftId}
+                  sidebarOpen={sidebarOpen}
+                  inLowerSplit={false}
+                  multiHost={multiHost}
+                  sessionMap={sessionMap}
+                  activityMap={activityMap}
+                  reloadKeys={reloadKeys}
+                  draggingId={draggingId}
+                  onDraggingChange={setDraggingId}
+                  onReload={bumpReload}
+                  onOpenShare={onOpenShare}
+                  renderFiles={renderFiles}
+                  renderBrowser={renderBrowser}
+                />
+              </div>
+            )
+          })
+        )}
       </div>
     </div>
   )

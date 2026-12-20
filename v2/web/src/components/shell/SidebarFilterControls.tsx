@@ -13,13 +13,15 @@ export function SidebarFilterControls({
   unreachable,
   totalSessions,
   defaultNodeIp,
+  activityBadge = 0,
 }: {
-  groupBy: 'project' | 'node'
+  groupBy: 'workspace' | 'activity' | 'project' | 'node'
   nodeFilter: string | null
   nodes: HostNode[]
   unreachable: Set<string>
   totalSessions: number
   defaultNodeIp: string
+  activityBadge?: number
 }) {
   const [nodeMenuOpen, setNodeMenuOpen] = useState(false)
   const [addProjOpen, setAddProjOpen] = useState(false)
@@ -55,22 +57,28 @@ export function SidebarFilterControls({
           aria-label="侧栏分组方式"
           className="inline-flex h-[26px] items-center rounded-full bg-foreground/[0.055] p-[2px] text-[11.5px] ring-1 ring-foreground/[0.06] dark:bg-white/[0.055] dark:ring-white/[0.07]"
         >
-          {(['project', 'node'] as const).map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              aria-pressed={groupBy === mode}
-              onClick={() => appStore.setPrefs({ sidebarGroupBy: mode })}
-              className={cn(
-                'inline-flex h-[22px] items-center rounded-full px-2.5 transition-all duration-150',
-                groupBy === mode
-                  ? 'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
-                  : 'text-muted-foreground/80 hover:text-foreground',
-              )}
-            >
-              {mode === 'project' ? '按项目' : '按机器'}
-            </button>
-          ))}
+          {(['workspace', 'activity', 'project'] as const).map((mode) => {
+            const active = groupBy === mode || (mode === 'project' && groupBy === 'node')
+            return (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={active}
+                onClick={() => appStore.setPrefs({ sidebarGroupBy: mode })}
+                className={cn(
+                  'inline-flex h-[22px] items-center gap-1 rounded-full px-2 transition-all duration-150',
+                  active
+                    ? 'bg-background text-foreground font-medium shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-white/[0.13] dark:text-zinc-50 dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)]'
+                    : 'text-muted-foreground/80 hover:text-foreground',
+                )}
+              >
+                <span>{mode === 'workspace' ? '工作区' : mode === 'activity' ? '活动' : '项目'}</span>
+                {mode === 'activity' && activityBadge > 0 && (
+                  <span className="size-1.5 rounded-full bg-[var(--st-waiting)]" aria-hidden />
+                )}
+              </button>
+            )
+          })}
         </div>
 
         <div className="flex items-center gap-0.5">

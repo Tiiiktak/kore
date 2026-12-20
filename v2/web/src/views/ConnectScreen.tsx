@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowRight, Eye, EyeOff, Loader2, Server, ShieldAlert, Trash2 } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff, Link2, Loader2, Server, ShieldAlert, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { BrandMark } from '@/components/icons/BrandMark'
+import { parsePairingUri } from '@/core/pairing'
 import { appStore, useAppStore } from '@/core/store'
 import { formatRelTime } from '@/views/viewUtils'
 
@@ -10,6 +11,7 @@ export function ConnectScreen() {
   const [baseUrl, setBaseUrl] = useState(() => window.location.origin)
   const [token, setToken] = useState('')
   const [name, setName] = useState('')
+  const [pairUri, setPairUri] = useState('')
   const [showToken, setShowToken] = useState(false)
   const [busy, setBusy] = useState(false)
   const [switchingId, setSwitchingId] = useState<string | null>(null)
@@ -17,6 +19,23 @@ export function ConnectScreen() {
 
   const sortedProfiles = [...profiles].sort((a, b) => b.lastUsedAt - a.lastUsedAt)
   const errorText = localError || authError
+
+  async function handlePairUriConnect() {
+    const parsed = parsePairingUri(pairUri)
+    if (!parsed.ok) {
+      setLocalError(parsed.error)
+      return
+    }
+    setLocalError(null)
+    setBusy(true)
+    try {
+      const res = await appStore.connectPairingUri(pairUri)
+      if (!res.ok) setLocalError(res.error || '配对连接失败')
+      else toast.success('已通过 kore://pair 连接到主机')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
@@ -86,6 +105,40 @@ export function ConnectScreen() {
               <span className="break-words">{errorText}</span>
             </div>
           )}
+
+          <div className="mb-4 rounded-xl border border-border/75 bg-background/60 p-2.5">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <Link2 className="size-3 text-[var(--claude)]" />
+              <span>快速配对 (kore://pair)</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={pairUri}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setPairUri(val)
+                  const parsed = parsePairingUri(val)
+                  if (parsed.ok) {
+                    setBaseUrl(parsed.baseUrl)
+                    if (parsed.token) setToken(parsed.token)
+                    if (parsed.label) setName(parsed.label)
+                    setLocalError(null)
+                  }
+                }}
+                placeholder="粘贴 kore://pair?... 配对 URI"
+                className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-card px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/65 outline-none focus:border-foreground/30"
+              />
+              <button
+                type="button"
+                disabled={busy || !pairUri.trim()}
+                onClick={() => void handlePairUriConnect()}
+                className="h-8 shrink-0 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-45 cursor-pointer"
+              >
+                配对
+              </button>
+            </div>
+          </div>
 
           <form onSubmit={handleSubmit} className="space-y-3.5">
             <div>
