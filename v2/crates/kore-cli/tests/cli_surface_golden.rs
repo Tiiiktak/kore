@@ -357,6 +357,11 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
             .unwrap(),
     );
     assert_eq!(rc, 0, "whoami failed: stderr={err}");
+    // The v2.1 daemon reports its control revision (`KORE_API_REVISION`).
+    let api_line = format!(
+        "api: revision {r} (supports 0 to {r})",
+        r = kore_proto::object_model::KORE_API_REVISION
+    );
     for prefix in [
         "you: ",
         "endpoint: unix://",
@@ -366,7 +371,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
         "host: ",
         "started: ",
         "version: ",
-        "api: revision 31 (supports 0 to 31)",
+        api_line.as_str(),
         "exit-empty: false",
         "sessions: ",
         "tailscale: disabled",
