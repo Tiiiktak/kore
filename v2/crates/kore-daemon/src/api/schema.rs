@@ -1067,6 +1067,21 @@ fn terminal_method_spec(name: &str) -> BlockMethodSpec {
             )),
             actions: Vec::new(),
         },
+        "command_history" => BlockMethodSpec {
+            description: Some("Return the OSC 133 semantic prompt command history for this terminal block.".into()),
+            input_schema: Some(empty_obj_schema()),
+            output_schema: Some(obj_schema(
+                json!({
+                    "last_command": { "type": ["string", "null"] },
+                    "last_exit_code": { "type": ["integer", "null"] },
+                    "last_prompt_at": { "type": ["integer", "null"] },
+                    "running_command": { "type": ["string", "null"] },
+                    "history": { "type": "array", "items": { "type": "object" } }
+                }),
+                &[],
+            )),
+            actions: Vec::new(),
+        },
         "input_mode" => BlockMethodSpec {
             description: Some("Get how the terminal handles typed input (echo, canonical line mode, and signals).".into()),
             input_schema: Some(empty_obj_schema()),

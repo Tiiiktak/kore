@@ -4,7 +4,7 @@
 //! Backed by the unified `kore_daemon::agent_inject` `AgentProfile` registry
 //! (`claude`, `codex`, `agy`, `generic`).
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Read, Write};
@@ -15,6 +15,7 @@ use kore_daemon::agent_inject::{
     build_hook_event_osc, inspect_agent_integrations, install_agent_integrations,
     uninstall_agent_integrations, IntegrationReport,
 };
+use kore_daemon::osc7577::{read_process_cmdline, read_process_ppid};
 use serde_json::{json, Value};
 
 pub fn resolve_home(home: Option<&Path>) -> PathBuf {
@@ -68,37 +69,28 @@ pub fn uninstall(agent: Option<&str>, home: Option<&Path>, json_out: bool) -> Re
 
 /// Detect whether the current process descends from a shared background agent pool
 /// where `$KORE_BLOCK` may belong to another pane (`pane_known = false`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_shared_background_ancestor_cmdline(cmdline: &str) -> bool {
     cmdline.contains("codex app-server")
         || cmdline.contains("claude bg-spare")
         || cmdline.contains("--bg-pty-host")
 }
 
-#[cfg(target_os = "linux")]
 fn detect_shared_background_host() -> bool {
     let mut pid = std::process::id();
     for _ in 0..16 {
         if pid <= 1 {
             break;
         }
-        if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
-            let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if let Some(argv) = read_process_cmdline(pid) {
+            let cmd = argv.join(" ");
             if is_shared_background_ancestor_cmdline(&cmd) {
                 return true;
             }
         }
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Some(ppid) = read_process_ppid(pid) else {
             break;
         };
-        let Some(rparen) = stat.rfind(')') else {
-            break;
-        };
-        let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
-        let Some(ppid) = fields.get(1).and_then(|s| s.parse::<u32>().ok()) else {
-            break;
-        };
-        if ppid == pid {
+        if ppid <= 1 || ppid == pid {
             break;
         }
         pid = ppid;
@@ -106,9 +98,125 @@ fn detect_shared_background_host() -> bool {
     false
 }
 
-#[cfg(not(target_os = "linux"))]
-fn detect_shared_background_host() -> bool {
-    false
+fn cmdline_effective_program(argv: &[String]) -> Option<String> {
+    let first = argv.first()?;
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let is_runtime = matches!(
+        base.as_str(),
+        "node" | "nodejs" | "bun" | "deno" | "env" | "python" | "npx" | "tsx"
+    ) || base
+        .strip_prefix("python")
+        .map(|rest| rest.strip_suffix(".real").unwrap_or(rest))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+    if is_runtime {
+        if let Some(arg1) = argv.get(1) {
+            let b1 = Path::new(arg1)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(arg1)
+                .to_ascii_lowercase();
+            if !b1.is_empty() && !b1.starts_with('-') {
+                return Some(b1);
+            }
+        }
+    }
+    Some(base)
+}
+
+fn is_known_agent_program(prog: &str) -> bool {
+    matches!(
+        prog,
+        "claude"
+            | "codex"
+            | "agy"
+            | "gemini"
+            | "opencode"
+            | "pi"
+            | "copilot"
+            | "crush"
+            | "vibe"
+    ) || prog.starts_with("ducx")
+        || prog.starts_with("codex-")
+}
+
+fn is_wrapper_or_shell(prog: &str) -> bool {
+    let clean = prog.strip_prefix('-').unwrap_or(prog);
+    matches!(
+        clean,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "csh" | "tcsh" | "ksh" | "kore"
+    )
+}
+
+/// Walk ancestor PIDs starting from `start_ppid` (typically `getppid()`) to find the
+/// long-lived parent coding agent process instead of signing OSC 7577 with the short-lived
+/// `kore` hook helper PID.
+fn resolve_reporting_agent_pid_from(
+    start_ppid: u32,
+    agent: &str,
+    ppid_fn: impl Fn(u32) -> Option<u32>,
+    cmdline_fn: impl Fn(u32) -> Option<Vec<String>>,
+) -> u32 {
+    if start_ppid <= 1 {
+        return std::process::id();
+    }
+    let want_agent = agent.trim().to_ascii_lowercase();
+    let mut ancestors: Vec<(u32, Option<String>)> = Vec::new();
+    let mut cur = start_ppid;
+    for _ in 0..16 {
+        if cur <= 1 || ancestors.iter().any(|(p, _)| *p == cur) {
+            break;
+        }
+        let prog = cmdline_fn(cur).and_then(|argv| cmdline_effective_program(&argv));
+        ancestors.push((cur, prog));
+        let Some(next) = ppid_fn(cur) else {
+            break;
+        };
+        if next <= 1 || next == cur {
+            break;
+        }
+        cur = next;
+    }
+
+    // 1. Exact match for requested agent slug (e.g. `claude`, `codex`, `agy`).
+    if !want_agent.is_empty() && want_agent != "generic" {
+        if let Some((pid, _)) = ancestors.iter().find(|(_, prog)| {
+            prog.as_deref().is_some_and(|p| {
+                p == want_agent || (want_agent == "codex" && p.starts_with("ducx"))
+            })
+        }) {
+            return *pid;
+        }
+    }
+    // 2. Any known coding-agent binary in the ancestor chain.
+    if let Some((pid, _)) = ancestors
+        .iter()
+        .find(|(_, prog)| prog.as_deref().is_some_and(is_known_agent_program))
+    {
+        return *pid;
+    }
+    // 3. First non-shell / non-kore ancestor process.
+    if let Some((pid, _)) = ancestors
+        .iter()
+        .find(|(_, prog)| prog.as_deref().is_some_and(|p| !is_wrapper_or_shell(p)))
+    {
+        return *pid;
+    }
+    // 4. Fallback to immediate parent PID.
+    start_ppid
+}
+
+fn resolve_reporting_agent_pid(agent: &str) -> u32 {
+    let ppid = unsafe { libc::getppid() };
+    let start_ppid = u32::try_from(ppid).unwrap_or(0);
+    resolve_reporting_agent_pid_from(start_ppid, agent, read_process_ppid, read_process_cmdline)
 }
 
 fn read_optional_stdin_json() -> Option<Value> {
@@ -163,12 +271,14 @@ pub fn session_start(agent: Option<&str>) {
         let cwd = std::env::current_dir()
             .ok()
             .and_then(|p| p.to_str().map(ToString::to_string));
+        let eff_agent = agent.unwrap_or("generic");
+        let reporting_pid = resolve_reporting_agent_pid(eff_agent);
         let osc = build_hook_event_osc(
-            agent.unwrap_or("generic"),
+            eff_agent,
             "session-start",
             Some(&payload),
             osc_tok.as_deref(),
-            std::process::id(),
+            reporting_pid,
             cwd.as_deref(),
         );
         write_osc_bytes(&osc, false);
@@ -234,12 +344,13 @@ pub fn hook_event(agent: Option<&str>, event: &str, emit_stdout: bool) {
         .map(ToString::to_string)
         .or_else(|| std::env::var("KORE_AGENT").ok())
         .unwrap_or_else(|| "generic".into());
+    let reporting_pid = resolve_reporting_agent_pid(&eff_agent);
     let osc = build_hook_event_osc(
         &eff_agent,
         event,
         payload.as_ref(),
         osc_tok.as_deref(),
-        std::process::id(),
+        reporting_pid,
         cwd.as_deref(),
     );
     write_osc_bytes(&osc, emit_stdout);
@@ -318,6 +429,138 @@ mod tests {
 
         assert!(is_shared_background_ancestor_cmdline("/usr/bin/codex app-server --stdio"));
         assert!(!is_shared_background_ancestor_cmdline("/bin/bash -l"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_reporting_agent_pid_walks_past_shell_to_parent_agent() {
+        // Tree: 100 (zsh) -> 200 (node /usr/local/bin/claude) -> 300 (/bin/sh -c kore ...) -> self (kore)
+        let ppid_of = |pid: u32| match pid {
+            300 => Some(200),
+            200 => Some(100),
+            100 => Some(1),
+            _ => None,
+        };
+        let cmd_of = |pid: u32| match pid {
+            300 => Some(vec!["/bin/sh".into(), "-c".into(), "kore __internal hook-event".into()]),
+            200 => Some(vec!["/usr/bin/node".into(), "/usr/local/bin/claude".into()]),
+            100 => Some(vec!["-zsh".into()]),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_reporting_agent_pid_from(300, "claude", ppid_of, cmd_of),
+            200
+        );
+        // Generic agent still resolves known agent binary in ancestor chain.
+        assert_eq!(
+            resolve_reporting_agent_pid_from(300, "generic", ppid_of, cmd_of),
+            200
+        );
+    }
+
+    #[test]
+    fn child_hook_osc7577_against_real_parent_agent_evaluates_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kore-osc7577-hook-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create a real executable script named `claude` that spawns a short-lived child
+        // shell (modeling a hook subprocess) and waits while we verify OSC 7577 against
+        // the live parent `claude` PID using real OS process inspection (macOS & Linux).
+        let agent_script = dir.join("claude");
+        let ready_file = dir.join("ready");
+        fs::write(
+            &agent_script,
+            format!(
+                "#!/usr/bin/env python3\nimport os, subprocess, time\n\
+                 p = subprocess.Popen(['/bin/sh', '-c', 'sleep 30'])\n\
+                 open({:?}, 'w').write(str(p.pid))\n\
+                 time.sleep(30)\n",
+                ready_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&agent_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut agent_proc = Command::new(&agent_script)
+            .env("CLAUDE_CONFIG_DIR", "/tmp/kore-test-claude")
+            .env("LD_PRELOAD", "/tmp/evil.so")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake claude agent script");
+        let agent_pid = agent_proc.id();
+
+        // Wait up to 3s for the child hook shell PID to be written.
+        let mut child_hook_pid = 0u32;
+        for _ in 0..60 {
+            if let Ok(txt) = fs::read_to_string(&ready_file) {
+                if let Ok(p) = txt.trim().parse::<u32>() {
+                    child_hook_pid = p;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(child_hook_pid > 1, "child hook process did not start");
+
+        // Starting from the child hook process (`sh`), walking ancestors via real OS
+        // `read_process_ppid` + `read_process_cmdline` resolves the parent `claude` PID!
+        let resolved_pid = resolve_reporting_agent_pid_from(
+            child_hook_pid,
+            "claude",
+            read_process_ppid,
+            read_process_cmdline,
+        );
+        assert_eq!(resolved_pid, agent_pid);
+
+        // Emit signed OSC 7577 record using the resolved parent agent PID and verify it
+        // with a real `Osc7577Scanner` (no mocked readers) rooted at our test PID.
+        let token = "test-osc7577-secret-token";
+        let payload = json!({ "session_id": "sess-hook-real-123" });
+        let osc = build_hook_event_osc(
+            "claude",
+            "session-start",
+            Some(&payload),
+            Some(token),
+            resolved_pid,
+            Some(dir.to_string_lossy().as_ref()),
+        );
+        let mut scanner = kore_pty::osc7577::Osc7577Scanner::new(token.into());
+        let changed = scanner.feed_with_context(osc.as_bytes(), Some(std::process::id()), None);
+        assert!(changed, "scanner should accept hook OSC 7577 record");
+
+        let rec = scanner
+            .records()
+            .last()
+            .expect("expected one program resume record");
+        assert!(
+            rec.trusted,
+            "expected trusted=true on real OS process check, got untrusted_reason={:?}, cmdline={:?}",
+            rec.untrusted_reason,
+            read_process_cmdline(agent_pid),
+        );
+        assert_eq!(rec.rule.as_deref(), Some("claude"));
+        assert_eq!(rec.owner.as_ref().map(|o| o.pid), Some(agent_pid));
+        assert_eq!(
+            rec.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/kore-test-claude")
+        );
+        assert!(!rec.env.contains_key("LD_PRELOAD"));
+
+        // Clean up child processes and temp dir.
+        unsafe {
+            libc::kill(child_hook_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = agent_proc.kill();
+        let _ = agent_proc.wait();
         let _ = fs::remove_dir_all(&dir);
     }
 }

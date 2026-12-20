@@ -19,11 +19,13 @@ use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, parse_bearer};
 use kore_proto::model::{BlockInfo, BlockStatus, HostInfo};
 use kore_proto::object_model::{
-    BellPayload, BlockEntity, BlockEventPayload, BlockId, DesktopNotificationPayload, Event,
-    LastExit, LocalPty, ProgramOwner, ProgramResumeChangedPayload, ProgramStatusChangedPayload,
+    BellPayload, BlockEntity, BlockEventPayload, BlockId, ClipboardWrittenPayload,
+    DesktopNotificationPayload, Event, LastExit, ListeningPort, LocalPty, ProcessChangedPayload,
+    ProcessInfo, ProgramOwner, ProgramResumeChangedPayload, ProgramStatusChangedPayload,
     ProgramStatusRecord as V2ProgramStatusRecord, ProgramStatusRemovedPayload,
     ProgressReportPayload, PwdChangedPayload, SessionEntity, SessionEvent, SessionEventEnvelope,
-    SessionId, StoreChange, TerminalTitleResult, TERMINAL_CREATOR, TERMINAL_SHELL_FLAVOR,
+    SessionId, StoreChange, TerminalPortsResult, TerminalTitleResult, TERMINAL_CREATOR,
+    TERMINAL_SHELL_FLAVOR,
 };
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
@@ -763,11 +765,150 @@ impl DaemonState {
             }
         }
 
+        #[derive(Default)]
+        struct BlockMonitorState {
+            proc_generation: u64,
+            last_fg: Option<(i64, String)>,
+            last_ports: Vec<(u16, String, Option<i64>)>,
+            port_first_seen: HashMap<(u16, String), String>,
+        }
+
         let st = self.clone();
         let mut rx = self.pty.subscribe_global_events();
         tokio::spawn(async move {
+            let mut monitor_state: HashMap<String, BlockMonitorState> = HashMap::new();
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(1500));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate tick at t=0 so startup isn't slowed.
+            poll_tick.tick().await;
             loop {
-                match rx.recv().await {
+                tokio::select! {
+                    _ = poll_tick.tick() => {
+                        let running = st.pty.running_block_pids();
+                        let active_ids: HashSet<&str> =
+                            running.iter().map(|(id, _, _)| id.as_str()).collect();
+                        monitor_state.retain(|id, _| active_ids.contains(id.as_str()));
+                        if running.is_empty() {
+                            continue;
+                        }
+                        let probed = tokio::task::spawn_blocking(move || {
+                            let all_ports = crate::sysinfo::list_listening_ports();
+                            let mut per_block = Vec::with_capacity(running.len());
+                            for (block_id, child_pid, fg_pgid) in running {
+                                let (foreground, _child, ancestors) =
+                                    kore_pty::binder::probe_terminal_process(child_pid, fg_pgid);
+                                let mut blk_ports = Vec::new();
+                                for p in &all_ports {
+                                    if let Some(ppid) = p.pid {
+                                        if ppid == child_pid
+                                            || kore_pty::osc7577::is_pid_in_tree(ppid, child_pid)
+                                        {
+                                            blk_ports.push((
+                                                p.port,
+                                                p.bind.clone(),
+                                                Some(i64::from(ppid)),
+                                                p.process.clone(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                blk_ports.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                                per_block.push((block_id, foreground, ancestors, blk_ports));
+                            }
+                            per_block
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let now_rfc3339 = kore_proto::terminal_event::format_rfc3339_utc(unix_now());
+                        for (block_id, foreground, ancestors, blk_ports) in probed {
+                            let entry = monitor_state.entry(block_id.clone()).or_default();
+                            let cur_fg = foreground.as_ref().map(|f| (f.pid, f.name.clone()));
+                            if cur_fg != entry.last_fg {
+                                let had_prev = entry.last_fg.is_some();
+                                entry.last_fg = cur_fg;
+                                if had_prev || foreground.is_some() {
+                                    entry.proc_generation = entry.proc_generation.saturating_add(1);
+                                    if let Ok(payload) = serde_json::to_value(ProcessChangedPayload {
+                                        generation: entry.proc_generation,
+                                        foreground,
+                                        ancestors,
+                                    }) {
+                                        st.publish_terminal_block_event(
+                                            &block_id,
+                                            "process_changed",
+                                            payload,
+                                        );
+                                    }
+                                }
+                            }
+
+                            let cur_port_keys: Vec<(u16, String, Option<i64>)> = blk_ports
+                                .iter()
+                                .map(|(port, addr, pid, _)| (*port, addr.clone(), *pid))
+                                .collect();
+                            if cur_port_keys != entry.last_ports {
+                                entry.last_ports = cur_port_keys;
+                                let live_keys: HashSet<(u16, String)> = blk_ports
+                                    .iter()
+                                    .map(|(port, addr, _, _)| (*port, addr.clone()))
+                                    .collect();
+                                entry.port_first_seen.retain(|k, _| live_keys.contains(k));
+                                let mut ports_out = Vec::with_capacity(blk_ports.len());
+                                let mut proc_map: BTreeMap<i64, String> = BTreeMap::new();
+                                for (port, addr, pid, proc_name) in blk_ports {
+                                    let seen = entry
+                                        .port_first_seen
+                                        .entry((port, addr.clone()))
+                                        .or_insert_with(|| now_rfc3339.clone())
+                                        .clone();
+                                    if let Some(p) = pid {
+                                        proc_map.insert(p, proc_name);
+                                    }
+                                    ports_out.push(ListeningPort {
+                                        port,
+                                        address: addr,
+                                        protocol: "tcp".into(),
+                                        first_seen_at: seen,
+                                        pid,
+                                    });
+                                }
+                                let processes: Vec<ProcessInfo> = proc_map
+                                    .into_iter()
+                                    .map(|(pid, name)| {
+                                        u32::try_from(pid)
+                                            .ok()
+                                            .and_then(kore_pty::binder::read_process_info)
+                                            .unwrap_or(ProcessInfo {
+                                                pid,
+                                                user_id: 0,
+                                                name,
+                                                user: None,
+                                                path: None,
+                                                invoked_path: None,
+                                                argv0: None,
+                                                cwd: None,
+                                                script: None,
+                                            })
+                                    })
+                                    .collect();
+                                if let Ok(payload) = serde_json::to_value(TerminalPortsResult {
+                                    status: "ok".into(),
+                                    ports: ports_out,
+                                    processes,
+                                    truncated: None,
+                                    id: None,
+                                }) {
+                                    st.publish_terminal_block_event(
+                                        &block_id,
+                                        "ports_changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ev = rx.recv() => match ev {
                     Ok(kore_pty::GlobalBlockEvent::ProgramStatusChanged {
                         block_id,
                         block_name,
@@ -1007,6 +1148,37 @@ impl DaemonState {
                             exit_code,
                             error: error.clone(),
                         };
+                        if let Some(mut ms) = monitor_state.remove(&block_id) {
+                            if ms.last_fg.is_some() {
+                                ms.proc_generation = ms.proc_generation.saturating_add(1);
+                                if let Ok(payload) = serde_json::to_value(ProcessChangedPayload {
+                                    generation: ms.proc_generation,
+                                    foreground: None,
+                                    ancestors: Vec::new(),
+                                }) {
+                                    st.publish_terminal_block_event(
+                                        &block_id,
+                                        "process_changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                            if !ms.last_ports.is_empty() {
+                                if let Ok(payload) = serde_json::to_value(TerminalPortsResult {
+                                    status: "ok".into(),
+                                    ports: Vec::new(),
+                                    processes: Vec::new(),
+                                    truncated: None,
+                                    id: None,
+                                }) {
+                                    st.publish_terminal_block_event(
+                                        &block_id,
+                                        "ports_changed",
+                                        payload,
+                                    );
+                                }
+                            }
+                        }
                         if let Ok(payload) = serde_json::to_value(&last_exit) {
                             st.publish_terminal_block_event(&block_id, "child_exited", payload);
                         }
@@ -1082,32 +1254,26 @@ impl DaemonState {
                     Ok(kore_pty::GlobalBlockEvent::ClipboardWritten {
                         block_id,
                         id,
-                        selection,
+                        selection: _,
                         data,
                         total,
                     }) => {
-                        let preview = if data.len() <= 64 * 1024 {
-                            data
-                        } else {
-                            let mut end = 64 * 1024;
-                            while end > 0 && !data.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            data[..end].to_string()
-                        };
-                        st.publish_terminal_block_event(
-                            &block_id,
-                            "clipboard_written",
-                            serde_json::json!({
-                                "id": id,
-                                "selection": selection,
-                                "data": preview,
-                                "total": total,
-                            }),
-                        );
+                        let text = (!data.is_empty() && data.len() <= 64 * 1024).then_some(data);
+                        if let Ok(payload) = serde_json::to_value(ClipboardWrittenPayload {
+                            text,
+                            id: Some(id),
+                            bytes: Some(total),
+                        }) {
+                            st.publish_terminal_block_event(
+                                &block_id,
+                                "clipboard_written",
+                                payload,
+                            );
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             }
         })

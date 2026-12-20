@@ -130,6 +130,7 @@ impl PtyManager {
                                 let prev_title = blk.vt.title().to_string();
                                 let prev_cwd = blk.vt.cwd().to_string();
                                 let saw_bell = blk.bell_scanner.feed(&bytes);
+                                blk.command_history.feed(&bytes);
                                 blk.vt.feed(&bytes);
                                 let seq = blk.ring.push(&bytes);
                                 blk.info.seq = seq;

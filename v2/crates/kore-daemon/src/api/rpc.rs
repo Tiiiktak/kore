@@ -2503,6 +2503,16 @@ async fn handle_terminal_method(
                 }
             },
         },
+        "command_history" => match parse_payload::<Empty>(args.as_ref()) {
+            Err(e) => Err(e),
+            Ok(_) => match st.pty.command_history(block_id.as_str()) {
+                Some(snap) => to_json(snap),
+                None => Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("block not found: {block_id}"),
+                )),
+            },
+        },
         "set_theme" => (|| {
             let obj = match args.as_ref() {
                 None | Some(Value::Null) => serde_json::Map::new(),
@@ -4977,9 +4987,20 @@ fn dispatch_readonly_or_runtime(
                 ));
             };
             let api = is_terminal_creator(&b.creator_name).then(terminal_block_api);
+            let command_history = st
+                .pty
+                .command_history(b.block_id.as_str())
+                .filter(|h| {
+                    h.last_prompt_at.is_some()
+                        || h.last_command.is_some()
+                        || h.running_command.is_some()
+                        || !h.history.is_empty()
+                })
+                .and_then(|h| serde_json::to_value(h).ok());
             to_json(DescribeBlockResponse {
                 block: block_entity_to_listing(st, store, b),
                 api,
+                command_history,
             })
         }
         "session.list_clients" => {

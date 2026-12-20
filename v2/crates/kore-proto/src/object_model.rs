@@ -2870,6 +2870,8 @@ pub struct DescribeBlockResponse {
     pub block: BlockListing,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<BlockApi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_history: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5676,6 +5678,7 @@ pub const TERMINAL_METHODS: &[&str] = &[
     "blob_read",
     "clear",
     "clipboard_read",
+    "command_history",
     "download_begin",
     "format",
     "input_mode",

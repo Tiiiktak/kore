@@ -28,13 +28,14 @@ use crate::shim::{
 };
 use crate::store::VtStore;
 pub use crate::types::{
-    BlockAttach, BlockEvent, ClipboardEntry, CreateBlockOpts, GlobalBlockEvent,
+    BlockAttach, BlockEvent, ClipboardEntry, CommandHistoryEntry, CommandHistorySnapshot,
+    CreateBlockOpts, GlobalBlockEvent,
 };
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
     default_shell_cmd, resolve_cwd, sock_path_for, unix_now, BellScanner, ClipboardRing,
-    ManagedBlock, Osc52Scanner, ResizeLease, ServerEnv, ShimCtrl, ShimInput, DEFAULT_RING_BYTES,
-    DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
+    ManagedBlock, Osc133CommandTracker, Osc52Scanner, ResizeLease, ServerEnv, ShimCtrl, ShimInput,
+    DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
 };
 
 /// Send a geometry change to a block's shim. While input is backpressured on
@@ -405,6 +406,7 @@ impl PtyManager {
             bell_scanner: BellScanner::default(),
             osc52: Osc52Scanner::default(),
             clipboard: ClipboardRing::default(),
+            command_history: Osc133CommandTracker::default(),
         };
         let initial_cp = if !opts.ephemeral {
             Some(Self::build_checkpoint(&blk))
@@ -1357,6 +1359,27 @@ impl PtyManager {
             }
         }
         Ok((reaped_ptys, deleted_checkpoints))
+    }
+
+    /// Return the OSC 133 command history snapshot for a local block.
+    pub fn command_history(&self, block_id: &str) -> Option<CommandHistorySnapshot> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(block_id).map(|blk| blk.command_history.snapshot())
+    }
+
+    /// Snapshot `(block_id, child_pid, fg_pgid)` for all currently running local blocks
+    /// so background monitors can probe foreground processes and listening ports outside locks.
+    pub fn running_block_pids(&self) -> Vec<(String, u32, u32)> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter_map(|(id, blk)| {
+                if blk.info.status == BlockStatus::Running {
+                    blk.info.pid.map(|pid| (id.clone(), pid, blk.fg_pgid))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 

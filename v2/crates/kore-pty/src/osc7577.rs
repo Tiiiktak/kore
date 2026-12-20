@@ -316,7 +316,7 @@ fn is_valid_flag_value(val: &str) -> bool {
     !val.is_empty() && !val.starts_with('-') && !val.chars().any(char::is_control)
 }
 
-/// Read `/proc/<pid>/cmdline` (NUL-separated argv) on Linux.
+/// Read the process argv (`cmdline`) on Linux (`/proc/<pid>/cmdline`) or macOS (`KERN_PROCARGS2`).
 pub fn read_process_cmdline(pid: u32) -> Option<Vec<String>> {
     if pid == 0 {
         return None;
@@ -335,13 +335,17 @@ pub fn read_process_cmdline(pid: u32) -> Option<Vec<String>> {
             Some(parts)
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_procargs2(pid).map(|(argv, _)| argv)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
-/// Read `/proc/<pid>/environ` (NUL-separated `K=V` entries) on Linux.
+/// Read the process environment (`K=V` map) on Linux (`/proc/<pid>/environ`) or macOS (`KERN_PROCARGS2`).
 pub fn read_process_environ(pid: u32) -> Option<BTreeMap<String, String>> {
     if pid == 0 {
         return None;
@@ -363,17 +367,47 @@ pub fn read_process_environ(pid: u32) -> Option<BTreeMap<String, String>> {
         }
         Some(map)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_procargs2(pid).map(|(_, env)| env)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Read the parent PID (`ppid`) of `pid` on Linux (`/proc/<pid>/stat`) or macOS (`PROC_PIDTBSDINFO`).
+pub fn read_process_ppid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let rest = stat.get(rparen + 2..)?;
+        rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_ppid(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
 fn is_script_interpreter(base: &str) -> bool {
-    if matches!(base, "node" | "nodejs" | "bun" | "deno" | "env" | "python") {
+    let lower = base.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "node" | "nodejs" | "bun" | "deno" | "env" | "python"
+    ) {
         return true;
     }
-    if let Some(rest) = base.strip_prefix("python") {
+    if let Some(rest) = lower.strip_prefix("python") {
         let trimmed = rest.strip_suffix(".real").unwrap_or(rest);
         if !trimmed.is_empty()
             && trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit())
@@ -542,7 +576,7 @@ pub fn evaluate_trust_rule_with_cmdline(
     Ok((rule.name, rebuilt, filtered_env))
 }
 
-/// Read `/proc/<pid>/comm` on Linux to populate `ProcessOwner`.
+/// Read process owner (`ProcessOwner { pid, name }`) on Linux (`/proc/<pid>/comm`) or macOS (`libproc`).
 pub fn read_process_owner(pid: u32) -> Option<ProcessOwner> {
     if pid == 0 {
         return None;
@@ -555,7 +589,11 @@ pub fn read_process_owner(pid: u32) -> Option<ProcessOwner> {
             .unwrap_or_default();
         Some(ProcessOwner { pid, name: comm })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::read_owner(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Some(ProcessOwner {
             pid,
@@ -564,8 +602,8 @@ pub fn read_process_owner(pid: u32) -> Option<ProcessOwner> {
     }
 }
 
-/// Verify on Linux that `pid` is `root_pid` or a descendant of `root_pid` by
-/// walking `/proc/<pid>/stat` parent PIDs (bounded to 64 hops).
+/// Verify on Linux and macOS that `pid` is `root_pid` or a descendant of `root_pid`
+/// by walking parent PIDs (bounded to 64 hops).
 pub fn is_pid_in_tree(pid: u32, root_pid: u32) -> bool {
     if pid == 0 || root_pid == 0 {
         return false;
@@ -577,19 +615,9 @@ pub fn is_pid_in_tree(pid: u32, root_pid: u32) -> bool {
     {
         let mut cur = pid;
         for _ in 0..64 {
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+            let Some(ppid) = read_process_ppid(cur) else {
                 return false;
             };
-            let Some(rparen) = stat.rfind(')') else {
-                return false;
-            };
-            let rest = stat.get(rparen + 2..).unwrap_or("");
-            // Fields after ") ": state ppid ...
-            let ppid: u32 = rest
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
             if ppid == 0 || ppid == cur {
                 return false;
             }
@@ -600,10 +628,14 @@ pub fn is_pid_in_tree(pid: u32, root_pid: u32) -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_proc::is_pid_in_tree(pid, root_pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (pid, root_pid);
-        true
+        false
     }
 }
 
@@ -1372,5 +1404,38 @@ mod tests {
         assert!(!forged.trusted);
         assert_eq!(forged.untrusted_reason.as_deref(), Some("invalid_mac"));
         assert_eq!(sc.chosen_trusted().unwrap().id, "c1");
+    }
+
+    #[test]
+    fn native_os_process_inspection_and_tree_walk_work() {
+        let my_pid = std::process::id();
+        let cmdline = read_process_cmdline(my_pid).expect("read_process_cmdline(self)");
+        assert!(!cmdline.is_empty(), "self cmdline must not be empty");
+
+        let env = read_process_environ(my_pid).expect("read_process_environ(self)");
+        assert!(!env.is_empty(), "self environ must not be empty");
+
+        let owner = read_process_owner(my_pid).expect("read_process_owner(self)");
+        assert_eq!(owner.pid, my_pid);
+        assert!(!owner.name.is_empty(), "self owner name must not be empty");
+
+        let ppid = read_process_ppid(my_pid).expect("read_process_ppid(self)");
+        assert!(ppid >= 1);
+
+        // Spawn a real child process to verify real ancestor walk (not a stub!).
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let child_pid = child.id();
+        assert!(is_pid_in_tree(child_pid, my_pid));
+        assert!(is_pid_in_tree(my_pid, my_pid));
+        assert!(!is_pid_in_tree(1, my_pid), "PID 1 must NOT be in self tree");
+        assert!(
+            !is_pid_in_tree(my_pid, child_pid),
+            "parent must NOT be in child tree"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

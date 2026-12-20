@@ -26,9 +26,13 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "kore-v21-parity-{tag}-{}-{}",
-        std::process::id(),
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let d = base.join(format!(
+        "kp-{tag}-{}",
         &Uuid::new_v4().simple().to_string()[..8]
     ));
     std::fs::create_dir_all(&d).unwrap();
@@ -689,4 +693,145 @@ async fn e2e_v21_federated_cross_node_split_and_rpc_forwarding() {
     )
     .await;
     assert_eq!(code, 200, "remote block.event failed: {ev_res}");
+}
+
+#[tokio::test]
+async fn v2_1_osc133_history_and_terminal_events() {
+    let token = "parity-events-tok";
+    let (base, port, _state, _dir, _guard) = spawn_daemon("events-host", token).await;
+    let http = reqwest::Client::new();
+
+    // Create a session with an interactive /bin/sh block.
+    let (code, created) = rpc_post(
+        &http,
+        &base,
+        token,
+        "session.create",
+        json!({
+            "label": "events-sess",
+            "initial_windows": [{
+                "layout": {
+                    "block": {
+                        "flavor": "kore.terminal.shell",
+                        "options": { "command": ["/bin/sh"] }
+                    }
+                }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "session.create failed: {created}");
+    let sid = created["session_id"].as_str().unwrap().to_string();
+    let bid = created["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Connect a v2.1 control WS client and attach to the session so we receive block_event pushes.
+    let (mut ws, _welcome) = ws_hello(port, token).await;
+    let att_resp = ws_call(
+        &mut ws,
+        "att-1",
+        "session.attach",
+        json!({ "session_id": sid }),
+    )
+    .await;
+    assert!(att_resp["error"].is_null(), "attach failed: {att_resp}");
+
+    // Emit OSC 133 command sequence + OSC 52 clipboard write + start a short python TCP listener
+    // so we observe `clipboard_written`, `process_changed`, and `ports_changed` events!
+    let script = concat!(
+        "printf '\\033]133;A\\007$ \\033]133;B\\007echo hi-133\\033]133;C\\007hi-133\\n\\033]133;D;0\\007'\n",
+        "printf '\\033]52;c;Q0xJUF9FVkVOVA==\\007'\n",
+        "python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); time.sleep(6)' &\n"
+    );
+    let (code, _) = rpc_post(
+        &http,
+        &base,
+        token,
+        "kore.terminal.write",
+        json!({
+            "session_id": sid,
+            "block_id": bid,
+            "args": { "data": script }
+        }),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let mut saw_clipboard = false;
+    let mut saw_process = false;
+    let mut saw_ports = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while !(saw_clipboard && saw_process && saw_ports) && tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(WsMsg::Text(t)))) => {
+                use kore_proto::object_model::{Event, EventFrame, SessionEvent, TerminalEvent};
+                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                    if v["t"] == "event" {
+                        if let Ok(ef) = serde_json::from_value::<EventFrame>(v) {
+                            if let Event::SessionEvent(env) = ef.payload {
+                                if let SessionEvent::BlockEvent(be) = env.event {
+                                    if let Some(Ok(te)) = be.terminal() {
+                                        match te {
+                                            TerminalEvent::ClipboardWritten(cp) => {
+                                                if cp.text.as_deref() == Some("CLIP_EVENT")
+                                                    && cp.bytes == Some(10)
+                                                    && cp.id.is_some()
+                                                {
+                                                    saw_clipboard = true;
+                                                }
+                                            }
+                                            TerminalEvent::ProcessChanged(pc) => {
+                                                if pc.generation >= 1 && pc.foreground.is_some() {
+                                                    saw_process = true;
+                                                }
+                                            }
+                                            TerminalEvent::PortsChanged(pr) => {
+                                                if pr.status == "ok" && !pr.ports.is_empty() {
+                                                    saw_ports = true;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_clipboard, "expected clipboard_written event with Rex payload");
+    assert!(saw_process, "expected process_changed event with ProcessChangedPayload");
+    assert!(saw_ports, "expected ports_changed event with TerminalPortsResult");
+
+    // Verify OSC 133 command history is exposed on both session.describe_block and kore.terminal.command_history!
+    let (code, desc) = rpc_post(
+        &http,
+        &base,
+        token,
+        "session.describe_block",
+        json!({ "session_id": sid, "block_id": bid }),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(desc["command_history"]["last_command"], "echo hi-133");
+    assert_eq!(desc["command_history"]["last_exit_code"], 0);
+    assert_eq!(desc["command_history"]["history"][0]["command"], "echo hi-133");
+
+    let (code, hist) = rpc_post(
+        &http,
+        &base,
+        token,
+        "kore.terminal.command_history",
+        json!({ "session_id": sid, "block_id": bid }),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(hist["last_command"], "echo hi-133");
+    assert_eq!(hist["last_exit_code"], 0);
 }
