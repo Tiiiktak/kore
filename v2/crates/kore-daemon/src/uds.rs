@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use tower::Service;
 use tracing::warn;
 
+use crate::auth::UdsPeerCred;
 use crate::server::{build_uds_router, DaemonState};
 
 /// Bind a `0600` local UDS socket inside a verified `0700` parent directory,
@@ -77,8 +78,12 @@ pub async fn spawn_uds_listener_with_lock(
         loop {
             match listener.accept().await {
                 Ok((unix_stream, _)) => {
-                    match unix_stream.peer_cred() {
-                        Ok(cred) if cred.uid() == expected_uid => {}
+                    let peer_cred = match unix_stream.peer_cred() {
+                        Ok(cred) if cred.uid() == expected_uid => UdsPeerCred {
+                            uid: cred.uid(),
+                            gid: cred.gid(),
+                            pid: cred.pid(),
+                        },
                         Ok(cred) => {
                             warn!(
                                 peer_uid = cred.uid(),
@@ -91,12 +96,13 @@ pub async fn spawn_uds_listener_with_lock(
                             warn!(error = %e, "failed to read UDS peer_cred; rejecting connection");
                             continue;
                         }
-                    }
+                    };
 
                     let router = app.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(unix_stream);
-                        let svc = service_fn(move |req: Request<Incoming>| {
+                        let svc = service_fn(move |mut req: Request<Incoming>| {
+                            req.extensions_mut().insert(Some(peer_cred));
                             let mut app = router.clone();
                             async move { app.call(req).await }
                         });

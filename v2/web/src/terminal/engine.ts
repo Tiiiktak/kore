@@ -33,6 +33,7 @@ export interface EngineCallbacks {
 export interface EngineOptions {
   nodeIp: string;
   name: string;
+  blockId?: string;
   paneId: string;
   mobile: boolean;
   visible: boolean;
@@ -42,6 +43,8 @@ export interface EngineOptions {
 }
 
 const CACHE_THROTTLE_MS = 1500;
+const IN_FLIGHT_BASE_MS = 25;
+const IN_FLIGHT_MAX_MS = 250;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -57,6 +60,7 @@ export class TerminalEngine {
 
   private readonly nodeIp: string;
   private readonly name: string;
+  private readonly blockId?: string;
   private readonly subKey: string;
   private readonly cacheKey: string;
   private readonly mobile: boolean;
@@ -78,7 +82,8 @@ export class TerminalEngine {
   private pendingDecodeFrames: DecodedFrame[] = [];
 
   private nextClientSeq = 0;
-  private inFlight: Array<{ seq: number; bytes: Uint8Array }> = [];
+  private inFlight: Array<{ seq: number; bytes: Uint8Array; retries: number }> = [];
+  private retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private stickyMods: StickyModifiers = { ctrl: false, alt: false };
 
   private resizeTimer: number | null = null;
@@ -88,8 +93,9 @@ export class TerminalEngine {
   constructor(opts: EngineOptions) {
     this.nodeIp = opts.nodeIp;
     this.name = opts.name;
-    this.subKey = `pane:${opts.paneId}:${opts.nodeIp}/${opts.name}`;
-    this.cacheKey = `${opts.nodeIp}/${opts.name}`;
+    this.blockId = opts.blockId;
+    this.subKey = `pane:${opts.paneId}:${opts.blockId || `${opts.nodeIp}/${opts.name}`}`;
+    this.cacheKey = opts.blockId || `${opts.nodeIp}/${opts.name}`;
     this.mobile = opts.mobile;
     this.visible = opts.visible;
     this.focused = opts.focused;
@@ -130,8 +136,14 @@ export class TerminalEngine {
       getSinceSeq: () => (this.hasLivePaint ? this.lastSeq : 0),
       onFrame: (f) => this.handleFrame(f),
       onInputAck: (seq) => {
+        const t = this.retryTimers.get(seq);
+        if (t !== undefined) {
+          clearTimeout(t);
+          this.retryTimers.delete(seq);
+        }
         if (this.inFlight.length) this.inFlight = this.inFlight.filter((i) => i.seq !== seq);
       },
+      onInputInFlight: (seq) => this.scheduleInFlightRetry(seq),
       onGeom: (cols, rows) => this.handleServerGeom(cols, rows),
       onError: (err) => this.cb.onError?.(err),
       onHelloReady: (restarted) => {
@@ -140,11 +152,11 @@ export class TerminalEngine {
           // BEFORE `sub` is sent so the server delivers a fresh authoritative viewport.
           this.lastSeq = 0;
           this.pendingSeqReset = true;
-          this.inFlight = [];
+          this.clearInFlight();
         }
       },
       onReconnect: (restarted) => this.handleReconnect(restarted),
-    });
+    }, this.blockId);
 
     if (this.focused && this.visible) koreWs.focusTerm(this.subKey);
     if (!this.visible) koreWs.pauseTerm(this.subKey);
@@ -157,6 +169,7 @@ export class TerminalEngine {
     document.removeEventListener('visibilitychange', this.onVisChange);
     if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
     if (this.cacheTimer !== null) window.clearTimeout(this.cacheTimer);
+    this.clearInFlight();
     this.flushCacheNow();
     koreWs.unsubscribe(this.subKey);
     this.ro?.disconnect();
@@ -226,10 +239,40 @@ export class TerminalEngine {
   sendBytes(bytes: Uint8Array): void {
     if (this.disposed || bytes.length === 0) return;
     const seq = ++this.nextClientSeq;
-    this.inFlight.push({ seq, bytes });
-    if (this.inFlight.length > 512) this.inFlight.shift();
+    this.inFlight.push({ seq, bytes, retries: 0 });
+    if (this.inFlight.length > 512) {
+      const dropped = this.inFlight.shift();
+      if (dropped) {
+        const t = this.retryTimers.get(dropped.seq);
+        if (t !== undefined) {
+          clearTimeout(t);
+          this.retryTimers.delete(dropped.seq);
+        }
+      }
+    }
     if (this.subId > 0) koreWs.sendInput(this.subId, seq, bytes);
     this.cb.onUserInput?.();
+  }
+
+  private clearInFlight(): void {
+    for (const t of this.retryTimers.values()) clearTimeout(t);
+    this.retryTimers.clear();
+    this.inFlight = [];
+  }
+
+  private scheduleInFlightRetry(seq: number): void {
+    if (this.disposed || this.retryTimers.has(seq)) return;
+    const item = this.inFlight.find((i) => i.seq === seq);
+    if (!item) return;
+    const delay = Math.min(IN_FLIGHT_MAX_MS, IN_FLIGHT_BASE_MS * Math.pow(2, Math.min(item.retries, 4)));
+    item.retries += 1;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(seq);
+      if (this.disposed || this.subId <= 0) return;
+      const stillPending = this.inFlight.find((i) => i.seq === seq);
+      if (stillPending) koreWs.sendInput(this.subId, stillPending.seq, stillPending.bytes);
+    }, delay);
+    this.retryTimers.set(seq, timer);
   }
 
   search(query: string, dir: 'next' | 'prev', opts?: ISearchOptions): boolean {
@@ -264,8 +307,7 @@ export class TerminalEngine {
     const ph = Math.round(rect.height);
     if (this.subId > 0 && (this.lastSentGeom.cols !== dims.cols || this.lastSentGeom.rows !== dims.rows || lease === 'take')) {
       this.lastSentGeom = { cols: dims.cols, rows: dims.rows };
-      koreWs.sendResize(this.subId, dims.cols, dims.rows, pw, ph, lease);
-      koreWs.ownBlock(this.nodeIp, this.name, lease, { cols: dims.cols, rows: dims.rows, pixel_w: pw, pixel_h: ph });
+      koreWs.sendResize(this.subId, dims.cols, dims.rows, pw, ph);
     }
   }
 
@@ -304,7 +346,9 @@ export class TerminalEngine {
         if (ev.ctrlKey && ev.shiftKey) return false;
       }
       if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && k === 'k') return false;
-      if (ev.metaKey && (k === '\\' || k === 'b')) return false;
+      if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && k === 'p') return false;
+      if (ev.metaKey && !ev.altKey && (k === '\\' || k === 'b' || k === 'd' || k === 'w' || k === 't')) return false;
+      if (ev.metaKey && ev.shiftKey && (ev.key === 'Enter' || k === 'z')) return false;
       if (ev.altKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) return false;
       return true;
     });
@@ -467,7 +511,7 @@ export class TerminalEngine {
     if (this.focused && this.visible) koreWs.focusTerm(this.subKey);
     if (!this.visible) koreWs.pauseTerm(this.subKey);
     if (restarted) {
-      this.inFlight = [];
+      this.clearInFlight();
       return;
     }
     for (const item of this.inFlight) koreWs.sendInput(this.subId, item.seq, item.bytes);

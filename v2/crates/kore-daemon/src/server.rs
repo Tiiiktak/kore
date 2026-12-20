@@ -1,13 +1,14 @@
 //! Axum HTTP + Unified WS v2 daemon server with dual TCP + `0600` Unix Domain Socket listeners.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
@@ -16,8 +17,11 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::{ct_eq, parse_bearer};
-use kore_proto::model::HostInfo;
-use kore_proto::model::BlockStatus;
+use kore_proto::model::{BlockInfo, BlockStatus, HostInfo};
+use kore_proto::object_model::{
+    BlockEntity, BlockId, LocalPty, SessionEntity, SessionId, StoreChange, TERMINAL_CREATOR,
+    TERMINAL_SHELL_FLAVOR,
+};
 use kore_proto::APP_VERSION;
 use kore_pty::PtyManager;
 use serde::Deserialize;
@@ -25,16 +29,25 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
+use crate::api::rpc::RpcIdempotencyCache;
 use crate::api::v2_routes;
+use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
+use crate::boot;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
+use crate::event_bus::EventBus;
+use crate::hosts_store::HostsStore;
+use crate::identity::NodeIdentity;
 use crate::layout_tree::LayoutTree;
+use crate::model_store::{object_model_path, ModelStore};
 use crate::notify::NotifyDispatcher;
 use crate::relay_client::RelayController;
+use crate::runtime_state::RuntimeState;
 use crate::share_store::unix_now;
 use crate::state_store::WorkbenchStore;
 use crate::sysinfo::detect_self_ip;
 use crate::tunnels::TunnelManager;
 use crate::ws::dedup::InputDedupCache;
+use crate::ws::input_queue::KeyedInputQueues;
 use crate::ws::outbox::{PriorityOutbox, WsFrame};
 use crate::ws::session::run_ws_session;
 use crate::ws::BroadcastEvent;
@@ -211,6 +224,22 @@ pub struct DaemonState {
     pub started_epoch: u64,
     /// Unique identifier for this daemon process lifetime (changes on daemon restart).
     pub boot_id: String,
+    /// Persistent v2.1 host/node identity (`host_id`, `node_id`, legacy v2.0 alias).
+    pub identity: NodeIdentity,
+    /// Sealed v2.1 persisted object-model store (`object_model.json`).
+    pub model_store: Arc<ModelStore>,
+    /// Ordered v2.1 control-plane client registry and event bus.
+    pub event_bus: EventBus,
+    /// Short-lived 15s idempotency cache for v2.1 create RPCs.
+    pub rpc_idempotency: RpcIdempotencyCache,
+    /// Runtime-only v2.1 state (ownership, focus history, undo holds, perform broker).
+    pub runtime: RuntimeState,
+    /// Persistent v2.1 host list store (`hosts.json`).
+    pub hosts_store: HostsStore,
+    /// Configurable server limits (64 sessions / 64 windows / 64 panes / 1024 blocks).
+    pub limits: kore_proto::object_model::ServerLimits,
+    /// Shutdown signal triggered by `server.stop`.
+    pub shutdown_notify: Arc<tokio::sync::Notify>,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
     pub cluster: ClusterRegistry,
@@ -225,6 +254,9 @@ pub struct DaemonState {
     pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
     /// Bounded `(client_id, block_id)` input sequence deduplication cache for `TERM_INPUT`.
     pub input_dedup: Arc<Mutex<InputDedupCache>>,
+    /// Daemon-scoped `(client_id, block_id)` FIFO input queues preserving order across
+    /// reconnects and same-connection resubscribes (F1/F2/F3).
+    pub input_queues: KeyedInputQueues,
 }
 
 impl DaemonState {
@@ -293,9 +325,31 @@ impl DaemonState {
         let relay = Arc::new(Mutex::new(RelayController::new(relay_url, relay_token)));
         let (roster_tx, _) = broadcast::channel(64);
         let (broadcast_tx, _) = broadcast::channel(128);
-        let layout_tree = Arc::new(Mutex::new(
-            crate::share_store::read_json::<LayoutTree>(&store.layout_tree_path())
-                .unwrap_or_default(),
+        let lt_path = store.layout_tree_path();
+        let (initial_tree, seeded_from_backup) =
+            if let Some(tree) = crate::share_store::read_json::<LayoutTree>(&lt_path) {
+                (tree, false)
+            } else if let Some(bak) = crate::migrate::latest_legacy_layout_backup(&lt_path) {
+                // First boot after v2.0 -> v2.1 migration: `boot_v2_1` archived
+                // `state/layout_tree.json` to `.v2_0`. Seed the in-memory v2.0
+                // layout API from the backup so Web / `kore layout` preserve the
+                // user's split layout and revisions across the upgrade (N1).
+                match crate::share_store::read_json::<LayoutTree>(&bak) {
+                    Some(tree) => (tree, true),
+                    None => (LayoutTree::default(), false),
+                }
+            } else {
+                (LayoutTree::default(), false)
+            };
+        if seeded_from_backup && initial_tree.root.is_some() {
+            store.save_layout_tree(&initial_tree);
+        }
+        let layout_tree = Arc::new(Mutex::new(initial_tree));
+        let identity = NodeIdentity::ephemeral(host_id.clone());
+        let model_store = Arc::new(ModelStore::empty_at(
+            object_model_path(runtime_dir),
+            identity.host_id.clone(),
+            identity.node_id.clone(),
         ));
         let state = Self {
             host_id,
@@ -307,6 +361,14 @@ impl DaemonState {
             started_at: Instant::now(),
             started_epoch: unix_now(),
             boot_id: format!("boot_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            identity,
+            model_store,
+            event_bus: EventBus::new(),
+            rpc_idempotency: RpcIdempotencyCache::new(),
+            runtime: RuntimeState::new(),
+            hosts_store: HostsStore::open(runtime_dir),
+            limits: kore_proto::object_model::ServerLimits::default(),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             pty,
             store,
             cluster,
@@ -318,12 +380,199 @@ impl DaemonState {
             layout_tree,
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
+            input_queues: KeyedInputQueues::new(),
         };
-        let has_peers = !state.cluster.list_peers().is_empty();
-        if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
-            state.persist_layout_tree(&tree);
+        if !object_model_path(runtime_dir).exists() {
+            let has_peers = !state.cluster.list_peers().is_empty();
+            if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
+                state.persist_layout_tree(&tree);
+            }
         }
         state
+    }
+
+    pub fn with_v2_1(mut self, identity: NodeIdentity, model_store: Arc<ModelStore>) -> Self {
+        self.identity = identity;
+        self.model_store = model_store;
+        self
+    }
+
+    /// Mint a v2.1 `block:<uuidv7>` and look up (or atomically create under the
+    /// store lock when zero sessions exist) the real `default` session ID
+    /// (`session:<uuidv7>`) from `object_model.json` so concurrent HTTP creates
+    /// always agree on the same `KORE_SESSION` (L8).
+    pub fn mint_local_block_ids(&self) -> (Option<String>, Option<String>) {
+        if !self.model_store.path().exists() {
+            return (None, None);
+        }
+        let block_id = BlockId::from_uuid(crate::identity::mint_uuid_v7()).0;
+        let ms = &self.model_store;
+        let snap = ms.snapshot();
+        if let Some(s) = snap
+            .sessions
+            .iter()
+            .find(|s| s.label == "default")
+            .or_else(|| snap.sessions.first())
+        {
+            return (Some(block_id), Some(s.session_id.0.clone()));
+        }
+        // Zero sessions in store: create/lookup `"default"` atomically under the
+        // store lock so concurrent creates cannot mint disagreeing session IDs.
+        let mut chosen: Option<String> = None;
+        let _ = ms.mutate_sync(StoreChange::SyncRevision, |s| {
+            if let Some(existing) = s
+                .sessions
+                .iter()
+                .find(|sess| sess.label == "default")
+                .or_else(|| s.sessions.first())
+            {
+                chosen = Some(existing.session_id.0.clone());
+                return Ok(());
+            }
+            let sid = SessionId::from_uuid(crate::identity::mint_uuid_v7());
+            chosen = Some(sid.0.clone());
+            s.sessions.push(SessionEntity {
+                session_id: sid,
+                label: "default".into(),
+                auto_label: "default".into(),
+                revision: 1,
+                active_window_id: None,
+                windows: Vec::new(),
+                detached_block_ids: Vec::new(),
+            });
+            Ok(())
+        });
+        let session_id = chosen
+            .unwrap_or_else(|| SessionId::from_uuid(crate::identity::mint_uuid_v7()).0);
+        (Some(block_id), Some(session_id))
+    }
+
+    /// Durably record a newly created (or promoted) local PTY block — including
+    /// ephemeral `run --wait` / `--ephemeral` blocks (marked via `options`) — in
+    /// `object_model.json` BEFORE returning the HTTP response so live blocks
+    /// survive daemon restarts (boot step 4) without being reaped as orphans (N2).
+    pub fn model_register_local_block(&self, blk: &BlockInfo) -> Result<()> {
+        if !self.model_store.path().exists() {
+            return Ok(());
+        }
+        let ms = &self.model_store;
+        let bid = BlockId::new(&blk.id);
+        let target_sid = SessionId::parse(&blk.session_id)
+            .unwrap_or_else(|_| SessionId::from_uuid(crate::identity::mint_uuid_v7()));
+        let label = if !blk.custom_title.is_empty() {
+            blk.custom_title.clone()
+        } else if !blk.name.is_empty() {
+            blk.name.clone()
+        } else {
+            blk.id.clone()
+        };
+        let host_id = self.identity.host_id.clone();
+        let node_id = self.identity.node_id.clone();
+        let created_at_ms = blk.created_at.saturating_mul(1000);
+        let ephemeral_opts = blk.ephemeral.then(|| serde_json::json!({ "ephemeral": true }));
+        ms.mutate_sync(StoreChange::SyncRevision, |s| {
+            let sess_idx = s
+                .sessions
+                .iter()
+                .position(|sess| sess.session_id == target_sid)
+                .or_else(|| s.sessions.iter().position(|sess| sess.label == "default"))
+                .or_else(|| (!s.sessions.is_empty()).then_some(0));
+            let sid = match sess_idx {
+                Some(idx) => s.sessions[idx].session_id.clone(),
+                None => {
+                    s.sessions.push(SessionEntity {
+                        session_id: target_sid.clone(),
+                        label: "default".into(),
+                        auto_label: "default".into(),
+                        revision: 1,
+                        active_window_id: None,
+                        windows: Vec::new(),
+                        detached_block_ids: Vec::new(),
+                    });
+                    target_sid.clone()
+                }
+            };
+            if let Some(existing) = s.blocks.iter_mut().find(|b| b.block_id == bid) {
+                existing.options = ephemeral_opts;
+            } else {
+                s.blocks.push(BlockEntity {
+                    block_id: bid.clone(),
+                    session_id: sid.clone(),
+                    label,
+                    creator_name: TERMINAL_CREATOR.into(),
+                    flavor: TERMINAL_SHELL_FLAVOR.into(),
+                    host_id,
+                    node_id: Some(node_id.clone()),
+                    legacy_node_ip: None,
+                    options: ephemeral_opts,
+                    created_at_ms,
+                    last_exit: None,
+                });
+                if let Some(sess) = s.sessions.iter_mut().find(|sess| sess.session_id == sid) {
+                    if !sess.detached_block_ids.contains(&bid) {
+                        sess.detached_block_ids.push(bid.clone());
+                        sess.detached_block_ids.sort();
+                    }
+                    sess.revision = sess.revision.saturating_add(1);
+                }
+            }
+            Ok(())
+        })?;
+        ms.set_local_pty(
+            bid,
+            Some(LocalPty::Live {
+                home: Some(self.identity.node_id.clone()),
+            }),
+        );
+        Ok(())
+    }
+
+    /// Async wrapper running `model_register_local_block` on Tokio's blocking
+    /// thread pool so JSON serialization + `fsync` never stall async workers (L1).
+    pub async fn model_register_local_block_async(&self, blk: BlockInfo) -> Result<()> {
+        if !self.model_store.path().exists() {
+            return Ok(());
+        }
+        let st = self.clone();
+        tokio::task::spawn_blocking(move || st.model_register_local_block(&blk))
+            .await
+            .map_err(|e| anyhow::anyhow!("model_register_local_block join error: {e}"))?
+    }
+
+    /// Durably remove a killed/closed block from `object_model.json` and local
+    /// PTY tracking while maintaining all store invariants.
+    pub fn model_remove_block(&self, block_id: &str) {
+        if !self.model_store.path().exists() {
+            return;
+        }
+        let ms = &self.model_store;
+        let bid = BlockId::new(block_id);
+        ms.set_local_pty(bid.clone(), None);
+        if let Err(e) = ms.mutate_sync(StoreChange::SyncRevision, |s| {
+            let _ = s.remove_block(&bid);
+            Ok(())
+        }) {
+            tracing::warn!(block_id = %block_id, error = %e, "failed to remove block from object_model.json");
+        }
+    }
+
+    /// Async wrapper running `model_remove_block` on Tokio's blocking pool (L1).
+    pub async fn model_remove_block_async(&self, block_id: String) {
+        if !self.model_store.path().exists() {
+            return;
+        }
+        let st = self.clone();
+        let _ = tokio::task::spawn_blocking(move || st.model_remove_block(&block_id)).await;
+    }
+
+    pub fn with_limits(mut self, limits: kore_proto::object_model::ServerLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_runtime(mut self, runtime: RuntimeState) -> Self {
+        self.runtime = runtime;
+        self
     }
 
     pub fn notify_roster(&self) {
@@ -339,6 +588,9 @@ impl DaemonState {
     }
 
     pub fn persist_layout_tree(&self, tree: &LayoutTree) {
+        // Keep persisting `state/layout_tree.json` while the v2.0 layout API
+        // remains the active reader (original `.v2_0` rollback backups are
+        // never overwritten, N1).
         self.store.save_layout_tree(tree);
     }
 
@@ -353,10 +605,12 @@ impl DaemonState {
     }
 
     pub fn layout_remove_leaf(&self, block_id: &str) {
+        self.input_queues.purge_block(block_id);
         self.input_dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .purge_block(block_id);
+        self.model_remove_block(block_id);
         let snap = {
             let mut tree = self.layout_tree.lock().unwrap_or_else(|e| e.into_inner());
             tree.remove_leaf(block_id).then(|| tree.clone())
@@ -606,7 +860,18 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     kore_proto::fs_sec::ensure_private_dir(&cfg.runtime_dir)
         .map_err(|e| anyhow::anyhow!("verify runtime directory {}: {e}", cfg.runtime_dir.display()))?;
 
-    let pty = PtyManager::boot(cfg.host_id.clone(), cfg.runtime_dir.clone()).await?;
+    let wb_store = WorkbenchStore::open(&cfg.runtime_dir);
+    let peers_pending = !cfg.peers.is_empty() || !wb_store.list_peers().is_empty();
+    let boot = boot::boot_v2_1(
+        &cfg.runtime_dir,
+        None,
+        cfg.host_id.clone(),
+        &BTreeMap::new(),
+        peers_pending,
+        &[],
+    )
+    .await?;
+    let pty = Arc::clone(&boot.pty);
     let hostname = std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
@@ -623,10 +888,11 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         None => 0,
     };
     let sock_path = cfg.runtime_dir.join("daemon.sock");
-    // In-pane CLI calls prefer the local `0600` UDS socket (`unix://...`).
+    // In-pane CLI calls prefer the local `0600` UDS socket (`unix://...`) and
+    // advertise this node's v2.1 `node_id` in `KORE_HOST`.
     pty.set_server_env(
         format!("unix://{}", sock_path.display()),
-        cfg.host_id.clone(),
+        boot.identity.node_id.0.clone(),
     );
 
     let state = DaemonState::new_with_peers(
@@ -641,7 +907,8 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         &cfg.peers,
         Arc::clone(&pty),
         &cfg.runtime_dir,
-    );
+    )
+    .with_v2_1(boot.identity.clone(), Arc::clone(&boot.model_store));
 
     if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
         if bound_port == 0 {
@@ -668,7 +935,21 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             let reaped = cp_pty.sweep_exited_ephemeral(15);
             if !reaped.is_empty() {
                 for bid in reaped {
-                    cp_state.layout_remove_leaf(&bid);
+                    cp_state.input_dedup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .purge_block(&bid);
+                    let snap = {
+                        let mut tree = cp_state
+                            .layout_tree
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tree.remove_leaf(&bid).then(|| tree.clone())
+                    };
+                    if let Some(tree) = snap {
+                        cp_state.broadcast_layout_tree(&tree);
+                    }
+                    cp_state.model_remove_block_async(bid).await;
                 }
                 cp_state.notify_roster();
             }
@@ -685,33 +966,96 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
     }
 
     let global_bridge = state.spawn_global_event_bridge();
+    let grace_state = state.clone();
+    let grace_reaper = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let expired = grace_state.event_bus.sweep_expired_clients();
+            let mut kill_ids = Vec::new();
+            for (cid, blocks) in expired {
+                let fail_calls = grace_state.runtime.fail_performs_for_client(&cid);
+                for call_id in fail_calls {
+                    grace_state.event_bus.mark_call_ended(&cid, &call_id);
+                }
+                let (hold_kills, hold_events) = grace_state.runtime.release_all_client_holds(&cid);
+                kill_ids.extend(hold_kills);
+                let owner_events = grace_state.model_store.read_locked(|store| {
+                    grace_state.runtime.release_client_ownership(
+                        &cid,
+                        |bid| store.block(bid).map(|b| b.session_id.clone()),
+                        |c| grace_state.event_bus.is_client_connected(c),
+                    )
+                });
+                if !hold_events.is_empty() {
+                    grace_state.event_bus.publish_batch(hold_events);
+                }
+                if !owner_events.is_empty() {
+                    grace_state.event_bus.publish_batch(owner_events);
+                }
+                for bid in blocks {
+                    let _ = grace_state.pty.own_block(
+                        bid.as_str(),
+                        cid.as_str(),
+                        kore_proto::wire::ResizeLeaseAction::Disown,
+                        None,
+                    );
+                }
+            }
+            let (exp_kills, exp_events) = grace_state.runtime.sweep_expired_holds();
+            if !exp_events.is_empty() {
+                grace_state.event_bus.publish_batch(exp_events);
+            }
+            kill_ids.extend(exp_kills);
+            for bid in kill_ids {
+                let _ = grace_state.pty.kill_block(bid.as_str());
+                grace_state.model_store.set_local_pty(bid.clone(), None);
+                grace_state
+                    .input_dedup
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .purge_block(bid.as_str());
+            }
+        }
+    });
     let uds_handle =
         crate::uds::spawn_uds_listener_with_lock(state.clone(), sock_path.clone(), Some(daemon_lock))
             .await?;
     let shutdown_pty = Arc::clone(&pty);
+    let shutdown_model = Arc::clone(&boot.model_store);
     let shutdown_sock = sock_path.clone();
+    let shutdown_sig = Arc::clone(&state.shutdown_notify);
 
     if let Some(listener) = tcp_listener {
         let bound_addr = listener.local_addr()?;
-        info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening");
+        info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening");
         let app = build_router(state);
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = shutdown_sig.notified() => {}
+                }
+                info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
+                let _ = shutdown_model.flush_sync();
                 shutdown_pty.flush_checkpoints();
                 let _ = std::fs::remove_file(&shutdown_sock);
             })
             .await?;
     } else {
-        info!(uds = %sock_path.display(), host_id = %cfg.host_id, "kore-daemon v2 listening (local UDS only)");
-        let _ = tokio::signal::ctrl_c().await;
-        info!("kore-daemon shutting down; flushing VtStore checkpoints (live shims remain running)");
+        info!(uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening (local UDS only)");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown_sig.notified() => {}
+        }
+        info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
+        let _ = shutdown_model.flush_sync();
         shutdown_pty.flush_checkpoints();
         let _ = std::fs::remove_file(&shutdown_sock);
     }
     uds_handle.abort();
     global_bridge.abort();
+    grace_reaper.abort();
     Ok(())
 }
 
@@ -796,35 +1140,53 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
+    peer_cred: Option<Extension<Option<UdsPeerCred>>>,
     headers: HeaderMap,
     Query(q): Query<WsQuery>,
 ) -> impl IntoResponse {
-    if !is_uds.0 && !st.authorized(&headers, q.token.as_deref()) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let cred = peer_cred.and_then(|e| e.0);
+    let auth = match authenticate_request(&st, &headers, is_uds, cred, q.token.as_deref()) {
+        Ok(a) => a,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
     ws.max_message_size(MAX_WS_MSG_BYTES)
-        .on_upgrade(move |socket| handle_unified_ws(st, socket))
+        .on_upgrade(move |socket| handle_unified_ws(st, auth, socket))
 }
 
-async fn handle_unified_ws(st: DaemonState, socket: WebSocket) {
+async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
 
     let mut writer = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
-            let msg = match frame {
-                WsFrame::Text(s) => Message::Text(s),
-                WsFrame::Binary(b) => Message::Binary(b.to_vec()),
-            };
-            if sink.send(msg).await.is_err() {
-                break;
+            match frame {
+                WsFrame::Text(s) => {
+                    if sink.send(Message::Text(s)).await.is_err() {
+                        break;
+                    }
+                }
+                WsFrame::Binary(b) => {
+                    if sink.send(Message::Binary(b.to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                WsFrame::Close { code, reason } => {
+                    let _ = sink
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: Cow::Owned(reason),
+                        })))
+                        .await;
+                    let _ = sink.flush().await;
+                    break;
+                }
             }
         }
     });
 
     let session_task = tokio::spawn(async move {
-        run_ws_session(st, in_rx, outbox).await;
+        run_ws_session(st, auth, in_rx, outbox).await;
     });
 
     loop {

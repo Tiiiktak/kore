@@ -46,6 +46,8 @@ export interface ViewportSnapshot {
   mode_bits: number
   seq: number
   scrollback_lines: number
+  scrollback_base_line?: number
+  scrollback_epoch?: number
   title?: string
   cwd?: string
   viewport_ansi: string
@@ -56,6 +58,8 @@ export interface ViewportSnapshot {
 export interface ScrollbackChunk {
   start_line: number
   total_lines: number
+  base_line?: number
+  epoch?: number
   lines: string[]
 }
 
@@ -210,6 +214,14 @@ function parseViewportJson(jsonBytes: Uint8Array): ViewportSnapshot | null {
       mode_bits: typeof raw.mode_bits === 'number' ? raw.mode_bits >>> 0 : MODE_CURSOR_VISIBLE,
       seq: typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : 0,
       scrollback_lines: Math.max(0, Number(raw.scrollback_lines ?? 0) | 0),
+      scrollback_base_line:
+        typeof raw.scrollback_base_line === 'number' && Number.isFinite(raw.scrollback_base_line)
+          ? raw.scrollback_base_line
+          : undefined,
+      scrollback_epoch:
+        typeof raw.scrollback_epoch === 'number' && Number.isFinite(raw.scrollback_epoch)
+          ? raw.scrollback_epoch
+          : undefined,
       title: typeof raw.title === 'string' ? raw.title : undefined,
       cwd: typeof raw.cwd === 'string' ? raw.cwd : undefined,
       viewport_ansi: typeof raw.viewport_ansi === 'string' ? raw.viewport_ansi : '',

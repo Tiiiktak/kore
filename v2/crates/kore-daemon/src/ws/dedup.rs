@@ -1,53 +1,42 @@
-//! Bounded `(client_id, block_id)` input sequence deduplication cache for `TERM_INPUT`.
+//! Bounded `(InputDedupKey, block_id)` input sequence deduplication cache for
+//! `TERM_INPUT`, `term_input`, `kore.terminal.write`, and `block.event`
+//! (`PROTOCOL_V2.md` §2.1.1 & §Input dedup identity).
 //!
-//! Guarantees at-most-once PTY write semantics across same-connection retries AND
-//! WebSocket reconnects (when the client presents its stable `client_id` via `hello`),
-//! while allowing unsequenced writes (`client_seq == 0`) and cleanly isolating fresh
-//! client restarts (new `client_id`) and failed writes (not recorded on error).
+//! Backed directly by [`kore_proto::object_model::InputDedupWindow`] so every
+//! input path shares one reserve/commit/rollback state machine:
+//! - `client_seq == 0`: unsequenced, always `Write` (never recorded).
+//! - Already committed `client_seq > 0`: `Duplicate` (`ok: true, deduped: true`).
+//! - Still in-flight `client_seq > 0` (or all 512 slots in-flight): `InFlight`
+//!   (`ok: false, deduped: false, error: "in_flight"` on data; `conflict/"in_flight"` on RPC).
+//! - Keyed by structured [`InputDedupKey`] (`(PrincipalIdentity, instance_id)` or `ClientId`)
+//!   so cross-reconnect dedup survives new `client_id`s without ever colliding across principals.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-const MAX_SEQS_PER_KEY: usize = 512;
+use kore_proto::object_model::{InputDedupKey, InputDedupWindow, InputVerdict};
+
 const MAX_KEYS: usize = 4096;
 const ENTRY_TTL: Duration = Duration::from_secs(300);
 
-struct DedupWindow {
-    order: VecDeque<u64>,
-    seen: HashSet<u64>,
+struct CacheEntry {
+    window: InputDedupWindow,
     last_used: Instant,
 }
 
-impl DedupWindow {
+impl CacheEntry {
     fn new(now: Instant) -> Self {
         Self {
-            order: VecDeque::with_capacity(64),
-            seen: HashSet::with_capacity(64),
+            window: InputDedupWindow::default(),
             last_used: now,
-        }
-    }
-
-    fn contains(&self, seq: u64) -> bool {
-        self.seen.contains(&seq)
-    }
-
-    fn insert(&mut self, seq: u64, now: Instant) {
-        self.last_used = now;
-        if self.seen.insert(seq) {
-            self.order.push_back(seq);
-            while self.order.len() > MAX_SEQS_PER_KEY {
-                if let Some(old) = self.order.pop_front() {
-                    self.seen.remove(&old);
-                }
-            }
         }
     }
 }
 
-/// Thread-safe (wrap in `Mutex`) bounded LRU + TTL cache keyed by `(client_id, block_id)`.
+/// Thread-safe (wrap in `Mutex`) bounded LRU + TTL cache keyed by `(InputDedupKey, block_id)`.
 #[derive(Default)]
 pub struct InputDedupCache {
-    entries: HashMap<(String, String), DedupWindow>,
+    entries: HashMap<(InputDedupKey, String), CacheEntry>,
 }
 
 impl InputDedupCache {
@@ -55,98 +44,82 @@ impl InputDedupCache {
         Self::default()
     }
 
-    /// Check whether a non-zero `client_seq` has already been successfully written
-    /// for `(client_id, block_id)`. Always returns `false` for `client_seq == 0`.
-    pub fn is_duplicate(&mut self, client_id: &str, block_id: &str, client_seq: u64) -> bool {
-        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
-            return false;
-        }
-        let now = Instant::now();
-        let key = (client_id.to_string(), block_id.to_string());
-        if let Some(win) = self.entries.get_mut(&key) {
-            if now.duration_since(win.last_used) > ENTRY_TTL {
-                self.entries.remove(&key);
-                return false;
-            }
-            if win.contains(client_seq) {
-                win.last_used = now;
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Atomically check and reserve a non-zero `client_seq` for `(client_id, block_id)`.
+    /// Atomically inspect and reserve `client_seq` for `(key, block_id)`.
     ///
-    /// Returns `true` if newly reserved (caller should proceed with PTY write and call
-    /// `rollback` on write error), or `false` if already seen/in-flight (duplicate!).
-    /// Always returns `true` for `client_seq == 0` without recording.
-    pub fn try_reserve(&mut self, client_id: &str, block_id: &str, client_seq: u64) -> bool {
-        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
-            return true;
+    /// Call [`Self::commit`] once the PTY write succeeds, or [`Self::rollback`]
+    /// if the write fails or is cancelled.
+    pub fn reserve(
+        &mut self,
+        key: &InputDedupKey,
+        block_id: &str,
+        client_seq: u64,
+    ) -> InputVerdict {
+        if client_seq == 0 || block_id.is_empty() {
+            return InputVerdict::Write;
         }
         let now = Instant::now();
-        let key = (client_id.to_string(), block_id.to_string());
-        if let Some(win) = self.entries.get_mut(&key) {
-            if now.duration_since(win.last_used) > ENTRY_TTL {
-                self.entries.remove(&key);
-            } else if win.contains(client_seq) {
-                win.last_used = now;
-                return false;
+        let cache_key = (key.clone(), block_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&cache_key) {
+            // An entry holding a write still in flight is never expired: its
+            // reservation must outlive the write (PR #12, section 2.1.1).
+            if now.duration_since(entry.last_used) > ENTRY_TTL && !entry.window.has_in_flight() {
+                self.entries.remove(&cache_key);
+            } else {
+                entry.last_used = now;
+                return entry.window.reserve(client_seq);
             }
         }
         if self.entries.len() >= MAX_KEYS {
             self.evict_stale(now);
         }
-        let win = self.entries.entry(key).or_insert_with(|| DedupWindow::new(now));
-        win.insert(client_seq, now);
-        true
+        let entry = self
+            .entries
+            .entry(cache_key)
+            .or_insert_with(|| CacheEntry::new(now));
+        entry.last_used = now;
+        entry.window.reserve(client_seq)
     }
 
-    /// Remove a previously reserved `client_seq` after a failed PTY write so the
-    /// client can retry cleanly once the block recovers or wakes.
-    pub fn rollback(&mut self, client_id: &str, block_id: &str, client_seq: u64) {
-        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
+    /// Mark a previously reserved `client_seq` as durably written.
+    pub fn commit(&mut self, key: &InputDedupKey, block_id: &str, client_seq: u64) {
+        if client_seq == 0 || block_id.is_empty() {
             return;
         }
-        let key = (client_id.to_string(), block_id.to_string());
-        if let Some(win) = self.entries.get_mut(&key) {
-            if win.seen.remove(&client_seq) {
-                if let Some(pos) = win.order.iter().position(|&s| s == client_seq) {
-                    win.order.remove(pos);
-                }
-            }
+        let cache_key = (key.clone(), block_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&cache_key) {
+            entry.last_used = Instant::now();
+            entry.window.commit(client_seq);
         }
     }
 
-    /// Record a successfully executed non-zero `client_seq` for `(client_id, block_id)`.
-    /// Call ONLY after `pty.write_input(...)` succeeds so transient failures can be retried.
-    #[allow(dead_code)]
-    pub fn record_success(&mut self, client_id: &str, block_id: &str, client_seq: u64) {
-        if client_seq == 0 || client_id.is_empty() || block_id.is_empty() {
+    /// Release a previously reserved (uncommitted) `client_seq` after a failed write
+    /// so the client's retry executes cleanly.
+    pub fn rollback(&mut self, key: &InputDedupKey, block_id: &str, client_seq: u64) {
+        if client_seq == 0 || block_id.is_empty() {
             return;
         }
-        let now = Instant::now();
-        if self.entries.len() >= MAX_KEYS {
-            self.evict_stale(now);
+        let cache_key = (key.clone(), block_id.to_string());
+        if let Some(entry) = self.entries.get_mut(&cache_key) {
+            entry.window.rollback(client_seq);
         }
-        let key = (client_id.to_string(), block_id.to_string());
-        let win = self.entries.entry(key).or_insert_with(|| DedupWindow::new(now));
-        win.insert(client_seq, now);
     }
 
-    /// Remove all dedup windows for a killed block so dead IDs never linger.
+    /// Remove all dedup windows for a closed block so dead IDs never linger.
     pub fn purge_block(&mut self, block_id: &str) {
         self.entries.retain(|(_, bid), _| bid != block_id);
     }
 
     fn evict_stale(&mut self, now: Instant) {
-        self.entries.retain(|_, w| now.duration_since(w.last_used) <= ENTRY_TTL);
+        self.entries
+            .retain(|_, e| e.window.has_in_flight() || now.duration_since(e.last_used) <= ENTRY_TTL);
         while self.entries.len() >= MAX_KEYS {
+            // LRU never drops a reservation still in flight, or a replay of
+            // it would be written twice.
             let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, w)| w.last_used)
+                .filter(|(_, e)| !e.window.has_in_flight())
+                .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -156,78 +129,97 @@ impl InputDedupCache {
     }
 }
 
-/// Validate a client-supplied `client_id` / `reconnect_token` before binding it to a WS session.
-pub fn sanitize_client_id(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > 128 {
-        return None;
-    }
-    if s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-    {
-        Some(s.to_string())
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kore_proto::object_model::{input_dedup_key, ClientId, PrincipalIdentity};
 
     #[test]
-    fn dedup_scopes_by_client_and_block_and_ignores_zero() {
+    fn dedup_scopes_by_principal_and_instance_and_distinguishes_in_flight() {
         let mut c = InputDedupCache::new();
-        // seq 0 is unsequenced -> never deduped
-        assert!(!c.is_duplicate("cli-a", "blk-1", 0));
-        c.record_success("cli-a", "blk-1", 0);
-        assert!(!c.is_duplicate("cli-a", "blk-1", 0));
+        let p_alice = PrincipalIdentity::Token {
+            token_id: "tok-a".into(),
+        };
+        let p_bob = PrincipalIdentity::Token {
+            token_id: "tok-b".into(),
+        };
+        let k_alice = input_dedup_key(&p_alice, Some("tab-1"), &ClientId::new("client:1"));
+        let k_alice_reconn = input_dedup_key(&p_alice, Some("tab-1"), &ClientId::new("client:2"));
+        let k_bob = input_dedup_key(&p_bob, Some("tab-1"), &ClientId::new("client:3"));
 
-        // Same client + same block -> deduped after record_success
-        assert!(!c.is_duplicate("cli-a", "blk-1", 7));
-        c.record_success("cli-a", "blk-1", 7);
-        assert!(c.is_duplicate("cli-a", "blk-1", 7));
+        // Unsequenced (0) always writes
+        assert_eq!(c.reserve(&k_alice, "block:1", 0), InputVerdict::Write);
+        assert_eq!(c.reserve(&k_alice, "block:1", 0), InputVerdict::Write);
 
-        // Different client (restart / another device) -> NOT deduped
-        assert!(!c.is_duplicate("cli-b", "blk-1", 7));
-        // Different block -> NOT deduped
-        assert!(!c.is_duplicate("cli-a", "blk-2", 7));
+        // First reserve -> Write; concurrent duplicate before commit -> InFlight!
+        assert_eq!(c.reserve(&k_alice, "block:1", 7), InputVerdict::Write);
+        assert_eq!(
+            c.reserve(&k_alice_reconn, "block:1", 7),
+            InputVerdict::InFlight
+        );
+        // Same instance_id under different principal is completely isolated
+        assert_eq!(c.reserve(&k_bob, "block:1", 7), InputVerdict::Write);
+        c.commit(&k_bob, "block:1", 7);
 
-        // Purging killed block clears its entries
-        c.purge_block("blk-1");
-        assert!(!c.is_duplicate("cli-a", "blk-1", 7));
+        // Rollback allows retry; commit makes subsequent attempts Duplicate across new client_id
+        c.rollback(&k_alice, "block:1", 7);
+        assert_eq!(
+            c.reserve(&k_alice_reconn, "block:1", 7),
+            InputVerdict::Write
+        );
+        c.commit(&k_alice_reconn, "block:1", 7);
+        assert_eq!(c.reserve(&k_alice, "block:1", 7), InputVerdict::Duplicate);
+        assert_eq!(
+            c.reserve(&k_alice_reconn, "block:1", 7),
+            InputVerdict::Duplicate
+        );
+
+        // Different block is independent
+        assert_eq!(c.reserve(&k_alice, "block:2", 7), InputVerdict::Write);
+
+        // Purge clears block
+        c.purge_block("block:1");
+        assert_eq!(c.reserve(&k_alice, "block:1", 7), InputVerdict::Write);
     }
 
     #[test]
-    fn sliding_window_evicts_beyond_512_entries() {
+    fn sliding_window_evicts_committed_beyond_512_entries() {
         let mut c = InputDedupCache::new();
+        let k = InputDedupKey::Client(ClientId::new("client:1"));
         for seq in 1..=600 {
-            c.record_success("cli-a", "blk-1", seq);
+            assert_eq!(c.reserve(&k, "block:1", seq), InputVerdict::Write);
+            c.commit(&k, "block:1", seq);
         }
-        assert!(!c.is_duplicate("cli-a", "blk-1", 1));
-        assert!(c.is_duplicate("cli-a", "blk-1", 600));
-        assert!(c.is_duplicate("cli-a", "blk-1", 600 - 511));
+        assert_eq!(c.reserve(&k, "block:1", 600), InputVerdict::Duplicate);
+        assert_eq!(c.reserve(&k, "block:1", 600 - 511), InputVerdict::Duplicate);
+        assert_eq!(c.reserve(&k, "block:1", 1), InputVerdict::Write);
     }
 
     #[test]
-    fn sanitize_client_id_rejects_empty_long_and_control_chars() {
-        assert_eq!(sanitize_client_id("mac-app:8f3a_1.0"), Some("mac-app:8f3a_1.0".into()));
-        assert_eq!(sanitize_client_id(""), None);
-        assert_eq!(sanitize_client_id("bad id with space"), None);
-        assert_eq!(sanitize_client_id(&"a".repeat(129)), None);
-    }
-
-    #[test]
-    fn try_reserve_and_rollback_prevent_concurrent_double_write() {
+    fn rv2_lru_eviction_keeps_in_flight_reservation() {
         let mut c = InputDedupCache::new();
-        assert!(c.try_reserve("cli-a", "blk-1", 42));
-        // Second concurrent attempt with same seq is rejected atomically.
-        assert!(!c.try_reserve("cli-a", "blk-1", 42));
-        // Rollback after failed PTY write allows clean retry.
-        c.rollback("cli-a", "blk-1", 42);
-        assert!(c.try_reserve("cli-a", "blk-1", 42));
-        // Seq 0 always succeeds without recording.
-        assert!(c.try_reserve("cli-a", "blk-1", 0));
-        assert!(c.try_reserve("cli-a", "blk-1", 0));
+        let old = InputDedupKey::Client(ClientId::new("client:old"));
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::Write);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..MAX_KEYS {
+            let k = InputDedupKey::Client(ClientId::new(format!("client:{i}")));
+            let _ = c.reserve(&k, "block:x", 1);
+            c.commit(&k, "block:x", 1);
+        }
+        // seq 7 is still being written; a replay must not be written again.
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::InFlight);
+    }
+
+    #[test]
+    fn rv2_lru_eviction_with_all_in_flight_keys_preserves_oldest() {
+        let mut c = InputDedupCache::new();
+        let old = InputDedupKey::Client(ClientId::new("client:old"));
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::Write);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for i in 0..MAX_KEYS {
+            let k = InputDedupKey::Client(ClientId::new(format!("client:{i}")));
+            let _ = c.reserve(&k, "block:x", 1);
+        }
+        assert_eq!(c.reserve(&old, "block:1", 7), InputVerdict::InFlight);
     }
 }

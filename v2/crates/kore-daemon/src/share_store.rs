@@ -74,6 +74,10 @@ pub struct ShareRecord {
     pub expires_at: u64,
     #[serde(default)]
     pub token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
 }
 
 impl ShareRecord {
@@ -155,6 +159,43 @@ impl ShareStore {
             created_at: now,
             expires_at: now + ttl_s.clamp(60, 30 * 86400),
             token_hash: sha256_hex(&raw_token),
+            session_id: None,
+            block_id: None,
+        };
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.shares.retain(|s| s.expires_at > now);
+        if g.shares.len() >= MAX_SHARES {
+            g.shares.remove(0);
+        }
+        g.shares.push(rec.clone());
+        let _ = write_json_atomic(&self.shares_path, &g.shares);
+        (rec, raw_token)
+    }
+
+    /// Create a share link explicitly bound to `(session_id, block_id)` for v2.1
+    /// read-only share principals (`PROTOCOL_V2.md` §Web client).
+    pub fn create_scoped_share(
+        &self,
+        session_id: String,
+        block_id: String,
+        ttl_s: u64,
+        label: String,
+    ) -> (ShareRecord, String) {
+        let now = unix_now();
+        let raw_token = generate_token();
+        let rec = ShareRecord {
+            id: format!("sh_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            node_ip: String::new(),
+            name: block_id.clone(),
+            scope: "read".into(),
+            mode: "terminal".into(),
+            default_view: "terminal".into(),
+            label,
+            created_at: now,
+            expires_at: now + ttl_s.clamp(60, 30 * 86400),
+            token_hash: sha256_hex(&raw_token),
+            session_id: Some(session_id),
+            block_id: Some(block_id),
         };
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.shares.retain(|s| s.expires_at > now);

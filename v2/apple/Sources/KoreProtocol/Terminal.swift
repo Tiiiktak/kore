@@ -1,11 +1,12 @@
 import Foundation
 
-/// Stable identity for `(client_id, block_id)` input deduplication.
+/// The client's `hello.client.instance_id`: with the principal, the key of
+/// the daemon's input dedup cache (`(InputDedupKey, block_id)`).
 ///
-/// The identifier is persisted by the caller (for example in UserDefaults) so
-/// reconnecting apps replay unacked inputs under the same daemon-side key. A
-/// new identifier must be minted for a fresh client installation/process when
-/// the caller intentionally wants a new dedup namespace.
+/// One identity must keep one `client_seq` counter per block for as long as
+/// it is used, or the daemon takes new input for a duplicate of old input.
+/// `process(kind:)` gives one identity per process, paired with
+/// `KoreClientSeqLedger.process`.
 public struct KoreClientIdentity: Codable, Equatable, Sendable {
     public let clientID: String
 
@@ -25,6 +26,19 @@ public struct KoreClientIdentity: Codable, Equatable, Sendable {
         return KoreClientIdentity(clientID: "\(prefix)-\(raw.prefix(12))")
     }
 
+    private static let processLock = NSLock()
+    nonisolated(unsafe) private static var processIdentities: [String: KoreClientIdentity] = [:]
+
+    /// One identity per `kind` for the life of the process, so every
+    /// connection of this app instance shares one dedup key.
+    public static func process(kind: String) -> KoreClientIdentity {
+        processLock.lock(); defer { processLock.unlock() }
+        if let identity = processIdentities[kind] { return identity }
+        let identity = generate(kind: kind)
+        processIdentities[kind] = identity
+        return identity
+    }
+
     public static func loadOrCreate(kind: String, defaults: UserDefaults = .standard, key: String = "kore.clientIdentity.v2") -> KoreClientIdentity {
         if let data = defaults.data(forKey: key),
            let stored = try? JSONDecoder().decode(KoreClientIdentity.self, from: data),
@@ -38,9 +52,40 @@ public struct KoreClientIdentity: Codable, Equatable, Sendable {
         return identity
     }
 
+    /// Usable as `hello.client.instance_id` (at most 64 bytes).
     public static func isValidClientID(_ value: String) -> Bool {
         let permitted = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
-        return !value.isEmpty && value.utf8.count <= 128 && value.unicodeScalars.allSatisfy(permitted.contains)
+        return !value.isEmpty && value.utf8.count <= KoreControl.instanceIDMaxBytes
+            && value.unicodeScalars.allSatisfy(permitted.contains)
+    }
+}
+
+/// The next `client_seq` per `(instance_id, block_id)`. Values only grow,
+/// so a pane rebuilt under the same identity never reuses a sequence the
+/// daemon's dedup window still holds.
+public final class KoreClientSeqLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: [String: UInt64] = [:]
+
+    public init() {}
+
+    /// Shared by every controller of this process; use it with
+    /// `KoreClientIdentity.process(kind:)`.
+    public static let process = KoreClientSeqLedger()
+
+    private static func key(_ instanceID: String, _ blockID: String) -> String { "\(instanceID)\u{0}\(blockID)" }
+
+    /// The next unused `client_seq`, 1 for a block never seen.
+    public func nextClientSeq(instanceID: String, blockID: String) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return next[Self.key(instanceID, blockID)] ?? 1
+    }
+
+    /// Records that every value below `value` is taken.
+    public func reserve(upTo value: UInt64, instanceID: String, blockID: String) {
+        lock.lock(); defer { lock.unlock() }
+        let key = Self.key(instanceID, blockID)
+        next[key] = max(next[key] ?? 1, value)
     }
 }
 
@@ -60,6 +105,10 @@ public struct KorePendingInput: Equatable, Sendable {
 public enum KoreInputAckDisposition: Equatable, Sendable {
     case accepted(deduped: Bool)
     case rejected(String)
+    /// `in_flight`: the daemon is still writing an earlier copy of this
+    /// `client_seq`, or its dedup window is full of writes in flight. The
+    /// input stays pending and is sent again later (PROTOCOL_V2.md §2.1.1).
+    case retryLater
     case unknownSequence
 }
 
@@ -202,13 +251,54 @@ public struct KoreInputTrackingState: Equatable, Sendable {
             return .unknownSequence
         }
         pending.remove(at: index)
+        awaitingRetry.removeAll { $0 == clientSeq }
+        retrying.remove(clientSeq)
         return .accepted(deduped: false)
     }
 
+    /// The daemon's answer for a duplicate whose original is still being
+    /// written, or for a window full of writes in flight.
+    public static let inFlightError = "in_flight"
+
+    /// Items the daemon answered `in_flight`, to send again with the same
+    /// `client_seq`, oldest first.
+    public private(set) var awaitingRetry: [UInt64] = []
+
+    /// Every `client_seq` answered `in_flight` that has no final answer yet
+    /// (an ack, or another error), whether or not it was sent again since.
+    /// The retry backoff starts over only once this is empty.
+    public private(set) var retrying: Set<UInt64> = []
+
     public mutating func reject(_ clientSeq: UInt64, error: String) -> KoreInputAckDisposition {
         guard clientSeq != 0 else { return .rejected(error) }
+        if error == Self.inFlightError {
+            // A late answer for input that already has its final one: nothing
+            // to do, and nothing to show.
+            guard pending.contains(where: { $0.clientSeq == clientSeq }) else { return .unknownSequence }
+            // Never drop it: the original may still fail and roll back.
+            if !awaitingRetry.contains(clientSeq) { awaitingRetry.append(clientSeq) }
+            retrying.insert(clientSeq)
+            return .retryLater
+        }
         pending.removeAll { $0.clientSeq == clientSeq }
+        awaitingRetry.removeAll { $0 == clientSeq }
+        retrying.remove(clientSeq)
         return .rejected(error)
+    }
+
+    /// Takes the items waiting to be sent again, in `client_seq` order.
+    /// They stay in `retrying` until they get a final answer.
+    public mutating func takeRetries() -> [KorePendingInput] {
+        let seqs = Set(awaitingRetry)
+        awaitingRetry.removeAll()
+        return pending.filter { seqs.contains($0.clientSeq) }
+    }
+
+    /// Forgets the retry state, when every pending item is about to be sent
+    /// again anyway (a new subscription replays them all).
+    public mutating func clearRetries() {
+        awaitingRetry.removeAll()
+        retrying.removeAll()
     }
 
     /// Returns the oldest pending item matching `clientSeq` for replay.
@@ -221,6 +311,7 @@ public struct KoreInputTrackingState: Equatable, Sendable {
     public mutating func discardPending(reason _: String = "identity_or_boot_changed") {
         pending.removeAll()
         outgoing.removeAll()
+        clearRetries()
     }
 }
 
@@ -262,10 +353,11 @@ public struct KoreTerminalSyncState: Equatable, Sendable {
 
     public init() {}
 
-    /// Returns `true` when the daemon restarted and the caller must discard any
-    /// queued inputs and terminal state associated with the previous boot.
+    /// Takes `welcome.boot_id`. Returns `true` when the daemon restarted and
+    /// the caller must discard any queued inputs and terminal state
+    /// associated with the previous boot.
     @discardableResult
-    public mutating func observeHello(bootID: String?) -> Bool {
+    public mutating func observeBoot(bootID: String?) -> Bool {
         let restarted = bootID != nil && bootID != self.bootID
         if let bootID { self.bootID = bootID }
         if restarted {

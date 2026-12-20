@@ -18,8 +18,10 @@ import { cn } from '@/core/utils'
 import { BrandMark } from '@/components/icons/BrandMark'
 import { NewTerminalPopover } from '@/components/shell/NewTerminalPopover'
 import { ServerProfileMenu } from '@/components/shell/ServerProfileMenu'
+import { SidebarActivityList } from '@/components/shell/SidebarActivityList'
 import { SidebarFilterControls } from '@/components/shell/SidebarFilterControls'
 import { SidebarGroupList } from '@/components/shell/SidebarGroupList'
+import { SidebarSessionTree } from '@/components/shell/SidebarSessionTree'
 import {
   buildSidebarGroups,
   humanSessionTitle,
@@ -84,13 +86,29 @@ export function Sidebar({
       ? `${focusedTab.node_ip}/${focusedTab.name}`
       : null
 
+  const activityBadge = useMemo(() => {
+    let count = 0
+    for (const meta of Object.values(snap.model.blockMeta)) {
+      if (meta.activityState === 'blocked' || meta.activityState === 'error' || meta.unread) count++
+    }
+    return count
+  }, [snap.model.blockMeta])
+
   const needsYou = useMemo(
     () =>
       allSessions.some((s) => s.state === 'waiting') ||
-      snap.activities.some((a) => a.state === 'blocked' || a.state === 'error'),
-    [allSessions, snap.activities],
+      snap.activities.some((a) => a.state === 'blocked' || a.state === 'error') ||
+      Object.values(snap.model.blockMeta).some(
+        (m) => m.activityState === 'blocked' || m.activityState === 'error',
+      ),
+    [allSessions, snap.activities, snap.model.blockMeta],
   )
-  const doneSomewhere = useMemo(() => allSessions.some((s) => s.state === 'done'), [allSessions])
+  const doneSomewhere = useMemo(
+    () =>
+      allSessions.some((s) => s.state === 'done') ||
+      Object.values(snap.model.blockMeta).some((m) => m.activityState === 'done'),
+    [allSessions, snap.model.blockMeta],
+  )
 
   const filteredSessions = useMemo(() => {
     const q = snap.searchQuery.trim().toLowerCase()
@@ -110,10 +128,11 @@ export function Sidebar({
     })
   }, [allSessions, snap.nodeFilter, snap.searchQuery])
 
+  const legacyGroupBy: 'project' | 'node' = snap.prefs.sidebarGroupBy === 'node' ? 'node' : 'project'
   const groups = useMemo(
     () =>
       buildSidebarGroups({
-        groupBy: snap.prefs.sidebarGroupBy,
+        groupBy: legacyGroupBy,
         sessions: filteredSessions,
         nodes,
         savedProjects: snap.savedProjects,
@@ -122,7 +141,7 @@ export function Sidebar({
         query: snap.searchQuery,
         nodeLabel: (ip) => appStore.nodeLabel(ip),
       }),
-    [snap.prefs.sidebarGroupBy, filteredSessions, nodes, snap.savedProjects, unreachable, snap.nodeFilter, snap.searchQuery],
+    [legacyGroupBy, filteredSessions, nodes, snap.savedProjects, unreachable, snap.nodeFilter, snap.searchQuery],
   )
 
   if (!mobile && snap.sidebarCollapsed) return null
@@ -361,6 +380,7 @@ export function Sidebar({
           unreachable={unreachable}
           totalSessions={allSessions.length}
           defaultNodeIp={defaultNodeIp}
+          activityBadge={activityBadge}
         />
       </div>
 
@@ -372,29 +392,48 @@ export function Sidebar({
       />
 
       <div className={cn('scrollbar-sleek min-h-0 flex-1 overflow-y-auto pb-2', mobileHome ? 'px-3.5' : 'px-2')}>
-        <SidebarGroupList
-          groups={groups}
-          groupBy={snap.prefs.sidebarGroupBy}
-          searchQuery={snap.searchQuery}
-          multiHost={multiHost}
-          mobile={mobile}
-          mobileHome={mobileHome}
-          collapsed={collapsed}
-          activeTermKey={activeTermKey}
-          activityMap={activityMap}
-          seenSeqs={snap.seenSeqs}
-          confirmKill={confirmKill}
-          killingKey={killingKey}
-          onToggleCollapse={(k) => setCollapsed((m) => ({ ...m, [k]: !m[k] }))}
-          onOpenNew={() => setNewOpen(true)}
-          onOpenOverview={onOpenOverview}
-          onOpenSession={openSession}
-          onAfterSelect={onAfterSelect}
-          onOpenShare={onOpenShare}
-          onAskKill={(k) => setConfirmKill(k)}
-          onConfirmKill={(s) => void handleKill(s)}
-          onCancelKill={() => setConfirmKill(null)}
-        />
+        {snap.prefs.sidebarGroupBy === 'activity' ? (
+          <SidebarActivityList
+            model={snap.model}
+            searchQuery={snap.searchQuery}
+            onAfterSelect={onAfterSelect}
+          />
+        ) : snap.prefs.sidebarGroupBy === 'workspace' && (snap.v21Ready || snap.model.sessions.length > 0) ? (
+          <SidebarSessionTree
+            model={snap.model}
+            searchQuery={snap.searchQuery}
+            mobileHome={mobileHome}
+            hostLabel={
+              snap.profiles.find((p) => p.id === snap.activeProfileId)?.name ||
+              (defaultNodeIp ? appStore.nodeLabel(defaultNodeIp) : 'Local Host')
+            }
+            onAfterSelect={onAfterSelect}
+          />
+        ) : (
+          <SidebarGroupList
+            groups={groups}
+            groupBy={legacyGroupBy}
+            searchQuery={snap.searchQuery}
+            multiHost={multiHost}
+            mobile={mobile}
+            mobileHome={mobileHome}
+            collapsed={collapsed}
+            activeTermKey={activeTermKey}
+            activityMap={activityMap}
+            seenSeqs={snap.seenSeqs}
+            confirmKill={confirmKill}
+            killingKey={killingKey}
+            onToggleCollapse={(k) => setCollapsed((m) => ({ ...m, [k]: !m[k] }))}
+            onOpenNew={() => setNewOpen(true)}
+            onOpenOverview={onOpenOverview}
+            onOpenSession={openSession}
+            onAfterSelect={onAfterSelect}
+            onOpenShare={onOpenShare}
+            onAskKill={(k) => setConfirmKill(k)}
+            onConfirmKill={(s) => void handleKill(s)}
+            onCancelKill={() => setConfirmKill(null)}
+          />
+        )}
       </div>
 
       <div

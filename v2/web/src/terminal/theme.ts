@@ -2,11 +2,19 @@ import type { ITheme, Terminal } from '@xterm/xterm';
 
 export interface TermEventPayload {
   type: string;
+  block_id?: string;
   exit_code?: number;
   cols?: number;
   rows?: number;
   title?: string;
+  body?: string;
+  message?: string;
+  kind?: string;
+  state?: string;
+  progress?: number;
+  record?: Record<string, unknown>;
   seq?: number;
+  at?: number;
 }
 
 export interface StickyModifiers {

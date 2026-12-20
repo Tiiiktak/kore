@@ -161,7 +161,7 @@ export interface AppPrefs {
   soundEnabled: boolean
   defaultNodeIp: string
   defaultCwd: string
-  sidebarGroupBy: 'project' | 'node'
+  sidebarGroupBy: 'workspace' | 'activity' | 'project' | 'node'
 }
 
 export interface SavedProject {

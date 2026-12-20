@@ -1,38 +1,52 @@
-//! Unified Kore v2 WebSocket Multiplexer session driver (`/ws` & `kore-relay` tunnels).
+//! Unified Kore v2.1 WebSocket Multiplexer session driver (`/ws` & `kore-relay` tunnels).
 //!
-//! Speaks native `KORESNP1` (`0x02`), 12-byte `!BBHQ` binary frames (`0x01`–`0x09`),
-//! JSON control frames, 4-tier priority outbox (`focus` -> Tier 1), lazy scrollback
-//! pagination (Tier 3), and zero-copy multi-host remote bridging.
+//! Speaks:
+//! - Mandatory v2.1 control handshake (`ControlHello` within 5s -> `ControlWelcome` on Control Lane).
+//! - Ordered control RPCs (`RequestFrame` -> `ResponseFrame`) and gapless `EventFrame` stream.
+//! - Retained v2.0 terminal data messages (`sub` with `ticket`/`subprotocol`/`snapshot_format`,
+//!   `unsub`, `focus`, `term_pause`, `term_resume`, `term_input`, `resize`, `ping`) and
+//!   12-byte `!BBHQ` binary frames (`0x01`–`0x0C`) with `KORESNP1` / `GHOSTSNP` dual-track snapshots,
+//!   4-tier + Control Lane + DRR `BytesQueue` outbox, and `(InputDedupKey, block_id)` dedup.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use bytes::Bytes;
 use kore_proto::model::PaneSize;
-use kore_proto::wire::{ResizeLeaseAction, ScrollbackChunk, ScrollbackRequest};
-use kore_proto::APP_VERSION;
+use kore_proto::object_model::{
+    close_code, ClientId, ControlHello, ErrorCode, InputDedupKey, RequestFrame,
+    REMOVED_V2_0_CLIENT_MESSAGES,
+};
+use kore_proto::wire::ScrollbackRequest;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
-use uuid::Uuid;
 
-use crate::api::cluster::build_cluster_roster_json;
+use crate::api::rpc::{dispatch_ws_request, is_ordered_method};
+use crate::auth::AuthContext;
 use crate::server::DaemonState;
-use crate::ws::dedup::sanitize_client_id;
+use crate::ws::input_queue::AckTarget;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
-use crate::ws::pump::{emit_attach_payload, spawn_broadcast_pusher, spawn_local_pump};
+use crate::ws::pump::{emit_attach_payload, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
 use crate::ws::{
-    pack_frame, tier_for_sub, unpack_frame, BroadcastEvent, FTYPE_PING_PONG, FTYPE_TERM_INPUT,
-    FTYPE_TERM_RESIZE, FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ,
+    pack_frame, unpack_frame, FTYPE_PING_PONG, FTYPE_TERM_INPUT, FTYPE_TERM_RESIZE,
+    FTYPE_TERM_SCROLLBACK, FTYPE_TERM_SCROLLBACK_REQ,
 };
+
+/// Mandatory client `hello` deadline after `/ws` upgrade (`PROTOCOL_V2.md` §Handshake).
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_UNORDERED_RPCS: usize = 64;
+const MAX_ORDERED_RPC_QUEUE: usize = 128;
 
 enum SubBackend {
     Local {
         block_id: String,
+        prefer_ghostsnp: bool,
         paused: Arc<AtomicBool>,
         last_sent_seq: Arc<AtomicU64>,
         task: JoinHandle<()>,
@@ -48,371 +62,179 @@ struct SubEntry {
 impl SubEntry {
     async fn shutdown(&mut self) {
         match &mut self.backend {
-            SubBackend::Local { task, .. } => task.abort(),
+            SubBackend::Local { task, .. } => {
+                // Only abort the output pump; the daemon-scoped `(client_id, block_id)`
+                // input queue keeps draining reserved items in strict FIFO order (F1/F2).
+                task.abort();
+            }
             SubBackend::Remote(bridge) => bridge.shutdown().await,
         }
     }
 }
 
-struct SessionCtx {
-    st: DaemonState,
-    /// Identity bound once by the first valid `hello`. Input dedup for this
-    /// connection must never be rebound by a later `hello`, otherwise a
-    /// reconnecting client could bypass its `(client_id, block_id)` dedup window.
-    bound_client_id: String,
-    hello_bound: bool,
-    outbox: PriorityOutbox,
-    focused: Arc<AtomicU16>,
-    roster_sub: Arc<AtomicBool>,
-    events_sub: Arc<AtomicBool>,
-    subs_by_id: HashMap<String, SubEntry>,
-    num_to_id: HashMap<u16, String>,
-    owned_blocks: HashSet<String>,
-    next_auto_sub: u16,
+struct OrderedRpcJob {
+    id: String,
+    method: String,
+    payload: Option<Value>,
 }
 
-/// Drive one unified WS v2 multiplexed session until `inbound_rx` closes.
+struct SessionCtx {
+    st: DaemonState,
+    auth: AuthContext,
+    client_id: ClientId,
+    conn_id: u64,
+    dedup_key: InputDedupKey,
+    client_supports_ghostsnp: bool,
+    outbox: PriorityOutbox,
+    focused: Arc<AtomicU16>,
+    subs_by_id: HashMap<String, SubEntry>,
+    num_to_id: HashMap<u16, String>,
+    next_auto_sub: u16,
+    ordered_tx: Option<mpsc::Sender<OrderedRpcJob>>,
+    unordered_sem: Arc<Semaphore>,
+}
+
+/// Drive one unified WS v2.1 multiplexed session with the standard 5-second `hello` timeout.
 pub async fn run_ws_session(
     st: DaemonState,
-    mut inbound_rx: mpsc::UnboundedReceiver<WsFrame>,
+    auth: AuthContext,
+    inbound_rx: mpsc::UnboundedReceiver<WsFrame>,
     outbox: PriorityOutbox,
 ) {
-    let client_id = format!("ws_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let focused = Arc::new(AtomicU16::new(0));
-    let roster_sub = Arc::new(AtomicBool::new(false));
-    let events_sub = Arc::new(AtomicBool::new(false));
+    run_ws_session_with_hello_timeout(st, auth, inbound_rx, outbox, HELLO_TIMEOUT).await;
+}
 
-    outbox.send_json(
-        OutboxTier::Critical,
-        &json!({
-            "t": "hello",
-            "version": APP_VERSION,
-            "host_id": st.host_id,
-            "node_ip": st.self_ip,
-            "proto": 2,
-            "client_id": client_id,
-            "dedup_client_id": client_id,
-            "boot_id": st.boot_id,
-        }),
-    );
+/// Drive one unified WS v2.1 multiplexed session with a custom `hello` timeout (for tests).
+pub async fn run_ws_session_with_hello_timeout(
+    st: DaemonState,
+    auth: AuthContext,
+    mut inbound_rx: mpsc::UnboundedReceiver<WsFrame>,
+    outbox: PriorityOutbox,
+    hello_timeout: Duration,
+) {
+    // Phase 1: mandatory `ControlHello` as the very first frame within `hello_timeout`.
+    let first_frame = match tokio::time::timeout(hello_timeout, inbound_rx.recv()).await {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+            outbox.close();
+            return;
+        }
+        Err(_) => {
+            outbox.close_with(close_code::POLICY, "hello timeout");
+            return;
+        }
+    };
 
-    let bg_task = spawn_broadcast_pusher(
-        st.clone(),
-        outbox.clone(),
-        Arc::clone(&roster_sub),
-        Arc::clone(&events_sub),
-    );
+    let hello = match first_frame {
+        WsFrame::Text(txt) => match parse_first_hello(&txt) {
+            Ok(h) => h,
+            Err(reason) => {
+                outbox.close_with(close_code::POLICY, reason);
+                return;
+            }
+        },
+        WsFrame::Binary(_) | WsFrame::Close { .. } => {
+            outbox.close_with(close_code::POLICY, "expected hello");
+            return;
+        }
+    };
+
+    let hs = match st.event_bus.accept_hello(
+        hello,
+        &auth,
+        &outbox,
+        &st.identity.host_id,
+        &st.identity.node_id,
+        &st.boot_id,
+    ) {
+        Ok(hs) => hs,
+        Err(_) => return, // outbox already closed with 1008
+    };
+
+    // Dedicated bounded sequential worker for `MethodSpec::ordered` requests (Ordering Rule 6).
+    let (ordered_tx, mut ordered_rx) = mpsc::channel::<OrderedRpcJob>(MAX_ORDERED_RPC_QUEUE);
+    let ord_st = st.clone();
+    let ord_auth = auth.clone();
+    let ord_cid = hs.client_id.clone();
+    let ord_conn = hs.conn_id;
+    let ord_dedup = hs.dedup_key.clone();
+    let ordered_worker = tokio::spawn(async move {
+        while let Some(job) = ordered_rx.recv().await {
+            dispatch_ws_request(
+                &ord_st,
+                &ord_auth,
+                &ord_cid,
+                ord_conn,
+                &ord_dedup,
+                job.id,
+                &job.method,
+                job.payload.as_ref(),
+            )
+            .await;
+        }
+    });
 
     let mut ctx = SessionCtx {
-        st,
-        bound_client_id: client_id,
-        hello_bound: false,
-        outbox,
-        focused,
-        roster_sub,
-        events_sub,
+        st: st.clone(),
+        auth,
+        client_id: hs.client_id.clone(),
+        conn_id: hs.conn_id,
+        dedup_key: hs.dedup_key,
+        client_supports_ghostsnp: hs.client_supports_ghostsnp,
+        outbox: outbox.clone(),
+        focused: Arc::new(AtomicU16::new(0)),
         subs_by_id: HashMap::new(),
         num_to_id: HashMap::new(),
-        owned_blocks: HashSet::new(),
         next_auto_sub: 1,
+        ordered_tx: Some(ordered_tx),
+        unordered_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UNORDERED_RPCS)),
     };
 
     while let Some(frame) = inbound_rx.recv().await {
+        // Confirm token rotation AND immediately stop reading if this connection
+        // was taken over by a newer reconnect.
+        if !ctx.st.event_bus.confirm_connection(&ctx.client_id, ctx.conn_id) {
+            break;
+        }
         match frame {
             WsFrame::Binary(raw) => ctx.handle_binary(&raw),
             WsFrame::Text(txt) => ctx.handle_text(txt).await,
+            WsFrame::Close { .. } => break,
         }
     }
 
-    bg_task.abort();
+    ctx.ordered_tx.take();
+    let _ = tokio::time::timeout(Duration::from_millis(200), ordered_worker).await;
     ctx.cleanup().await;
+    ctx.st.event_bus.on_disconnect(&ctx.client_id, ctx.conn_id);
+    // Fail any in-flight `client.perform` calls addressed to this client if it is now Lost,
+    // replacing their events in the replay ring with `call_ended` tombstones (§Resume).
+    if !ctx.st.event_bus.is_client_connected(&ctx.client_id) {
+        let ended = ctx.st.runtime.fail_performs_for_client(&ctx.client_id);
+        for call_id in ended {
+            ctx.st.event_bus.mark_call_ended(&ctx.client_id, &call_id);
+        }
+    }
     ctx.outbox.close();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn recv_text(rx: &mut crate::ws::outbox::OutboxReceiver) -> Value {
-        loop {
-            match rx.recv().await.expect("outbox closed") {
-                WsFrame::Text(text) => return serde_json::from_str(&text).unwrap(),
-                WsFrame::Binary(_) => continue,
-            }
-        }
+/// Strictly parse the first WS text frame as a Kore `ControlHello`.
+/// Rejects non-JSON, Rex frames (`type` instead of `t`), legacy v2.0 hellos
+/// (`client_id`/`protocol_version` without `api_revision`) with explicit
+/// `"legacy hello"`, unknown fields (`#[serde(deny_unknown_fields)]`), and any `t != "hello"`.
+fn parse_first_hello(txt: &str) -> Result<ControlHello, &'static str> {
+    let v: Value = serde_json::from_str(txt).map_err(|_| "invalid hello JSON")?;
+    if v.get("t").and_then(Value::as_str) != Some("hello") {
+        return Err("expected hello");
     }
-
-    #[tokio::test]
-    async fn duplicate_hello_cannot_rebind_existing_session_identity() {
-        let rdir = std::env::temp_dir().join(format!(
-            "kore-ws-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
-        // Session hello handling does not spawn PTYs; a bogus shim path avoids
-        // compiling the Linux-only shim just to exercise pure WS control state.
-        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
-            "host".into(),
-            rdir.clone(),
-            std::path::PathBuf::from("/bin/false"),
-        ).unwrap());
-        let st = DaemonState::new(
-            "host".into(),
-            "host".into(),
-            "test-host".into(),
-            "127.0.0.1".into(),
-            0,
-            "token".into(),
-            None,
-            None,
-            pty,
-            &rdir,
-        );
-        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (outbox, mut out_rx) = PriorityOutbox::new();
-        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
-
-        let initial = recv_text(&mut out_rx).await;
-        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
-        assert!(ephemeral.starts_with("ws_"));
-
-        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "first-client" }).to_string())).unwrap();
-        let first = recv_text(&mut out_rx).await;
-        assert_eq!(first["client_id"], "first-client");
-        assert_eq!(first["dedup_client_id"], "first-client");
-
-        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "attacker" }).to_string())).unwrap();
-        let duplicate = recv_text(&mut out_rx).await;
-        assert_eq!(duplicate["client_id"], "first-client");
-        assert_eq!(duplicate["dedup_client_id"], "first-client");
-
-        drop(in_tx);
-        task.await.unwrap();
-        let _ = std::fs::remove_dir_all(&rdir);
+    if (v.get("client_id").is_some() || v.get("protocol_version").is_some())
+        && v.get("api_revision").is_none()
+    {
+        return Err("legacy hello");
     }
-
-    #[tokio::test]
-    async fn hello_without_client_id_keeps_ephemeral_identity() {
-        let rdir = std::env::temp_dir().join(format!(
-            "kore-ws-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
-        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
-            "host".into(),
-            rdir.clone(),
-            std::path::PathBuf::from("/bin/false"),
-        ).unwrap());
-        let st = DaemonState::new(
-            "host".into(),
-            "host".into(),
-            "test-host".into(),
-            "127.0.0.1".into(),
-            0,
-            "token".into(),
-            None,
-            None,
-            pty,
-            &rdir,
-        );
-        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (outbox, mut out_rx) = PriorityOutbox::new();
-        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
-
-        let initial = recv_text(&mut out_rx).await;
-        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
-        assert!(ephemeral.starts_with("ws_"));
-
-        in_tx.send(WsFrame::Text(json!({ "t": "hello" }).to_string())).unwrap();
-        let reply = recv_text(&mut out_rx).await;
-        assert_eq!(reply["client_id"], ephemeral);
-        assert_eq!(reply["dedup_client_id"], ephemeral);
-
-        drop(in_tx);
-        task.await.unwrap();
-        let _ = std::fs::remove_dir_all(&rdir);
-    }
-
-    #[tokio::test]
-    async fn hello_rejects_unsupported_protocol_version_without_binding_identity() {
-        let rdir = std::env::temp_dir().join(format!(
-            "kore-ws-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
-        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
-            "host".into(),
-            rdir.clone(),
-            std::path::PathBuf::from("/bin/false"),
-        ).unwrap());
-        let st = DaemonState::new(
-            "host".into(),
-            "host".into(),
-            "test-host".into(),
-            "127.0.0.1".into(),
-            0,
-            "token".into(),
-            None,
-            None,
-            pty,
-            &rdir,
-        );
-        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (outbox, mut out_rx) = PriorityOutbox::new();
-        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
-
-        let initial = recv_text(&mut out_rx).await;
-        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
-
-        in_tx.send(WsFrame::Text(json!({
-            "t": "hello",
-            "client_id": "legacy-client",
-            "protocol_version": 1,
-        }).to_string())).unwrap();
-        let err = recv_text(&mut out_rx).await;
-        assert_eq!(err["t"], "err");
-        assert!(err["error"].as_str().unwrap().contains("unsupported protocol_version"));
-
-        // A rejected hello must not bind the connection's identity. A subsequent
-        // v2 hello can still bind a fresh stable client id.
-        in_tx.send(WsFrame::Text(json!({
-            "t": "hello",
-            "client_id": "v2-client",
-            "protocol_version": 2,
-        }).to_string())).unwrap();
-        let hello = recv_text(&mut out_rx).await;
-        assert_eq!(hello["t"], "hello");
-        assert_eq!(hello["client_id"], "v2-client");
-        assert_eq!(hello["dedup_client_id"], "v2-client");
-        assert_ne!(hello["client_id"], ephemeral);
-
-        drop(in_tx);
-        task.await.unwrap();
-        let _ = std::fs::remove_dir_all(&rdir);
-    }
-
-    #[tokio::test]
-    async fn empty_hello_probe_does_not_block_initial_identity_bind() {
-        let rdir = std::env::temp_dir().join(format!(
-            "kore-ws-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
-        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
-            "host".into(),
-            rdir.clone(),
-            std::path::PathBuf::from("/bin/false"),
-        ).unwrap());
-        let st = DaemonState::new(
-            "host".into(),
-            "host".into(),
-            "test-host".into(),
-            "127.0.0.1".into(),
-            0,
-            "token".into(),
-            None,
-            None,
-            pty,
-            &rdir,
-        );
-        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (outbox, mut out_rx) = PriorityOutbox::new();
-        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
-
-        let initial = recv_text(&mut out_rx).await;
-        let ephemeral = initial["client_id"].as_str().unwrap().to_string();
-
-        // Bare hello probe before binding must echo ephemeral ID without locking out bind.
-        in_tx.send(WsFrame::Text(json!({ "t": "hello" }).to_string())).unwrap();
-        let probe = recv_text(&mut out_rx).await;
-        assert_eq!(probe["client_id"], ephemeral);
-
-        // First hello with client_id still binds cleanly.
-        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "mac-client-1" }).to_string())).unwrap();
-        let bound = recv_text(&mut out_rx).await;
-        assert_eq!(bound["client_id"], "mac-client-1");
-        assert_eq!(bound["dedup_client_id"], "mac-client-1");
-
-        // Subsequent hello with another client_id must be ignored.
-        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "attacker" }).to_string())).unwrap();
-        let dup = recv_text(&mut out_rx).await;
-        assert_eq!(dup["client_id"], "mac-client-1");
-        assert_eq!(dup["dedup_client_id"], "mac-client-1");
-
-        drop(in_tx);
-        task.await.unwrap();
-        let _ = std::fs::remove_dir_all(&rdir);
-    }
-
-    #[tokio::test]
-    async fn layout_only_sub_with_magic_name_returns_tree_without_error() {
-        let rdir = std::env::temp_dir().join(format!(
-            "kore-ws-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
-        let pty = std::sync::Arc::new(kore_pty::PtyManager::with_shim_binary_for_test(
-            "host".into(),
-            rdir.clone(),
-            std::path::PathBuf::from("/bin/false"),
-        ).unwrap());
-        let st = DaemonState::new(
-            "host".into(),
-            "host".into(),
-            "test-host".into(),
-            "127.0.0.1".into(),
-            0,
-            "token".into(),
-            None,
-            None,
-            pty,
-            &rdir,
-        );
-        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (outbox, mut out_rx) = PriorityOutbox::new();
-        let task = tokio::spawn(run_ws_session(st, in_rx, outbox));
-
-        let _initial = recv_text(&mut out_rx).await;
-
-        in_tx.send(WsFrame::Text(json!({
-            "t": "sub",
-            "id": "layout-sub",
-            "sub_id": 1,
-            "name": "__layout__",
-        }).to_string())).unwrap();
-        let msg = recv_text(&mut out_rx).await;
-        assert_eq!(msg["t"], "layout_tree");
-
-        // Send a ping right after; if `sub __layout__` had emitted an `err`, we'd see `err` before `pong`.
-        in_tx.send(WsFrame::Text(json!({ "t": "ping", "ts": 123 }).to_string())).unwrap();
-        let pong = recv_text(&mut out_rx).await;
-        assert_eq!(pong["t"], "pong");
-
-        // Invalid client_id must return an explicit `err` rather than silently falling back.
-        in_tx.send(WsFrame::Text(json!({ "t": "hello", "client_id": "bad id!" }).to_string())).unwrap();
-        let bad_cid = recv_text(&mut out_rx).await;
-        assert_eq!(bad_cid["t"], "err");
-        assert!(bad_cid["error"].as_str().unwrap().contains("invalid client_id"));
-
-        // Remote layout_only subscription must return explicit `err` instead of leaking a bridge.
-        in_tx.send(WsFrame::Text(json!({
-            "t": "sub",
-            "id": "remote-layout",
-            "node_ip": "198.51.100.99",
-            "block_id": "__layout__",
-        }).to_string())).unwrap();
-        let rem_err = recv_text(&mut out_rx).await;
-        assert_eq!(rem_err["t"], "err");
-        assert!(rem_err["error"].as_str().unwrap().contains("remote layout_only"));
-
-        drop(in_tx);
-        task.await.unwrap();
-        let _ = std::fs::remove_dir_all(&rdir);
+    match serde_json::from_value::<kore_proto::object_model::ClientFrame>(v) {
+        Ok(kore_proto::object_model::ClientFrame::Hello(h)) => Ok(h),
+        _ => Err("malformed hello"),
     }
 }
 
@@ -421,13 +243,21 @@ impl SessionCtx {
         let mut entries: Vec<SubEntry> = self.subs_by_id.drain().map(|(_, entry)| entry).collect();
         for entry in &mut entries {
             entry.shutdown().await;
-            if let SubBackend::Local { block_id, .. } = &entry.backend {
-                let _ = self.st.pty.own_block(block_id, &self.bound_client_id, ResizeLeaseAction::Disown, None);
+        }
+    }
+
+    fn send_err(&self, id: &str, error: impl Into<String>, code: Option<ErrorCode>) {
+        let mut msg = json!({
+            "t": "err",
+            "id": id,
+            "error": error.into(),
+        });
+        if let Some(c) = code {
+            if let Ok(cv) = serde_json::to_value(c) {
+                msg["code"] = cv;
             }
         }
-        for bid in self.owned_blocks.drain() {
-            let _ = self.st.pty.own_block(&bid, &self.bound_client_id, ResizeLeaseAction::Disown, None);
-        }
+        self.outbox.send_json(OutboxTier::Critical, &msg);
     }
 
     fn alloc_sub_id(&mut self, requested: u16) -> u16 {
@@ -457,24 +287,23 @@ impl SessionCtx {
     async fn remove_sub(&mut self, id: &str) {
         if let Some(mut old) = self.subs_by_id.remove(id) {
             old.shutdown().await;
+            self.outbox.clear_sub(old.sub_id);
             if self.num_to_id.get(&old.sub_id).map(String::as_str) == Some(id) {
                 self.num_to_id.remove(&old.sub_id);
             }
             if self.focused.load(Ordering::Relaxed) == old.sub_id {
                 let next_focus = self.num_to_id.keys().copied().next().unwrap_or(0);
                 self.focused.store(next_focus, Ordering::Relaxed);
-            }
-            if let SubBackend::Local { block_id, .. } = old.backend {
-                let _ = self.st.pty.own_block(&block_id, &self.bound_client_id, ResizeLeaseAction::Disown, None);
+                self.outbox.set_focused_sub(next_focus);
             }
         }
     }
 
-    /// Execute `TERM_INPUT` locally with `(client_id, block_id, client_seq)` deduplication.
-    ///
-    /// - `client_seq == 0`: unsequenced, always written (never stored in dedup cache).
-    /// - Duplicate `client_seq > 0`: skips PTY write, still replies Tier-0 ACK (`ok: true, deduped: true`).
-    /// - Failed PTY write: NOT recorded in dedup cache so caller retry succeeds once recovered.
+    /// Execute `TERM_INPUT` locally with `(InputDedupKey, block_id, client_seq)`
+    /// reserve/commit/rollback deduplication (`PROTOCOL_V2.md` §2.1.1 & §Input dedup identity).
+    /// Writes go through the daemon-scoped FIFO input queue (PR #12): acked
+    /// bytes are never dropped, and queue-full or byte-budget saturation answers
+    /// retryable `in_flight`, which the daemon clears itself (section 2.1.1).
     fn write_local_input(
         &self,
         sub_key: &str,
@@ -483,6 +312,21 @@ impl SessionCtx {
         client_seq: u64,
         bytes: Bytes,
     ) {
+        if !self.auth.data_access().allows_input() {
+            self.outbox.send_json(
+                OutboxTier::Critical,
+                &json!({
+                    "t": "term_input_ack",
+                    "id": sub_key,
+                    "sub_id": sub_id,
+                    "client_seq": client_seq,
+                    "ok": false,
+                    "deduped": false,
+                    "error": "refused",
+                }),
+            );
+            return;
+        }
         if bytes.is_empty() {
             self.outbox.send_json(
                 OutboxTier::Critical,
@@ -497,92 +341,108 @@ impl SessionCtx {
             );
             return;
         }
-        let reserved = self
-            .st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_reserve(&self.bound_client_id, block_id, client_seq);
-        if !reserved {
-            self.outbox.send_json(
-                OutboxTier::Critical,
-                &json!({
-                    "t": "term_input_ack",
-                    "id": sub_key,
-                    "sub_id": sub_id,
-                    "client_seq": client_seq,
-                    "ok": true,
-                    "deduped": true,
-                }),
-            );
-            return;
-        }
-        let res = self.st.pty.write_input(block_id, bytes);
-        if res.is_err() {
-            self.st
-                .input_dedup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rollback(&self.bound_client_id, block_id, client_seq);
-        }
-        let mut ack = json!({
-            "t": "term_input_ack",
-            "id": sub_key,
-            "sub_id": sub_id,
-            "client_seq": client_seq,
-            "ok": res.is_ok(),
-            "deduped": false,
-        });
-        if let Err(e) = res {
-            ack["error"] = json!(e.to_string());
-        }
-        self.outbox.send_json(OutboxTier::Critical, &ack);
+
+        self.st.input_queues.submit(
+            &self.st,
+            &self.dedup_key,
+            block_id,
+            AckTarget {
+                sub_key: sub_key.to_string(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
+            client_seq,
+            bytes,
+        );
     }
 
     fn handle_binary(&mut self, raw: &[u8]) {
-        let Some((ftype, sub_id, seq, payload)) = unpack_frame(raw) else { return };
+        let Some((ftype, sub_id, seq, payload)) = unpack_frame(raw) else {
+            return;
+        };
         if ftype == FTYPE_PING_PONG {
-            self.outbox.send_binary(OutboxTier::Critical, pack_frame(FTYPE_PING_PONG, sub_id, seq, payload));
+            self.outbox.send_binary(
+                OutboxTier::Critical,
+                pack_frame(FTYPE_PING_PONG, sub_id, seq, payload),
+            );
             return;
         }
-        let Some(id) = self.num_to_id.get(&sub_id).cloned() else { return };
-        let Some(entry) = self.subs_by_id.get(&id) else { return };
+        let Some(id) = self.num_to_id.get(&sub_id).cloned() else {
+            return;
+        };
+        let Some(entry) = self.subs_by_id.get(&id) else {
+            return;
+        };
         match (ftype, &entry.backend) {
             (FTYPE_TERM_INPUT, SubBackend::Local { block_id, .. }) => {
                 let bid = block_id.clone();
-                self.hello_bound = true;
                 self.write_local_input(&id, sub_id, &bid, seq, Bytes::copy_from_slice(payload));
             }
             (FTYPE_TERM_RESIZE, SubBackend::Local { block_id, .. }) => {
-                self.hello_bound = true;
+                if !self.auth.data_access().allows_input() {
+                    self.send_err(&id, "read-only share connection", Some(ErrorCode::Refused));
+                    return;
+                }
                 if let Ok(v) = serde_json::from_slice::<Value>(payload) {
                     let cols = u16::try_from(v["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
                     let rows = u16::try_from(v["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
                     let pw = u16::try_from(v["pixel_w"].as_u64().unwrap_or(0)).unwrap_or(0);
                     let ph = u16::try_from(v["pixel_h"].as_u64().unwrap_or(0)).unwrap_or(0);
-                    let action = parse_lease(v["lease"].as_str());
-                    let sz = (cols > 0 && rows > 0).then(|| PaneSize::clamped(cols, rows, pw, ph));
-                    let bid = block_id.clone();
-                    if action == ResizeLeaseAction::Disown {
-                        self.owned_blocks.remove(&bid);
-                    } else {
-                        self.owned_blocks.insert(bid.clone());
+                    // Per §Size and ownership: `lease` field is ignored; applies as this
+                    // client's size request under the owner rule.
+                    if cols > 0 && rows > 0 {
+                        let sz = PaneSize::clamped(cols, rows, pw, ph);
+                        let _ = self.st.pty.request_resize(block_id, self.client_id.as_str(), sz);
                     }
-                    let _ = self.st.pty.own_block(&bid, &self.bound_client_id, action, sz);
                 }
             }
             (FTYPE_TERM_SCROLLBACK_REQ, SubBackend::Local { block_id, .. }) => {
-                let req: ScrollbackRequest = serde_json::from_slice(payload)
-                    .unwrap_or(ScrollbackRequest { before_line: None, count: 200 });
+                let req: ScrollbackRequest = serde_json::from_slice(payload).unwrap_or(
+                    ScrollbackRequest {
+                        before_line: None,
+                        count: 200,
+                        epoch: None,
+                    },
+                );
                 let count = req.count.clamp(1, 2000);
-                if let Ok((start, total, lines)) = self.st.pty.scrollback_slice(block_id, req.before_line, count) {
-                    let chunk = ScrollbackChunk { start_line: start, total_lines: total, lines };
+                if let Ok(chunk) =
+                    self.st
+                        .pty
+                        .scrollback_slice(block_id, req.before_line, count, req.epoch)
+                {
                     if let Ok(pl) = serde_json::to_vec(&chunk) {
-                        self.outbox.send_binary(OutboxTier::Bulk, pack_frame(FTYPE_TERM_SCROLLBACK, sub_id, 0, &pl));
+                        self.outbox.send_binary(
+                            OutboxTier::Bulk,
+                            pack_frame(FTYPE_TERM_SCROLLBACK, sub_id, 0, &pl),
+                        );
                     }
                 }
             }
-            (FTYPE_TERM_INPUT | FTYPE_TERM_RESIZE | FTYPE_TERM_SCROLLBACK_REQ, SubBackend::Remote(b)) => {
+            (
+                FTYPE_TERM_INPUT | FTYPE_TERM_RESIZE | FTYPE_TERM_SCROLLBACK_REQ,
+                SubBackend::Remote(b),
+            ) => {
+                if matches!(ftype, FTYPE_TERM_INPUT | FTYPE_TERM_RESIZE)
+                    && !self.auth.data_access().allows_input()
+                {
+                    if ftype == FTYPE_TERM_INPUT {
+                        self.outbox.send_json(
+                            OutboxTier::Critical,
+                            &json!({
+                                "t": "term_input_ack",
+                                "id": id,
+                                "sub_id": sub_id,
+                                "client_seq": seq,
+                                "ok": false,
+                                "deduped": false,
+                                "error": "refused",
+                            }),
+                        );
+                    } else {
+                        self.send_err(&id, "read-only share connection", Some(ErrorCode::Refused));
+                    }
+                    return;
+                }
                 if let Err(err) = b.forward_binary(raw) {
                     if ftype == FTYPE_TERM_INPUT {
                         self.outbox.send_json(
@@ -598,10 +458,7 @@ impl SessionCtx {
                             }),
                         );
                     } else {
-                        self.outbox.send_json(
-                            OutboxTier::Critical,
-                            &json!({ "t": "err", "id": id, "error": err }),
-                        );
+                        self.send_err(&id, err, None);
                     }
                 }
             }
@@ -611,112 +468,97 @@ impl SessionCtx {
 
     async fn handle_text(&mut self, txt: String) {
         let Ok(v) = serde_json::from_str::<Value>(&txt) else {
-            self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": "", "error": "invalid control JSON" }));
+            self.send_err("", "invalid control JSON", Some(ErrorCode::BadRequest));
             return;
         };
-        match v["t"].as_str().unwrap_or("") {
-            "hello" => {
-                if let Some(version) = v["protocol_version"].as_u64() {
-                    if version != 2 {
-                        self.outbox.send_json(
-                            OutboxTier::Critical,
-                            &json!({
-                                "t": "err",
-                                "id": "",
-                                "error": format!("unsupported protocol_version: {version} (supported: 2)"),
-                            }),
-                        );
+        let t = v["t"].as_str().unwrap_or("");
+        if REMOVED_V2_0_CLIENT_MESSAGES.contains(&t) {
+            self.send_err(
+                "",
+                format!("message {t:?} was removed in v2.1"),
+                Some(ErrorCode::BadRequest),
+            );
+            return;
+        }
+        match t {
+            "request" => {
+                let raw_id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let req: RequestFrame = match serde_json::from_value(v) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if let Some(id) = raw_id {
+                            let _ = self.st.event_bus.send_response(
+                                &self.client_id,
+                                self.conn_id,
+                                id,
+                                Err(kore_proto::object_model::RpcError::new(
+                                    ErrorCode::BadRequest,
+                                    format!("invalid request frame: {e}"),
+                                )),
+                            );
+                        } else {
+                            self.send_err(
+                                "",
+                                format!("invalid request frame: {e}"),
+                                Some(ErrorCode::BadRequest),
+                            );
+                        }
                         return;
                     }
-                }
-                let raw_requested = v["client_id"]
-                    .as_str()
-                    .or_else(|| v["reconnect_token"].as_str());
-                let requested = match raw_requested {
-                    Some(raw) if !raw.trim().is_empty() => match sanitize_client_id(raw) {
-                        Some(cid) => Some(cid),
-                        None => {
-                            self.outbox.send_json(
-                                OutboxTier::Critical,
-                                &json!({
-                                    "t": "err",
-                                    "id": "",
-                                    "error": "invalid client_id",
-                                }),
-                            );
-                            return;
-                        }
-                    },
-                    _ => None,
                 };
-                let (dedup_identity, identity_rebound) = if !self.hello_bound {
-                    match requested {
-                        Some(cid) => {
-                            // First valid `hello` carrying a client identity locks
-                            // dedup and lease ownership for this connection.
-                            self.hello_bound = true;
-                            let rebound = self.bound_client_id != cid;
-                            (cid, rebound)
-                        }
-                        // A bare `{"t":"hello"}` probe without `client_id` echoes
-                        // the current identity without consuming the one-time bind.
-                        None => (self.bound_client_id.clone(), false),
+                if is_ordered_method(&req.method) {
+                    if let Some(ref tx) = self.ordered_tx {
+                        let _ = tx
+                            .send(OrderedRpcJob {
+                                id: req.id,
+                                method: req.method,
+                                payload: req.payload,
+                            })
+                            .await;
                     }
                 } else {
-                    // A duplicate hello on an established connection is an identity
-                    // probe only. It must not re-key input dedup or lease ownership.
-                    (self.bound_client_id.clone(), false)
-                };
-                if identity_rebound {
-                    // Lease ownership belongs to the identity that took it. Release
-                    // previous leases and tear down any existing subscriptions before
-                    // switching the dedup/lease key.
-                    let mut old_entries: Vec<SubEntry> =
-                        self.subs_by_id.drain().map(|(_, entry)| entry).collect();
-                    self.num_to_id.clear();
-                    self.focused.store(0, Ordering::Relaxed);
-                    for entry in &mut old_entries {
-                        entry.shutdown().await;
-                        if let SubBackend::Local { block_id, .. } = &entry.backend {
-                            let _ = self.st.pty.own_block(
-                                block_id,
-                                &self.bound_client_id,
-                                ResizeLeaseAction::Disown,
-                                None,
-                            );
-                        }
-                    }
-                    for bid in self.owned_blocks.drain() {
-                        let _ = self.st.pty.own_block(
-                            &bid,
-                            &self.bound_client_id,
-                            ResizeLeaseAction::Disown,
-                            None,
-                        );
-                    }
-                };
-                self.bound_client_id = dedup_identity;
-                self.outbox.send_json(
-                    OutboxTier::Critical,
-                    &json!({
-                        "t": "hello",
-                        "version": APP_VERSION,
-                        "host_id": self.st.host_id,
-                        "node_ip": self.st.self_ip,
-                        "proto": 2,
-                        "client_id": self.bound_client_id,
-                        "dedup_client_id": self.bound_client_id,
-                        "boot_id": self.st.boot_id,
-                    }),
-                );
+                    let Ok(permit) = Arc::clone(&self.unordered_sem).acquire_owned().await else {
+                        return;
+                    };
+                    let st = self.st.clone();
+                    let auth = self.auth.clone();
+                    let cid = self.client_id.clone();
+                    let conn = self.conn_id;
+                    let dedup = self.dedup_key.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        dispatch_ws_request(
+                            &st,
+                            &auth,
+                            &cid,
+                            conn,
+                            &dedup,
+                            req.id,
+                            &req.method,
+                            req.payload.as_ref(),
+                        )
+                        .await;
+                    });
+                }
+            }
+            "hello" => {
+                self.send_err("", "hello already completed", Some(ErrorCode::BadRequest));
             }
             "ping" => {
-                self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "pong", "ts": v["ts"].as_u64().unwrap_or(0) }));
+                self.outbox.send_json(
+                    OutboxTier::Critical,
+                    &json!({ "t": "pong", "ts": v["ts"].as_u64().unwrap_or(0) }),
+                );
             }
             "focus" => {
                 if let Some(id) = self.resolve_sub_key(&v) {
                     if let Some(e) = self.subs_by_id.get(&id) {
                         self.focused.store(e.sub_id, Ordering::Relaxed);
+                        self.outbox.set_focused_sub(e.sub_id);
                     }
                 }
             }
@@ -730,8 +572,11 @@ impl SessionCtx {
                 if let Some(id) = self.resolve_sub_key(&v) {
                     if let Some(e) = self.subs_by_id.get(&id) {
                         match &e.backend {
-                            SubBackend::Local { paused, .. } => paused.store(true, Ordering::Relaxed),
+                            SubBackend::Local { paused, .. } => {
+                                paused.store(true, Ordering::Relaxed)
+                            }
                             SubBackend::Remote(b) => {
+                                b.set_paused(true);
                                 let _ = b.forward_text(txt);
                             }
                         }
@@ -744,72 +589,65 @@ impl SessionCtx {
                 }
             }
             "term_input" | "in" => self.handle_text_input(&v, txt),
-            "own_block" => self.handle_own_block(&v, txt),
             "resize" => self.handle_text_resize(&v, txt),
-            "roster_sub" => {
-                self.roster_sub.store(true, Ordering::Relaxed);
-                let data = build_cluster_roster_json(&self.st).await;
-                self.outbox.send_json(OutboxTier::Background, &json!({ "t": "roster", "data": data }));
-                self.outbox.send_json(OutboxTier::Background, &json!({ "t": "undo_close", "items": self.st.store.list_undo_close() }));
-                self.outbox.send_json(OutboxTier::Background, &json!({ "t": "activity", "records": self.st.store.list_activities() }));
-            }
-            "roster_unsub" => self.roster_sub.store(false, Ordering::Relaxed),
-            "events_sub" => {
-                self.events_sub.store(true, Ordering::Relaxed);
-                let data = build_cluster_roster_json(&self.st).await;
-                self.outbox.send_json(OutboxTier::Background, &json!({ "t": "roster", "data": data }));
-            }
-            "layout_sync" => {
-                let profile = v["profile"].as_str().unwrap_or("default");
-                let payload = v["payload"].clone();
-                if !payload.is_null() {
-                    let rev = self.st.store.save_layout(profile, payload.clone());
-                    let msg = json!({ "t": "layout_sync", "profile": profile, "revision": rev, "payload": payload });
-                    // Broadcast delivers once to every connected WS session (including sender).
-                    let _ = self.st.broadcast_tx.send(BroadcastEvent::LayoutSync(msg));
-                }
-            }
             _ => {}
         }
     }
 
     async fn handle_subscribe(&mut self, v: &Value) {
-        let req_sub = v["sub_id"].as_u64().or_else(|| v["sub_num"].as_u64())
-            .and_then(|n| u16::try_from(n).ok()).unwrap_or(0);
+        let req_sub = v["sub_id"]
+            .as_u64()
+            .or_else(|| v["sub_num"].as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(0);
         let sub_id = self.alloc_sub_id(req_sub);
-        let id = v["id"].as_str().filter(|s| !s.is_empty()).map(String::from)
+        let id = v["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
             .unwrap_or_else(|| format!("sub-{sub_id}"));
-        let node_ip = v["node_ip"].as_str().unwrap_or(&self.st.self_ip).trim().to_string();
-        let name = v["name"].as_str().or_else(|| v["block_id"].as_str()).unwrap_or("").trim().to_string();
-        let want_layout = v["layout"].as_bool().unwrap_or(false) || name == "__layout__";
-        let remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
-        let layout_only = want_layout && (name.is_empty() || name == "__layout__");
-        if want_layout && !remote_requested {
-            let tree = self.st.layout_tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.outbox.send_json(
-                OutboxTier::Background,
-                &json!({ "t": "layout_tree", "tree": tree }),
-            );
-        }
+        let node_ip = v["node_ip"]
+            .as_str()
+            .unwrap_or(&self.st.self_ip)
+            .trim()
+            .to_string();
+        let name = v["name"]
+            .as_str()
+            .or_else(|| v["block_id"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let since_seq = v["since_seq"].as_u64().unwrap_or(0);
         let want_sb = v["want_scrollback"].as_bool().unwrap_or(false);
-        if layout_only {
-            if remote_requested {
-                self.outbox.send_json(
-                    OutboxTier::Critical,
-                    &json!({ "t": "err", "id": id, "error": "remote layout_only subscription unsupported" }),
-                );
-            }
-            return;
-        }
+        let prefer_ghostsnp = self.client_supports_ghostsnp
+            && v["snapshot_format"].as_str() == Some("ghostsnp");
+        let remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
+
         if name.is_empty() {
-            self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": "missing block name" }));
+            self.send_err(&id, "missing block name", Some(ErrorCode::BadRequest));
             return;
         }
 
-        // Once a terminal subscription begins, lock the active identity so a
-        // subsequent `hello` cannot re-key dedup or leases mid-session.
-        self.hello_bound = true;
+        if let Some(ref share) = self.auth.share_scope {
+            if remote_requested {
+                self.send_err(
+                    &id,
+                    "share link cannot subscribe to remote node",
+                    Some(ErrorCode::Refused),
+                );
+                return;
+            }
+            let resolved = self.st.pty.resolve_block_id(&name);
+            if resolved.as_deref() != Some(share.block_id.as_str()) && name != share.block_id.as_str()
+            {
+                self.send_err(
+                    &id,
+                    "share link is restricted to its shared block",
+                    Some(ErrorCode::Refused),
+                );
+                return;
+            }
+        }
 
         self.remove_sub(&id).await;
         if let Some(prev_id) = self.num_to_id.get(&sub_id).cloned() {
@@ -818,90 +656,214 @@ impl SessionCtx {
 
         if remote_requested {
             let Some(peer) = self.st.cluster.get_peer(&node_ip) else {
-                self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": format!("unknown remote node: {node_ip}") }));
+                self.send_err(
+                    &id,
+                    format!("unknown remote node: {node_ip}"),
+                    Some(ErrorCode::NotFound),
+                );
                 return;
             };
             if self.focused.load(Ordering::Relaxed) == 0 {
                 self.focused.store(sub_id, Ordering::Relaxed);
+                self.outbox.set_focused_sub(sub_id);
             }
             let bridge = RemoteBridge::spawn(
-                peer.ws_v2_url(), self.bound_client_id.clone(), id.clone(), sub_id, node_ip, name, since_seq, want_sb,
-                Arc::clone(&self.focused), self.outbox.clone(),
+                peer.ws_v2_url(),
+                self.st.identity.node_id.0.clone(),
+                self.dedup_key.forwarded_instance_id(),
+                id.clone(),
+                sub_id,
+                node_ip,
+                name,
+                since_seq,
+                want_sb,
+                self.outbox.clone(),
             );
             self.num_to_id.insert(sub_id, id.clone());
-            self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Remote(bridge) });
+            self.subs_by_id.insert(
+                id,
+                SubEntry {
+                    sub_id,
+                    backend: SubBackend::Remote(bridge),
+                },
+            );
             return;
         }
 
         let Some(block_id) = self.st.pty.resolve_block_id(&name) else {
-            self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": format!("session not found: {name}") }));
+            self.send_err(
+                &id,
+                format!("session not found: {name}"),
+                Some(ErrorCode::NotFound),
+            );
             return;
         };
-        let attach = match self.st.pty.attach(&block_id, since_seq) {
+        let attach = match self.st.pty.attach_for_sub(&block_id, since_seq, prefer_ghostsnp) {
             Ok(a) => a,
             Err(e) => {
-                self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": e.to_string() }));
+                self.send_err(&id, e.to_string(), None);
                 return;
             }
         };
         if self.focused.load(Ordering::Relaxed) == 0 {
             self.focused.store(sub_id, Ordering::Relaxed);
+            self.outbox.set_focused_sub(sub_id);
         }
 
-        let tier = tier_for_sub(&self.focused, sub_id);
-        self.outbox.send_json(tier, &json!({ "t": "geom", "id": id, "cols": attach.block.size.cols, "rows": attach.block.size.rows }));
-        let init_seq = emit_attach_payload(&self.st, &block_id, sub_id, tier, want_sb, &attach, &self.outbox);
+        let init_seq = emit_attach_payload(
+            &self.st,
+            Some(&id),
+            &block_id,
+            sub_id,
+            want_sb,
+            prefer_ghostsnp,
+            false,
+            &attach,
+            &self.outbox,
+        );
 
         let paused = Arc::new(AtomicBool::new(false));
         let last_sent_seq = Arc::new(AtomicU64::new(init_seq));
         let task = spawn_local_pump(
-            &self.st, id.clone(), sub_id, block_id.clone(), attach.rx,
-            Arc::clone(&paused), Arc::clone(&last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
+            &self.st,
+            id.clone(),
+            sub_id,
+            block_id.clone(),
+            prefer_ghostsnp,
+            attach.rx,
+            Arc::clone(&paused),
+            Arc::clone(&last_sent_seq),
+            self.outbox.clone(),
+        );
+        // Re-bind the daemon-scoped `(client_id, block_id)` input queue's ACK sink
+        // to this new subscription so any in-flight writes from a prior sub/reconnect
+        // deliver their `term_input_ack` here (F1/F2).
+        self.st.input_queues.bind_ack_target(
+            &self.dedup_key,
+            &block_id,
+            AckTarget {
+                sub_key: id.clone(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
         );
         self.num_to_id.insert(sub_id, id.clone());
-        self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Local { block_id, paused, last_sent_seq, task } });
+        self.subs_by_id.insert(
+            id,
+            SubEntry {
+                sub_id,
+                backend: SubBackend::Local {
+                    block_id,
+                    prefer_ghostsnp,
+                    paused,
+                    last_sent_seq,
+                    task,
+                },
+            },
+        );
     }
 
     fn handle_resume(&mut self, id: &str, explicit_since: u64) {
-        let Some(entry) = self.subs_by_id.get_mut(id) else { return };
+        let Some(entry) = self.subs_by_id.get_mut(id) else {
+            return;
+        };
         let sub_id = entry.sub_id;
         match &mut entry.backend {
             SubBackend::Remote(b) => {
-                if let Err(err) = b.forward_text(json!({ "t": "term_resume", "id": id, "since_seq": explicit_since }).to_string()) {
-                    self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": err }));
+                if let Err(err) = b.resume(id, explicit_since) {
+                    self.outbox.send_json(
+                        OutboxTier::Critical,
+                        &json!({ "t": "err", "id": id, "error": err }),
+                    );
                 }
             }
-            SubBackend::Local { block_id, paused, last_sent_seq, task } => {
+            SubBackend::Local {
+                block_id,
+                prefer_ghostsnp,
+                paused,
+                last_sent_seq,
+                task,
+            } => {
                 task.abort();
                 paused.store(false, Ordering::Relaxed);
-                let eff_since = if explicit_since > 0 { explicit_since } else { last_sent_seq.load(Ordering::Relaxed) };
-                let Ok(att) = self.st.pty.attach(block_id, eff_since) else { return };
-                let tier = tier_for_sub(&self.focused, sub_id);
-                let new_seq = emit_attach_payload(&self.st, block_id, sub_id, tier, false, &att, &self.outbox);
+                let overflowed = self.outbox.needs_resync(sub_id);
+                let queued_seq = last_sent_seq.load(Ordering::Relaxed);
+                let eff_since = if overflowed {
+                    0
+                } else {
+                    // When `!overflowed`, all frames up to `queued_seq` are still
+                    // intact in FIFO order inside `self.outbox`. Advancing
+                    // `eff_since` to at least `queued_seq` guarantees the appended
+                    // delta never duplicates queued-but-undelivered `TERM_DATA`.
+                    explicit_since.max(queued_seq)
+                };
+                let Ok(att) = self.st.pty.attach_for_sub(block_id, eff_since, *prefer_ghostsnp) else {
+                    return;
+                };
+                let new_seq = emit_attach_payload(
+                    &self.st,
+                    None,
+                    block_id,
+                    sub_id,
+                    false,
+                    *prefer_ghostsnp,
+                    overflowed,
+                    &att,
+                    &self.outbox,
+                );
                 last_sent_seq.store(new_seq, Ordering::Relaxed);
                 *task = spawn_local_pump(
-                    &self.st, id.to_string(), sub_id, block_id.clone(), att.rx,
-                    Arc::clone(paused), Arc::clone(last_sent_seq), Arc::clone(&self.focused), self.outbox.clone(),
+                    &self.st,
+                    id.to_string(),
+                    sub_id,
+                    block_id.clone(),
+                    *prefer_ghostsnp,
+                    att.rx,
+                    Arc::clone(paused),
+                    Arc::clone(last_sent_seq),
+                    self.outbox.clone(),
                 );
             }
         }
     }
 
     fn handle_text_input(&mut self, v: &Value, raw_txt: String) {
-        self.hello_bound = true;
         let client_seq = v["client_seq"].as_u64().unwrap_or(0);
         let raw_bytes = if let Some(b64) = v["data_b64"].as_str() {
             B64.decode(b64).unwrap_or_default()
         } else {
             v["data"].as_str().unwrap_or("").as_bytes().to_vec()
         };
-        let Some(id) = self.resolve_sub_key(v) else { return };
+        let Some(id) = self.resolve_sub_key(v) else {
+            return;
+        };
         if let Some(entry) = self.subs_by_id.get(&id) {
             match &entry.backend {
                 SubBackend::Local { block_id, .. } => {
-                    self.write_local_input(&id, entry.sub_id, block_id, client_seq, Bytes::from(raw_bytes));
+                    self.write_local_input(
+                        &id,
+                        entry.sub_id,
+                        block_id,
+                        client_seq,
+                        Bytes::from(raw_bytes),
+                    );
                 }
                 SubBackend::Remote(b) => {
+                    if !self.auth.data_access().allows_input() {
+                        self.outbox.send_json(
+                            OutboxTier::Critical,
+                            &json!({
+                                "t": "term_input_ack",
+                                "id": id,
+                                "sub_id": entry.sub_id,
+                                "client_seq": client_seq,
+                                "ok": false,
+                                "deduped": false,
+                                "error": "refused",
+                            }),
+                        );
+                        return;
+                    }
                     if let Err(err) = b.forward_text(raw_txt) {
                         self.outbox.send_json(
                             OutboxTier::Critical,
@@ -921,48 +883,29 @@ impl SessionCtx {
         }
     }
 
-    fn handle_own_block(&mut self, v: &Value, raw_txt: String) {
-        self.hello_bound = true;
-        let node_ip = v["node_ip"].as_str().unwrap_or(&self.st.self_ip);
-        let name = v["name"].as_str().or_else(|| v["block_id"].as_str()).unwrap_or("");
-        if !node_ip.is_empty() && node_ip != self.st.self_ip {
-            for e in self.subs_by_id.values() {
-                if let SubBackend::Remote(b) = &e.backend {
-                    let _ = b.forward_text(raw_txt.clone());
-                }
-            }
+    fn handle_text_resize(&mut self, v: &Value, raw_txt: String) {
+        let cols = u16::try_from(v["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let rows = u16::try_from(v["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
+        if cols == 0 || rows == 0 {
             return;
         }
-        let action = parse_lease(v["action"].as_str());
-        let cols = u16::try_from(v["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let rows = u16::try_from(v["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
         let pw = u16::try_from(v["pixel_w"].as_u64().unwrap_or(0)).unwrap_or(0);
         let ph = u16::try_from(v["pixel_h"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let sz = (cols > 0 && rows > 0).then(|| PaneSize::clamped(cols, rows, pw, ph));
-        if let Some(bid) = self.st.pty.resolve_block_id(name) {
-            if action == ResizeLeaseAction::Disown {
-                self.owned_blocks.remove(&bid);
-            } else {
-                self.owned_blocks.insert(bid.clone());
-            }
-            let _ = self.st.pty.own_block(&bid, &self.bound_client_id, action, sz);
+        let Some(id) = self.resolve_sub_key(v) else {
+            return;
+        };
+        if !self.auth.data_access().allows_input() {
+            self.send_err(&id, "read-only share connection", Some(ErrorCode::Refused));
+            return;
         }
-    }
-
-    fn handle_text_resize(&mut self, v: &Value, raw_txt: String) {
-        self.hello_bound = true;
-        let cols = u16::try_from(v["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let rows = u16::try_from(v["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
-        if cols == 0 || rows == 0 { return; }
-        let pw = u16::try_from(v["pixel_w"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let ph = u16::try_from(v["pixel_h"].as_u64().unwrap_or(0)).unwrap_or(0);
-        let Some(id) = self.resolve_sub_key(v) else { return };
         if let Some(entry) = self.subs_by_id.get(&id) {
             match &entry.backend {
                 SubBackend::Local { block_id, .. } => {
-                    let bid = block_id.clone();
-                    self.owned_blocks.insert(bid.clone());
-                    let _ = self.st.pty.own_block(&bid, &self.bound_client_id, ResizeLeaseAction::Take, Some(PaneSize::clamped(cols, rows, pw, ph)));
+                    let _ = self.st.pty.request_resize(
+                        block_id,
+                        self.client_id.as_str(),
+                        PaneSize::clamped(cols, rows, pw, ph),
+                    );
                 }
                 SubBackend::Remote(b) => {
                     let _ = b.forward_text(raw_txt);
@@ -972,10 +915,162 @@ impl SessionCtx {
     }
 }
 
-fn parse_lease(raw: Option<&str>) -> ResizeLeaseAction {
-    match raw.unwrap_or("take") {
-        "request" => ResizeLeaseAction::Request,
-        "disown" => ResizeLeaseAction::Disown,
-        _ => ResizeLeaseAction::Take,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kore_proto::object_model::{CONTROL_PROTOCOL, FEATURE_SNAPSHOT_GHOSTTY_V1};
+
+    fn make_test_state() -> (DaemonState, std::path::PathBuf) {
+        let rdir = std::env::temp_dir().join(format!(
+            "kore-ws-v21-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        kore_proto::fs_sec::ensure_private_dir(&rdir).unwrap();
+        let pty = Arc::new(
+            kore_pty::PtyManager::with_shim_binary_for_test(
+                "host".into(),
+                rdir.clone(),
+                std::path::PathBuf::from("/bin/false"),
+            )
+            .unwrap(),
+        );
+        let st = DaemonState::new(
+            "host".into(),
+            "host".into(),
+            "test-host".into(),
+            "127.0.0.1".into(),
+            0,
+            "token".into(),
+            None,
+            None,
+            pty,
+            &rdir,
+        );
+        (st, rdir)
+    }
+
+    #[tokio::test]
+    async fn hello_timeout_closes_with_1008() {
+        let (st, rdir) = make_test_state();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session_with_hello_timeout(
+            st,
+            AuthContext::local_current_user(None),
+            in_rx,
+            outbox,
+            Duration::from_millis(60),
+        ));
+        let frame = out_rx.recv().await;
+        assert_eq!(
+            frame,
+            Some(WsFrame::Close {
+                code: close_code::POLICY,
+                reason: "hello timeout".into(),
+            })
+        );
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
+    #[tokio::test]
+    async fn rex_frame_or_non_hello_first_frame_closes_with_1008() {
+        let (st, rdir) = make_test_state();
+        for bad in [
+            WsFrame::Text(json!({ "type": "hello", "api_revision": 1 }).to_string()),
+            WsFrame::Text(json!({ "t": "ping", "ts": 1 }).to_string()),
+            WsFrame::Binary(Bytes::from_static(b"\x01\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")),
+        ] {
+            let (in_tx, in_rx) = mpsc::unbounded_channel();
+            let (outbox, mut out_rx) = PriorityOutbox::new();
+            let task = tokio::spawn(run_ws_session(
+                st.clone(),
+                AuthContext::local_current_user(None),
+                in_rx,
+                outbox,
+            ));
+            in_tx.send(bad).unwrap();
+            let frame = out_rx.recv().await;
+            assert!(
+                matches!(frame, Some(WsFrame::Close { code: 1008, .. })),
+                "expected 1008 close, got {frame:?}"
+            );
+            drop(in_tx);
+            task.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
+
+    #[tokio::test]
+    async fn valid_hello_answers_welcome_with_features_and_rejects_removed_v2_0_msgs() {
+        let (st, rdir) = make_test_state();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (outbox, mut out_rx) = PriorityOutbox::new();
+        let task = tokio::spawn(run_ws_session(
+            st,
+            AuthContext::local_current_user(None),
+            in_rx,
+            outbox,
+        ));
+
+        in_tx
+            .send(WsFrame::Text(
+                json!({
+                    "t": "hello",
+                    "api_revision": 1,
+                    "api_min_revision": 1,
+                    "features": [FEATURE_SNAPSHOT_GHOSTTY_V1],
+                    "client": {
+                        "kind": "app",
+                        "platform": "macos",
+                        "instance_id": "mac-tab-1",
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+
+        let WsFrame::Text(welcome_txt) = out_rx.recv().await.unwrap() else {
+            panic!("expected welcome text frame");
+        };
+        let welcome: Value = serde_json::from_str(&welcome_txt).unwrap();
+        assert_eq!(welcome["t"], "welcome");
+        assert_eq!(welcome["protocol"], CONTROL_PROTOCOL);
+        assert!(welcome["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == FEATURE_SNAPSHOT_GHOSTTY_V1));
+
+        // Removed v2.0 messages return explicit `err` with `bad_request`
+        in_tx
+            .send(WsFrame::Text(json!({ "t": "roster_sub" }).to_string()))
+            .unwrap();
+        let WsFrame::Text(err_txt) = out_rx.recv().await.unwrap() else {
+            panic!("expected err text frame");
+        };
+        let err: Value = serde_json::from_str(&err_txt).unwrap();
+        assert_eq!(err["t"], "err");
+        assert_eq!(err["code"], "bad_request");
+
+        // Control RPC `server.whoami` works over /ws
+        in_tx
+            .send(WsFrame::Text(
+                json!({ "t": "request", "id": "req-1", "method": "server.whoami" }).to_string(),
+            ))
+            .unwrap();
+        let WsFrame::Text(resp_txt) = out_rx.recv().await.unwrap() else {
+            panic!("expected response text frame");
+        };
+        let resp: Value = serde_json::from_str(&resp_txt).unwrap();
+        assert_eq!(resp["t"], "response");
+        assert_eq!(resp["id"], "req-1");
+        assert_eq!(resp["payload"]["principal"]["kind"], "peer");
+
+        drop(in_tx);
+        task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&rdir);
     }
 }

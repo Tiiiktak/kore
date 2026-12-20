@@ -1,19 +1,17 @@
 //! Network, real TCP tunnels, real webhook notifications, dynamic remote relay,
 //! single-use pairing codes, and WS broadcast endpoints (`/api/v2/{tunnels,config,notify,remote,ui-prompt,open-url}`, `/pair`).
 
-use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 use crate::api::{check_auth, remote_peer_for, TokenQ};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::sysinfo;
-use crate::ws::BroadcastEvent;
 
 pub fn routes() -> Router<DaemonState> {
     Router::new()
@@ -29,8 +27,6 @@ pub fn routes() -> Router<DaemonState> {
         .route("/pair", get(api_pair_redeem))
         .route("/api/v2/ui-prompt", post(api_ui_prompt))
         .route("/api/v2/open-url", post(api_open_url))
-        .route("/api/v2/help", get(api_help))
-        .route("/api/v2/call/:method", post(api_call_method))
 }
 
 async fn api_tunnels_list(
@@ -316,28 +312,19 @@ async fn api_ui_prompt(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
+    Json(_body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let id = body["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| format!("pr_{}", &Uuid::new_v4().simple().to_string()[..10]));
-    let title = body["title"].as_str().unwrap_or("Kore").to_string();
-    let message = body["message"].as_str().unwrap_or("").to_string();
-    let kind = body["kind"].as_str().unwrap_or("info").to_string();
-    let payload = json!({
-        "t": "ui_prompt",
-        "id": id,
-        "title": title,
-        "message": message,
-        "kind": kind,
-    });
-    let delivered = st.broadcast_tx.send(BroadcastEvent::UiPrompt(payload)).unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "ok": true, "id": id, "delivered": delivered })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "code": "not_supported",
+            "error": "/api/v2/ui-prompt is not supported in v2.1 M2; use v2.1 client.prompt control RPC (M3/M4)"
+        })),
+    )
 }
 
 async fn api_open_url(
@@ -345,149 +332,17 @@ async fn api_open_url(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let url = body["url"].as_str().unwrap_or("").trim().to_string();
-    if url.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "missing url" })));
-    }
-    let payload = json!({ "t": "open_url", "url": url });
-    let delivered = st.broadcast_tx.send(BroadcastEvent::OpenUrl(payload)).unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "ok": true, "url": url, "delivered": delivered })))
-}
-
-const V2_CALL_METHODS: &[(&str, &str)] = &[
-    ("server.status", "Return daemon status, host identity, and session count"),
-    ("server.version", "Return Kore daemon version, protocol version, and VT engine version"),
-    ("server.whoami", "Return caller identity and daemon host info"),
-    ("session.list", "List active terminal blocks/sessions"),
-    ("layout.tree", "Return the authoritative layout tree snapshot"),
-    ("help.all", "Describe available API methods"),
-];
-
-async fn api_help(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let methods: Vec<Value> = V2_CALL_METHODS
-        .iter()
-        .map(|(name, desc)| json!({ "name": name, "description": desc }))
-        .collect();
-    (StatusCode::OK, Json(json!({ "methods": methods })))
-}
-
-async fn api_call_method(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    AxumPath(method): AxumPath<String>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
     Json(_body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    match method.as_str() {
-        "server.status" => {
-            let blocks = st.pty.list_blocks();
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "pid": std::process::id(),
-                    "instance_id": st.boot_id,
-                    "host_id": st.host_id,
-                    "label": st.label,
-                    "started_at": kore_proto::rfc3339_from_unix(st.started_epoch),
-                    "kore_version": kore_proto::APP_VERSION,
-                    "version": kore_proto::APP_VERSION,
-                    "api_revision": kore_proto::API_REVISION,
-                    "exit_empty": false,
-                    "boot_id": st.boot_id,
-                    "session_count": blocks.len(),
-                    "tailscale": {
-                        "state": "disabled",
-                        "allow_tailnet_members": false,
-                    },
-                })),
-            )
-        }
-        "server.version" => (
-            StatusCode::OK,
-            Json(json!({
-                "kore_version": kore_proto::APP_VERSION,
-                "platform": kore_proto::platform_string(),
-                "commit": kore_proto::BUILD_COMMIT,
-                "built_at": kore_proto::BUILD_TIME,
-                "dirty": kore_proto::BUILD_DIRTY,
-                "api_revision": kore_proto::API_REVISION,
-                "version": kore_proto::APP_VERSION,
-                "protocol": kore_proto::PROTOCOL_VERSION,
-                "vt_engine": kore_pty::vt_engine_version(),
-            })),
-        ),
-        "server.whoami" => {
-            #[cfg(unix)]
-            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-            #[cfg(not(unix))]
-            let (uid, gid) = (0u32, 0u32);
-            let account = std::env::var("USER")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| if uid == 0 { "root".into() } else { format!("uid {uid}") });
-            let (kind, transport, display) = if is_uds.0 {
-                ("peer", "unix", format!("uid {uid}"))
-            } else {
-                ("token", "tcp", "bearer token".to_string())
-            };
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "principal": {
-                        "kind": kind,
-                        "transport": transport,
-                        "display": display,
-                        "remote_addr": if is_uds.0 { "@" } else { "tcp" },
-                        "uid": uid,
-                        "gid": gid,
-                        "pid": std::process::id(),
-                    },
-                    "account": account,
-                    "host_id": st.host_id,
-                    "label": st.label,
-                    "transport": transport,
-                })),
-            )
-        }
-        "session.list" => (
-            StatusCode::OK,
-            Json(json!({ "blocks": st.pty.list_blocks() })),
-        ),
-        "layout.tree" => {
-            let tree = st.layout_tree.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            (StatusCode::OK, Json(json!({ "tree": tree })))
-        }
-        "help.all" => {
-            let methods: Vec<Value> = V2_CALL_METHODS
-                .iter()
-                .map(|(name, desc)| json!({ "name": name, "description": desc }))
-                .collect();
-            (StatusCode::OK, Json(json!({ "methods": methods })))
-        }
-        _ => (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "ok": false,
-                "code": "method_not_found",
-                "error": format!("unknown method \"{method}\" (status=404 code=method_not_found)")
-            })),
-        ),
-    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "code": "not_supported",
+            "error": "/api/v2/open-url is not supported in v2.1 M2; use v2.1 client.perform/open control RPC (M3/M4)"
+        })),
+    )
 }

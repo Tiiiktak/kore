@@ -1,87 +1,225 @@
 import { useSyncExternalStore } from 'react'
-import { apiGet, apiPost, createBlock, setActiveConnection } from './api'
+import { apiGet, createBlock, setActiveConnection } from './api'
 import { idb } from './idb'
+import {
+  applySessionView,
+  applyTermMetadataEvent,
+  createEmptyObjectModel,
+  findBlockLocation,
+  findSplitAdjacentBlocks,
+  getActiveSessionView,
+  getActiveWindowView,
+  getFloatingLayers,
+  markBlockRead,
+  recordFocusPlace,
+  updateSplitRatioInLayout,
+  type ObjectModelState,
+} from './objectModel'
+import { parsePairingUri, type PairingParseResult } from './pairing'
+import type { LayerState, Rect, SplitDirection } from './protocol'
+import { koreRpc, shellLayoutSpec } from './rpc'
 import type {
-  ActivityRecord, AppPrefs, NodeMetrics, PaneTab, RosterData, SavedProject,
-  ServerLayoutTree, ServerProfile, SessionBlock, SyncedAppState, Workspace, WsConnState,
+  ActivityRecord,
+  AppPrefs,
+  NodeMetrics,
+  PaneTab,
+  RosterData,
+  SavedProject,
+  ServerLayoutTree,
+  ServerProfile,
+  SessionBlock,
+  SyncedAppState,
+  Workspace,
+  WsConnState,
 } from './types'
 import {
-  DEFAULT_PREFS, applyThemeToDom, basenamePath, clamp, normalizeBaseUrl,
-  normalizePath, projectKey, projectServerLayoutTree, uid,
+  DEFAULT_PREFS,
+  applyThemeToDom,
+  basenamePath,
+  clamp,
+  normalizeBaseUrl,
+  normalizePath,
+  projectKey,
+  projectServerLayoutTree,
+  uid,
 } from './utils'
 import {
-  NavStack, balanceActiveWorkspace, closePaneInWorkspaces, consumeUrlAuthParams,
-  deriveProfileName, insertPaneIntoWorkspaces, mergeRecentDir, mutateActiveWorkspace,
-  reconcileWorkspacesWithRoster, resolveNodeLabel, resolveSessionTitle,
-  syncDocumentTitleAndBadge, updateRatioInActive,
+  defaultFloatingBounds,
+  handleIncomingControlEvent,
+  runV21Bootstrap,
+  scheduleSessionViewFetch,
+  v21SetLayerState,
+  v21SplitBlock,
+  v21UnfloatBlock,
+  type SyncCallbacks,
+} from './v21Sync'
+import {
+  NavStack,
+  balanceActiveWorkspace,
+  closePaneInWorkspaces,
+  consumeUrlAuthParams,
+  deriveProfileName,
+  insertPaneIntoWorkspaces,
+  mergeRecentDir,
+  mutateActiveWorkspace,
+  reconcileWorkspacesWithRoster,
+  resolveNodeLabel,
+  resolveSessionTitle,
+  syncDocumentTitleAndBadge,
+  updateRatioInActive,
 } from './workspace'
 import { koreWs } from './ws'
 
 export interface AppStoreSnapshot {
-  ready: boolean; authenticated: boolean; authError: string | null
-  profiles: ServerProfile[]; activeProfileId: string | null
-  wsState: WsConnState; rttMs: number | null
-  roster: RosterData | null; sysinfo: Record<string, NodeMetrics>; activities: ActivityRecord[]
-  workspaces: Workspace[]; activeWorkspaceId: string | null; mainView: 'workspace' | 'overview'
-  savedProjects: SavedProject[]; prefs: AppPrefs
-  seenSeqs: Record<string, number>; recentDirs: Record<string, string[]>
-  sidebarWidth: number; sidebarCollapsed: boolean
+  ready: boolean
+  authenticated: boolean
+  authError: string | null
+  v21Ready: boolean
+  model: ObjectModelState
+  profiles: ServerProfile[]
+  activeProfileId: string | null
+  wsState: WsConnState
+  rttMs: number | null
+  roster: RosterData | null
+  sysinfo: Record<string, NodeMetrics>
+  activities: ActivityRecord[]
+  workspaces: Workspace[]
+  activeWorkspaceId: string | null
+  mainView: 'workspace' | 'overview'
+  savedProjects: SavedProject[]
+  prefs: AppPrefs
+  seenSeqs: Record<string, number>
+  recentDirs: Record<string, string[]>
+  sidebarWidth: number
+  sidebarCollapsed: boolean
   mobileTab: 'projects' | 'stage' | 'overview'
-  nodeFilter: string | null; searchQuery: string
-  cloudSyncRev: number; canGoBack: boolean; canGoForward: boolean
+  nodeFilter: string | null
+  searchQuery: string
+  cloudSyncRev: number
+  canGoBack: boolean
+  canGoForward: boolean
 }
 
 const KV_APP_STATE = 'app_state'
 const KV_ACTIVE_PROFILE = 'active_profile_id'
 const KV_UI_LAYOUT = 'ui_layout'
-const CLOUD_SYNC_DEBOUNCE_MS = 600
 const SYSINFO_POLL_MS = 15_000
+const UNDO_TTL_MS = 55_000
 
 const listeners = new Set<() => void>()
 const nav = new NavStack()
 let bootstrapped = false
-let syncTimer: ReturnType<typeof setTimeout> | null = null
 let sysinfoTimer: ReturnType<typeof setInterval> | null = null
+let undoTimer: ReturnType<typeof setTimeout> | null = null
 
 let state: AppStoreSnapshot = {
-  ready: false, authenticated: false, authError: null, profiles: [], activeProfileId: null,
-  wsState: 'idle', rttMs: null, roster: null, sysinfo: {}, activities: [],
-  workspaces: [], activeWorkspaceId: null, mainView: 'workspace', savedProjects: [],
-  prefs: { ...DEFAULT_PREFS }, seenSeqs: {}, recentDirs: {},
-  sidebarWidth: 268, sidebarCollapsed: false, mobileTab: 'stage',
-  nodeFilter: null, searchQuery: '', cloudSyncRev: 0, canGoBack: false, canGoForward: false,
+  ready: false,
+  authenticated: false,
+  authError: null,
+  v21Ready: false,
+  model: createEmptyObjectModel(),
+  profiles: [],
+  activeProfileId: null,
+  wsState: 'idle',
+  rttMs: null,
+  roster: null,
+  sysinfo: {},
+  activities: [],
+  workspaces: [],
+  activeWorkspaceId: null,
+  mainView: 'workspace',
+  savedProjects: [],
+  prefs: { ...DEFAULT_PREFS },
+  seenSeqs: {},
+  recentDirs: {},
+  sidebarWidth: 268,
+  sidebarCollapsed: false,
+  mobileTab: 'stage',
+  nodeFilter: null,
+  searchQuery: '',
+  cloudSyncRev: 0,
+  canGoBack: false,
+  canGoForward: false,
 }
 
 function patch(p: Partial<AppStoreSnapshot>): void {
   state = { ...state, ...p }
-  for (const fn of listeners) { try { fn() } catch { /* ignore */ } }
+  for (const fn of listeners) {
+    try {
+      fn()
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 function syncedSnapshot(): SyncedAppState {
   return {
-    version: 2, workspaces: state.workspaces, activeWorkspaceId: state.activeWorkspaceId,
-    savedProjects: state.savedProjects, prefs: state.prefs, seenSeqs: state.seenSeqs, recentDirs: state.recentDirs,
+    version: 2,
+    workspaces: state.workspaces,
+    activeWorkspaceId: state.activeWorkspaceId,
+    savedProjects: state.savedProjects,
+    prefs: state.prefs,
+    seenSeqs: state.seenSeqs,
+    recentDirs: state.recentDirs,
   }
+}
+
+function persistLocalState(): void {
+  idb.setKV(KV_APP_STATE, syncedSnapshot()).catch(() => undefined)
 }
 
 function refreshTitleBadge(): void {
   syncDocumentTitleAndBadge({
-    roster: state.roster, activities: state.activities, workspaces: state.workspaces,
-    activeWorkspaceId: state.activeWorkspaceId, mainView: state.mainView, soundEnabled: state.prefs.soundEnabled,
+    roster: state.roster,
+    activities: state.activities,
+    workspaces: state.workspaces,
+    activeWorkspaceId: state.activeWorkspaceId,
+    mainView: state.mainView,
+    soundEnabled: state.prefs.soundEnabled,
   })
 }
 
-function scheduleSync(): void {
-  idb.setKV(KV_APP_STATE, syncedSnapshot()).catch(() => undefined)
-  if (!state.authenticated) return
-  if (syncTimer !== null) clearTimeout(syncTimer)
-  syncTimer = setTimeout(() => {
-    syncTimer = null
-    if (!state.authenticated) return
-    apiPost<{ ok: boolean; revision?: number }>('/api/v2/layout', { profile: 'app_state', payload: syncedSnapshot() })
-      .then((res) => { if (typeof res.revision === 'number' && res.revision > state.cloudSyncRev) patch({ cloudSyncRev: res.revision }) })
-      .catch(() => undefined)
-  }, CLOUD_SYNC_DEBOUNCE_MS)
+const syncCb: SyncCallbacks = {
+  getModel: () => state.model,
+  setModel: (model) => {
+    patch({ model })
+  },
+  onReady: () => {
+    patch({ v21Ready: true })
+  },
+  onNotification: (note) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:desktop-notification', { detail: note }))
+    }
+  },
+  onPromptRequested: (callId, prompt) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:ui-prompt', { detail: { id: callId, ...prompt } }))
+    }
+  },
+  onPromptEnded: (callId) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:ui-prompt-ended', { detail: { id: callId } }))
+    }
+  },
+}
+
+function setUndoBanner(kind: 'block' | 'window' | 'session', label: string, sessionId: string): void {
+  if (undoTimer !== null) clearTimeout(undoTimer)
+  const now = Date.now()
+  patch({
+    model: {
+      ...state.model,
+      undoCloseBanner: { kind, label, sessionId, createdAt: now, expiresAt: now + UNDO_TTL_MS },
+    },
+  })
+  undoTimer = setTimeout(() => {
+    undoTimer = null
+    if (state.model.undoCloseBanner) {
+      patch({ model: { ...state.model, undoCloseBanner: null } })
+    }
+  }, UNDO_TTL_MS)
 }
 
 function pushNav(mainView: 'workspace' | 'overview', wsId: string | null, paneId: string | null): void {
@@ -92,83 +230,91 @@ function pushNav(mainView: 'workspace' | 'overview', wsId: string | null, paneId
 function stepNav(delta: -1 | 1): void {
   const entry = nav.step(delta)
   if (!entry) return
-  const workspaces = entry.workspaceId && entry.paneId
-    ? state.workspaces.map((w) => (w.id === entry.workspaceId && entry.paneId! in w.panes ? { ...w, focusedPaneId: entry.paneId! } : w))
-    : state.workspaces
+  const workspaces =
+    entry.workspaceId && entry.paneId
+      ? state.workspaces.map((w) =>
+          w.id === entry.workspaceId && entry.paneId! in w.panes
+            ? { ...w, focusedPaneId: entry.paneId! }
+            : w,
+        )
+      : state.workspaces
   patch({
-    workspaces, mainView: entry.mainView, activeWorkspaceId: entry.workspaceId ?? state.activeWorkspaceId,
-    canGoBack: nav.canBack(), canGoForward: nav.canForward(),
+    workspaces,
+    mainView: entry.mainView,
+    activeWorkspaceId: entry.workspaceId ?? state.activeWorkspaceId,
+    canGoBack: nav.canBack(),
+    canGoForward: nav.canForward(),
   })
   refreshTitleBadge()
 }
 
 function defaultNodeIp(): string {
-  return state.prefs.defaultNodeIp || state.roster?.nodes.find((n) => n.self)?.node_ip || state.roster?.nodes[0]?.node_ip || ''
-}
-
-function mergeRemoteState(remote: Partial<SyncedAppState>, revision?: number): void {
-  const prefs: AppPrefs = { ...DEFAULT_PREFS, ...(remote.prefs ?? {}) }
-  applyThemeToDom(prefs.theme)
-  const workspaces = Array.isArray(remote.workspaces) ? remote.workspaces : state.workspaces
-  const activeWorkspaceId =
-    remote.activeWorkspaceId && workspaces.some((w) => w.id === remote.activeWorkspaceId)
-      ? remote.activeWorkspaceId : workspaces[0]?.id ?? state.activeWorkspaceId
-  patch({
-    workspaces, activeWorkspaceId, prefs,
-    savedProjects: Array.isArray(remote.savedProjects) ? remote.savedProjects : state.savedProjects,
-    seenSeqs: { ...state.seenSeqs, ...(remote.seenSeqs ?? {}) },
-    recentDirs: remote.recentDirs ? { ...state.recentDirs, ...remote.recentDirs } : state.recentDirs,
-    cloudSyncRev: typeof revision === 'number' ? Math.max(state.cloudSyncRev, revision) : state.cloudSyncRev,
-  })
-  idb.setKV(KV_APP_STATE, syncedSnapshot()).catch(() => undefined)
-  refreshTitleBadge()
+  return (
+    state.prefs.defaultNodeIp ||
+    state.roster?.nodes.find((n) => n.self)?.node_ip ||
+    state.roster?.nodes[0]?.node_ip ||
+    ''
+  )
 }
 
 function applyRoster(roster: RosterData): void {
-  const { workspaces, activeWorkspaceId } = reconcileWorkspacesWithRoster(state.workspaces, state.activeWorkspaceId, roster)
+  const { workspaces, activeWorkspaceId } = reconcileWorkspacesWithRoster(
+    state.workspaces,
+    state.activeWorkspaceId,
+    roster,
+  )
   patch({ roster, workspaces, activeWorkspaceId })
   refreshTitleBadge()
 }
 
-function openPane(tab: PaneTab, meta: { node_ip: string; cwd: string; title?: string }, opts?: { split?: 'right' | 'down'; asNewWorkspace?: boolean }): void {
-  const res = insertPaneIntoWorkspaces(state.workspaces, state.activeWorkspaceId, tab, { ...meta, node_ip: meta.node_ip || defaultNodeIp() }, opts)
+function openPane(
+  tab: PaneTab,
+  meta: { node_ip: string; cwd: string; title?: string },
+  opts?: { split?: 'right' | 'down'; asNewWorkspace?: boolean },
+): void {
+  const res = insertPaneIntoWorkspaces(
+    state.workspaces,
+    state.activeWorkspaceId,
+    tab,
+    { ...meta, node_ip: meta.node_ip || defaultNodeIp() },
+    opts,
+  )
   pushNav('workspace', res.activeWorkspaceId, res.focusedPaneId)
-  patch({ workspaces: res.workspaces, activeWorkspaceId: res.activeWorkspaceId, mainView: 'workspace', mobileTab: 'stage' })
-  scheduleSync()
+  patch({
+    workspaces: res.workspaces,
+    activeWorkspaceId: res.activeWorkspaceId,
+    mainView: 'workspace',
+    mobileTab: 'stage',
+  })
+  persistLocalState()
   refreshTitleBadge()
 }
 
 function attachWsHandlers(): void {
   koreWs.onStatus((wsState, rttMs) => patch({ wsState, rttMs }))
-  koreWs.onControl((msg) => {
-    const t = typeof msg.t === 'string' ? msg.t : ''
-    if (t === 'roster' && msg.data && typeof msg.data === 'object') applyRoster(msg.data as RosterData)
-    else if (t === 'activity' && Array.isArray(msg.records)) { patch({ activities: msg.records as ActivityRecord[] }); refreshTitleBadge() }
-    else if (t === 'layout_sync' && msg.profile === 'app_state') {
-      const rev = typeof msg.revision === 'number' ? msg.revision : 0
-      if (rev > state.cloudSyncRev && msg.payload && typeof msg.payload === 'object') mergeRemoteState(msg.payload as Partial<SyncedAppState>, rev)
-    } else if (t === 'layout_tree' && msg.tree && typeof msg.tree === 'object') {
-      const tree = msg.tree as ServerLayoutTree
-      if (tree.root && (tree.revision ?? 0) > 0) appStore.applyServerLayoutTree(tree)
+  koreWs.onWelcome((_welcome, outcome) => {
+    if (outcome.needsBootstrap) {
+      void runV21Bootstrap(syncCb)
+    } else if (!state.v21Ready) {
+      patch({ v21Ready: true })
     }
-    else if (t === 'ui_prompt' && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('kore:ui-prompt', { detail: msg }))
+  })
+  koreWs.onEvent((frame, gapDetected) => {
+    handleIncomingControlEvent(frame.payload, gapDetected, syncCb)
   })
 }
 
 async function pullInitialData(): Promise<void> {
-  const [rosterRes, sysRes, layoutRes, actRes] = await Promise.allSettled([
+  const [rosterRes, sysRes, actRes] = await Promise.allSettled([
     apiGet<RosterData>('/api/v2/roster'),
     apiGet<{ ok: boolean; nodes?: Record<string, NodeMetrics> }>('/api/v2/sysinfo'),
-    apiGet<{ ok: boolean; revision?: number; payload?: Partial<SyncedAppState> | null }>('/api/v2/layout?profile=app_state'),
     apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/v2/activity'),
   ])
-  if (layoutRes.status === 'fulfilled' && layoutRes.value.payload) {
-    const rev = layoutRes.value.revision ?? 0
-    if (rev >= state.cloudSyncRev) mergeRemoteState(layoutRes.value.payload, rev)
-  }
   if (rosterRes.status === 'fulfilled' && rosterRes.value) applyRoster(rosterRes.value)
   if (sysRes.status === 'fulfilled' && sysRes.value.nodes) patch({ sysinfo: sysRes.value.nodes })
-  if (actRes.status === 'fulfilled' && Array.isArray(actRes.value.records)) patch({ activities: actRes.value.records })
+  if (actRes.status === 'fulfilled' && Array.isArray(actRes.value.records)) {
+    patch({ activities: actRes.value.records })
+  }
   refreshTitleBadge()
 }
 
@@ -177,7 +323,9 @@ export const appStore = {
     listeners.add(listener)
     return () => listeners.delete(listener)
   },
-  getSnapshot(): AppStoreSnapshot { return state },
+  getSnapshot(): AppStoreSnapshot {
+    return state
+  },
 
   async bootstrap(): Promise<void> {
     if (bootstrapped) return
@@ -192,7 +340,8 @@ export const appStore = {
     const prefs: AppPrefs = { ...DEFAULT_PREFS, ...(savedApp?.prefs ?? {}) }
     applyThemeToDom(prefs.theme)
     patch({
-      profiles, prefs,
+      profiles,
+      prefs,
       workspaces: savedApp?.workspaces ?? [],
       activeWorkspaceId: savedApp?.activeWorkspaceId ?? savedApp?.workspaces?.[0]?.id ?? null,
       savedProjects: savedApp?.savedProjects ?? [],
@@ -218,8 +367,14 @@ export const appStore = {
     setActiveConnection(sameOrigin, '')
     try {
       const r = await apiGet<RosterData>('/api/v2/roster')
-      if (r && r.ok !== false) { await appStore.connectProfile(sameOrigin, '', 'Local'); patch({ ready: true }); return }
-    } catch { /* auth required */ }
+      if (r && r.ok !== false) {
+        await appStore.connectProfile(sameOrigin, '', 'Local')
+        patch({ ready: true })
+        return
+      }
+    } catch {
+      /* auth required */
+    }
     patch({ ready: true, authenticated: false })
   },
 
@@ -228,18 +383,30 @@ export const appStore = {
     const cleanToken = (token || '').trim()
     setActiveConnection(cleanBase, cleanToken)
     patch({ authError: null })
-    try { await apiGet<RosterData>('/api/v2/roster') } catch (err) {
+    try {
+      await apiGet<RosterData>('/api/v2/roster')
+    } catch (err) {
       patch({ authenticated: false, authError: err instanceof Error ? err.message : 'Connection failed' })
       return false
     }
     const existing = state.profiles.find((p) => normalizeBaseUrl(p.baseUrl) === cleanBase)
     const profile: ServerProfile = {
-      id: existing?.id ?? uid('srv'), name: deriveProfileName(cleanBase, name || existing?.name),
-      baseUrl: cleanBase, token: cleanToken, lastUsedAt: Date.now(),
+      id: existing?.id ?? uid('srv'),
+      name: deriveProfileName(cleanBase, name || existing?.name),
+      baseUrl: cleanBase,
+      token: cleanToken,
+      lastUsedAt: Date.now(),
     }
     await idb.saveProfile(profile)
     await idb.setKV(KV_ACTIVE_PROFILE, profile.id)
-    patch({ authenticated: true, authError: null, profiles: await idb.getProfiles(), activeProfileId: profile.id })
+    patch({
+      authenticated: true,
+      authError: null,
+      v21Ready: false,
+      model: createEmptyObjectModel(),
+      profiles: await idb.getProfiles(),
+      activeProfileId: profile.id,
+    })
     koreWs.configure(cleanBase, cleanToken)
     if (sysinfoTimer !== null) clearInterval(sysinfoTimer)
     sysinfoTimer = setInterval(() => {
@@ -251,11 +418,19 @@ export const appStore = {
     return true
   },
 
+  async connectPairingUri(rawUri: string): Promise<{ ok: boolean; error?: string; parsed?: PairingParseResult }> {
+    const parsed = parsePairingUri(rawUri)
+    if (!parsed.ok) return { ok: false, error: parsed.error, parsed }
+    const token = parsed.token || parsed.code || ''
+    const ok = await appStore.connectProfile(parsed.baseUrl, token, parsed.label)
+    return ok ? { ok: true, parsed } : { ok: false, error: state.authError || '配对连接失败', parsed }
+  },
+
   async switchProfile(id: string): Promise<boolean> {
     const target = state.profiles.find((p) => p.id === id)
     if (!target) return false
     koreWs.disconnect()
-    patch({ roster: null, sysinfo: {}, activities: [], cloudSyncRev: 0 })
+    patch({ roster: null, sysinfo: {}, activities: [], v21Ready: false, model: createEmptyObjectModel() })
     return appStore.connectProfile(target.baseUrl, target.token, target.name)
   },
 
@@ -264,7 +439,7 @@ export const appStore = {
     const profiles = await idb.getProfiles()
     if (state.activeProfileId === id) {
       koreWs.disconnect()
-      patch({ profiles, activeProfileId: null, authenticated: false, roster: null })
+      patch({ profiles, activeProfileId: null, authenticated: false, roster: null, v21Ready: false })
     } else patch({ profiles })
   },
 
@@ -278,31 +453,444 @@ export const appStore = {
     if (res?.nodes) patch({ sysinfo: res.nodes })
   },
 
+  // -------------------------------------------------------------------------
+  // Native v2.1 Object Model Actions
+  // -------------------------------------------------------------------------
+
+  async createSession(opts?: { label?: string; cwd?: string; host?: string }): Promise<boolean> {
+    try {
+      const res = await koreRpc.sessionCreate({
+        label: opts?.label,
+        initial_windows: [{ layout: shellLayoutSpec({ cwd: opts?.cwd, host: opts?.host }) }],
+      })
+      const attached = await koreRpc.sessionAttach(res.session_id)
+      const next = applySessionView({ ...state.model, activeSessionId: res.session_id }, attached.view)
+      patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async destroySession(sessionId: string, undoable = true): Promise<boolean> {
+    const label = state.model.sessions.find((s) => s.session_id === sessionId)?.label || 'Session'
+    try {
+      await koreRpc.sessionDestroy(sessionId, undoable)
+      if (undoable) setUndoBanner('session', label, sessionId)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async renameSession(sessionId: string, label: string): Promise<void> {
+    await koreRpc.sessionSetLabel(sessionId, label.trim())
+  },
+
+  async selectSession(sessionId: string): Promise<void> {
+    patch({
+      model: { ...state.model, activeSessionId: sessionId },
+      mainView: 'workspace',
+      mobileTab: 'stage',
+    })
+    if (!(sessionId in state.model.views)) {
+      try {
+        const res = await koreRpc.sessionAttach(sessionId)
+        patch({ model: applySessionView(state.model, res.view) })
+      } catch {
+        scheduleSessionViewFetch(sessionId, syncCb)
+      }
+    }
+  },
+
+  async createWindow(opts?: { sessionId?: string; label?: string; cwd?: string; host?: string }): Promise<boolean> {
+    const sid = opts?.sessionId ?? getActiveSessionView(state.model)?.session_id ?? state.model.sessions[0]?.session_id
+    if (!sid) return appStore.createSession({ label: opts?.label, cwd: opts?.cwd, host: opts?.host })
+    try {
+      await koreRpc.windowCreate({
+        session_id: sid,
+        window_label: opts?.label,
+        layout: shellLayoutSpec({ cwd: opts?.cwd, host: opts?.host }),
+        focus: true,
+      })
+      scheduleSessionViewFetch(sid, syncCb)
+      patch({ mainView: 'workspace', mobileTab: 'stage' })
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async closeWindow(sessionId: string, windowId: string, undoable = true): Promise<boolean> {
+    const win = state.model.views[sessionId]?.windows.find((w) => w.window_id === windowId)
+    try {
+      await koreRpc.windowClose({ session_id: sessionId, window_id: windowId, undoable })
+      if (undoable) setUndoBanner('window', win?.label || '窗口', sessionId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async focusWindow(sessionId: string, windowId: string): Promise<void> {
+    const view = state.model.views[sessionId]
+    const nextViews = view
+      ? { ...state.model.views, [sessionId]: { ...view, active_window_id: windowId } }
+      : state.model.views
+    patch({
+      model: { ...state.model, activeSessionId: sessionId, views: nextViews },
+      mainView: 'workspace',
+      mobileTab: 'stage',
+    })
+    try {
+      await koreRpc.windowFocus(sessionId, windowId)
+    } catch {
+      scheduleSessionViewFetch(sessionId, syncCb)
+    }
+  },
+
+  async renameWindow(sessionId: string, windowId: string, label: string): Promise<void> {
+    await koreRpc.windowSetLabel(sessionId, windowId, label.trim())
+  },
+
+  async splitPane(
+    direction: SplitDirection,
+    anchorBlockId?: string,
+    opts?: { cwd?: string; host?: string; provider?: string; command?: string[]; label?: string },
+  ): Promise<boolean> {
+    try {
+      return await v21SplitBlock(state.model, { direction, anchorBlockId, ...opts }, syncCb)
+    } catch {
+      return false
+    }
+  },
+
+  async closeBlock(sessionId: string, blockId: string, undoable = true): Promise<boolean> {
+    const loc = findBlockLocation(state.model, blockId)
+    const label = state.model.blockMeta[blockId]?.title || loc?.block.label || '面板'
+    try {
+      await koreRpc.paneClose({ session_id: sessionId, block_id: blockId, undoable })
+      if (undoable) setUndoBanner('block', label, sessionId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async focusBlock(sessionId: string, blockId: string): Promise<void> {
+    const loc = findBlockLocation(state.model, blockId)
+    let nextModel = markBlockRead(state.model, blockId)
+    if (loc) {
+      nextModel = recordFocusPlace(nextModel, {
+        sessionId: loc.sessionId,
+        windowId: loc.windowId,
+        blockId,
+      })
+      const view = nextModel.views[loc.sessionId]
+      if (view) {
+        nextModel = {
+          ...nextModel,
+          activeSessionId: loc.sessionId,
+          views: {
+            ...nextModel.views,
+            [loc.sessionId]: {
+              ...view,
+              active_window_id: loc.windowId,
+              windows: view.windows.map((w) =>
+                w.window_id === loc.windowId ? { ...w, focused_block_id: blockId } : w,
+              ),
+            },
+          },
+        }
+      }
+    }
+    patch({ model: nextModel, mainView: 'workspace', mobileTab: 'stage' })
+    try {
+      await koreRpc.paneFocus(sessionId, blockId)
+      await koreRpc.paneOwn(sessionId, [blockId], 'take')
+    } catch {
+      /* ignore transient focus errors */
+    }
+  },
+
+  async focusHistoryBack(): Promise<void> {
+    try {
+      const res = await koreRpc.focusHistoryReverse({
+        cursor: state.model.focusHistoryCursor ?? undefined,
+      })
+      if (res.reversed && res.session_id && res.block_id) {
+        patch({ model: { ...state.model, focusHistoryCursor: res.cursor ?? null } })
+        scheduleSessionViewFetch(res.session_id, syncCb)
+        return
+      }
+    } catch {
+      /* fall through to local nav */
+    }
+    stepNav(-1)
+  },
+
+  async toggleZoomBlock(sessionId?: string, blockId?: string): Promise<void> {
+    const sv = sessionId ? state.model.views[sessionId] : getActiveSessionView(state.model)
+    if (!sv) {
+      appStore.toggleZoomPane()
+      return
+    }
+    const win = getActiveWindowView({ ...state.model, activeSessionId: sv.session_id })
+    const targetBlock = blockId ?? win?.focused_block_id ?? undefined
+    try {
+      await koreRpc.paneZoom({ session_id: sv.session_id, block_id: targetBlock })
+      scheduleSessionViewFetch(sv.session_id, syncCb)
+    } catch {
+      appStore.toggleZoomPane()
+    }
+  },
+
+  async floatBlock(sessionId: string, blockId: string, bounds?: Rect): Promise<boolean> {
+    const win = state.model.views[sessionId]?.windows.find((w) =>
+      w.layers.some((l) => l.blocks.some((b) => b.block_id === blockId)),
+    )
+    const rect = bounds ?? defaultFloatingBounds(getFloatingLayers(win ?? null).length)
+    try {
+      await koreRpc.paneFloat(sessionId, blockId, rect)
+      scheduleSessionViewFetch(sessionId, syncCb)
+      return true
+    } catch {
+      return false
+    }
+  },
+
+  async unfloatBlock(sessionId: string, blockId: string): Promise<boolean> {
+    try {
+      return await v21UnfloatBlock(state.model, sessionId, blockId, syncCb)
+    } catch {
+      return false
+    }
+  },
+
+  async resizeLayer(sessionId: string, layerId: string, bounds: Rect, commit = true): Promise<void> {
+    const sv = state.model.views[sessionId]
+    if (sv) {
+      patch({
+        model: {
+          ...state.model,
+          views: {
+            ...state.model.views,
+            [sessionId]: {
+              ...sv,
+              windows: sv.windows.map((w) => ({
+                ...w,
+                layers: w.layers.map((l) => (l.layer_id === layerId ? { ...l, bounds } : l)),
+              })),
+            },
+          },
+        },
+      })
+    }
+    if (commit) {
+      try {
+        await koreRpc.layerResize(sessionId, layerId, bounds)
+      } catch {
+        scheduleSessionViewFetch(sessionId, syncCb)
+      }
+    }
+  },
+
+  async setLayerState(sessionId: string, layerId: string, nextState: LayerState, focus?: boolean): Promise<void> {
+    try {
+      await v21SetLayerState(sessionId, layerId, nextState, focus, syncCb)
+    } catch {
+      scheduleSessionViewFetch(sessionId, syncCb)
+    }
+  },
+
+  async raiseLayer(sessionId: string, layerId: string): Promise<void> {
+    try {
+      await koreRpc.layerRaise(sessionId, layerId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async closeLayer(sessionId: string, layerId: string): Promise<void> {
+    try {
+      await koreRpc.layerClose(sessionId, layerId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async resizeSplit(sessionId: string, windowId: string, splitId: string, ratio: number, commit = false): Promise<void> {
+    const sv = state.model.views[sessionId]
+    if (!sv) return
+    const win = sv.windows.find((w) => w.window_id === windowId)
+    if (!win) return
+    const clamped = clamp(ratio, 0.12, 0.88)
+
+    let adj: { direction: SplitDirection; beforeBlockId: string; afterBlockId: string } | null = null
+    const nextWindows = sv.windows.map((w) => {
+      if (w.window_id !== windowId) return w
+      return {
+        ...w,
+        layers: w.layers.map((l) => {
+          if (!l.layout) return l
+          if (!adj) adj = findSplitAdjacentBlocks(l.layout, splitId)
+          const updated = updateSplitRatioInLayout(l.layout, splitId, clamped)
+          return updated === l.layout ? l : { ...l, layout: updated }
+        }),
+      }
+    })
+    patch({
+      model: {
+        ...state.model,
+        views: { ...state.model.views, [sessionId]: { ...sv, windows: nextWindows } },
+      },
+    })
+
+    if (commit && adj) {
+      const target = adj as { direction: SplitDirection; beforeBlockId: string; afterBlockId: string }
+      try {
+        await koreRpc.paneResize({
+          session_id: sessionId,
+          direction: target.direction,
+          before_block_id: target.beforeBlockId,
+          after_block_id: target.afterBlockId,
+          ratio: clamped,
+        })
+      } catch {
+        scheduleSessionViewFetch(sessionId, syncCb)
+      }
+    }
+  },
+
+  async swapBlocks(sessionId: string, blockId: string, otherBlockId: string): Promise<void> {
+    try {
+      await koreRpc.paneSwap(sessionId, blockId, otherBlockId)
+      scheduleSessionViewFetch(sessionId, syncCb)
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async undoClose(): Promise<boolean> {
+    try {
+      const res = await koreRpc.undoClose()
+      if (undoTimer !== null) {
+        clearTimeout(undoTimer)
+        undoTimer = null
+      }
+      patch({ model: { ...state.model, undoCloseBanner: null } })
+      if (res.session_id) scheduleSessionViewFetch(res.session_id, syncCb)
+      else void runV21Bootstrap(syncCb)
+      return Boolean(res.block_id || res.window_id || res.session_id)
+    } catch {
+      return false
+    }
+  },
+
+  dismissUndoBanner(): void {
+    if (undoTimer !== null) {
+      clearTimeout(undoTimer)
+      undoTimer = null
+    }
+    if (state.model.undoCloseBanner) {
+      patch({ model: { ...state.model, undoCloseBanner: null } })
+    }
+  },
+
+  recordTermEvent(blockId: string, payload: Record<string, unknown>): void {
+    const res = applyTermMetadataEvent(state.model, blockId, payload)
+    if (res.model !== state.model) {
+      patch({ model: res.model })
+    }
+    if (res.desktopNotification && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:desktop-notification', { detail: res.desktopNotification }))
+    }
+  },
+
+  // -------------------------------------------------------------------------
+  // Local / Secondary Views & Workspace Compatibility Helpers
+  // -------------------------------------------------------------------------
+
   openSession(sess: SessionBlock, opts?: { split?: 'right' | 'down'; asNewWorkspace?: boolean }): void {
+    const loc = sess.entity_id ? findBlockLocation(state.model, sess.entity_id) : null
+    if (loc && !opts?.split && !opts?.asNewWorkspace) {
+      void appStore.focusBlock(loc.sessionId, loc.block.block_id)
+      return
+    }
     const cwd = sess.live_cwd || sess.cwd || ''
     openPane(
       {
-        id: `pane-${sess.entity_id || uid('term')}`, kind: 'terminal', node_ip: sess.node_ip, name: sess.name,
-        entity_id: sess.entity_id, cwd, provider: sess.detected_provider || sess.provider, ephemeral: sess.ephemeral,
+        id: `pane-${sess.entity_id || uid('term')}`,
+        kind: 'terminal',
+        node_ip: sess.node_ip,
+        name: sess.name,
+        entity_id: sess.entity_id,
+        cwd,
+        provider: sess.detected_provider || sess.provider,
+        ephemeral: sess.ephemeral,
       },
-      { node_ip: sess.node_ip, cwd, title: appStore.sessionTitle(sess) }, opts,
+      { node_ip: sess.node_ip, cwd, title: appStore.sessionTitle(sess) },
+      opts,
     )
   },
 
   async launchTerminal(opts?: {
-    node_ip?: string; cwd?: string; name?: string; provider?: string; command?: string[]
-    split?: 'right' | 'down'; asNewWorkspace?: boolean
+    node_ip?: string
+    cwd?: string
+    name?: string
+    provider?: string
+    command?: string[]
+    split?: 'right' | 'down'
+    asNewWorkspace?: boolean
   }): Promise<boolean> {
+    if (state.v21Ready && state.model.sessions.length > 0 && (opts?.split || !opts?.asNewWorkspace)) {
+      if (opts?.split) {
+        const ok = await appStore.splitPane(opts.split === 'down' ? 'vertical' : 'horizontal', undefined, {
+          cwd: opts.cwd || state.prefs.defaultCwd || undefined,
+          host: opts.node_ip || undefined,
+          provider: opts.provider,
+          command: opts.command,
+          label: opts.name,
+        })
+        if (ok) return true
+      } else {
+        const ok = await appStore.createWindow({
+          label: opts?.name,
+          cwd: opts?.cwd || state.prefs.defaultCwd || undefined,
+          host: opts?.node_ip || undefined,
+        })
+        if (ok) return true
+      }
+    }
+
     const nodeIp = opts?.node_ip || defaultNodeIp()
     const cwd = opts?.cwd || state.prefs.defaultCwd || ''
-    const res = await createBlock({ node_ip: nodeIp || undefined, cwd: cwd || undefined, name: opts?.name, provider: opts?.provider, command: opts?.command })
+    const res = await createBlock({
+      node_ip: nodeIp || undefined,
+      cwd: cwd || undefined,
+      name: opts?.name,
+      provider: opts?.provider,
+      command: opts?.command,
+    })
     if (!res.ok) return false
     const resolvedCwd = res.cwd || cwd
-    if (resolvedCwd) patch({ recentDirs: mergeRecentDir(state.recentDirs, res.node_ip || nodeIp || 'local', resolvedCwd) })
+    if (resolvedCwd) {
+      patch({ recentDirs: mergeRecentDir(state.recentDirs, res.node_ip || nodeIp || 'local', resolvedCwd) })
+    }
     openPane(
       {
-        id: `pane-${res.entity_id || uid('term')}`, kind: 'terminal', node_ip: res.node_ip || nodeIp,
-        name: res.name, entity_id: res.entity_id, cwd: resolvedCwd, provider: opts?.provider, ephemeral: res.ephemeral,
+        id: `pane-${res.entity_id || uid('term')}`,
+        kind: 'terminal',
+        node_ip: res.node_ip || nodeIp,
+        name: res.name,
+        entity_id: res.entity_id,
+        cwd: resolvedCwd,
+        provider: opts?.provider,
+        ephemeral: res.ephemeral,
       },
       { node_ip: res.node_ip || nodeIp, cwd: resolvedCwd },
       { split: opts?.split, asNewWorkspace: opts?.asNewWorkspace },
@@ -314,7 +902,11 @@ export const appStore = {
   openFiles(node_ip: string, path: string, opts?: { split?: 'right' | 'down' }): void {
     const clean = normalizePath(path || '/')
     const ip = node_ip || defaultNodeIp()
-    openPane({ id: uid('files'), kind: 'files', node_ip: ip, root: clean, path: clean }, { node_ip: ip, cwd: clean, title: basenamePath(clean) }, opts)
+    openPane(
+      { id: uid('files'), kind: 'files', node_ip: ip, root: clean, path: clean },
+      { node_ip: ip, cwd: clean, title: basenamePath(clean) },
+      opts,
+    )
   },
 
   openBrowser(url: string, opts?: { node_ip?: string; split?: 'right' | 'down' }): void {
@@ -333,24 +925,33 @@ export const appStore = {
     if (!ws) return
     pushNav('workspace', ws.id, ws.focusedPaneId)
     patch({ activeWorkspaceId: ws.id, mainView: 'workspace', mobileTab: 'stage' })
-    scheduleSync(); refreshTitleBadge()
+    persistLocalState()
+    refreshTitleBadge()
   },
 
   closePane(paneId: string): void {
     const res = closePaneInWorkspaces(state.workspaces, state.activeWorkspaceId, paneId)
     if (!res) return
-    patch(res); scheduleSync(); refreshTitleBadge()
+    patch(res)
+    persistLocalState()
+    refreshTitleBadge()
   },
 
   focusPane(paneId: string): void {
     const ws = state.workspaces.find((w) => paneId in w.panes)
-    if (!ws || (ws.focusedPaneId === paneId && state.activeWorkspaceId === ws.id && state.mainView === 'workspace')) return
+    if (!ws || (ws.focusedPaneId === paneId && state.activeWorkspaceId === ws.id && state.mainView === 'workspace')) {
+      return
+    }
     pushNav('workspace', ws.id, paneId)
     patch({
-      workspaces: state.workspaces.map((w) => (w.id === ws.id ? { ...w, focusedPaneId: paneId, updatedAt: Date.now() } : w)),
-      activeWorkspaceId: ws.id, mainView: 'workspace',
+      workspaces: state.workspaces.map((w) =>
+        w.id === ws.id ? { ...w, focusedPaneId: paneId, updatedAt: Date.now() } : w,
+      ),
+      activeWorkspaceId: ws.id,
+      mainView: 'workspace',
     })
-    scheduleSync(); refreshTitleBadge()
+    persistLocalState()
+    refreshTitleBadge()
   },
 
   toggleZoomPane(paneId?: string): void {
@@ -359,37 +960,59 @@ export const appStore = {
       if (!target || !(target in ws.panes)) return null
       return { ...ws, zoomedPaneId: ws.zoomedPaneId === target ? null : target, focusedPaneId: target, updatedAt: Date.now() }
     })
-    if (next) { patch({ workspaces: next }); scheduleSync() }
+    if (next) {
+      patch({ workspaces: next })
+      persistLocalState()
+    }
   },
 
   setSplitRatio(splitId: string, ratio: number): void {
     const next = updateRatioInActive(state.workspaces, state.activeWorkspaceId, splitId, ratio)
-    if (next) { patch({ workspaces: next }); scheduleSync() }
+    if (next) {
+      patch({ workspaces: next })
+      persistLocalState()
+    }
   },
 
   balanceSplits(): void {
     const next = balanceActiveWorkspace(state.workspaces, state.activeWorkspaceId)
-    if (next) { patch({ workspaces: next }); scheduleSync() }
+    if (next) {
+      patch({ workspaces: next })
+      persistLocalState()
+    }
   },
 
   applyServerLayoutTree(tree: ServerLayoutTree): void {
-    const projected = projectServerLayoutTree(tree, state.workspaces, state.activeWorkspaceId, state.roster?.sessions ?? [], defaultNodeIp())
+    const projected = projectServerLayoutTree(
+      tree,
+      state.workspaces,
+      state.activeWorkspaceId,
+      state.roster?.sessions ?? [],
+      defaultNodeIp(),
+    )
     if (!projected) return
     const exists = state.workspaces.some((w) => w.id === projected.id)
-    const workspaces = exists ? state.workspaces.map((w) => (w.id === projected.id ? projected : w)) : [...state.workspaces, projected]
+    const workspaces = exists
+      ? state.workspaces.map((w) => (w.id === projected.id ? projected : w))
+      : [...state.workspaces, projected]
     pushNav('workspace', projected.id, projected.focusedPaneId)
     patch({ workspaces, activeWorkspaceId: projected.id })
-    idb.setKV(KV_APP_STATE, syncedSnapshot()).catch(() => undefined)
+    persistLocalState()
     refreshTitleBadge()
   },
 
-  navigateBack(): void { stepNav(-1) },
-  navigateForward(): void { stepNav(1) },
+  navigateBack(): void {
+    void appStore.focusHistoryBack()
+  },
+  navigateForward(): void {
+    stepNav(1)
+  },
 
   setPrefs(p: Partial<AppPrefs>): void {
     const prefs: AppPrefs = { ...state.prefs, ...p }
     if (p.theme) applyThemeToDom(prefs.theme)
-    patch({ prefs }); scheduleSync()
+    patch({ prefs })
+    persistLocalState()
   },
 
   togglePinProject(node_ip: string, cwd: string): void {
@@ -398,7 +1021,8 @@ export const appStore = {
     const savedProjects = exists
       ? state.savedProjects.map((p) => (p.key === key ? { ...p, pinned: !p.pinned } : p))
       : [...state.savedProjects, { key, node_ip, cwd: normalizePath(cwd), pinned: true }]
-    patch({ savedProjects }); scheduleSync()
+    patch({ savedProjects })
+    persistLocalState()
   },
 
   setSidebarWidth(w: number): void {
@@ -413,19 +1037,41 @@ export const appStore = {
     idb.setKV(KV_UI_LAYOUT, { sidebarWidth: state.sidebarWidth, sidebarCollapsed }).catch(() => undefined)
   },
 
-  setMobileTab(t: 'projects' | 'stage' | 'overview'): void { patch({ mobileTab: t, mainView: t === 'overview' ? 'overview' : 'workspace' }) },
-  setNodeFilter(ip: string | null): void { patch({ nodeFilter: ip }) },
-  setSearchQuery(q: string): void { patch({ searchQuery: q }) },
-  markSeen(sk: string): void { patch({ seenSeqs: { ...state.seenSeqs, [sk]: Date.now() } }); scheduleSync() },
-  sessionTitle(s: SessionBlock): string { return resolveSessionTitle(state.roster, s) },
-  nodeLabel(ip: string): string { return resolveNodeLabel(state.roster, ip) },
+  setMobileTab(t: 'projects' | 'stage' | 'overview'): void {
+    patch({ mobileTab: t, mainView: t === 'overview' ? 'overview' : 'workspace' })
+  },
+  setNodeFilter(ip: string | null): void {
+    patch({ nodeFilter: ip })
+  },
+  setSearchQuery(q: string): void {
+    patch({ searchQuery: q })
+  },
+  markSeen(sk: string): void {
+    patch({ seenSeqs: { ...state.seenSeqs, [sk]: Date.now() } })
+    persistLocalState()
+  },
+  sessionTitle(s: SessionBlock): string {
+    return resolveSessionTitle(state.roster, s)
+  },
+  nodeLabel(ip: string): string {
+    return resolveNodeLabel(state.roster, ip)
+  },
 
   async resetLocalCache(): Promise<void> {
     await idb.clearAll()
     koreWs.disconnect()
     patch({
-      authenticated: false, profiles: [], activeProfileId: null, workspaces: [],
-      activeWorkspaceId: null, savedProjects: [], seenSeqs: {}, recentDirs: {}, cloudSyncRev: 0,
+      authenticated: false,
+      v21Ready: false,
+      model: createEmptyObjectModel(),
+      profiles: [],
+      activeProfileId: null,
+      workspaces: [],
+      activeWorkspaceId: null,
+      savedProjects: [],
+      seenSeqs: {},
+      recentDirs: {},
+      cloudSyncRev: 0,
     })
   },
 }

@@ -13,6 +13,7 @@ import { SearchOverlay } from './SearchOverlay';
 export interface TerminalPaneProps {
   nodeIp: string;
   name: string;
+  blockId?: string;
   cwd?: string;
   paneId: string;
   focused: boolean;
@@ -23,7 +24,7 @@ export interface TerminalPaneProps {
 }
 
 export function TerminalPane({
-  nodeIp, name, cwd, paneId, focused, visible, mobile, reloadKey, session,
+  nodeIp, name, blockId, cwd, paneId, focused, visible, mobile, reloadKey, session,
 }: TerminalPaneProps) {
   const { prefs, wsState } = useAppStore();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -98,8 +99,9 @@ export function TerminalPane({
     setReady(false);
     setTermError(null);
     setHasSelection(false);
+    const resolvedBlockId = blockId || session?.entity_id || name;
     const engine = new TerminalEngine({
-      nodeIp, name, paneId, mobile, visible, focused,
+      nodeIp, name, blockId: resolvedBlockId, paneId, mobile, visible, focused,
       prefs: { theme: prefs.theme, fontSize: prefs.fontSize, fontFamily: prefs.fontFamily, mobileReflow: prefs.mobileReflow },
       callbacks: {
         onOpenSearch: openSearch,
@@ -113,6 +115,9 @@ export function TerminalPane({
         onEvent: (ev) => {
           if (ev.type === 'session_dormant') setRuntimeDormant(true);
           if (ev.type === 'session_woken') { setRuntimeDormant(false); setTermError(null); setReady(true); }
+          if (resolvedBlockId) {
+            appStore.recordTermEvent(resolvedBlockId, ev as unknown as Record<string, unknown>);
+          }
         },
       },
     });

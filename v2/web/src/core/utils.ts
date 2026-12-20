@@ -17,7 +17,7 @@ export const DEFAULT_PREFS: AppPrefs = {
   soundEnabled: false,
   defaultNodeIp: '',
   defaultCwd: '',
-  sidebarGroupBy: 'project',
+  sidebarGroupBy: 'workspace',
 }
 
 export function cn(...inputs: Array<string | false | null | undefined>): string {
