@@ -403,7 +403,11 @@ struct ConnectEmptyState: View {
             }
         } else {
             ContentUnavailableView {
-                Label(model.hosts.isEmpty ? "Connect to Kore" : "Not Connected", systemImage: "server.rack")
+                VStack(spacing: 12) {
+                    KoreLogoMark(size: 56)
+                    Text(model.hosts.isEmpty ? "Connect to Kore" : "Not Connected")
+                        .font(.title2.weight(.semibold))
+                }
             } description: {
                 Text(model.hosts.isEmpty
                      ? "Add a Kore HTTP, HTTPS or ssh:// address, or paste a kore://pair link, to see its sessions."
