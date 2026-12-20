@@ -3,10 +3,13 @@
 
 use std::ffi::{c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kore_proto::model::{mode_bits, CursorState, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::wire::ScrollbackChunk;
 
 use crate::callbacks::{
     on_desktop_notification, on_program_status, on_progress_report, on_pwd_changed, on_reset,
@@ -150,6 +153,17 @@ pub struct GhosttyVtEngine {
     size: PaneSize,
     max_scrollback: usize,
     decscusr: DecscusrTracker,
+    /// Monotonic scrollback coordinate epoch (starts at 1; bumps on cols reflow,
+    /// clear scrollback, RIS/reset, checkpoint restore, or full-buffer eviction).
+    scrollback_epoch: u64,
+    /// Monotonic 0-based index of the oldest retained scrollback row within
+    /// `scrollback_epoch` (resets to 0 whenever `scrollback_epoch` increments).
+    scrollback_base_line: u64,
+    /// Single tracked Ghostty grid ref pinned to the newest primary scrollback row
+    /// so exact eviction counts are measured in O(1) via `ghostty_tracked_grid_ref_point`.
+    scrollback_anchor: Option<GhosttyTrackedGridRef>,
+    /// Monotonic line index corresponding to `scrollback_anchor` within `scrollback_epoch`.
+    scrollback_anchor_abs: u64,
 }
 
 // SAFETY: `GhosttyTerminal` and `Box<CallbackState>` are exclusively owned by
@@ -168,6 +182,38 @@ pub fn libghostty_version() -> &'static str {
     }
 }
 
+/// Monotonic JS-safe (<= 52-bit) scrollback epoch namespace allocator.
+/// High 36 bits encode 16ms monotonic wall-clock ticks since 2020-01-01 (forced
+/// strictly increasing across instances within the same process via `LAST_NS`),
+/// leaving the low 16 bits (65,535 bumps) for in-lifetime epoch increments.
+/// Even after a SIGKILL crash following post-checkpoint epoch bumps, the next
+/// daemon process / restored engine lands in a disjoint epoch namespace.
+const EPOCH_2020_SECS: u64 = 1_577_836_800;
+const EPOCH_COUNTER_BITS: u32 = 16;
+const EPOCH_MAX_JS_SAFE: u64 = (1u64 << 52) - 1;
+
+fn next_scrollback_epoch_base() -> u64 {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs().saturating_sub(EPOCH_2020_SECS);
+    let ticks_16ms = secs
+        .saturating_mul(64)
+        .saturating_add(u64::from(dur.subsec_millis() / 16));
+    let ns = loop {
+        let prev = LAST_NS.load(Ordering::Relaxed);
+        let cand = ticks_16ms.max(prev.saturating_add(1)).max(1);
+        if LAST_NS
+            .compare_exchange_weak(prev, cand, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break cand;
+        }
+    };
+    ((ns << EPOCH_COUNTER_BITS) | 1).min(EPOCH_MAX_JS_SAFE)
+}
+
 impl GhosttyVtEngine {
     pub fn new(size: PaneSize, max_scrollback: usize) -> Self {
         let sz = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
@@ -181,6 +227,10 @@ impl GhosttyVtEngine {
             size: sz,
             max_scrollback,
             decscusr: DecscusrTracker::default(),
+            scrollback_epoch: next_scrollback_epoch_base(),
+            scrollback_base_line: 0,
+            scrollback_anchor: None,
+            scrollback_anchor_abs: 0,
         };
         engine.install_callbacks_and_limits();
         engine.apply_pixel_size(sz);
@@ -325,6 +375,116 @@ impl GhosttyVtEngine {
         rc == GHOSTTY_SUCCESS && val
     }
 
+    fn clear_scrollback_anchor(&mut self) {
+        if let Some(anchor) = self.scrollback_anchor.take() {
+            unsafe { ghostty_tracked_grid_ref_free(anchor) };
+        }
+        self.scrollback_anchor_abs = 0;
+    }
+
+    fn bump_scrollback_epoch(&mut self) {
+        self.clear_scrollback_anchor();
+        self.scrollback_epoch = self.scrollback_epoch.saturating_add(1);
+        self.scrollback_base_line = 0;
+    }
+
+    fn repin_scrollback_anchor(&mut self) {
+        if self.is_alt_screen() {
+            return;
+        }
+        let len = self.scrollback_len();
+        if len == 0 {
+            self.clear_scrollback_anchor();
+            return;
+        }
+        let last_y = (len - 1) as u32;
+        let pt = GhosttyPoint::new(GHOSTTY_POINT_TAG_SCREEN, 0, last_y);
+        let rc = if let Some(anchor) = self.scrollback_anchor {
+            unsafe { ghostty_tracked_grid_ref_set(anchor, self.raw, pt) }
+        } else {
+            let mut handle: GhosttyTrackedGridRef = ptr::null_mut();
+            let r = unsafe { ghostty_terminal_grid_ref_track(self.raw, pt, &mut handle) };
+            if r == GHOSTTY_SUCCESS && !handle.is_null() {
+                self.scrollback_anchor = Some(handle);
+            }
+            r
+        };
+        if rc == GHOSTTY_SUCCESS {
+            self.scrollback_anchor_abs = self.scrollback_base_line.saturating_add(u64::from(last_y));
+        } else {
+            self.clear_scrollback_anchor();
+        }
+    }
+
+    fn update_scrollback_tracking(&mut self, before_len: usize, allow_active_pull: bool) {
+        if self.cb.reset_seen {
+            self.cb.reset_seen = false;
+            self.bump_scrollback_epoch();
+            self.repin_scrollback_anchor();
+            return;
+        }
+        if self.is_alt_screen() {
+            return;
+        }
+        let after_len = self.scrollback_len();
+        if after_len == 0 {
+            if allow_active_pull {
+                if let Some(anchor) = self.scrollback_anchor {
+                    let mut pt = GhosttyPointCoordinate { x: 0, y: 0 };
+                    let ok = unsafe {
+                        ghostty_tracked_grid_ref_has_value(anchor)
+                            && ghostty_tracked_grid_ref_point(
+                                anchor,
+                                GHOSTTY_POINT_TAG_SCREEN,
+                                &mut pt,
+                            ) == GHOSTTY_SUCCESS
+                    };
+                    if ok && u64::from(pt.y) <= self.scrollback_anchor_abs {
+                        let new_base = self.scrollback_anchor_abs - u64::from(pt.y);
+                        if new_base >= self.scrollback_base_line {
+                            // Rows-only grow pulled all scrollback rows into the active
+                            // viewport; preserve anchor, base_line, and epoch so a later
+                            // shrink returns those rows with identical coordinates.
+                            self.scrollback_base_line = new_base;
+                            return;
+                        }
+                    }
+                }
+            }
+            if before_len > 0 || self.scrollback_anchor.is_some() || self.scrollback_base_line > 0 {
+                self.bump_scrollback_epoch();
+            } else {
+                self.clear_scrollback_anchor();
+            }
+            return;
+        }
+        if let Some(anchor) = self.scrollback_anchor {
+            let mut pt = GhosttyPointCoordinate { x: 0, y: 0 };
+            let ok = unsafe {
+                ghostty_tracked_grid_ref_has_value(anchor)
+                    && ghostty_tracked_grid_ref_point(anchor, GHOSTTY_POINT_TAG_SCREEN, &mut pt)
+                        == GHOSTTY_SUCCESS
+            };
+            // On a rows-only grow resize, Ghostty pulls the newest scrollback rows
+            // into the active viewport so `pt.y >= after_len` while the anchor
+            // remains valid and `pt.y <= scrollback_anchor_abs` — NOT an eviction.
+            let in_range = (pt.y as usize) < after_len || allow_active_pull;
+            if ok && in_range && u64::from(pt.y) <= self.scrollback_anchor_abs {
+                let new_base = self.scrollback_anchor_abs - u64::from(pt.y);
+                if new_base >= self.scrollback_base_line {
+                    self.scrollback_base_line = new_base;
+                } else {
+                    // Coordinate shrank unexpectedly (e.g. clear/reflow); start fresh epoch.
+                    self.bump_scrollback_epoch();
+                }
+            } else {
+                // Anchor itself was evicted or cleared (CSI 3 J / >max_scrollback single burst).
+                self.bump_scrollback_epoch();
+            }
+        }
+        self.repin_scrollback_anchor();
+    }
+
     /// Query `libghostty-vt` memory accounting (without decompressing scrollback pages).
     pub fn memory_usage(&self) -> Option<GhosttyTerminalMemoryUsage> {
         let mut usage = GhosttyTerminalMemoryUsage {
@@ -427,6 +587,9 @@ impl Drop for GhosttyVtEngine {
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_RESET, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
+            if let Some(anchor) = self.scrollback_anchor.take() {
+                ghostty_tracked_grid_ref_free(anchor);
+            }
             ghostty_terminal_free(self.raw);
         }
     }
@@ -436,16 +599,27 @@ impl VtEngine for GhosttyVtEngine {
     fn feed(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.decscusr.feed(bytes);
+            let before_len = if self.is_alt_screen() { 0 } else { self.scrollback_len() };
             unsafe {
                 ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
             }
+            self.update_scrollback_tracking(before_len, false);
         }
     }
 
     fn resize(&mut self, size: PaneSize) {
         let sz = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
+        let cols_changed = sz.cols != self.size.cols;
+        let before_len = if self.is_alt_screen() { 0 } else { self.scrollback_len() };
         self.apply_pixel_size(sz);
         self.size = sz;
+        if cols_changed {
+            // Horizontal resize reflows wrapped scrollback rows, invalidating prior indices.
+            self.bump_scrollback_epoch();
+            self.repin_scrollback_anchor();
+        } else {
+            self.update_scrollback_tracking(before_len, true);
+        }
     }
 
     fn size(&self) -> PaneSize {
@@ -558,6 +732,8 @@ impl VtEngine for GhosttyVtEngine {
             mode_bits: self.mode_bits(),
             seq,
             scrollback_lines: sb_len,
+            scrollback_base_line: self.scrollback_base_line,
+            scrollback_epoch: self.scrollback_epoch,
             title: self.cb.title.clone(),
             cwd: self.cb.cwd.clone(),
             viewport_ansi,
@@ -570,23 +746,61 @@ impl VtEngine for GhosttyVtEngine {
         &self,
         before_line: Option<usize>,
         count: usize,
-    ) -> (usize, usize, Vec<String>) {
+        req_epoch: Option<u64>,
+    ) -> ScrollbackChunk {
+        let base_u64 = self.scrollback_base_line;
+        let epoch = self.scrollback_epoch;
+        let base = usize::try_from(base_u64).unwrap_or(usize::MAX);
+        let legacy = req_epoch.is_none();
         if self.is_alt_screen() {
-            return (0, 0, Vec::new());
+            return ScrollbackChunk {
+                start_line: if legacy { 0 } else { base },
+                total_lines: 0,
+                base_line: if legacy { 0 } else { base_u64 },
+                epoch: if legacy { 0 } else { epoch },
+                lines: Vec::new(),
+            };
         }
         let total = self.scrollback_len();
-        let end = before_line.unwrap_or(total).min(total);
-        let start = end.saturating_sub(count.clamp(1, 2000));
-        if start >= end {
-            return (start, total, Vec::new());
+        if req_epoch.is_some_and(|e| e != epoch) {
+            return ScrollbackChunk {
+                start_line: base,
+                total_lines: total,
+                base_line: base_u64,
+                epoch,
+                lines: Vec::new(),
+            };
         }
-        let want = end - start;
+        let abs_end_max = base.saturating_add(total);
+        // Modern clients (`req_epoch: Some(e)`) speak monotonic absolute indices in
+        // `[base, base + total]`. Legacy clients (`req_epoch: None`) speak relative
+        // indices in `0..=total` for BOTH `before_line` and returned `start_line`,
+        // so walking backward via `before_line = prev.start_line` paginates cleanly
+        // down to `0` even after `base_line > 0`.
+        let abs_end = match (req_epoch, before_line) {
+            (Some(_), Some(b)) => b.clamp(base, abs_end_max),
+            (None, Some(rel)) => base.saturating_add(rel.min(total)),
+            (_, None) => abs_end_max,
+        };
+        let abs_start = abs_end.saturating_sub(count.clamp(1, 2000)).max(base);
+        let rel_start = abs_start - base;
+        if abs_start >= abs_end {
+            return ScrollbackChunk {
+                start_line: if legacy { rel_start } else { abs_start },
+                total_lines: total,
+                base_line: if legacy { 0 } else { base_u64 },
+                epoch: if legacy { 0 } else { epoch },
+                lines: Vec::new(),
+            };
+        }
+        let rel_end = abs_end - base;
+        let want = rel_end - rel_start;
         let mut lines = format_range_lines(
             self.raw,
             self.size.cols,
             GHOSTTY_POINT_TAG_SCREEN,
-            start as u32,
-            (end - 1) as u32,
+            rel_start as u32,
+            (rel_end - 1) as u32,
             GHOSTTY_FORMATTER_FORMAT_VT,
             false,
         );
@@ -596,7 +810,13 @@ impl VtEngine for GhosttyVtEngine {
         while lines.len() < want {
             lines.push(String::new());
         }
-        (start, total, lines)
+        ScrollbackChunk {
+            start_line: if legacy { rel_start } else { abs_start },
+            total_lines: total,
+            base_line: if legacy { 0 } else { base_u64 },
+            epoch: if legacy { 0 } else { epoch },
+            lines,
+        }
     }
 
     fn plain_text_tail(&self, lines: usize, screen_only: bool) -> String {
@@ -739,9 +959,21 @@ impl VtEngine for GhosttyVtEngine {
         }
         self.cb.replies.clear();
         self.cb.events.clear();
+        self.cb.reset_seen = false;
+        // Allocate a fresh unique epoch namespace so even restoring a stale
+        // checkpoint after a SIGKILL crash never collides with live epochs that
+        // clients saw before the crash.
+        let fresh = next_scrollback_epoch_base();
+        self.scrollback_epoch = fresh
+            .max(self.scrollback_epoch.saturating_add(1))
+            .max(snap.scrollback_epoch.saturating_add(1));
+        self.scrollback_base_line = 0;
+        self.clear_scrollback_anchor();
+        self.repin_scrollback_anchor();
     }
 
     fn reset(&mut self) {
+        self.clear_scrollback_anchor();
         unsafe {
             ghostty_terminal_reset(self.raw);
         }
@@ -751,6 +983,8 @@ impl VtEngine for GhosttyVtEngine {
         self.cb.cwd.clear();
         self.cb.replies.clear();
         self.cb.events.clear();
+        self.cb.reset_seen = false;
+        self.bump_scrollback_epoch();
     }
 }
 
@@ -920,6 +1154,8 @@ mod tests {
             mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
             seq: 42,
             scrollback_lines: 6,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: String::new(),
             viewport_ansi: "top\r\nnow".to_string(),
@@ -933,9 +1169,10 @@ mod tests {
         engine.restore_snapshot(&snap);
 
         assert_eq!(engine.scrollback_len(), 6);
-        let (start, total, lines) = engine.scrollback_slice(None, 6);
-        assert_eq!((start, total), (0, 6));
-        let plain: Vec<String> = lines
+        let chunk = engine.scrollback_slice(None, 6, None);
+        assert_eq!((chunk.start_line, chunk.total_lines), (0, 6));
+        let plain: Vec<String> = chunk
+            .lines
             .iter()
             .map(|line| strip_ansi(line).trim_end().to_string())
             .collect();
@@ -974,6 +1211,8 @@ mod tests {
             mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::AUTO_WRAP,
             seq: 1,
             scrollback_lines: 2,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: String::new(),
             viewport_ansi: String::new(),
@@ -1019,6 +1258,8 @@ mod tests {
             mode_bits: bits,
             seq: 1,
             scrollback_lines: 0,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: String::new(),
             cwd: String::new(),
             viewport_ansi: "x".to_string(),
@@ -1184,5 +1425,77 @@ mod tests {
         let mut dst = GhosttyVtEngine::new(PaneSize::clamped(80, 24, 640, 384), 200);
         dst.restore_snapshot(&snap);
         assert_eq!(dst.cursor().style, 0);
+    }
+
+    #[test]
+    fn scrollback_base_line_tracks_eviction_and_epoch_bumps_on_reflow_and_clear() {
+        // Use a multi-page scrollback cap (800 lines, >2 Ghostty pages at 120 cols)
+        // so page-granularity pruning keeps newer scrollback pages intact — just like
+        // production's 10,000-line cap.
+        let mut engine = GhosttyVtEngine::new(PaneSize::clamped(120, 4, 960, 64), 800);
+        for i in 0..20 {
+            engine.feed(format!("L{i:04}\r\n").as_bytes());
+        }
+        let vp1 = engine.viewport_snapshot(10, false);
+        let e0 = vp1.scrollback_epoch;
+        assert!(e0 >= 1 && e0 <= EPOCH_MAX_JS_SAFE);
+        assert_eq!(vp1.scrollback_base_line, 0);
+        assert!(vp1.scrollback_lines >= 15);
+        // Record the exact line content at monotonic index 10 before eviction.
+        let before = engine.scrollback_slice(Some(11), 1, Some(e0));
+        assert_eq!(before.epoch, e0);
+        assert_eq!(before.base_line, 0);
+        assert_eq!(before.start_line, 10);
+        let line_at_10 = strip_ansi(&before.lines[0]).trim_end().to_string();
+        assert_eq!(line_at_10, "L0010");
+
+        // Feed enough wide lines in small chunks to span multiple Ghostty pages and
+        // force real page-granularity scrollback pruning while keeping our tracked anchor alive.
+        for i in 20..3000 {
+            engine.feed(format!("L{i:04}\r\n").as_bytes());
+        }
+        let vp2 = engine.viewport_snapshot(20, false);
+        assert_eq!(
+            vp2.scrollback_epoch, e0,
+            "incremental eviction should stay in epoch {e0} and advance base_line"
+        );
+        assert!(
+            vp2.scrollback_base_line > 0,
+            "expected base_line > 0 after multi-page ring eviction (sb_lines={}), got {}",
+            vp2.scrollback_lines,
+            vp2.scrollback_base_line
+        );
+        let tail = engine.scrollback_slice(None, 5, Some(e0));
+        assert_eq!(tail.epoch, e0);
+        assert_eq!(tail.base_line, vp2.scrollback_base_line);
+        assert_eq!(tail.lines.len(), 5);
+        // Verify monotonic coordinate matches the exact printed line number!
+        for (idx, raw) in tail.lines.iter().enumerate() {
+            let abs_line = tail.start_line + idx;
+            let text = strip_ansi(raw).trim_end().to_string();
+            assert_eq!(
+                text,
+                format!("L{abs_line:04}"),
+                "monotonic scrollback index {abs_line} drifted after eviction"
+            );
+        }
+
+        // Horizontal resize (cols change) MUST bump scrollback_epoch and reset base_line to 0.
+        engine.resize(PaneSize::clamped(60, 4, 480, 64));
+        let vp3 = engine.viewport_snapshot(30, false);
+        assert_eq!(vp3.scrollback_epoch, e0 + 1);
+        assert_eq!(vp3.scrollback_base_line, 0);
+
+        // Requesting with stale epoch e0 returns empty lines and advertises e0 + 1.
+        let stale = engine.scrollback_slice(None, 5, Some(e0));
+        assert_eq!(stale.epoch, e0 + 1);
+        assert!(stale.lines.is_empty());
+
+        // CSI 3 J (clear scrollback) MUST bump scrollback_epoch.
+        engine.feed(b"\x1b[3J");
+        let vp4 = engine.viewport_snapshot(40, false);
+        assert_eq!(vp4.scrollback_epoch, e0 + 2);
+        assert_eq!(vp4.scrollback_base_line, 0);
+        assert_eq!(vp4.scrollback_lines, 0);
     }
 }

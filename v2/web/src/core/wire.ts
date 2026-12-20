@@ -46,6 +46,8 @@ export interface ViewportSnapshot {
   mode_bits: number
   seq: number
   scrollback_lines: number
+  scrollback_base_line?: number
+  scrollback_epoch?: number
   title?: string
   cwd?: string
   viewport_ansi: string
@@ -56,6 +58,8 @@ export interface ViewportSnapshot {
 export interface ScrollbackChunk {
   start_line: number
   total_lines: number
+  base_line?: number
+  epoch?: number
   lines: string[]
 }
 

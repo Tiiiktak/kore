@@ -38,6 +38,18 @@ pub struct ViewportSnapshot {
     pub mode_bits: u32,
     pub seq: u64,
     pub scrollback_lines: usize,
+    /// Monotonic 0-based index of the oldest scrollback line currently retained
+    /// in the daemon's ring within `scrollback_epoch`. Starts at `0` and advances
+    /// by the exact number of rows evicted when `libghostty-vt` prunes scrollback.
+    #[serde(default)]
+    pub scrollback_base_line: u64,
+    /// Monotonic coordinate epoch for scrollback line indices (starts at `1`).
+    /// Incremented whenever scrollback coordinates are invalidated (horizontal
+    /// `cols` resize reflow, `CSI 3 J` clear, `RIS`/reset, checkpoint restore, or
+    /// full-buffer eviction). Clients MUST discard cached scrollback pages when
+    /// `scrollback_epoch` changes.
+    #[serde(default)]
+    pub scrollback_epoch: u64,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -128,6 +140,8 @@ mod tests {
             mode_bits: mode_bits::CURSOR_VISIBLE | mode_bits::BRACKETED_PASTE,
             seq: 9999,
             scrollback_lines: 1200,
+            scrollback_base_line: 0,
+            scrollback_epoch: 1,
             title: "claude — kore".into(),
             cwd: "/tmp/proj".into(),
             viewport_ansi: "line\r\n".repeat(120),
