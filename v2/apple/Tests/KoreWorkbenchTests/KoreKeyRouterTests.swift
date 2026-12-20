@@ -284,4 +284,50 @@ final class KoreKeyRouterTests: XCTestCase {
         XCTAssertNil(r.pending)
         XCTAssertNil(r.activeMode)
     }
+
+    func testActionRepeatPolicyMatchesRouterForDefaultBindings() throws {
+        var r = try router()
+
+        // State-changing actions must never repeat (both router and UIKeyCommand repeatBehavior).
+        let nonRepeating = [
+            "pane.split", "pane.split.right", "pane.split.down", "pane.split.auto",
+            "pane.close", "client.tab.new", "client.tab.close", "session.new",
+            "pane.zoom", "session.undo_close", "client.sidebar.toggle",
+        ]
+        for action in nonRepeating {
+            XCTAssertFalse(r.repeats(action), "\(action) must not repeat")
+        }
+
+        // Held Cmd+D splits once and ignores repeats.
+        XCTAssertEqual(performed(r.route(press("cmd+d", repeat: false))), "pane.split.right")
+        XCTAssertEqual(r.route(press("cmd+d", repeat: true)), .swallowed(.repeatIgnored))
+
+        // Navigation, scrolling, font sizing, and send_key actions do repeat.
+        let repeating = [
+            "pane.focus_next", "pane.focus_previous", "pane.send_key",
+            "client.font.increase", "client.font.decrease",
+            "client.scroll.page_up", "client.scroll.page_down",
+            "client.tab.next", "client.tab.previous",
+        ]
+        for action in repeating {
+            XCTAssertTrue(r.repeats(action), "\(action) should repeat")
+        }
+
+        // Every single-chord default binding's router repeat decision matches `r.repeats(action)`.
+        for binding in r.keymap.bindings(mode: nil, startingWith: []) where !binding.keys.isSequence {
+            guard let chord = binding.keys.keys.first?.chord else { continue }
+            var probe = try router()
+            let initial = probe.route(KoreKeyPress(chord, isRepeat: false))
+            guard case let .perform(firstPerform) = initial else { continue }
+            let expectedRepeats = probe.repeats(firstPerform.binding.action)
+            let repeated = probe.route(KoreKeyPress(chord, isRepeat: true))
+            if expectedRepeats {
+                XCTAssertEqual(performed(repeated), firstPerform.invocation.description,
+                               "expected \(chord) (\(firstPerform.binding.action)) to repeat")
+            } else {
+                XCTAssertEqual(repeated, .swallowed(.repeatIgnored),
+                               "expected \(chord) (\(firstPerform.binding.action)) to ignore repeat")
+            }
+        }
+    }
 }

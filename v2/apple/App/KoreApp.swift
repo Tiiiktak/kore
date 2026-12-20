@@ -55,12 +55,16 @@ struct KoreApp: App {
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands { WorkspaceCommands(actions: actions, model: model, settings: KoreSettingsWindowController.shared.store) }
+        #elseif os(iOS)
+        .commands { IOSWorkspaceCommands(actions: IOSWorkspaceActions.shared, model: model) }
         #endif
     }
 
     @ViewBuilder private var root: some View {
         #if os(macOS)
         WorkspaceShellView()
+        #elseif os(iOS)
+        IOSWorkspaceRootView()
         #else
         WorkspaceView()
         #endif
