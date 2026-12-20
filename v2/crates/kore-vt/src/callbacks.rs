@@ -44,6 +44,7 @@ pub(crate) struct CallbackState {
     pub(crate) events: VecDeque<TerminalMetadataEvent>,
     pub(crate) title: String,
     pub(crate) cwd: String,
+    pub(crate) reset_seen: bool,
 }
 
 impl CallbackState {
@@ -53,6 +54,7 @@ impl CallbackState {
             events: VecDeque::new(),
             title: String::new(),
             cwd: String::new(),
+            reset_seen: false,
         }
     }
 
@@ -135,6 +137,7 @@ pub(crate) extern "C" fn on_reset(_terminal: GhosttyTerminal, userdata: *mut c_v
     state.title.clear();
     state.cwd.clear();
     state.events.clear();
+    state.reset_seen = true;
 }
 
 unsafe fn ghostty_string_lossy(value: GhosttyString, max_chars: usize) -> String {

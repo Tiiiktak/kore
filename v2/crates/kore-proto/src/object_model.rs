@@ -124,6 +124,11 @@ pub const REVISION_FLUSH_EVERY: u64 = 512;
 const _: () = assert!(REVISION_FLUSH_EVERY < REVISION_RESTORE_JUMP);
 /// `welcome.protocol` of Kore's control stream (Rex: `rex.control.v1`).
 pub const CONTROL_PROTOCOL: &str = "kore.control.v2";
+/// `welcome.features` token advertising multi-node federation support.
+pub const FEATURE_FEDERATION: &str = "federation";
+/// `hello.features` / `welcome.features` token advertising native Ghostty↔Ghostty
+/// `GHOSTSNP` snapshots on `TERM_VIEWPORT` (`0x02`) per PROTOCOL_V2.md §2.5.
+pub const FEATURE_SNAPSHOT_GHOSTTY_V1: &str = "snapshot.ghostty.v1";
 /// Kore's API revision. Kore's revisions are their own namespace, starting
 /// at 1; Rex's revision numbers (0 to 31) mean nothing to Kore. The server
 /// picks `min(hello.api_revision, KORE_API_REVISION)` and closes with 1008
@@ -2296,6 +2301,12 @@ impl InputDedupWindow {
         }
     }
 
+    /// Whether any reserved `client_seq` is still being written. A cache
+    /// never expires or evicts such a window.
+    pub fn has_in_flight(&self) -> bool {
+        self.slots.values().any(|written| !*written)
+    }
+
     /// The write failed, or its outcome was lost: forget `client_seq` so a
     /// retry writes. (A bridged write whose ack was lost with the peer link
     /// is rolled back too; the node's own window catches the retry.)
@@ -3502,6 +3513,10 @@ pub struct ServerStatus {
     /// Kore-only: the daemon's federation node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<NodeId>,
+    /// Kore-only: count of foreign PTYs/checkpoints preserved for absent home daemons
+    /// (boot step 4; omitted when zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_blocks: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4551,6 +4566,7 @@ pub enum ServerFrame {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlHello {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_revision: Option<u32>,
@@ -4564,6 +4580,12 @@ pub struct ControlHello {
     pub last_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientSelfInfo>,
+    /// Optional client feature flags (e.g. `["snapshot.ghostty.v1"]`, PROTOCOL_V2.md §2.5).
+    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// Optional client VT library ABI string (e.g. `"libghostty-vt-1.1"`, PROTOCOL_V2.md §2.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vt_abi: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6958,6 +6980,8 @@ mod tests {
             reconnect_token: Some("tok".into()),
             last_seq: Some(41),
             client: Some(ClientSelfInfo { kind: Some(ClientKind::App), platform: Some(Platform::Web), ..Default::default() }),
+            features: vec![FEATURE_SNAPSHOT_GHOSTTY_V1.into()],
+            vt_abi: Some("libghostty-vt-1.1".into()),
         }));
         roundtrip(&ClientFrame::Request(RequestFrame {
             id: "7".into(),

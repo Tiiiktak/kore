@@ -8,12 +8,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 use crate::api::{check_auth, remote_peer_for, TokenQ};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::sysinfo;
-use crate::ws::BroadcastEvent;
 
 pub fn routes() -> Router<DaemonState> {
     Router::new()
@@ -314,28 +312,19 @@ async fn api_ui_prompt(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
+    Json(_body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let id = body["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| format!("pr_{}", &Uuid::new_v4().simple().to_string()[..10]));
-    let title = body["title"].as_str().unwrap_or("Kore").to_string();
-    let message = body["message"].as_str().unwrap_or("").to_string();
-    let kind = body["kind"].as_str().unwrap_or("info").to_string();
-    let payload = json!({
-        "t": "ui_prompt",
-        "id": id,
-        "title": title,
-        "message": message,
-        "kind": kind,
-    });
-    let delivered = st.broadcast_tx.send(BroadcastEvent::UiPrompt(payload)).unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "ok": true, "id": id, "delivered": delivered })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "code": "not_supported",
+            "error": "/api/v2/ui-prompt is not supported in v2.1 M2; use v2.1 client.prompt control RPC (M3/M4)"
+        })),
+    )
 }
 
 async fn api_open_url(
@@ -343,16 +332,17 @@ async fn api_open_url(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
+    Json(_body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let url = body["url"].as_str().unwrap_or("").trim().to_string();
-    if url.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "missing url" })));
-    }
-    let payload = json!({ "t": "open_url", "url": url });
-    let delivered = st.broadcast_tx.send(BroadcastEvent::OpenUrl(payload)).unwrap_or(0);
-    (StatusCode::OK, Json(json!({ "ok": true, "url": url, "delivered": delivered })))
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "ok": false,
+            "code": "not_supported",
+            "error": "/api/v2/open-url is not supported in v2.1 M2; use v2.1 client.perform/open control RPC (M3/M4)"
+        })),
+    )
 }

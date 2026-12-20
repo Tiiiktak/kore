@@ -213,7 +213,7 @@ def test_tmux_backend_adapter_protocol():
     assert len(listed) == 1 and listed[0].name == "kore-worker1"
 
     tb.write("worker1", b"hi\r")
-    assert any("tmux send-keys -t =kore-worker1 -H 68 69 0d" in c for c in br.cmds)
+    assert any("tmux send-keys -t =kore-worker1: -H 68 69 0d" in c for c in br.cmds)
 
     rz = tb.resize("worker1", 140, 44, owner="tab1")
     assert rz["ok"] is True and rz["cols"] == 140 and rz["rows"] == 44
@@ -274,7 +274,8 @@ def test_daemon_startup_write_and_utf8_ansi_streaming(pty_env, tmp_path: Path):
     assert meta.backend == "native-pty"
     assert meta.status == "running"
     assert meta.pid is not None and _pid_alive(meta.pid)
-    assert os.path.isfile(os.path.join(rdir, "sessions", "kore-utf8test.json"))
+    # The daemon canonicalises its state under <runtime_dir>/pty/ (default_pty_socket_path).
+    assert os.path.isfile(os.path.join(os.path.dirname(client.socket_path), "sessions", "kore-utf8test.json"))
 
     with backend.attach("kore-utf8test", since_seq=0) as stream:
         stream.read_replay(timeout=2.0)

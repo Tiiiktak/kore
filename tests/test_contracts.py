@@ -378,7 +378,7 @@ class TestContracts(unittest.TestCase):
             if "id" in fields:
                 ts_entries.append(fields)
 
-        self.assertEqual(len(DEFAULT_KEYBINDINGS), 43)
+        self.assertEqual(len(DEFAULT_KEYBINDINGS), 42)
         self.assertEqual(len(ts_entries), len(DEFAULT_KEYBINDINGS))
         for spec, ts_obj in zip(DEFAULT_KEYBINDINGS, ts_entries):
             self.assertIsInstance(spec, KeybindingSpec)

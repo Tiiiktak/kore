@@ -33,6 +33,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/ports", get(api_ports))
         .route("/api/v2/latest", get(api_latest))
         .route("/api/v2/capabilities", get(api_capabilities))
+        .route("/api/v2/daemon/reap-foreign", post(api_reap_foreign))
 }
 
 async fn api_host(
@@ -48,9 +49,88 @@ async fn api_host(
     let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), json!(true));
+        obj.insert("node_id".into(), json!(st.identity.node_id.0.as_str()));
+        obj.insert("v2_1_host_id".into(), json!(st.identity.host_id.0.as_str()));
+        obj.insert(
+            "foreign_ptys".into(),
+            json!(st.model_store.foreign_blocks().len()),
+        );
         obj.insert("host".into(), serde_json::to_value(&info).unwrap_or_default());
     }
     (StatusCode::OK, Json(val))
+}
+
+async fn api_reap_foreign(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let home = body["home_node_id"]
+        .as_str()
+        .or_else(|| body["home"].as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if home.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "home_node_id is required" })),
+        );
+    }
+    let home_uuid = match uuid::Uuid::parse_str(home) {
+        Ok(u) => u.hyphenated().to_string(),
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "bad_request",
+                    "error": format!("invalid home_node_id UUID: {home:?}")
+                })),
+            );
+        }
+    };
+    if home_uuid.eq_ignore_ascii_case(&st.identity.node_id.0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "bad_request",
+                "error": format!("refusing to reap this daemon's own node_id ({home_uuid})")
+            })),
+        );
+    }
+    let home_id = kore_proto::object_model::NodeId::from(home_uuid.as_str());
+    let protected: std::collections::BTreeSet<String> = st
+        .model_store
+        .snapshot()
+        .blocks
+        .into_iter()
+        .map(|b| b.block_id.0)
+        .collect();
+    match st.pty.reap_foreign_home(&home_id, &protected).await {
+        Ok((reaped_ptys, deleted_checkpoints)) => {
+            st.model_store.clear_foreign_for_home(&home_id);
+            st.notify_roster();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "home_node_id": home,
+                    "reaped_ptys": reaped_ptys,
+                    "deleted_checkpoints": deleted_checkpoints,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "code": "internal", "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn api_roster(

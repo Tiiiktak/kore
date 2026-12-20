@@ -14,21 +14,28 @@ use crate::share_store::unix_now;
 
 pub fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
     let is_busy = st.pty.is_block_busy(&b.id);
+    let prog_status = st.pty.program_status(&b.id);
     let state_str = match b.status {
         BlockStatus::Dormant => "dormant",
         BlockStatus::Exited => "dead",
         BlockStatus::Running => {
-            if let Some(ag) = &b.agent {
-                match ag.activity {
-                    AgentActivity::WaitingInput | AgentActivity::Blocked => "waiting",
-                    AgentActivity::Working => "busy",
-                    _ if is_busy => "busy",
-                    _ => "idle",
+            match prog_status.as_ref().map(|p| p.activity.as_str()) {
+                Some("blocked" | "error") => "waiting",
+                Some("working") => "busy",
+                _ => {
+                    if let Some(ag) = &b.agent {
+                        match ag.activity {
+                            AgentActivity::WaitingInput | AgentActivity::Blocked => "waiting",
+                            AgentActivity::Working => "busy",
+                            _ if is_busy => "busy",
+                            _ => "idle",
+                        }
+                    } else if is_busy {
+                        "busy"
+                    } else {
+                        "idle"
+                    }
                 }
-            } else if is_busy {
-                "busy"
-            } else {
-                "idle"
             }
         }
     };
@@ -115,6 +122,7 @@ pub fn block_to_session_json(st: &DaemonState, b: &BlockInfo) -> Value {
         "ephemeral": b.ephemeral,
         "dormant": b.status == BlockStatus::Dormant,
         "resume_capable": b.status == BlockStatus::Dormant,
+        "program_status": prog_status,
     })
 }
 

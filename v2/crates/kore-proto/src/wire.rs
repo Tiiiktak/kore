@@ -184,6 +184,15 @@ pub enum ClientControl {
         /// subscription. When `name` is empty this creates a layout-only subscription.
         #[serde(default)]
         layout: bool,
+        /// Single-use data ticket from `data.connect` / `session.bootstrap` (v2.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
+        /// Data subprotocol (`kore.data.terminal.v2`, `kore.data.bytes.v1`, etc.).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subprotocol: Option<String>,
+        /// Preferred viewport snapshot format (`"koresnp1"` or `"ghostsnp"`, PROTOCOL_V2.md §2.5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_format: Option<String>,
     },
     #[serde(alias = "unsubscribe")]
     Unsub {
@@ -307,6 +316,8 @@ pub enum ServerControl {
         #[serde(default)]
         id: String,
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<crate::object_model::ErrorCode>,
     },
     Roster {
         data: Value,
@@ -338,21 +349,35 @@ pub enum ServerControl {
 }
 
 /// Scrollback chunk payload for `FrameType::TermScrollback` (0x06).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrollbackChunk {
+    /// Absolute monotonic line index of `lines[0]` within `epoch`
+    /// (`base_line <= start_line <= base_line + total_lines`).
     pub start_line: usize,
+    /// Number of scrollback lines currently retained by the daemon.
     pub total_lines: usize,
+    /// Monotonic index of the oldest retained scrollback line within `epoch`.
+    #[serde(default)]
+    pub base_line: u64,
+    /// Monotonic scrollback coordinate epoch (changes on reflow/clear/reset).
+    #[serde(default)]
+    pub epoch: u64,
     pub lines: Vec<String>,
 }
 
 /// Scrollback request payload for `FrameType::TermScrollbackReq` (0x07).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrollbackRequest {
-    /// Request lines strictly before this 0-based scrollback index (`None` = tail).
+    /// Request lines strictly before this monotonic scrollback index (`None` = tail).
     #[serde(default)]
     pub before_line: Option<usize>,
     #[serde(default = "default_scrollback_count")]
     pub count: usize,
+    /// Optional client-expected `scrollback_epoch`. When supplied and different from
+    /// the daemon's current epoch, the daemon replies with `lines: []` and the new
+    /// `epoch`/`base_line`/`total_lines` so the client invalidates stale cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 fn default_scrollback_count() -> usize {
@@ -394,6 +419,9 @@ mod tests {
             since_seq: 42,
             want_scrollback: false,
             layout: false,
+            ticket: None,
+            subprotocol: None,
+            snapshot_format: Some("ghostsnp".into()),
         };
         let s = serde_json::to_string(&msg).unwrap();
         assert!(s.contains("\"t\":\"sub\""));

@@ -50,6 +50,8 @@ class KoreWsClient {
   private nextSubId = 1
   private focusedId: string | null = null
   private lastBootId: string | null = null
+  private reconnectToken: string | null = null
+  private lastEventSeq = 0
   private helloReady = false
   private pendingOpenIsReconnect = false
   private readonly clientId = `web_${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID().replace(/-/g, '').slice(0, 12) : Math.random().toString(36).slice(2, 14)}`
@@ -105,6 +107,8 @@ class KoreWsClient {
     this.attempt = 0
     this.hasOpenedOnce = false
     this.lastBootId = null
+    this.reconnectToken = null
+    this.lastEventSeq = 0
     this.helloReady = false
     this.pendingOpenIsReconnect = false
     this.closeSocketOnly()
@@ -151,8 +155,23 @@ class KoreWsClient {
 
       this.helloReady = false
       this.pendingOpenIsReconnect = isReconnect
-      this.sendJson({ t: 'hello', client_id: this.clientId, client_kind: 'web', protocol_version: 2 })
-      this.sendJson({ t: 'roster_sub' })
+      const hello: Record<string, unknown> = {
+        t: 'hello',
+        api_revision: 1,
+        api_min_revision: 1,
+        client: {
+          kind: 'app',
+          platform: 'web',
+          name: 'kore-web',
+          instance_id: this.clientId,
+          label: 'Kore Web',
+        },
+      }
+      if (this.reconnectToken) {
+        hello.reconnect_token = this.reconnectToken
+        hello.last_seq = this.lastEventSeq
+      }
+      this.sendJson(hello)
       this.sendBinaryPing()
     }
 
@@ -226,31 +245,35 @@ class KoreWsClient {
     } catch { return }
 
     const t = typeof msg.t === 'string' ? msg.t : ''
-    if (t === 'hello') {
+    if (t === 'welcome') {
       const bootId = typeof msg.boot_id === 'string' && msg.boot_id ? msg.boot_id : null
-      const echoClient = typeof msg.dedup_client_id === 'string' && msg.dedup_client_id
-        ? msg.dedup_client_id
-        : (typeof msg.client_id === 'string' ? msg.client_id : '')
+      const clientObj = msg.client && typeof msg.client === 'object' ? (msg.client as Record<string, unknown>) : null
+      if (clientObj && typeof clientObj.reconnect_token === 'string' && clientObj.reconnect_token) {
+        this.reconnectToken = clientObj.reconnect_token
+      }
+      if (!clientObj || clientObj.resumed !== true || clientObj.replayed === false) {
+        this.lastEventSeq = 0
+      }
       if (!this.helloReady) {
-        // Wait for the bound hello reply (or accept any hello on older daemons
-        // that omit client_id/dedup_client_id) before subscribing or replaying inputs.
-        if (!echoClient || echoClient === this.clientId || !echoClient.startsWith('ws_')) {
-          const isReconnect = this.pendingOpenIsReconnect
-          const restarted = isReconnect && Boolean(this.lastBootId && (!bootId || bootId !== this.lastBootId))
-          this.lastBootId = bootId
-          this.helloReady = true
-          this.pendingOpenIsReconnect = false
-          for (const sub of this.subsById.values()) {
-            try { sub.handlers.onHelloReady?.(restarted) } catch { /* ignore */ }
-            this.sendSub(sub)
-            try { sub.handlers.onReconnect?.(restarted) } catch { /* ignore */ }
-          }
-          if (this.focusedId && this.subsById.has(this.focusedId)) {
-            this.sendJson({ t: 'focus', id: this.focusedId })
-          }
+        const isReconnect = this.pendingOpenIsReconnect
+        const restarted = isReconnect && Boolean(this.lastBootId && (!bootId || bootId !== this.lastBootId))
+        this.lastBootId = bootId
+        this.helloReady = true
+        this.pendingOpenIsReconnect = false
+        for (const sub of this.subsById.values()) {
+          try { sub.handlers.onHelloReady?.(restarted) } catch { /* ignore */ }
+          this.sendSub(sub)
+          try { sub.handlers.onReconnect?.(restarted) } catch { /* ignore */ }
+        }
+        if (this.focusedId && this.subsById.has(this.focusedId)) {
+          this.sendJson({ t: 'focus', id: this.focusedId })
         }
       } else if (bootId) {
         this.lastBootId = bootId
+      }
+    } else if (t === 'event') {
+      if (typeof msg.seq === 'number' && msg.seq > this.lastEventSeq) {
+        this.lastEventSeq = msg.seq
       }
     } else if (t === 'pong' && typeof msg.ts === 'number') this.updateRtt(msg.ts)
     else if (t === 'term_input_ack') {
@@ -358,8 +381,15 @@ class KoreWsClient {
     return this.sendJson({ t: 'term_resume', id, since_seq: Math.max(0, Math.floor(sinceSeq || 0)) })
   }
 
-  requestScrollback(subId: number, beforeLine: number | null, count = 200): boolean {
-    const payload = encodeJsonPayload({ before_line: beforeLine, count: Math.max(1, Math.min(2000, Math.floor(count))) })
+  requestScrollback(subId: number, beforeLine: number | null, count = 200, epoch?: number): boolean {
+    const body: Record<string, unknown> = {
+      before_line: beforeLine,
+      count: Math.max(1, Math.min(2000, Math.floor(count))),
+    }
+    if (epoch !== undefined && epoch > 0) {
+      body.epoch = Math.floor(epoch)
+    }
+    const payload = encodeJsonPayload(body)
     return this.sendBinary(packFrame(FTYPE_TERM_SCROLLBACK_REQ, subId, 0, payload))
   }
 

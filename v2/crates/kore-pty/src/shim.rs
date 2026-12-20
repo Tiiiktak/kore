@@ -26,6 +26,7 @@ pub const C2S_GET_META: u8 = 0x05;
 pub const C2S_DETACH: u8 = 0x06;
 pub const C2S_KILL_AND_EXIT: u8 = 0x07;
 pub const C2S_ACK_EXIT: u8 = 0x08;
+pub const C2S_SET_META: u8 = 0x09;
 
 pub const S2C_ATTACH_ACK: u8 = 0x81;
 pub const S2C_DATA: u8 = 0x82;
@@ -86,6 +87,10 @@ pub struct ShimStoredMeta {
     pub provider: String,
     #[serde(default)]
     pub created_at: u64,
+    /// `node_id` of the home daemon whose `object_model.json` owns this block.
+    /// `None` for pre-v2.1 shims (treated as this node's own during boot step 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,14 +103,41 @@ pub enum ShimFrame {
     Error(String),
 }
 
-/// Ensure the C99 `kore-pty-shim` binary is compiled into `<runtime_dir>/bin/`.
+/// Ensure the C99 `kore-pty-shim` binary is compiled into `<runtime_dir>/bin/`
+/// inside a verified `0700` directory, validating ownership, permissions, and
+/// compiled-binary SHA-256 integrity before executing any cached binary.
 pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
+    kore_proto::fs_sec::ensure_private_dir(runtime_dir)
+        .with_context(|| format!("verify runtime dir {}", runtime_dir.display()))?;
     let digest = Sha256::digest(SHIM_C_SOURCE.as_bytes());
     let hash12: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
     let bin_dir = runtime_dir.join("bin");
-    fs::create_dir_all(&bin_dir)?;
+    kore_proto::fs_sec::ensure_private_dir(&bin_dir)
+        .with_context(|| format!("verify shim bin dir {}", bin_dir.display()))?;
     let bin_path = bin_dir.join(format!("kore-pty-shim-{hash12}"));
-    if bin_path.is_file() {
+    let sha_path = bin_dir.join(format!("kore-pty-shim-{hash12}.sha256"));
+    if bin_path.exists() {
+        kore_proto::fs_sec::verify_owned_executable(&bin_path)
+            .with_context(|| format!("verify cached shim binary {}", bin_path.display()))?;
+        kore_proto::fs_sec::verify_private_file(&sha_path).with_context(|| {
+            format!(
+                "refusing unverified cached shim binary {} (missing/unsafe digest {})",
+                bin_path.display(),
+                sha_path.display()
+            )
+        })?;
+        let expected_sha = fs::read_to_string(&sha_path)?.trim().to_ascii_lowercase();
+        let bin_bytes = fs::read(&bin_path)?;
+        let actual_sha: String = Sha256::digest(&bin_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if expected_sha.len() != 64 || !kore_proto::auth::ct_eq(&expected_sha, &actual_sha) {
+            bail!(
+                "refusing tampered shim binary {} (SHA-256 mismatch)",
+                bin_path.display()
+            );
+        }
         return Ok(bin_path);
     }
 
@@ -115,13 +147,15 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
         .unwrap_or(0);
     let src_path = bin_dir.join(format!("kore_pty_shim_{hash12}.{}.{nonce}.c", std::process::id()));
     let tmp_bin = bin_dir.join(format!("kore-pty-shim-{hash12}.tmp.{}.{nonce}", std::process::id()));
-    fs::write(&src_path, SHIM_C_SOURCE)?;
+    let tmp_sha = bin_dir.join(format!("kore-pty-shim-{hash12}.sha256.tmp.{}.{nonce}", std::process::id()));
+    kore_proto::fs_sec::write_private_file_new(&src_path, SHIM_C_SOURCE.as_bytes())?;
 
     let compiler = if Command::new("gcc").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
         "gcc"
     } else if Command::new("cc").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
         "cc"
     } else {
+        let _ = fs::remove_file(&src_path);
         bail!("no C compiler (gcc/cc) found to build kore-pty-shim");
     };
 
@@ -138,7 +172,14 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
         let _ = fs::remove_file(&tmp_bin);
         bail!("failed to compile kore_pty_shim.c (exit {:?})", status.code());
     }
-    fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o700))?;
+    let bin_bytes = fs::read(&tmp_bin)?;
+    let actual_sha: String = Sha256::digest(&bin_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    kore_proto::fs_sec::write_private_file_new(&tmp_sha, format!("{actual_sha}\n").as_bytes())?;
+    fs::rename(&tmp_sha, &sha_path)?;
     fs::rename(&tmp_bin, &bin_path)?;
     Ok(bin_path)
 }
@@ -156,8 +197,11 @@ pub async fn spawn_shim(
     env_vars: &[(String, String)],
 ) -> Result<()> {
     if let Some(parent) = sock_path.parent() {
-        fs::create_dir_all(parent)?;
+        kore_proto::fs_sec::ensure_private_dir(parent)
+            .with_context(|| format!("verify shim socket dir {}", parent.display()))?;
     }
+    kore_proto::fs_sec::verify_owned_executable(shim_bin)
+        .with_context(|| format!("verify shim binary {}", shim_bin.display()))?;
     let meta_json = serde_json::to_string(meta)?;
     let mut cmd = tokio::process::Command::new(shim_bin);
     cmd.arg("--sock")
@@ -182,9 +226,35 @@ pub async fn spawn_shim(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Isolate spawned PTY child from any inherited Kore/tmux parent env vars
-    for k in ["TMUX", "TMUX_PANE", "KORE_PTY_SHIM"] {
+    // Isolate spawned PTY child from daemon secrets, transport config, and parent mux vars.
+    for k in [
+        "TMUX",
+        "TMUX_PANE",
+        "KORE_PTY_SHIM",
+        "KORE_TOKEN",
+        "KORE_RELAY_TOKEN",
+        "KORE_RELAY_URL",
+        "KORE_JOIN_URL",
+        "KORE_ALLOW_ROOT",
+        "KORE_ALLOW_PLAINTEXT",
+        "KORE_HOST_ID",
+        "KORE_LABEL",
+        "KORE_BIND",
+        "KORE_RUNTIME_DIR",
+    ] {
         cmd.env_remove(k);
+    }
+    // Defense-in-depth: strip any other KORE_TOKEN* / KORE_RELAY_* / KORE_JOIN_* / KORE_ALLOW_* env var.
+    for (k, _) in std::env::vars_os() {
+        if let Some(ks) = k.to_str() {
+            if ks.starts_with("KORE_TOKEN")
+                || ks.starts_with("KORE_RELAY_")
+                || ks.starts_with("KORE_JOIN_")
+                || ks.starts_with("KORE_ALLOW_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
     }
     for (k, v) in env_vars {
         cmd.env(k, v);
@@ -299,6 +369,44 @@ pub async fn probe_shim_meta(sock_path: &Path) -> Result<(ShimMetaBin, Option<Sh
     })
     .await
     .map_err(|_| anyhow!("timed out probing shim socket {}", sock_path.display()))?
+}
+
+/// Non-disruptively rewrite `meta_json` on a running shim (`C2S_SET_META`).
+/// Returns `Ok(true)` if the shim acknowledged the update, or `Ok(false)` if an
+/// older pre-v2.1 shim rejected the opcode (callers also persist `StoredBlockMeta`).
+pub async fn update_shim_meta(sock_path: &Path, meta: &ShimStoredMeta) -> Result<bool> {
+    let payload = serde_json::to_vec(meta)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = UnixStream::connect(sock_path).await?;
+        write_frame(&mut stream, C2S_SET_META, &payload).await?;
+        match read_frame(&mut stream).await? {
+            Some(ShimFrame::Meta { .. }) => Ok(true),
+            Some(ShimFrame::Error(msg)) if msg.contains("unknown frame type") => Ok(false),
+            Some(ShimFrame::Error(msg)) => bail!("SET_META rejected: {msg}"),
+            other => bail!("unexpected SET_META reply: {other:?}"),
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out updating shim meta {}", sock_path.display()))?
+}
+
+/// Connect directly to a live shim socket, send `C2S_KILL_AND_EXIT`, and ensure
+/// the socket file is removed. Used by boot step 4 reap and `kore daemon reap --home`.
+pub async fn hangup_shim_socket(sock_path: &Path) -> Result<()> {
+    let grace: u32 = 350;
+    if let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(sock_path)).await
+    {
+        let _ = write_frame(&mut stream, C2S_KILL_AND_EXIT, &grace.to_le_bytes()).await;
+    }
+    for _ in 0..20 {
+        if !sock_path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = fs::remove_file(sock_path);
+    Ok(())
 }
 
 pub fn encode_resize(size: PaneSize) -> [u8; 8] {

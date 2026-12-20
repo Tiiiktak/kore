@@ -6,6 +6,73 @@ fn default_progress() -> i8 {
     -1
 }
 
+/// Process identity attached to OSC 7501 / OSC 7577 records (matches Rex `owner`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessOwner {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// Format a Unix timestamp in seconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Rex-aligned wire representation of an OSC 7501 program status record
+/// (`program_status_changed` / `GET /api/v2/blocks/:id/program-status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RexProgramStatusRecord {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effective_app: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub msg: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<ProcessOwner>,
+}
+
+/// Delta produced when applying an OSC 7501 event to `ProgramStatusState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramStatusDelta {
+    Changed {
+        id: String,
+        record: RexProgramStatusRecord,
+        evicted_ids: Vec<String>,
+    },
+    Removed {
+        ids: Vec<String>,
+        reason: &'static str,
+    },
+    Unchanged,
+}
+
 /// OSC 7501 program status record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatusRecord {
@@ -157,6 +224,8 @@ pub struct ProgramStatusState {
     pub activity: String,
     #[serde(default)]
     pub focused_record_id: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub owners: std::collections::BTreeMap<String, ProcessOwner>,
 }
 
 impl Default for ProgramStatusState {
@@ -165,51 +234,210 @@ impl Default for ProgramStatusState {
             records: Vec::new(),
             activity: "idle".into(),
             focused_record_id: String::new(),
+            owners: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Rex sort order for OSC 7501 record IDs: root `""` first, then each parent
+/// strictly before its `/`-delimited children, and lexicographically among siblings.
+fn cmp_program_status_id(a: &str, b: &str) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    if a.is_empty() {
+        return std::cmp::Ordering::Less;
+    }
+    if b.is_empty() {
+        return std::cmp::Ordering::Greater;
+    }
+    let mut sa = a.split('/');
+    let mut sb = b.split('/');
+    loop {
+        match (sa.next(), sb.next()) {
+            (Some(pa), Some(pb)) => {
+                let ord = pa.cmp(pb);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
         }
     }
 }
 
 impl ProgramStatusState {
+    pub const MAX_RECORDS: usize = 64;
+
     pub fn apply(&mut self, event: &ProgramStatusEvent) {
+        let _ = self.apply_with_owner(event, None);
+    }
+
+    pub fn apply_with_owner(
+        &mut self,
+        event: &ProgramStatusEvent,
+        owner: Option<ProcessOwner>,
+    ) -> ProgramStatusDelta {
         let record = event.record.clone();
         if record.state == "clear" {
+            let mut removed = Vec::new();
             if record.id.is_empty() {
-                self.records.clear();
+                removed.extend(self.records.drain(..).map(|r| r.id));
+                self.owners.clear();
             } else {
                 let prefix = format!("{}/", record.id);
-                self.records.retain(|existing| {
-                    existing.id != record.id && !existing.id.starts_with(&prefix)
-                });
+                let mut kept = Vec::with_capacity(self.records.len());
+                for existing in self.records.drain(..) {
+                    if existing.id == record.id || existing.id.starts_with(&prefix) {
+                        self.owners.remove(&existing.id);
+                        removed.push(existing.id);
+                    } else {
+                        kept.push(existing);
+                    }
+                }
+                self.records = kept;
             }
             self.recompute_activity();
-            return;
+            if removed.is_empty() {
+                return ProgramStatusDelta::Unchanged;
+            }
+            return ProgramStatusDelta::Removed {
+                ids: removed,
+                reason: "clear",
+            };
         }
 
-        if let Some(existing) = self
-            .records
-            .iter_mut()
-            .find(|existing| existing.id == record.id)
-        {
+        let id = record.id.clone();
+        let mut evicted_ids = Vec::new();
+        if let Some(existing) = self.records.iter_mut().find(|existing| existing.id == id) {
             *existing = record;
         } else {
-            if self.records.len() >= 256 {
-                self.records.remove(0);
+            if self.records.len() >= Self::MAX_RECORDS {
+                // Evict oldest record by updated_at (matching Rex 64-record cap)
+                if let Some((evict_idx, _)) = self
+                    .records
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, r)| (r.updated_at, r.seq))
+                {
+                    let ev = self.records.remove(evict_idx);
+                    self.owners.remove(&ev.id);
+                    evicted_ids.push(ev.id);
+                }
             }
             self.records.push(record);
         }
+        if let Some(own) = owner {
+            self.owners.insert(id.clone(), own);
+        } else {
+            self.owners.remove(&id);
+        }
+        self.records.sort_by(|a, b| cmp_program_status_id(&a.id, &b.id));
         self.recompute_activity();
+
+        let rex_rec = self
+            .rex_record_for(&id)
+            .expect("just-inserted record must exist");
+        ProgramStatusDelta::Changed {
+            id,
+            record: rex_rec,
+            evicted_ids,
+        }
     }
 
     pub fn clear(&mut self) {
-        self.records.clear();
+        let _ = self.clear_with_ids();
+    }
+
+    pub fn clear_with_ids(&mut self) -> Vec<String> {
+        let removed: Vec<String> = self.records.drain(..).map(|r| r.id).collect();
+        self.owners.clear();
         self.activity = "idle".into();
         self.focused_record_id.clear();
+        removed
     }
 
     pub fn clear_working_on_prompt(&mut self) {
-        self.records
-            .retain(|record| record.state != "working" && record.state != "blocked");
+        let _ = self.clear_working_on_prompt_ids();
+    }
+
+    pub fn clear_working_on_prompt_ids(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.records.len());
+        for rec in self.records.drain(..) {
+            if rec.state == "working" || rec.state == "blocked" {
+                self.owners.remove(&rec.id);
+                removed.push(rec.id);
+            } else {
+                kept.push(rec);
+            }
+        }
+        self.records = kept;
         self.recompute_activity();
+        removed
+    }
+
+    /// Resolve `effective_app` by walking up `/`-separated ancestors to the root record.
+    fn effective_app_for(&self, id: &str) -> String {
+        if let Some(r) = self.records.iter().find(|r| r.id == id) {
+            if !r.app.is_empty() {
+                return r.app.clone();
+            }
+        }
+        let mut cur = id;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if let Some(r) = self.records.iter().find(|r| r.id == parent) {
+                if !r.app.is_empty() {
+                    return r.app.clone();
+                }
+            }
+            cur = parent;
+        }
+        if !id.is_empty() {
+            if let Some(root) = self.records.iter().find(|r| r.id.is_empty()) {
+                if !root.app.is_empty() {
+                    return root.app.clone();
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn rex_record_for(&self, id: &str) -> Option<RexProgramStatusRecord> {
+        let r = self.records.iter().find(|r| r.id == id)?;
+        let kind = if r.kind.is_empty() || r.kind == "none" {
+            None
+        } else {
+            Some(r.kind.clone())
+        };
+        let progress = if r.progress >= 0 && (r.state == "working" || r.state == "blocked") {
+            Some(r.progress as u8)
+        } else {
+            None
+        };
+        Some(RexProgramStatusRecord {
+            id: r.id.clone(),
+            state: r.state.clone(),
+            kind,
+            progress,
+            app: r.app.clone(),
+            effective_app: self.effective_app_for(&r.id),
+            title: r.title.clone(),
+            msg: r.message.clone(),
+            updated_at: format_rfc3339_utc(r.updated_at),
+            owner: self.owners.get(&r.id).cloned(),
+        })
+    }
+
+    /// Return all records in Rex hierarchical sort order (`""` first, parent before children).
+    pub fn rex_records(&self) -> Vec<RexProgramStatusRecord> {
+        let mut ids: Vec<&str> = self.records.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_by(|a, b| cmp_program_status_id(a, b));
+        ids.into_iter()
+            .filter_map(|id| self.rex_record_for(id))
+            .collect()
     }
 
     fn recompute_activity(&mut self) {

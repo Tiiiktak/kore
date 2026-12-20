@@ -26,9 +26,9 @@ pub async fn cmd_cp(
     let src_remote = src.starts_with(':');
     let dst_remote = dst.starts_with(':');
     if src_remote == dst_remote {
-        return Err(anyhow!(
+        return Err(crate::exit::CliExitError::usage(
             "exactly one of <src> or <dst> must start with ':' (e.g. `kore cp :remote/f local/f` or `kore cp local/f :remote/f`)"
-        ));
+        ).into());
     }
 
     if src_remote {
@@ -44,7 +44,21 @@ pub async fn cmd_cp(
             .with_context(|| format!("create local file {}", local_path.display()))?;
         let mut offset: u64 = 0;
         loop {
-            let resp = client.fs_readb(remote, offset, READ_CHUNK_SIZE, node).await?;
+            let resp = match client.fs_readb(remote, offset, READ_CHUNK_SIZE, node).await {
+                Ok(v) => v,
+                Err(err) => {
+                    // Method-level remote file not-found exits 1 (not target-resolution exit 3).
+                    if let Some(he) = err.downcast_ref::<crate::client::HttpStatusError>() {
+                        if he.status == 404 {
+                            return Err(crate::exit::CliExitError::runtime(format!(
+                                "not found: {remote}"
+                            ))
+                            .into());
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             let b64 = resp["data"].as_str().unwrap_or("");
             let chunk = B64.decode(b64).context("decode base64 chunk from fs/readb")?;
             if !chunk.is_empty() {
@@ -72,6 +86,12 @@ pub async fn cmd_cp(
         }
     } else {
         let remote = &dst[1..];
+        if Path::new(src).is_dir() {
+            return Err(crate::exit::CliExitError::usage(format!(
+                "cannot copy directory '{src}' without -r"
+            ))
+            .into());
+        }
         let mut file = File::open(src).with_context(|| format!("open local file {src}"))?;
         let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
         let mut offset: u64 = 0;
@@ -108,15 +128,15 @@ pub async fn cmd_cp(
 pub fn parse_host_port(spec: &str) -> Result<(String, u16)> {
     let (host, port_str) = spec
         .rsplit_once(':')
-        .ok_or_else(|| anyhow!("expected <target_host:port>, got '{spec}'"))?;
+        .ok_or_else(|| crate::exit::CliExitError::usage(format!("expected <target_host:port>, got '{spec}'")))?;
     let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
     if clean_host.is_empty() {
-        return Err(anyhow!("empty target host in '{spec}'"));
+        return Err(crate::exit::CliExitError::usage(format!("empty target host in '{spec}'")).into());
     }
     let port: u16 = port_str
         .trim()
         .parse()
-        .with_context(|| format!("invalid target port in '{spec}'"))?;
+        .map_err(|_| crate::exit::CliExitError::usage(format!("invalid target port in '{spec}'")))?;
     Ok((clean_host.to_string(), port))
 }
 
@@ -187,6 +207,12 @@ pub async fn cmd_forward_rm(
 
 pub async fn cmd_open(client: &KoreClient, url: &str, json_out: bool) -> Result<()> {
     let resp = client.open_url(url).await?;
+    if resp["delivered"].as_u64() == Some(0) {
+        return Err(
+            crate::exit::CliExitError::not_found("no connected app client available to open URL")
+                .into(),
+        );
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
@@ -308,7 +334,7 @@ pub fn cmd_hosts_add(
 
 pub fn cmd_hosts_rm(cfg: &mut HostsConfig, alias: &str, json_out: bool) -> Result<()> {
     if !cfg.remove(alias) {
-        return Err(crate::exit::CliExitError::not_found(format!("host alias '{alias}' not found")).into());
+        return Err(crate::exit::CliExitError::runtime(format!("host alias '{alias}' not found")).into());
     }
     cfg.save_default()?;
     if json_out {
@@ -347,7 +373,7 @@ pub async fn cmd_whoami(
     } else {
         std::env::var("KORE_HOST").ok().filter(|s| !s.trim().is_empty())
     };
-    let host = client.host_info().await.ok();
+    let host = client.host_info().await?;
     let out = json!({
         "server": resolved.server,
         "source": resolved.source,
@@ -369,14 +395,137 @@ pub async fn cmd_whoami(
         if let Some(ref h) = env_host {
             println!("env:    KORE_HOST={h}");
         }
-        if let Some(ref h) = host {
-            let info = if h.get("host").is_some() { &h["host"] } else { h };
-            println!(
-                "host:   {} ({}, {} blocks)",
-                info["label"].as_str().unwrap_or(""),
-                info["version"].as_str().unwrap_or(""),
-                info["blocks"].as_u64().unwrap_or(0),
-            );
+        let info = if host.get("host").is_some() { &host["host"] } else { &host };
+        println!(
+            "host:   {} ({}, {} blocks)",
+            info["label"].as_str().unwrap_or(""),
+            info["version"].as_str().unwrap_or(""),
+            info["blocks"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+pub async fn cmd_api_call(
+    client: &KoreClient,
+    method: &str,
+    args_json: Option<&str>,
+) -> Result<()> {
+    let body: Value = match args_json {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+            .map_err(|e| crate::exit::CliExitError::usage(format!("invalid JSON args: {e}")))?,
+        _ => json!({}),
+    };
+    let path = format!("/api/v2/call/{}", crate::client::pct_encode(method));
+    let resp = client.api("POST", &path, Some(&body)).await?;
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    Ok(())
+}
+
+fn format_api_list_human(resp: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(methods) = resp["methods"].as_object() {
+        let mut names: Vec<&String> = methods.keys().collect();
+        names.sort();
+        for name in names {
+            let spec = &methods[name];
+            let desc = spec["description"]
+                .as_str()
+                .or_else(|| spec["summary"].as_str())
+                .unwrap_or("");
+            if !desc.is_empty() {
+                lines.push(format!("{name:<28} {desc}"));
+            } else {
+                let surface = spec["surface"].as_str().unwrap_or("both");
+                let ordered = if spec["ordered"].as_bool().unwrap_or(false) {
+                    "ordered"
+                } else {
+                    "unordered"
+                };
+                lines.push(format!("{name:<28} ({surface}, {ordered})"));
+            }
+        }
+    } else if let Some(methods) = resp["methods"].as_array() {
+        for m in methods {
+            lines.push(format!(
+                "{:<28} {}",
+                m["name"].as_str().unwrap_or(""),
+                m["description"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn find_api_method(resp: &Value, method: &str) -> Option<Value> {
+    if let Some(methods) = resp["methods"].as_object() {
+        if let Some(spec) = methods.get(method) {
+            let mut entry = spec.clone();
+            if let Some(obj) = entry.as_object_mut() {
+                obj.entry("name".to_string()).or_insert_with(|| json!(method));
+            }
+            return Some(entry);
+        }
+    }
+    if let Some(block_types) = resp["block_types"].as_object() {
+        for (creator, bspec) in block_types {
+            if let Some(rest) = method.strip_prefix(&format!("{creator}.")) {
+                if let Some(ms) = bspec["methods"].as_object() {
+                    if let Some(spec) = ms.get(rest) {
+                        let mut entry = spec.clone();
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.entry("name".to_string()).or_insert_with(|| json!(method));
+                        }
+                        return Some(entry);
+                    }
+                }
+            }
+        }
+    }
+    resp["methods"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["name"].as_str() == Some(method)))
+        .cloned()
+}
+
+pub async fn cmd_api_list(client: &KoreClient, json_out: bool) -> Result<()> {
+    let resp = client.api("GET", "/api/v2/help", None).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    let text = format_api_list_human(&resp);
+    if !text.is_empty() {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+pub async fn cmd_api_describe(
+    client: &KoreClient,
+    method: &str,
+    json_out: bool,
+) -> Result<()> {
+    let resp = client.api("GET", "/api/v2/help", None).await?;
+    let Some(entry) = find_api_method(&resp, method) else {
+        return Err(
+            crate::exit::CliExitError::not_found(format!("unknown method \"{method}\"")).into(),
+        );
+    };
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        let name = entry["name"].as_str().unwrap_or(method);
+        let desc = entry["description"]
+            .as_str()
+            .or_else(|| entry["summary"].as_str())
+            .unwrap_or("");
+        if !desc.is_empty() {
+            println!("{name}\n  {desc}");
+        } else {
+            let surface = entry["surface"].as_str().unwrap_or("both");
+            let ordered = entry["ordered"].as_bool().unwrap_or(false);
+            println!("{name}\n  surface: {surface}\n  ordered: {ordered}");
         }
     }
     Ok(())
@@ -390,6 +539,41 @@ mod tests {
     fn parse_host_port_ipv4_and_ipv6() {
         assert_eq!(parse_host_port("127.0.0.1:8080").unwrap(), ("127.0.0.1".into(), 8080));
         assert_eq!(parse_host_port("[::1]:3000").unwrap(), ("::1".into(), 3000));
-        assert!(parse_host_port("missing_port").is_err());
+        assert_eq!(
+            crate::exit::classify_error(&parse_host_port("missing_port").unwrap_err()),
+            crate::exit::EXIT_USAGE
+        );
+    }
+
+    #[test]
+    fn api_list_and_describe_handle_v2_1_methods_map_and_block_types() {
+        let help = json!({
+            "methods": {
+                "server.whoami": { "ordered": false, "surface": "both" },
+                "session.attach": { "ordered": true, "surface": "ws_only" }
+            },
+            "block_types": {
+                "kore.terminal": {
+                    "methods": {
+                        "program_resume_records": {}
+                    },
+                    "events": {}
+                }
+            }
+        });
+        let list = format_api_list_human(&help);
+        assert!(list.contains("server.whoami"));
+        assert!(list.contains("session.attach"));
+        assert!(list.find("server.whoami").unwrap() < list.find("session.attach").unwrap());
+
+        let desc = find_api_method(&help, "server.whoami").expect("find method in map");
+        assert_eq!(desc["name"], "server.whoami");
+        assert_eq!(desc["surface"], "both");
+        assert_eq!(desc["ordered"], false);
+
+        let term_desc = find_api_method(&help, "kore.terminal.program_resume_records")
+            .expect("find block_type method");
+        assert_eq!(term_desc["name"], "kore.terminal.program_resume_records");
+        assert!(find_api_method(&help, "nonexistent.method").is_none());
     }
 }

@@ -259,7 +259,7 @@ impl LayoutTree {
         let (a, b) = (block_a.trim(), block_b.trim());
         if !self.contains(a) { bail!("block not found in layout tree: {a}"); }
         if !self.contains(b) { bail!("block not found in layout tree: {b}"); }
-        if a == b { return Ok(()); }
+        if a == b { bail!("block_id and other_block_id must differ"); }
         if let Some(ref mut root) = self.root { swap_in_node(root, a, b); }
         self.revision += 1;
         Ok(())

@@ -1,6 +1,8 @@
 //! End-to-end multi-host cluster federation, WS v2 remote bridge, FS sandbox,
 //! idempotent block creation, promote, and single-use QR pair code tests.
 
+mod common;
+
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -21,7 +23,7 @@ fn temp_runtime_dir(tag: &str) -> std::path::PathBuf {
         "kore-v2-cluster-{tag}-{}",
         &Uuid::new_v4().simple().to_string()[..8]
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    kore_proto::fs_sec::ensure_private_dir(&dir).unwrap();
     dir
 }
 
@@ -29,10 +31,13 @@ fn temp_runtime_dir(tag: &str) -> std::path::PathBuf {
 async fn e2e_multi_host_cluster_federation_and_security() {
     let rdir_hub = temp_runtime_dir("hub");
     let rdir_peer = temp_runtime_dir("peer");
+    let mut guard_hub = common::TestRuntimeGuard::new(rdir_hub.clone());
+    let mut guard_peer = common::TestRuntimeGuard::new(rdir_peer.clone());
     let token = "tok-cluster-v2";
 
     // Boot Hub (127.0.0.1) and Peer (127.0.0.2)
     let hub_pty = PtyManager::boot("hub".into(), rdir_hub.clone()).await.unwrap();
+    guard_hub.track(hub_pty.clone());
     let hub_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hub_port = hub_l.local_addr().unwrap().port();
     let hub_state = DaemonState::new(
@@ -53,6 +58,7 @@ async fn e2e_multi_host_cluster_federation_and_security() {
     });
 
     let peer_pty = PtyManager::boot("peer".into(), rdir_peer.clone()).await.unwrap();
+    guard_peer.track(peer_pty.clone());
     let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_port = peer_l.local_addr().unwrap().port();
     let peer_state = DaemonState::new(
@@ -179,7 +185,17 @@ async fn e2e_multi_host_cluster_federation_and_security() {
     let ws_url = format!("ws://127.0.0.1:{hub_port}/ws?token={token}");
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut sink, mut stream) = ws.split();
-    let _ = stream.next().await; // hello
+    sink.send(WsMsg::Text(
+        json!({
+            "t": "hello",
+            "api_revision": 1,
+            "client": { "kind": "app", "platform": "linux", "instance_id": "cluster-test" }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let _welcome = stream.next().await;
 
     sink.send(WsMsg::Text(
         json!({
