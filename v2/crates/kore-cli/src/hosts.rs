@@ -16,8 +16,51 @@ pub struct HostEntry {
     pub token: String,
     #[serde(default)]
     pub node_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
     #[serde(default)]
     pub default: bool,
+}
+
+/// Redacted view of [`HostEntry`] for CLI display & `--json` output (NEVER prints plaintext tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostEntryPublic {
+    pub alias: String,
+    pub url: String,
+    pub has_token: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_ip: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    pub default: bool,
+}
+
+impl From<&HostEntry> for HostEntryPublic {
+    fn from(h: &HostEntry) -> Self {
+        Self {
+            alias: h.alias.clone(),
+            url: h.url.clone(),
+            has_token: !h.token.trim().is_empty(),
+            node_ip: h.node_ip.clone(),
+            tls_fingerprint: h.tls_fingerprint.clone(),
+            endpoints: h.endpoints.clone(),
+            host_id: h.host_id.clone(),
+            transport: h.transport.clone(),
+            default: h.default,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +74,7 @@ pub struct ResolvedTarget {
     pub server: String,
     pub token: String,
     pub node_ip: Option<String>,
+    pub tls_fingerprint: Option<String>,
     pub source: String,
     /// True when `-S/--server` was explicitly passed (clears inherited local `KORE_BLOCK`).
     pub explicit_server: bool,
@@ -96,7 +140,10 @@ impl HostsConfig {
     }
 
     pub fn find(&self, alias: &str) -> Option<&HostEntry> {
-        self.hosts.iter().find(|h| h.alias == alias)
+        self.hosts
+            .iter()
+            .find(|h| h.alias == alias)
+            .or_else(|| self.hosts.iter().find(|h| h.alias.eq_ignore_ascii_case(alias)))
     }
 
     pub fn default_host(&self) -> Option<&HostEntry> {
@@ -117,7 +164,11 @@ impl HostsConfig {
                 h.default = false;
             }
         }
-        if let Some(existing) = self.hosts.iter_mut().find(|h| h.alias == entry.alias) {
+        if let Some(existing) = self
+            .hosts
+            .iter_mut()
+            .find(|h| h.alias.eq_ignore_ascii_case(&entry.alias))
+        {
             *existing = entry;
         } else {
             self.hosts.push(entry);
@@ -127,16 +178,16 @@ impl HostsConfig {
 
     pub fn remove(&mut self, alias: &str) -> bool {
         let before = self.hosts.len();
-        self.hosts.retain(|h| h.alias != alias);
+        self.hosts.retain(|h| !h.alias.eq_ignore_ascii_case(alias));
         self.hosts.len() < before
     }
 
     pub fn set_default(&mut self, alias: &str) -> Result<()> {
-        if !self.hosts.iter().any(|h| h.alias == alias) {
+        if !self.hosts.iter().any(|h| h.alias.eq_ignore_ascii_case(alias)) {
             return Err(anyhow!("host alias '{alias}' not found in hosts.json"));
         }
         for h in &mut self.hosts {
-            h.default = h.alias == alias;
+            h.default = h.alias.eq_ignore_ascii_case(alias);
         }
         Ok(())
     }
@@ -322,6 +373,7 @@ pub fn resolve_target_with(
         server: entry.url.trim_end_matches('/').to_string(),
         token: tok_override.clone().unwrap_or_else(|| entry.token.clone()),
         node_ip: node_override.clone().or_else(|| non_empty(Some(&entry.node_ip))),
+        tls_fingerprint: entry.tls_fingerprint.clone(),
         source,
         explicit_server: explicit,
     };
@@ -336,10 +388,14 @@ pub fn resolve_target_with(
             ))
             .into());
         };
+        let embedded_fp = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&addr)
+            .ok()
+            .and_then(|s| s.tls_fingerprint().map(String::from));
         return Ok(ResolvedTarget {
             server: addr,
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
+            tls_fingerprint: embedded_fp,
             source: "flag:-S".into(),
             explicit_server: true,
         });
@@ -355,10 +411,14 @@ pub fn resolve_target_with(
             ))
             .into());
         };
+        let embedded_fp = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&addr)
+            .ok()
+            .and_then(|s| s.tls_fingerprint().map(String::from));
         return Ok(ResolvedTarget {
             server: addr,
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
+            tls_fingerprint: embedded_fp,
             source: "env:KORE_SERVER".into(),
             explicit_server: false,
         });
@@ -369,6 +429,7 @@ pub fn resolve_target_with(
             server: format!("unix://{}", sock.display()),
             token: tok_override.unwrap_or_default(),
             node_ip: node_override,
+            tls_fingerprint: None,
             source: "uds:auto".into(),
             explicit_server: false,
         });
@@ -382,6 +443,7 @@ pub fn resolve_target_with(
         server: DEFAULT_FALLBACK_SERVER.into(),
         token: tok_override.unwrap_or_default(),
         node_ip: node_override,
+        tls_fingerprint: None,
         source: "fallback".into(),
         explicit_server: false,
     })
@@ -410,6 +472,10 @@ mod tests {
             url: "http://10.0.0.1:8198/".into(),
             token: "tok-dev".into(),
             node_ip: "10.0.0.1".into(),
+            tls_fingerprint: None,
+            endpoints: vec![],
+            host_id: None,
+            transport: None,
             default: true,
         })
         .unwrap();
@@ -418,9 +484,18 @@ mod tests {
             url: "https://gpu.example.com".into(),
             token: "tok-gpu".into(),
             node_ip: "10.0.0.2".into(),
+            tls_fingerprint: Some(format!("sha256:{}", "ab".repeat(32))),
+            endpoints: vec!["https://gpu.example.com".into()],
+            host_id: Some("gpu-1".into()),
+            transport: Some("https".into()),
             default: true,
         })
         .unwrap();
+
+        // Redacted public view NEVER contains plaintext tokens.
+        let pub_json = serde_json::to_string(&HostEntryPublic::from(cfg.find("gpu").unwrap())).unwrap();
+        assert!(!pub_json.contains("tok-gpu"));
+        assert!(pub_json.contains("\"has_token\":true"));
 
         assert!(!cfg.find("dev").unwrap().default);
         assert!(cfg.find("gpu").unwrap().default);
@@ -452,6 +527,10 @@ mod tests {
             url: "http://10.1.2.3:8198".into(),
             token: "secret-prod".into(),
             node_ip: "10.1.2.3".into(),
+            tls_fingerprint: None,
+            endpoints: vec![],
+            host_id: None,
+            transport: None,
             default: true,
         })
         .unwrap();

@@ -6,8 +6,11 @@ mod exit;
 mod hooks;
 mod hosts;
 mod layout_cmds;
+mod mosh;
 mod net_cmds;
 mod skill;
+mod ssh_tunnel;
+mod tls_client;
 mod ws;
 
 use std::io::IsTerminal;
@@ -55,6 +58,10 @@ struct Cli {
     /// Bearer authentication token (optional over local 0600 UDS)
     #[arg(short = 'T', long = "token", env = "KORE_TOKEN", global = true)]
     token: Option<String>,
+
+    /// Expected SHA-256 TLS certificate or SPKI fingerprint pin (sha256:... or spki-sha256:...)
+    #[arg(long = "fp", alias = "tls-fingerprint", env = "KORE_TLS_FP", global = true)]
+    tls_fp: Option<String>,
 
     /// Start a missing local server automatically when connecting locally
     #[arg(
@@ -104,9 +111,21 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         sub: Option<DaemonSubcommand>,
-        /// Optional TCP bind address (omitted = local UDS only; non-loopback requires --allow-plaintext until TLS)
+        /// Optional TCP bind address (omitted = local UDS only; non-loopback requires --tls or --allow-plaintext)
         #[arg(long)]
         bind: Option<SocketAddr>,
+        /// Enable HTTPS + WSS on --bind (auto-generates self-signed ECDSA P-256 cert if --tls-cert/--tls-key omitted)
+        #[arg(long, env = "KORE_TLS", value_parser = clap::builder::BoolishValueParser::new())]
+        tls: bool,
+        /// Path to PEM TLS certificate chain (requires --tls-key; implies --tls)
+        #[arg(long = "tls-cert", env = "KORE_TLS_CERT")]
+        tls_cert: Option<PathBuf>,
+        /// Path to PEM TLS private key (requires --tls-cert; implies --tls)
+        #[arg(long = "tls-key", env = "KORE_TLS_KEY")]
+        tls_key: Option<PathBuf>,
+        /// Extra Subject Alternative Name (DNS or IP) for auto-generated TLS cert (repeatable)
+        #[arg(long = "tls-san")]
+        tls_sans: Vec<String>,
         /// Allow plaintext HTTP/WS on a non-loopback --bind address
         #[arg(long, env = "KORE_ALLOW_PLAINTEXT", value_parser = clap::builder::BoolishValueParser::new())]
         allow_plaintext: bool,
@@ -170,11 +189,13 @@ enum Command {
         #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Attach interactively to a terminal block over unified WS v2 (Ctrl-] to detach)
+    /// Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)
     Attach {
         target: String,
         #[arg(long)] relay_host: Option<String>,
         #[arg(long)] node: Option<String>,
+        /// Transport override (auto, https, http, ssh, mosh, unix)
+        #[arg(long)] transport: Option<String>,
     },
     /// Send text input to a terminal block (reads stdin if text is omitted)
     Send {
@@ -245,6 +266,23 @@ enum Command {
     Api {
         #[command(subcommand)]
         action: ApiAction,
+    },
+    /// Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code
+    Pair {
+        /// Display name embedded in the pairing URI (defaults to daemon label)
+        #[arg(long)]
+        name: Option<String>,
+        /// Pairing session lifetime (e.g. 5m, 300s; clamped 60s..30m)
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Override advertised endpoint address(es) (repeatable)
+        #[arg(long = "addr")]
+        addrs: Vec<String>,
+        /// Preferred transport hint (https, http, ssh, mosh)
+        #[arg(long)]
+        transport: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Manage ~/.config/kore/hosts.json and query cluster/relay hosts
     Hosts { #[command(subcommand)] action: Option<HostsAction> },
@@ -325,16 +363,23 @@ enum HostsAction {
     List {
         #[arg(long)] json: bool,
     },
-    /// Add or update a host alias in ~/.config/kore/hosts.json
+    /// Add a host via `kore://pair?...` or `<ALIAS> <https://|http://|ssh://|mosh://|unix://>`
     Add {
-        alias: String,
-        url: String,
+        /// Either a `kore://pair?...` URI, a host alias (when ENDPOINT is given), or an endpoint URL
+        target: String,
+        /// Endpoint URL when TARGET is a host alias
+        endpoint: Option<String>,
+        /// Override saved host alias
+        #[arg(long)]
+        alias: Option<String>,
         #[arg(long)]
         token: Option<String>,
         #[arg(long)]
         node_ip: Option<String>,
         #[arg(long)]
         default: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a host alias from ~/.config/kore/hosts.json
     Rm { alias: String },
@@ -578,12 +623,16 @@ fn make_client(
     server: Option<&str>,
     client_target: Option<&str>,
     token: Option<&str>,
+    tls_fp: Option<&str>,
     node_override: Option<&str>,
     timeout: Duration,
     autostart: bool,
 ) -> Result<(KoreClient, ResolvedTarget)> {
     let cfg = HostsConfig::load_default();
     let mut resolved = resolve_target(server, token, node_override, &cfg)?;
+    if let Some(fp) = tls_fp.map(str::trim).filter(|s| !s.is_empty()) {
+        resolved.tls_fingerprint = Some(fp.to_string());
+    }
     if resolved.source == "fallback" {
         let rdir = default_runtime_dir();
         let sock = rdir.join("daemon.sock");
@@ -606,11 +655,12 @@ fn make_client(
             resolved.source = "uds:default".into();
         }
     }
-    let client = KoreClient::with_options(
+    let client = KoreClient::with_transport(
         resolved.server.clone(),
         resolved.token.clone(),
         resolved.node_ip.clone(),
         client_target.map(String::from),
+        resolved.tls_fingerprint.as_deref(),
         timeout,
         autostart,
     )?;
@@ -679,6 +729,8 @@ fn invoked_command_usage(args: &[String]) -> (String, String) {
                         | "--client"
                         | "-T"
                         | "--token"
+                        | "--fp"
+                        | "--tls-fingerprint"
                         | "--timeout"
                         | "--color"
                 ) {
@@ -770,6 +822,7 @@ async fn run_main(cli: Cli) -> Result<()> {
         server,
         client: client_target,
         token,
+        tls_fp,
         autostart,
         timeout,
         color,
@@ -783,6 +836,7 @@ async fn run_main(cli: Cli) -> Result<()> {
     let srv = server.as_deref();
     let cli_tgt = client_target.as_deref();
     let tok = token.as_deref();
+    let fp = tls_fp.as_deref();
 
     match cmd {
         Command::Daemon {
@@ -861,6 +915,10 @@ async fn run_main(cli: Cli) -> Result<()> {
         Command::Daemon {
             sub: None,
             bind,
+            tls,
+            tls_cert,
+            tls_key,
+            tls_sans,
             allow_plaintext,
             allow_root,
             host_id,
@@ -878,10 +936,17 @@ async fn run_main(cli: Cli) -> Result<()> {
                 )
                 .into());
             }
+            let effective_tls = tls || tls_cert.is_some() || tls_key.is_some();
+            if tls_cert.is_some() != tls_key.is_some() {
+                return Err(CliExitError::usage(
+                    "both --tls-cert and --tls-key must be provided together",
+                )
+                .into());
+            }
             if let Some(addr) = bind {
-                if !addr.ip().is_loopback() && !allow_plaintext {
+                if !addr.ip().is_loopback() && !effective_tls && !allow_plaintext {
                     return Err(CliExitError::usage(format!(
-                        "refusing plaintext non-loopback listener {addr} without TLS; bind loopback, omit --bind for local UDS only, or pass --allow-plaintext (KORE_ALLOW_PLAINTEXT=1)"
+                        "refusing plaintext non-loopback listener {addr} without TLS; pass --tls, bind loopback, omit --bind for local UDS only, or pass --allow-plaintext (KORE_ALLOW_PLAINTEXT=1)"
                     ))
                     .into());
                 }
@@ -899,8 +964,9 @@ async fn run_main(cli: Cli) -> Result<()> {
             let hid = host_id.unwrap_or(hn);
             let lbl = label.unwrap_or_else(|| hid.clone());
             if let Some(addr) = bind {
+                let scheme = if effective_tls { "https" } else { "http" };
                 eprintln!(
-                    "kore-daemon v{APP_VERSION} starting on http://{addr} + unix://{}/daemon.sock (host={hid}, token_file={})",
+                    "kore-daemon v{APP_VERSION} starting on {scheme}://{addr} + unix://{}/daemon.sock (host={hid}, token_file={})",
                     rdir.display(),
                     tok_path.display()
                 );
@@ -921,6 +987,10 @@ async fn run_main(cli: Cli) -> Result<()> {
                     relay_token,
                     peers,
                     join_url: join,
+                    tls_enabled: effective_tls,
+                    tls_cert,
+                    tls_key,
+                    tls_sans,
                 },
                 daemon_lock,
             )
@@ -949,11 +1019,11 @@ async fn run_main(cli: Cli) -> Result<()> {
                     return Err(CliExitError::usage("label must not contain control characters").into());
                 }
             }
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_new(&c, effective_name, cwd, node.as_deref(), &env, ephemeral, command, json).await
         }
         Command::Ls { node, json } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_ls(&c, node.as_deref(), json).await
         }
         Command::Run { cwd, name, node, env, wait, keep, ephemeral, json, command } => {
@@ -962,7 +1032,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                     return Err(CliExitError::usage("label must be at most 128 characters").into());
                 }
             }
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             let outcome = commands::cmd_run(&c, name, cwd, node.as_deref(), &env, wait, keep, ephemeral, command, json).await?;
             if outcome.exit_code != 0 {
                 eprintln!("{} {}", format_error_prefix(), outcome.error_message());
@@ -970,83 +1040,126 @@ async fn run_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Attach { target, relay_host, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+        Command::Attach { target, relay_host, node, transport } => {
+            let want_mosh = transport
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("mosh"));
+            let cfg = HostsConfig::load_default();
+            let resolved = resolve_target(srv, tok, node.as_deref(), &cfg)?;
+            if let Ok(spec) = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&resolved.server) {
+                if let kore_proto::endpoint::KoreEndpointSpec::Mosh(mosh_spec) = spec {
+                    return mosh::run_mosh_attach(&mosh_spec, Some(&target));
+                }
+                if want_mosh {
+                    let mosh_spec = match spec {
+                        kore_proto::endpoint::KoreEndpointSpec::Ssh(s) => kore_proto::endpoint::MoshEndpoint {
+                            user: s.user,
+                            host: s.host,
+                            ssh_port: s.ssh_port,
+                            udp_port: None,
+                            identity: s.identity,
+                            block: Some(target.clone()),
+                        },
+                        kore_proto::endpoint::KoreEndpointSpec::Http(h) => kore_proto::endpoint::MoshEndpoint {
+                            user: None,
+                            host: h.host,
+                            ssh_port: None,
+                            udp_port: None,
+                            identity: None,
+                            block: Some(target.clone()),
+                        },
+                        kore_proto::endpoint::KoreEndpointSpec::Unix { .. } => {
+                            return Err(CliExitError::usage(
+                                "--transport mosh requires a remote host endpoint (mosh://, ssh://, or https://), not unix://",
+                            )
+                            .into());
+                        }
+                        kore_proto::endpoint::KoreEndpointSpec::Mosh(m) => m,
+                    };
+                    return mosh::run_mosh_attach(&mosh_spec, Some(&target));
+                }
+            } else if want_mosh {
+                return Err(CliExitError::usage(
+                    "--transport mosh requires a remote host endpoint",
+                )
+                .into());
+            }
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             ws::attach(&c, &target, node.as_deref(), relay_host.as_deref()).await
         }
         Command::Send { target, text, enter, raw, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_send(&c, &target, text, enter, raw, node.as_deref(), false).await
         }
         Command::SendKey { target, keys, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_send_key(&c, &target, &keys, node.as_deref(), false).await
         }
         Command::Capture { target, lines, ansi, screen, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_capture(&c, &target, lines, ansi, screen, node.as_deref(), false).await
         }
         Command::Wake { target, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_wake(&c, &target, node.as_deref(), false).await
         }
         Command::Kill { target, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_kill(&c, &target, node.as_deref(), false).await
         }
         Command::Split(args) => {
             let json_out = args.json;
-            let (c, _) = make_client(srv, cli_tgt, tok, args.node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
             layout_cmds::cmd_split(&c, args, json_out).await
         }
         Command::Focus(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_focus(&c, args, false).await
         }
         Command::Zoom(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_zoom(&c, args, false).await
         }
         Command::Move(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_move(&c, args, false).await
         }
         Command::Swap(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_swap(&c, args, false).await
         }
         Command::Resize(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_resize(&c, args, false).await
         }
         Command::Layout { json } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_layout(&c, json).await
         }
         Command::Cp { src, dst, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             net_cmds::cmd_cp(&c, &src, &dst, node.as_deref(), false).await
         }
         Command::Forward { action } => match action.unwrap_or(ForwardAction::List { node: None, json: false }) {
             ForwardAction::List { node, json } => {
-                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
                 net_cmds::cmd_forward_list(&c, node.as_deref(), json).await
             }
             ForwardAction::Add { listen_port, target, node, json } => {
-                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
                 net_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
             }
             ForwardAction::Rm { id, node } => {
-                let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
                 net_cmds::cmd_forward_rm(&c, &id, node.as_deref(), false).await
             }
         },
         Command::Open { url } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             net_cmds::cmd_open(&c, &url, false).await
         }
         Command::Events { json } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             ws::stream_events(&c, json).await
         }
         Command::Wait { target, wait_for, node, json } => {
@@ -1054,7 +1167,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                 Some(raw) => Some(exit::parse_duration(&raw)?),
                 None => None,
             };
-            let (c, _) = make_client(srv, cli_tgt, tok, node.as_deref(), req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             let outcome = ws::wait_block(&c, &target, node.as_deref(), wait_dur, false).await?;
             if json {
                 if outcome.exit_code == 0 {
@@ -1081,7 +1194,7 @@ async fn run_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Api { action } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             match action {
                 ApiAction::Call { method, args } => {
                     net_cmds::cmd_api_call(&c, &method, args.as_deref()).await
@@ -1095,15 +1208,35 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Pair { name, ttl, addrs, transport, json } => {
+            let ttl_s = match ttl {
+                Some(raw) => Some(exit::parse_duration(&raw)?.as_secs()),
+                None => None,
+            };
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            net_cmds::cmd_pair(&c, name, ttl_s, addrs, transport, json).await
+        }
         Command::Hosts { action } => match action.unwrap_or(HostsAction::List { json: false }) {
             HostsAction::List { json } => {
                 let cfg = HostsConfig::load_default();
-                let (c, _) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
                 net_cmds::cmd_hosts_list(&c, &cfg, json).await
             }
-            HostsAction::Add { alias, url, token: host_tok, node_ip, default } => {
+            HostsAction::Add { target, endpoint, alias, token: host_tok, node_ip, default, json } => {
                 let mut cfg = HostsConfig::load_default();
-                net_cmds::cmd_hosts_add(&mut cfg, alias, url, host_tok, node_ip, default, false)
+                net_cmds::cmd_hosts_add(
+                    &mut cfg,
+                    target,
+                    endpoint,
+                    alias,
+                    host_tok,
+                    tls_fp,
+                    node_ip,
+                    default,
+                    req_timeout,
+                    json,
+                )
+                .await
             }
             HostsAction::Rm { alias } => {
                 let mut cfg = HostsConfig::load_default();
@@ -1115,7 +1248,7 @@ async fn run_main(cli: Cli) -> Result<()> {
             }
         },
         Command::Whoami { json } => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, None, req_timeout, autostart)?;
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             net_cmds::cmd_whoami(&c, &resolved, json).await
         }
         Command::Skill { action } => match action.unwrap_or(SkillAction::Show) {
@@ -1276,5 +1409,52 @@ mod tests {
         // M1: `kore daemon reap --home <node_id>` parses cleanly alongside `kore daemon --bind ...`.
         assert!(Cli::try_parse_from(["kore", "daemon", "reap", "--home", "node-123", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "daemon", "--bind", "127.0.0.1:8198"]).is_ok());
+    }
+
+    #[test]
+    fn multi_transport_cli_flags_and_pair_commands_parse() {
+        let c1 = Cli::try_parse_from(["kore", "pair", "--name", "Studio", "--ttl", "5m", "--json"])
+            .expect("kore pair");
+        assert!(matches!(c1.cmd, Command::Pair { json: true, .. }));
+
+        let c2 = Cli::try_parse_from([
+            "kore",
+            "hosts",
+            "add",
+            "kore://pair?addrs=https://192.0.2.10:8198&code=AbCdEf123456",
+            "--default",
+            "--json",
+        ])
+        .expect("kore hosts add kore://pair");
+        assert!(matches!(
+            c2.cmd,
+            Command::Hosts {
+                action: Some(HostsAction::Add { default: true, json: true, .. })
+            }
+        ));
+
+        let c3 = Cli::try_parse_from([
+            "kore",
+            "-S",
+            "mosh://alice@192.0.2.10:2222?udp_port=60000:60010",
+            "attach",
+            "work",
+            "--transport",
+            "mosh",
+        ])
+        .expect("kore attach --transport mosh");
+        assert!(matches!(c3.cmd, Command::Attach { .. }));
+
+        let c4 = Cli::try_parse_from([
+            "kore",
+            "daemon",
+            "--bind",
+            "0.0.0.0:8198",
+            "--tls",
+            "--tls-san",
+            "studio.local",
+        ])
+        .expect("kore daemon --tls");
+        assert!(matches!(c4.cmd, Command::Daemon { tls: true, .. }));
     }
 }
