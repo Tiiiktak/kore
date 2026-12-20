@@ -440,6 +440,22 @@ pub async fn cmd_open(client: &KoreClient, targets: &[String], verbose: u8) -> R
         }
     }
 
+    // Rex: with no app client connected, `open` fails before sending anything.
+    // v2.1 lists clients over `client.list` (`GET /api/v2/clients`).
+    if let Ok(list) = client.api("GET", "/api/v2/clients", None).await {
+        let has_app = list["clients"].as_array().is_some_and(|cs| {
+            cs.iter().any(|c| {
+                c["info"]["kind"].as_str() == Some("app")
+                    && c["connection_state"].as_str().unwrap_or("connected") == "connected"
+            })
+        });
+        if !has_app {
+            return Err(CliExitError::not_found(
+                "client target default not found: no app client is connected",
+            )
+            .into());
+        }
+    }
     for item in &resolved_targets {
         let resp = client.open_url(item).await?;
         if resp["delivered"].as_u64() == Some(0) {
@@ -785,6 +801,7 @@ pub async fn cmd_api_list(client: &KoreClient, quiet: bool, json_out: bool) -> R
         return Ok(());
     }
     let text = format_api_list_human(&resp);
+    println!("{:<28} DESCRIPTION", "METHOD");
     if !text.is_empty() {
         println!("{text}");
     }
