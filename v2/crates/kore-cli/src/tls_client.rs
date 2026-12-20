@@ -20,6 +20,7 @@ pub struct PinnedCertVerifier {
 }
 
 impl PinnedCertVerifier {
+    #[allow(deprecated)] // rustls >=0.23.3x deprecates ring::default_provider
     pub fn new(pin: TlsPin) -> Self {
         Self {
             pin,
@@ -80,6 +81,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
 }
 
 /// Build a `rustls::ClientConfig` pinned strictly to `pin`.
+#[allow(deprecated)] // rustls >=0.23.3x deprecates ring::default_provider
 pub fn build_pinned_rustls_config(pin: TlsPin) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)

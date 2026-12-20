@@ -3,29 +3,147 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_FALLBACK_SERVER: &str = "http://127.0.0.1:8198";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostEntry {
+    #[serde(default)]
+    pub id: String,
     pub alias: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub added_from: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
     #[serde(default)]
     pub token: String,
     #[serde(default)]
     pub node_ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub endpoints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(default)]
     pub default: bool,
+}
+
+impl HostEntry {
+    /// Effective ordered endpoints (prefers `endpoints`, falling back to legacy single `url`).
+    pub fn effective_endpoints(&self) -> Vec<String> {
+        if !self.endpoints.is_empty() {
+            self.endpoints.clone()
+        } else if !self.url.trim().is_empty() {
+            vec![self.url.trim().trim_end_matches('/').to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn primary_endpoint(&self) -> String {
+        self.effective_endpoints()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// Ensure Rex metadata fields (`id`, `endpoints`, `updated_at`) are populated.
+    pub fn ensure_metadata(&mut self, added_from: &str, now_rfc3339: &str) {
+        if self.id.trim().is_empty() {
+            self.id = format!("host:{}", uuid::Uuid::new_v4());
+        }
+        if self.endpoints.is_empty() && !self.url.trim().is_empty() {
+            self.endpoints = vec![self.url.trim().trim_end_matches('/').to_string()];
+        } else if !self.endpoints.is_empty() {
+            self.endpoints = self
+                .endpoints
+                .iter()
+                .map(|e| e.trim().trim_end_matches('/').to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if let Some(first) = self.endpoints.first() {
+                self.url = first.clone();
+            }
+        }
+        if self.added_from.trim().is_empty() {
+            self.added_from = added_from.to_string();
+        }
+        if self.updated_at.trim().is_empty() {
+            self.updated_at = now_rfc3339.to_string();
+        }
+        if self.icon.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.icon = None;
+        }
+    }
+}
+
+/// Sanitized Rex-schema host representation for CLI JSON output (`hosts list --json`).
+/// Deliberately has NO `token` field so bearer credentials can NEVER leak into stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SanitizedHost {
+    pub id: String,
+    pub label: String,
+    pub endpoints: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub added_from: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostsListEntry {
+    pub host: SanitizedHost,
+    pub from: String,
+    pub held: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostsListHome {
+    pub label: String,
+    pub endpoint: String,
+    pub this_machine: bool,
+    pub reached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostsListOutput {
+    pub home: HostsListHome,
+    pub hosts: Vec<HostsListEntry>,
+    pub warnings: Vec<String>,
+}
+
+impl HostEntry {
+    pub fn to_sanitized(&self) -> SanitizedHost {
+        let id = if self.id.trim().is_empty() {
+            format!("host:{}", uuid::Uuid::new_v4())
+        } else {
+            self.id.clone()
+        };
+        SanitizedHost {
+            id,
+            label: self.alias.clone(),
+            endpoints: self.effective_endpoints(),
+            icon: self.icon.clone().filter(|s| !s.trim().is_empty()),
+            added_from: if self.added_from.trim().is_empty() {
+                "local".to_string()
+            } else {
+                self.added_from.clone()
+            },
+            updated_at: if self.updated_at.trim().is_empty() {
+                "1970-01-01T00:00:00Z".to_string()
+            } else {
+                self.updated_at.clone()
+            },
+        }
+    }
 }
 
 /// Redacted view of [`HostEntry`] for CLI display & `--json` output (NEVER prints plaintext tokens).
@@ -142,8 +260,14 @@ impl HostsConfig {
     pub fn find(&self, alias: &str) -> Option<&HostEntry> {
         self.hosts
             .iter()
-            .find(|h| h.alias == alias)
-            .or_else(|| self.hosts.iter().find(|h| h.alias.eq_ignore_ascii_case(alias)))
+            .find(|h| h.alias.eq_ignore_ascii_case(alias.trim()))
+    }
+
+    pub fn find_mut(&mut self, alias: &str) -> Option<&mut HostEntry> {
+        let target = alias.trim();
+        self.hosts
+            .iter_mut()
+            .find(|h| h.alias.eq_ignore_ascii_case(target))
     }
 
     pub fn default_host(&self) -> Option<&HostEntry> {
@@ -153,11 +277,29 @@ impl HostsConfig {
     pub fn add(&mut self, mut entry: HostEntry) -> Result<()> {
         entry.alias = entry.alias.trim().to_string();
         entry.url = entry.url.trim().trim_end_matches('/').to_string();
+        if entry.endpoints.is_empty() && !entry.url.is_empty() {
+            entry.endpoints = vec![entry.url.clone()];
+        } else if !entry.endpoints.is_empty() {
+            entry.endpoints = entry
+                .endpoints
+                .iter()
+                .map(|e| e.trim().trim_end_matches('/').to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if let Some(first) = entry.endpoints.first() {
+                entry.url = first.clone();
+            }
+        }
         if entry.alias.is_empty() {
-            return Err(anyhow!("host alias must not be empty"));
+            return Err(crate::exit::CliExitError::usage("host label must not be empty").into());
+        }
+        if entry.alias.chars().count() > 64 {
+            return Err(
+                crate::exit::CliExitError::usage("host label must be at most 64 characters").into(),
+            );
         }
         if entry.url.is_empty() {
-            return Err(anyhow!("host url must not be empty"));
+            return Err(crate::exit::CliExitError::usage("host endpoint must not be empty").into());
         }
         if entry.default {
             for h in &mut self.hosts {
@@ -176,18 +318,31 @@ impl HostsConfig {
         Ok(())
     }
 
-    pub fn remove(&mut self, alias: &str) -> bool {
-        let before = self.hosts.len();
-        self.hosts.retain(|h| !h.alias.eq_ignore_ascii_case(alias));
-        self.hosts.len() < before
+    pub fn remove(&mut self, alias: &str) -> Option<String> {
+        let target = alias.trim();
+        if let Some(pos) = self
+            .hosts
+            .iter()
+            .position(|h| h.alias.eq_ignore_ascii_case(target))
+        {
+            let removed = self.hosts.remove(pos);
+            Some(removed.alias)
+        } else {
+            None
+        }
     }
 
     pub fn set_default(&mut self, alias: &str) -> Result<()> {
-        if !self.hosts.iter().any(|h| h.alias.eq_ignore_ascii_case(alias)) {
-            return Err(anyhow!("host alias '{alias}' not found in hosts.json"));
+        let target = alias.trim();
+        if !self.hosts.iter().any(|h| h.alias.eq_ignore_ascii_case(target)) {
+            return Err(crate::exit::CliExitError::runtime(format!(
+                "no host has that label: {}",
+                crate::exit::go_quote(target)
+            ))
+            .into());
         }
         for h in &mut self.hosts {
-            h.default = h.alias.eq_ignore_ascii_case(alias);
+            h.default = h.alias.eq_ignore_ascii_case(target);
         }
         Ok(())
     }
@@ -370,7 +525,7 @@ pub fn resolve_target_with(
     let node_override = non_empty(explicit_node);
 
     let resolve_entry = |entry: &HostEntry, source: String, explicit: bool| ResolvedTarget {
-        server: entry.url.trim_end_matches('/').to_string(),
+        server: entry.primary_endpoint(),
         token: tok_override.clone().unwrap_or_else(|| entry.token.clone()),
         node_ip: node_override.clone().or_else(|| non_empty(Some(&entry.node_ip))),
         tls_fingerprint: entry.tls_fingerprint.clone(),
@@ -382,12 +537,9 @@ pub fn resolve_target_with(
         if let Some(entry) = cfg.find(&raw) {
             return Ok(resolve_entry(entry, format!("alias:{}", entry.alias), true));
         }
-        let Some(addr) = normalize_server_address(&raw) else {
-            return Err(crate::exit::CliExitError::runtime(format!(
-                "no host has that label: {raw:?}"
-            ))
-            .into());
-        };
+        // Rex parity (P1-12): an unknown bare `-S` value is treated as a host address
+        // (probing https://<host>) so dial/DNS failure exits 4 (unreachable), NOT 1.
+        let addr = normalize_server_address(&raw).unwrap_or_else(|| format!("https://{raw}"));
         let embedded_fp = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&addr)
             .ok()
             .and_then(|s| s.tls_fingerprint().map(String::from));
@@ -405,12 +557,7 @@ pub fn resolve_target_with(
         if let Some(entry) = cfg.find(&raw) {
             return Ok(resolve_entry(entry, format!("env:alias:{}", entry.alias), false));
         }
-        let Some(addr) = normalize_server_address(&raw) else {
-            return Err(crate::exit::CliExitError::runtime(format!(
-                "no host has that label: {raw:?}"
-            ))
-            .into());
-        };
+        let addr = normalize_server_address(&raw).unwrap_or_else(|| format!("https://{raw}"));
         let embedded_fp = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&addr)
             .ok()
             .and_then(|s| s.tls_fingerprint().map(String::from));
@@ -468,8 +615,12 @@ mod tests {
         let path = temp_hosts_path("roundtrip");
         let mut cfg = HostsConfig::default();
         cfg.add(HostEntry {
+            id: String::new(),
             alias: "dev".into(),
             url: "http://10.0.0.1:8198/".into(),
+            icon: None,
+            added_from: String::new(),
+            updated_at: String::new(),
             token: "tok-dev".into(),
             node_ip: "10.0.0.1".into(),
             tls_fingerprint: None,
@@ -480,8 +631,12 @@ mod tests {
         })
         .unwrap();
         cfg.add(HostEntry {
+            id: String::new(),
             alias: "gpu".into(),
             url: "https://gpu.example.com".into(),
+            icon: None,
+            added_from: String::new(),
+            updated_at: String::new(),
             token: "tok-gpu".into(),
             node_ip: "10.0.0.2".into(),
             tls_fingerprint: Some(format!("sha256:{}", "ab".repeat(32))),
@@ -498,7 +653,7 @@ mod tests {
         assert!(pub_json.contains("\"has_token\":true"));
 
         assert!(!cfg.find("dev").unwrap().default);
-        assert!(cfg.find("gpu").unwrap().default);
+        assert!(cfg.find("GPU").unwrap().default);
         assert_eq!(cfg.find("dev").unwrap().url, "http://10.0.0.1:8198");
 
         cfg.save_to(&path).unwrap();
@@ -508,13 +663,18 @@ mod tests {
         let mut updated = loaded;
         updated.set_default("dev").unwrap();
         assert_eq!(updated.default_host().unwrap().alias, "dev");
-        assert!(updated.remove("gpu"));
-        assert!(!updated.remove("missing"));
+        assert_eq!(updated.remove("GPU").as_deref(), Some("gpu"));
+        assert!(updated.remove("missing").is_none());
         updated.save_to(&path).unwrap();
 
         let reloaded = HostsConfig::load_from(&path).unwrap();
         assert_eq!(reloaded.hosts.len(), 1);
         assert_eq!(reloaded.hosts[0].alias, "dev");
+
+        // P0-9 SECURITY: sanitized host JSON MUST NEVER contain bearer tokens.
+        let sanitized_json = serde_json::to_string(&reloaded.hosts[0].to_sanitized()).unwrap();
+        assert!(!sanitized_json.contains("tok-dev"), "bearer token leaked: {sanitized_json}");
+        assert!(!sanitized_json.contains("\"token\""), "token key present: {sanitized_json}");
 
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap());
     }
@@ -523,8 +683,12 @@ mod tests {
     fn resolve_target_precedence_and_alias_lookup() {
         let mut cfg = HostsConfig::default();
         cfg.add(HostEntry {
+            id: String::new(),
             alias: "prod".into(),
             url: "http://10.1.2.3:8198".into(),
+            icon: None,
+            added_from: String::new(),
+            updated_at: String::new(),
             token: "secret-prod".into(),
             node_ip: "10.1.2.3".into(),
             tls_fingerprint: None,
@@ -535,8 +699,8 @@ mod tests {
         })
         .unwrap();
 
-        // 1. Explicit alias resolves url + token + node_ip
-        let r = resolve_target_with(Some("prod"), None, None, None, None, &cfg).unwrap();
+        // 1. Explicit alias resolves url + token + node_ip (case-insensitive)
+        let r = resolve_target_with(Some("PROD"), None, None, None, None, &cfg).unwrap();
         assert_eq!(r.server, "http://10.1.2.3:8198");
         assert_eq!(r.token, "secret-prod");
         assert_eq!(r.node_ip.as_deref(), Some("10.1.2.3"));
@@ -571,10 +735,12 @@ mod tests {
         let r7 = resolve_target_with(Some("127.0.0.1:8298"), None, None, None, None, &empty).unwrap();
         assert_eq!(r7.server, "http://127.0.0.1:8298");
 
-        // 8. Unknown bare label fails locally with exit 1 (NOT unreachable exit 4)
-        let err = resolve_target_with(Some("nosuchhostlabel"), None, None, None, None, &empty)
-            .unwrap_err();
-        assert_eq!(crate::exit::classify_error(&err), crate::exit::EXIT_RUNTIME);
-        assert!(err.to_string().contains("no host has that label"));
+        // 8. P1-12: Unknown bare `-S` label is treated as an address (`https://<label>`)
+        //    so connecting/probing fails with unreachable (exit 4), matching Rex 1.0.1.
+        let r8 = resolve_target_with(Some("zz-no-such-host"), None, None, None, None, &empty)
+            .unwrap();
+        assert_eq!(r8.server, "https://zz-no-such-host");
+        assert_eq!(r8.source, "flag:-S");
+        assert!(r8.explicit_server);
     }
 }

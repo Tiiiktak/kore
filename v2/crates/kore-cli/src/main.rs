@@ -1,13 +1,17 @@
 //! `kore` v2 — Single static Rust binary (Daemon + Relay + Full REX-Parity Multiplexer CLI).
 
 mod client;
+mod cobra_err;
 mod commands;
 mod exit;
+mod forward_cmds;
 mod hooks;
 mod hosts;
+mod hosts_cmds;
 mod layout_cmds;
 mod mosh;
 mod net_cmds;
+mod send_key;
 mod skill;
 mod ssh_tunnel;
 mod tls_client;
@@ -15,7 +19,7 @@ mod ws;
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -23,7 +27,10 @@ use anyhow::Result;
 use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use kore_daemon::{serve_with_lock as serve_daemon_with_lock, DaemonConfig};
 use kore_proto::auth::generate_token;
-use kore_proto::{APP_VERSION, PROTOCOL_VERSION};
+use kore_proto::{
+    platform_string, API_REVISION, APP_VERSION, BUILD_COMMIT, BUILD_DIRTY, BUILD_TIME,
+    PROTOCOL_VERSION,
+};
 use kore_relay::serve as serve_relay;
 
 static STDERR_COLOR: AtomicBool = AtomicBool::new(false);
@@ -47,23 +54,35 @@ enum ColorWhen {
     about = "Kore v2 — Native Rust multi-host terminal multiplexer"
 )]
 struct Cli {
-    /// Target host alias (from hosts.json), host:port, HTTP(S) URL, or unix:///path/to/daemon.sock
-    #[arg(short = 'S', long = "server", global = true)]
+    /// Connect to SERVER, a host label or server address
+    #[arg(short = 'S', long = "server", global = true, help_heading = "Global options")]
     server: Option<String>,
 
-    /// Target client label or ID for client-directed actions
-    #[arg(short = 'C', long = "client", env = "KORE_CLIENT", global = true)]
+    /// Act on client CLIENT, given as a label or ID
+    #[arg(
+        short = 'C',
+        long = "client",
+        env = "KORE_CLIENT",
+        global = true,
+        help_heading = "Global options"
+    )]
     client: Option<String>,
 
-    /// Bearer authentication token (optional over local 0600 UDS)
-    #[arg(short = 'T', long = "token", env = "KORE_TOKEN", global = true)]
+    /// [Kore-only] Bearer authentication token (optional over local 0600 UDS)
+    #[arg(
+        short = 'T',
+        long = "token",
+        env = "KORE_TOKEN",
+        global = true,
+        help_heading = "Global options"
+    )]
     token: Option<String>,
 
     /// Expected SHA-256 TLS certificate or SPKI fingerprint pin (sha256:... or spki-sha256:...)
     #[arg(long = "fp", alias = "tls-fingerprint", env = "KORE_TLS_FP", global = true)]
     tls_fp: Option<String>,
 
-    /// Start a missing local server automatically when connecting locally
+    /// Start a missing local server automatically when connecting locally (default true)
     #[arg(
         long,
         default_value_t = true,
@@ -71,20 +90,38 @@ struct Cli {
         require_equals = true,
         default_missing_value = "true",
         action = ArgAction::Set,
-        global = true
+        global = true,
+        help_heading = "Global options"
     )]
     autostart: bool,
 
     /// Limit each connection and non-streaming request (e.g. 10s, 500ms, 1m)
-    #[arg(long = "timeout", default_value = "10s", global = true)]
+    #[arg(
+        long = "timeout",
+        default_value = "10s",
+        global = true,
+        help_heading = "Global options"
+    )]
     timeout: String,
 
-    /// Control colored CLI output (auto, always, never)
-    #[arg(long = "color", value_enum, default_value_t = ColorWhen::Auto, global = true)]
+    /// Set color WHEN to auto, always, or never
+    #[arg(
+        long = "color",
+        value_enum,
+        default_value_t = ColorWhen::Auto,
+        global = true,
+        help_heading = "Global options"
+    )]
     color: ColorWhen,
 
-    /// Increase diagnostic verbosity (-v info, -vv debug, -vvv trace)
-    #[arg(short = 'v', long = "verbose", action = ArgAction::Count, global = true)]
+    /// Increase diagnostic verbosity (repeatable)
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        action = ArgAction::Count,
+        global = true,
+        help_heading = "Global options"
+    )]
     verbose: u8,
 
     #[command(subcommand)]
@@ -107,7 +144,7 @@ enum DaemonSubcommand {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the native Rust kore-daemon (default: local 0600 UDS only; pass --bind for TCP)
+    /// [Kore-only] Run the native Rust kore-daemon (default: local 0600 UDS only; pass --bind for TCP)
     Daemon {
         #[command(subcommand)]
         sub: Option<DaemonSubcommand>,
@@ -132,23 +169,31 @@ enum Command {
         /// Allow running PTY shells as root (uid 0)
         #[arg(long, env = "KORE_ALLOW_ROOT", value_parser = clap::builder::BoolishValueParser::new())]
         allow_root: bool,
+        /// Override daemon host ID
         #[arg(long, env = "KORE_HOST_ID")]
         host_id: Option<String>,
+        /// Override daemon display label
         #[arg(long, env = "KORE_LABEL")]
         label: Option<String>,
+        /// Override private runtime directory for sockets and state
         #[arg(long, env = "KORE_RUNTIME_DIR")]
         runtime_dir: Option<PathBuf>,
+        /// Outbound relay server URL
         #[arg(long, env = "KORE_RELAY_URL")]
         relay: Option<String>,
+        /// Outbound relay authentication token
         #[arg(long, env = "KORE_RELAY_TOKEN")]
         relay_token: Option<String>,
+        /// Static federation peer URL (repeatable)
         #[arg(long = "peer")]
         peers: Vec<String>,
+        /// Federation cluster join URL
         #[arg(long = "join", env = "KORE_JOIN_URL")]
         join: Option<String>,
     },
-    /// Run the stateless zero-knowledge kore-relay edge server
+    /// [Kore-only] Run the stateless zero-knowledge kore-relay edge server
     Relay {
+        /// TCP address to listen on
         #[arg(long, default_value = "0.0.0.0:8199")]
         bind: SocketAddr,
     },
@@ -157,76 +202,160 @@ enum Command {
         /// Optional label for the new block (max 128 characters)
         #[arg(value_name = "LABEL")]
         label: Option<String>,
-        #[arg(short, long)] name: Option<String>,
-        #[arg(short = 'd', long)] cwd: Option<String>,
-        #[arg(long)] node: Option<String>,
+        /// [Kore-only] Label alias for the new block
+        #[arg(short, long)]
+        name: Option<String>,
+        /// Starting working directory for the terminal
+        #[arg(short = 'd', long)]
+        cwd: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
         /// Extra environment variable(s) (`KEY=VAL`, repeatable)
         #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
         env: Vec<String>,
-        #[arg(long)] ephemeral: bool,
-        #[arg(long)] json: bool,
-        #[arg(last = true)] command: Vec<String>,
+        /// [Kore-only] Mark the block as ephemeral for automatic cleanup
+        #[arg(long)]
+        ephemeral: bool,
+        /// Output creation result as JSON
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to run instead of the default shell
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// List terminal blocks on the target host
     #[command(alias = "list")]
     Ls {
-        #[arg(long)] node: Option<String>,
-        #[arg(long)] json: bool,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// Output list as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Spawn a block running a command (--wait streams output, auto-removes temp block unless --keep, and returns exit code)
+    /// Spawn a block running a command (--wait streams output and returns child exit code)
     Run {
-        #[arg(short = 'd', long)] cwd: Option<String>,
-        #[arg(short, long)] name: Option<String>,
-        #[arg(long)] node: Option<String>,
+        /// Starting working directory for the command
+        #[arg(short = 'd', long)]
+        cwd: Option<String>,
+        /// [Kore-only] Optional name for the spawned block
+        #[arg(short, long)]
+        name: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
         /// Extra environment variable(s) (`KEY=VAL`, repeatable)
         #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
         env: Vec<String>,
-        #[arg(short, long)] wait: bool,
-        /// Keep the terminal block after `run --wait` finishes instead of auto-removing it
-        #[arg(long)] keep: bool,
-        #[arg(long)] ephemeral: bool,
-        #[arg(long)] json: bool,
+        /// Wait until the command exits and return its exit status
+        #[arg(short, long)]
+        wait: bool,
+        /// [Kore-only] Keep the terminal block after `run --wait` finishes
+        #[arg(long)]
+        keep: bool,
+        /// [Kore-only] Mark the block as ephemeral for automatic cleanup
+        #[arg(long)]
+        ephemeral: bool,
+        /// Output result as JSON
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to execute
         #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)
+    /// [Kore-only] Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)
     Attach {
+        /// Target block ID or label
         target: String,
-        #[arg(long)] relay_host: Option<String>,
-        #[arg(long)] node: Option<String>,
-        /// Transport override (auto, https, http, ssh, mosh, unix)
-        #[arg(long)] transport: Option<String>,
+        /// [Kore-only] Relay host ID to attach through
+        #[arg(long)]
+        relay_host: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// [Kore-only] Transport override (auto, https, http, ssh, mosh, unix)
+        #[arg(long)]
+        transport: Option<String>,
     },
     /// Send text input to a terminal block (reads stdin if text is omitted)
     Send {
+        /// Target block ID or label
         target: String,
+        /// Literal text to send (reads stdin if omitted)
         text: Option<String>,
-        #[arg(long, alias = "submit")] enter: bool,
-        #[arg(long)] raw: bool,
-        #[arg(long)] node: Option<String>,
+        /// [Kore-only] Append a carriage return after the text
+        #[arg(long, alias = "submit")]
+        enter: bool,
+        /// [Kore-only] Send raw bytes without text encoding
+        #[arg(long)]
+        raw: bool,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
     },
-    /// Send named keys (Enter, Tab, Esc, BSpace, Up/Down/Left/Right, Home/End, PgUp/PgDn, C-a..C-z, Space)
+    /// Send Rex key events (`ctrl+c`, `shift+left`, `[KeyQ]`, `enter`, etc.) to a terminal block
     #[command(name = "send-key")]
     SendKey {
-        target: String,
-        #[arg(required = true)] keys: Vec<String>,
-        #[arg(long)] node: Option<String>,
+        /// Target block ID or label (when passed, all positional arguments are keys)
+        #[arg(short = 'b', long = "block", value_name = "BLOCK")]
+        block: Option<String>,
+        /// Key action to send (`press`, `release`, or `repeat`; default press + release)
+        #[arg(long = "action", value_name = "ACTION")]
+        action: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// Target (unless -b is given) followed by one or more key specifications
+        #[arg(required = true, value_name = "KEY")]
+        args: Vec<String>,
     },
-    /// Capture screen and/or scrollback text from a terminal block
+    /// Capture terminal screen and full scrollback output
     Capture {
-        target: String,
-        #[arg(short = 'n', long, default_value_t = 200)] lines: usize,
-        #[arg(long)] ansi: bool,
-        #[arg(long)] screen: bool,
-        #[arg(long)] node: Option<String>,
+        /// Select target block ID or label (defaults to positional target or $KORE_BLOCK)
+        #[arg(short = 'b', long = "block", value_name = "BLOCK")]
+        block: Option<String>,
+        /// Output format: `text`, `html`, or `vt`
+        #[arg(long = "format", default_value = "text", value_name = "FORMAT")]
+        format: String,
+        /// Remove trailing blank lines and trailing whitespace
+        #[arg(long)]
+        trim: bool,
+        /// Join soft-wrapped lines
+        #[arg(long)]
+        unwrap: bool,
+        /// [Kore-only] Limit output to the trailing N lines (default: full scrollback)
+        #[arg(short = 'n', long)]
+        lines: Option<usize>,
+        /// [Kore-only] Capture only the visible active viewport
+        #[arg(long)]
+        screen: bool,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// Target block ID or label (optional when -b or $KORE_BLOCK is set)
+        target: Option<String>,
     },
-    /// Wake a dormant block restored from VtStore checkpoint
-    Wake { target: String, #[arg(long)] node: Option<String> },
-    /// Kill a terminal block and its PTY shim
-    Kill { target: String, #[arg(long)] node: Option<String> },
-    /// Split a layout pane (spawns a new block unless --new-block is passed)
+    /// [Kore-only] Wake a dormant block restored from VtStore checkpoint
+    Wake {
+        /// Target block ID or label
+        target: String,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Terminate one or more sessions/blocks (resolves all before destroying any)
+    Kill {
+        /// Target session/block IDs or labels
+        #[arg(required = true, value_name = "SESSION")]
+        targets: Vec<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Split a layout pane
     Split(layout_cmds::SplitArgs),
-    /// Focus a block by ID or direction (left|right|up|down|next|prev)
+    /// Focus a block or window by ID, label, or direction
     Focus(layout_cmds::FocusArgs),
     /// Toggle zoom on a block (defaults to focused block)
     Zoom(layout_cmds::ZoomArgs),
@@ -234,40 +363,70 @@ enum Command {
     Move(layout_cmds::MoveArgs),
     /// Swap two blocks in-place inside the split tree
     Swap(layout_cmds::SwapArgs),
-    /// Resize a split border by relative delta or explicit ratio
+    /// Resize a split border
     Resize(layout_cmds::ResizeArgs),
-    /// Print the authoritative split layout tree (--json for raw JSON)
+    /// [Kore-only] Print the authoritative split layout tree (--json for raw JSON)
     Layout {
-        #[arg(long)] json: bool,
-    },
-    /// Copy files to/from a remote host (:remote/path local/path or local/path :remote/path)
-    Cp { src: String, dst: String, #[arg(long)] node: Option<String> },
-    /// Manage real TCP port forwards on the target host
-    #[command(alias = "fwd")]
-    Forward { #[command(subcommand)] action: Option<ForwardAction> },
-    /// Broadcast an open-url event to connected browser/workbench clients
-    Open { url: String },
-    /// Stream live WS v2 `events_sub` JSON lines until Ctrl-C
-    Events {
-        #[arg(long)] json: bool,
-    },
-    /// Wait for a terminal block to exit and exit with its child exit code
-    Wait {
-        target: String,
-        /// Maximum duration to wait (e.g. 30s, 5m)
-        #[arg(long = "for", alias = "wait-timeout")]
-        wait_for: Option<String>,
-        #[arg(long)]
-        node: Option<String>,
+        /// Output layout tree as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Inspect and call the Kore server API (`api call`, `api list`, `api describe`, or `api raw`)
+    /// Copy files between local machine and a remote host (`:path` or `LABEL:path`)
+    Cp {
+        /// Copy directories and everything in them
+        #[arg(short = 'r', long = "recursive")]
+        recursive: bool,
+        /// Show transfer progress on stderr
+        #[arg(long)]
+        progress: bool,
+        /// Keep the temporary fs block in SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// One or more SOURCE paths followed by DEST
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+    },
+    /// Forward ports and sockets between this machine and the server
+    #[command(alias = "fwd")]
+    Forward {
+        #[command(subcommand)]
+        action: Option<ForwardAction>,
+    },
+    /// Open one or more URLs or local files on the connected client app
+    Open {
+        /// URLs or local file paths to open
+        #[arg(required = true, value_name = "URL|FILE")]
+        targets: Vec<String>,
+    },
+    /// Stream live server events until interrupted
+    Events {
+        /// Output one JSON event object per line
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait for a block, window, or session to exit and return its exit code
+    Wait {
+        /// Target block, window, or session ID or label
+        target: String,
+        /// Maximum duration to wait (e.g. 30s, 5m)
+        #[arg(long = "for", alias = "wait-timeout", value_name = "DURATION")]
+        wait_for: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// Output final status as one-line JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and call the Kore server API
     Api {
         #[command(subcommand)]
         action: ApiAction,
     },
-    /// Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code
+    /// [Kore-only] Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code
     Pair {
         /// Display name embedded in the pairing URI (defaults to daemon label)
         #[arg(long)]
@@ -281,51 +440,85 @@ enum Command {
         /// Preferred transport hint (https, http, ssh, mosh)
         #[arg(long)]
         transport: Option<String>,
+        /// Output the pairing session as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Manage ~/.config/kore/hosts.json and query cluster/relay hosts
-    Hosts { #[command(subcommand)] action: Option<HostsAction> },
-    /// Show resolved server, Kore environment variables, and target host info
-    Whoami {
-        #[arg(long)] json: bool,
+    /// Manage saved hosts in ~/.config/kore/hosts.json (ignores -S and KORE_SERVER)
+    Hosts {
+        /// Output hosts as JSON (when invoked without a subcommand)
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<HostsAction>,
     },
-    /// Show, inspect, setup, or remove agent skill stubs and SessionStart hooks
-    Skill { #[command(subcommand)] action: Option<SkillAction> },
-    /// Print version information
+    /// Show caller identity, server status, and live terminal location
+    Whoami {
+        /// Output identity, server, and location as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install, inspect, or remove agent skills and SessionStart hooks
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+    /// Print CLI version and supported API revision
     Version {
-        #[arg(long)] json: bool,
+        /// Output version information as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Help about any command
     Help {
         /// Optional command path (unknown topics print root help and exit 0)
         topic: Vec<String>,
     },
-    /// Internal entrypoints invoked by skill stubs and SessionStart hooks
+    /// [Kore-only] Internal entrypoints invoked by skill stubs and SessionStart hooks
     #[command(name = "__internal", hide = true)]
-    Internal { #[command(subcommand)] action: InternalAction },
+    Internal {
+        #[command(subcommand)]
+        action: InternalAction,
+    },
 }
 
 #[derive(Subcommand)]
 enum ApiAction {
-    /// Call a server API method with optional JSON arguments
+    /// Call a server API method with optional JSON arguments (`JSON`, `@FILE`, or `-`)
     Call {
+        /// Scope the call to session SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// API method name (e.g. `server.version`)
         method: String,
+        /// Optional JSON object argument, `@FILE`, or `-` for stdin
         args: Option<String>,
     },
     /// List available server API methods
+    #[command(alias = "ls")]
     List {
-        #[arg(long)] json: bool,
+        /// Print method names only, one per line
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        /// Output API method catalog as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Describe a server API method
     Describe {
+        /// API method name to inspect
         method: String,
-        #[arg(long)] json: bool,
+        /// Output method schema as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Send a raw REST HTTP request (`kore api raw GET /api/v2/roster`)
+    /// [Kore-only] Send a raw REST HTTP request (`kore api raw GET /api/v2/roster`)
     Raw {
+        /// HTTP method (GET, POST, etc.)
         method: String,
+        /// API path (e.g. `/api/v2/roster`)
         path: String,
+        /// Optional JSON request body
         #[arg(short = 'd', long)]
         data: Option<String>,
     },
@@ -333,25 +526,127 @@ enum ApiAction {
 
 #[derive(Subcommand)]
 enum ForwardAction {
-    /// List active TCP tunnels
-    List {
-        #[arg(long)]
-        node: Option<String>,
+    /// List active port and socket forwards
+    #[command(alias = "list")]
+    Ls {
+        /// Use session SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// List forwards in every session
+        #[arg(short = 'A', long = "all")]
+        all: bool,
+        /// Output forwards as JSON
         #[arg(long)]
         json: bool,
+        /// Print IDs only, one per line
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        /// Show short IDs (--short=false shows full IDs) (default true)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        short: bool,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
     },
-    /// Create a TCP tunnel (`127.0.0.1:<listen_port>` -> `<target_host:port>`)
-    Add {
-        listen_port: u16,
+    /// Forward TCP ports or Unix sockets (`-L` / `-R`) in the foreground
+    New {
+        /// Local forward spec `[bind_address:]port:host:hostport` or socket (repeatable)
+        #[arg(short = 'L', long = "local", value_name = "SPEC")]
+        local: Vec<String>,
+        /// Remote forward spec `[bind_address:]port:host:hostport` or socket (repeatable)
+        #[arg(short = 'R', long = "remote", value_name = "SPEC")]
+        remote: Vec<String>,
+        /// Keep tunnel blocks in session SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Forward a server port or URL locally and open it in a browser
+    Open {
+        /// Listen address on this machine (default 127.0.0.1)
+        #[arg(short = 'b', long = "bind", default_value = "127.0.0.1", value_name = "ADDRESS")]
+        bind: String,
+        /// Listen port on this machine (default: free port)
+        #[arg(short = 'p', long = "port", value_name = "PORT")]
+        port: Option<u16>,
+        /// Keep the forward block in SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// Print the rewritten URL without opening a browser
+        #[arg(long = "url-only")]
+        url_only: bool,
+        /// Target URL, `[host:]port`, or terminal block
         target: String,
+    },
+    /// Share a local port or URL onto the server
+    Share {
+        /// Listen address on the server (default 127.0.0.1)
+        #[arg(short = 'b', long = "bind", default_value = "127.0.0.1", value_name = "ADDRESS")]
+        bind: String,
+        /// Listen port on the server (default: free port)
+        #[arg(short = 'p', long = "port", value_name = "PORT")]
+        port: Option<u16>,
+        /// Keep the forward block in SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// Target URL or `[host:]port`
+        target: String,
+    },
+    /// Forward the local SSH agent into terminals of a session
+    #[command(name = "ssh-agent")]
+    SshAgent {
+        /// Path to an SSH agent socket (default: $SSH_AUTH_SOCK)
+        #[arg(long = "agent", value_name = "PATH")]
+        agent: Option<String>,
+        /// Forward the agent into terminals of SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+    },
+    /// Close one or more forwards
+    Close {
+        /// Use session SESSION
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
+        /// Close every orphaned forward in the session
+        #[arg(long)]
+        orphaned: bool,
+        /// Close every forward in the session
+        #[arg(long)]
+        all: bool,
+        /// [Kore-only] Target federated cluster node IP
         #[arg(long)]
         node: Option<String>,
+        /// Forward IDs to close
+        #[arg(value_name = "FORWARD")]
+        forwards: Vec<String>,
+    },
+    /// [Kore-only] Create a daemon-side TCP tunnel (`127.0.0.1:<listen_port>` -> `<target_host:port>`)
+    Add {
+        /// Local port to bind on the daemon
+        listen_port: u16,
+        /// Target `<host:port>` to forward traffic to
+        target: String,
+        /// [Kore-only] Target federated cluster node IP
+        #[arg(long)]
+        node: Option<String>,
+        /// Output tunnel JSON
         #[arg(long)]
         json: bool,
     },
-    /// Remove an active TCP tunnel by ID
+    /// [Kore-only] Remove an active daemon-side TCP tunnel by ID
     Rm {
+        /// Tunnel ID to remove
         id: String,
+        /// [Kore-only] Target federated cluster node IP
         #[arg(long)]
         node: Option<String>,
     },
@@ -359,56 +654,140 @@ enum ForwardAction {
 
 #[derive(Subcommand)]
 enum HostsAction {
-    /// List configured hosts and query connected cluster/relay hosts
+    /// List configured hosts
     List {
-        #[arg(long)] json: bool,
+        /// Output hosts as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Add a host via `kore://pair?...` or `<ALIAS> <https://|http://|ssh://|mosh://|unix://>`
+    /// Add a host to ~/.config/kore/hosts.json
     Add {
-        /// Either a `kore://pair?...` URI, a host alias (when ENDPOINT is given), or an endpoint URL
-        target: String,
-        /// Endpoint URL when TARGET is a host alias
-        endpoint: Option<String>,
-        /// Override saved host alias
+        /// Unique host label (matched case-insensitively, max 64 chars), or a `kore://pair?...` URI
+        #[arg(value_name = "LABEL")]
+        label: String,
+        /// One or more host endpoints tried in order (omit when LABEL is a `kore://pair?...` URI)
+        #[arg(value_name = "ENDPOINT")]
+        endpoints: Vec<String>,
+        /// Icon name to display next to the host
+        #[arg(long = "icon", value_name = "NAME")]
+        icon: Option<String>,
+        /// [Kore-only] Override the saved label when pairing with a `kore://pair?...` URI
         #[arg(long)]
         alias: Option<String>,
+        /// [Kore-only] Bearer authentication token stored in hosts.json
         #[arg(long)]
         token: Option<String>,
+        /// [Kore-only] Default federated node IP for this host
         #[arg(long)]
         node_ip: Option<String>,
+        /// [Kore-only] Mark this host as the default target
         #[arg(long)]
         default: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Remove a host alias from ~/.config/kore/hosts.json
-    Rm { alias: String },
-    /// Mark a configured host alias as the default
-    Default { alias: String },
+    /// Edit an existing host's label, endpoints, or icon
+    Edit {
+        /// Label of the host to edit (matched case-insensitively)
+        #[arg(value_name = "LABEL")]
+        label: String,
+        /// Rename host to NEW
+        #[arg(long = "label", value_name = "NEW")]
+        new_label: Option<String>,
+        /// Replace all endpoints of the host (repeatable)
+        #[arg(long = "endpoint", value_name = "ENDPOINT")]
+        endpoints: Vec<String>,
+        /// Set icon NAME (empty string "" removes it)
+        #[arg(long = "icon", value_name = "NAME")]
+        icon: Option<String>,
+        /// [Kore-only] Update stored bearer token
+        #[arg(long)]
+        token: Option<String>,
+        /// [Kore-only] Update stored federated node IP
+        #[arg(long)]
+        node_ip: Option<String>,
+    },
+    /// Remove a host from ~/.config/kore/hosts.json
+    #[command(alias = "rm")]
+    Remove {
+        /// Label of the host to remove (matched case-insensitively)
+        #[arg(value_name = "LABEL")]
+        label: String,
+    },
+    /// Check reachability of saved hosts in parallel
+    Check {
+        /// Specific host labels to check (defaults to all hosts)
+        #[arg(value_name = "LABEL")]
+        labels: Vec<String>,
+        /// Output check results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// [Kore-only] Mark a configured host label as the default
+    Default {
+        /// Label of the host to make default
+        #[arg(value_name = "LABEL")]
+        alias: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum SkillAction {
-    /// Print the complete Kore v2 CLI skill guide
-    Show,
     /// Check SKILL.md stubs and SessionStart hooks across supported agents
     Status {
-        #[arg(long)] json: bool,
+        /// Report on the current repository instead of your account
+        #[arg(long)]
+        project: bool,
+        /// Print the status report as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Atomically install v2 SKILL.md stubs and merge SessionStart hooks without clobbering user hooks
+    /// Install Kore SKILL.md stubs and SessionStart hooks without clobbering user hooks
     #[command(alias = "install")]
     Setup {
-        /// Overwrite foreign SKILL.md files not installed by Kore
+        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `gemini`)
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Set up the current repository instead of your account
+        #[arg(long)]
+        project: bool,
+        /// Report what would change without modifying any files
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Replace a foreign SKILL.md file not installed by Kore
         #[arg(long)]
         force: bool,
+        /// Tell agents to name sessions after their task
+        #[arg(
+            long = "session-naming",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        session_naming: Option<bool>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Remove Kore-owned SKILL.md stubs and SessionStart hooks (preserves user hooks)
+    /// Remove Kore-owned SKILL.md stubs and SessionStart hooks (preserves user hooks and foreign files)
     Remove {
-        /// Also remove foreign SKILL.md files
+        /// Use only AGENT (`claude`, `codex`, `opencode`, `pi`; `[Kore-only]` `gemini`)
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Remove from the current repository instead of your account
         #[arg(long)]
-        force: bool,
+        project: bool,
+        /// Report what would change without modifying any files
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Legacy alias for `kore __internal session-start`
+    /// Print the complete Kore v2 CLI skill guide
+    Show,
+    /// [Kore-only] Legacy alias for `kore __internal session-start`
     #[command(name = "hook-env", hide = true)]
     HookEnv,
 }
@@ -416,13 +795,42 @@ enum SkillAction {
 #[derive(Subcommand)]
 enum InternalAction {
     /// Emit the live Kore CLI guide for the installed binary version
-    Skill,
+    Skill {
+        /// Include session-naming guidance in the emitted guide
+        #[arg(
+            long = "feature-session-naming",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        session_naming: Option<bool>,
+    },
     /// Emit concise SessionStart context when inside a Kore terminal (silent otherwise)
     #[command(name = "session-start")]
     SessionStart {
+        /// Agent name invoking the hook
         #[arg(long)]
         agent: Option<String>,
     },
+}
+
+/// Normalize multicall invocation: when argv[0] is `kore-open`, rewrite to `kore open ...`.
+fn normalize_multicall_args(raw: Vec<String>) -> Vec<String> {
+    if let Some(first) = raw.first() {
+        let stem = Path::new(first)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem == "kore-open" {
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.push("kore".to_string());
+            out.push("open".to_string());
+            out.extend(raw.into_iter().skip(1));
+            return out;
+        }
+    }
+    raw
 }
 
 fn default_hostname() -> String {
@@ -433,7 +841,7 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
-fn read_nonempty_token_with_retry(tok_path: &std::path::Path) -> Result<String> {
+fn read_nonempty_token_with_retry(tok_path: &Path) -> Result<String> {
     for attempt in 0..25 {
         kore_proto::fs_sec::verify_private_file(tok_path)?;
         let existing = std::fs::read_to_string(tok_path)?;
@@ -448,8 +856,7 @@ fn read_nonempty_token_with_retry(tok_path: &std::path::Path) -> Result<String> 
     anyhow::bail!("token file {} is empty", tok_path.display());
 }
 
-fn load_or_create_token(explicit: Option<&str>, runtime_dir: &std::path::Path) -> Result<String> {
-    // Always verify/create private 0700 runtime directory before touching secrets.
+fn load_or_create_token(explicit: Option<&str>, runtime_dir: &Path) -> Result<String> {
     kore_proto::fs_sec::ensure_private_dir(runtime_dir)?;
     if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(t.to_string());
@@ -508,7 +915,7 @@ fn init_tracing(is_server: bool, verbose: u8, color: ColorWhen) {
 }
 
 fn try_autostart_local_daemon(
-    runtime_dir: &std::path::Path,
+    runtime_dir: &Path,
     timeout: Duration,
 ) -> std::result::Result<PathBuf, String> {
     let sock_path = runtime_dir.join("daemon.sock");
@@ -528,9 +935,6 @@ fn try_autostart_local_daemon(
     cmd.arg("daemon")
         .arg("--runtime-dir")
         .arg(runtime_dir)
-        // Autostarted local daemon is UDS-only; strip cluster/TCP env vars so a
-        // caller shell with KORE_JOIN_URL/KORE_BIND/KORE_RELAY_URL does not cause
-        // `kore daemon` to reject `--join` without `--bind`.
         .env_remove("KORE_JOIN_URL")
         .env_remove("KORE_BIND")
         .env_remove("KORE_RELAY_URL")
@@ -539,8 +943,6 @@ fn try_autostart_local_daemon(
         .stderr(std::process::Stdio::from(err_file));
     #[cfg(unix)]
     {
-        // Honour explicit root opt-in via KORE_ALLOW_ROOT only (matching BoolishValueParser);
-        // never bypass `kore daemon`'s root guard silently when euid == 0 without opt-in.
         let env_allow_root = std::env::var("KORE_ALLOW_ROOT")
             .ok()
             .is_some_and(|v| {
@@ -564,7 +966,6 @@ fn try_autostart_local_daemon(
         .spawn()
         .map_err(|e| format!("spawn local kore daemon: {e}"))?;
 
-    // Poll for the full `--timeout` budget (a cold start may compile kore-pty-shim).
     let poll_budget = timeout;
     let deadline = std::time::Instant::now() + poll_budget;
     let mut child_waited = false;
@@ -583,9 +984,6 @@ fn try_autostart_local_daemon(
                     .trim()
                     .to_string();
                 let _ = std::fs::remove_file(&err_log_path);
-                // Hard local config refusal (e.g. root without --allow-root) cannot be
-                // won by a sibling autostart; fail fast. Any other early exit may be a
-                // lost concurrent startup race, so keep polling the socket until deadline.
                 let hard_refusal = detail.contains("refusing to run kore-daemon")
                     || detail.contains("refusing plaintext");
                 if hard_refusal {
@@ -675,9 +1073,7 @@ fn format_error_prefix() -> &'static str {
     }
 }
 
-fn pre_init_stderr_color_from_args() {
-    use std::io::IsTerminal;
-    let args: Vec<String> = std::env::args().collect();
+fn pre_init_stderr_color_from_args(args: &[String]) {
     let mut color = ColorWhen::Auto;
     let mut i = 1;
     while i < args.len() {
@@ -710,89 +1106,39 @@ fn pre_init_stderr_color_from_args() {
 }
 
 fn invoked_command_usage(args: &[String]) -> (String, String) {
-    let mut root = Cli::command();
-    root.build();
-    let mut sub_path: Vec<String> = Vec::new();
-    {
-        let mut cur: &clap::Command = &root;
-        let mut i = 1usize;
-        while i < args.len() {
-            let a = &args[i];
-            if a == "--" {
-                break;
-            }
-            if a.starts_with('-') {
-                if matches!(
-                    a.as_str(),
-                    "-S" | "--server"
-                        | "-C"
-                        | "--client"
-                        | "-T"
-                        | "--token"
-                        | "--fp"
-                        | "--tls-fingerprint"
-                        | "--timeout"
-                        | "--color"
-                ) {
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(next) = cur.find_subcommand(a) {
-                sub_path.push(next.get_name().to_string());
-                cur = next;
-                i += 1;
-                continue;
-            }
-            break;
-        }
-    }
-    let mut cur: &mut clap::Command = &mut root;
-    for name in &sub_path {
-        cur = cur
-            .find_subcommand_mut(name)
-            .expect("validated subcommand exists");
-    }
-    let usage = cur.render_usage().to_string();
-    let usage_line = usage
-        .strip_prefix("Usage: ")
-        .unwrap_or(&usage)
-        .trim()
-        .to_string();
-    let mut path = Vec::with_capacity(1 + sub_path.len());
-    path.push("kore".to_string());
-    path.extend(sub_path);
-    (path.join(" "), usage_line)
+    let (path, usage, _) = cobra_err::resolve_invoked_command(Cli::command(), args);
+    (path, usage)
 }
 
-fn format_clap_error_body(e: &clap::Error) -> String {
-    let raw = e.to_string();
-    let body = raw
-        .split("\n\nUsage:")
-        .next()
-        .unwrap_or(&raw)
-        .trim();
-    body.strip_prefix("error: ").unwrap_or(body).to_string()
+fn format_clap_error_body(e: &clap::Error, raw_args: &[String]) -> String {
+    cobra_err::format_clap_error_cobra(e, Cli::command(), raw_args)
+}
+
+fn print_help_and_ok(sub_path: &[&str]) -> Result<()> {
+    let owned: Vec<String> = sub_path.iter().map(|s| (*s).to_string()).collect();
+    print!("{}", cobra_err::render_help_for_path(Cli::command(), &owned));
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() {
-    pre_init_stderr_color_from_args();
-    let raw_args: Vec<String> = std::env::args().collect();
-    let cli = match Cli::try_parse() {
+    let raw_args = normalize_multicall_args(std::env::args().collect());
+    pre_init_stderr_color_from_args(&raw_args);
+    let cli = match Cli::try_parse_from(&raw_args) {
         Ok(c) => c,
         Err(e) => {
             use clap::error::ErrorKind;
             match e.kind() {
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    let _ = e.print();
+                ErrorKind::DisplayHelp
+                | ErrorKind::DisplayVersion
+                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    let (_, _, sub_path) = cobra_err::resolve_invoked_command(Cli::command(), &raw_args);
+                    print!("{}", cobra_err::render_help_for_path(Cli::command(), &sub_path));
                     std::process::exit(0);
                 }
                 _ => {
                     let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
-                    let err_body = format_clap_error_body(&e);
+                    let err_body = format_clap_error_body(&e, &raw_args);
                     eprintln!(
                         "{} {err_body}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
                         format_error_prefix()
@@ -831,7 +1177,7 @@ async fn run_main(cli: Cli) -> Result<()> {
     } = cli;
     let is_server = matches!(cmd, Command::Daemon { sub: None, .. } | Command::Relay { .. });
     init_tracing(is_server, verbose, color);
-    let req_timeout = exit::parse_duration(&timeout)?;
+    let req_timeout = exit::parse_duration_for_flag("--timeout", &timeout)?;
 
     let srv = server.as_deref();
     let cli_tgt = client_target.as_deref();
@@ -952,8 +1298,6 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
             }
             let rdir = runtime_dir.unwrap_or_else(default_runtime_dir);
-            // Acquire the exclusive daemon lock BEFORE reading or creating `token`
-            // so concurrent first-run autostarts never race on O_EXCL token creation.
             kore_proto::fs_sec::ensure_private_dir(&rdir)?;
             let lock_path = rdir.join("daemon.lock");
             let daemon_lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
@@ -1091,21 +1435,54 @@ async fn run_main(cli: Cli) -> Result<()> {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_send(&c, &target, text, enter, raw, node.as_deref(), false).await
         }
-        Command::SendKey { target, keys, node } => {
+        Command::SendKey { block, action, node, args } => {
+            let parsed_action = match action.as_deref() {
+                Some(raw) => Some(send_key::KeyAction::parse(raw)?),
+                None => None,
+            };
+            let (target, keys): (String, Vec<String>) = if let Some(b) = block {
+                (b, args)
+            } else if args.len() >= 2 {
+                (args[0].clone(), args[1..].to_vec())
+            } else if let Some(env_blk) = crate::hosts::effective_kore_block(srv.is_some()) {
+                (env_blk, args)
+            } else {
+                return Err(CliExitError::usage(
+                    "requires at least 1 key and a target (pass -b BLOCK or set $KORE_BLOCK)",
+                )
+                .into());
+            };
+            // Validate keys BEFORE connecting to the server (Rex parity: exit 2).
+            let _ = send_key::encode_keys(&keys, parsed_action)?;
+            exit::validate_target(&target)?;
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_send_key(&c, &target, &keys, node.as_deref(), false).await
+            commands::cmd_send_key(&c, &target, &keys, parsed_action, node.as_deref(), false).await
         }
-        Command::Capture { target, lines, ansi, screen, node } => {
+        Command::Capture { block, format, trim, unwrap, lines, screen, node, target } => {
+            // Validate --format BEFORE connecting to the server (Rex parity: exit 2).
+            let norm_fmt = commands::validate_capture_format(&format)?;
+            let effective_target = block
+                .or(target)
+                .or_else(|| crate::hosts::effective_kore_block(srv.is_some()))
+                .ok_or_else(|| {
+                    CliExitError::usage(
+                        "block target is required (pass -b BLOCK or set $KORE_BLOCK)",
+                    )
+                })?;
+            exit::validate_target(&effective_target)?;
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_capture(&c, &target, lines, ansi, screen, node.as_deref(), false).await
+            commands::cmd_capture(&c, &effective_target, norm_fmt, trim, unwrap, lines, screen, node.as_deref(), false).await
         }
         Command::Wake { target, node } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_wake(&c, &target, node.as_deref(), false).await
         }
-        Command::Kill { target, node } => {
+        Command::Kill { targets, node } => {
+            for t in &targets {
+                exit::validate_target(t)?;
+            }
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_kill(&c, &target, node.as_deref(), false).await
+            commands::cmd_kill(&c, &targets, node.as_deref()).await
         }
         Command::Split(args) => {
             let json_out = args.json;
@@ -1136,27 +1513,68 @@ async fn run_main(cli: Cli) -> Result<()> {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_layout(&c, json).await
         }
-        Command::Cp { src, dst, node } => {
+        Command::Cp { recursive, progress, session, node, paths } => {
+            let cfg = HostsConfig::load_default();
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            net_cmds::cmd_cp(&c, &src, &dst, node.as_deref(), false).await
+            net_cmds::cmd_cp(
+                &c,
+                &paths,
+                recursive,
+                progress,
+                session.as_deref(),
+                node.as_deref(),
+                &cfg,
+                tok,
+                req_timeout,
+                autostart,
+            )
+            .await
         }
-        Command::Forward { action } => match action.unwrap_or(ForwardAction::List { node: None, json: false }) {
-            ForwardAction::List { node, json } => {
+        Command::Forward { action } => match action {
+            None => print_help_and_ok(&["forward"]),
+            Some(ForwardAction::Ls { session, all, json, quiet, short, node }) => {
                 let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                net_cmds::cmd_forward_list(&c, node.as_deref(), json).await
+                forward_cmds::cmd_forward_ls(&c, session.as_deref(), all, quiet, short, node.as_deref(), json).await
             }
-            ForwardAction::Add { listen_port, target, node, json } => {
+            Some(ForwardAction::New { local, remote, session, node }) => {
+                // Validate specs BEFORE connecting so malformed specs exit 2 immediately.
+                if local.is_empty() && remote.is_empty() {
+                    return Err(CliExitError::usage("give at least one -L or -R forward spec").into());
+                }
+                for raw in local.iter().chain(remote.iter()) {
+                    let _ = forward_cmds::parse_forward_spec(raw)?;
+                }
                 let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                net_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
+                forward_cmds::cmd_forward_new(&c, &local, &remote, session.as_deref(), node.as_deref()).await
             }
-            ForwardAction::Rm { id, node } => {
+            Some(ForwardAction::Open { bind, port, session, url_only, target }) => {
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                forward_cmds::cmd_forward_open(&c, &target, &bind, port, session.as_deref(), url_only).await
+            }
+            Some(ForwardAction::Share { bind, port, session, target }) => {
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                forward_cmds::cmd_forward_share(&c, &target, &bind, port, session.as_deref()).await
+            }
+            Some(ForwardAction::SshAgent { agent, session }) => {
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                forward_cmds::cmd_forward_ssh_agent(&c, agent.as_deref(), session.as_deref()).await
+            }
+            Some(ForwardAction::Close { session, orphaned, all, node, forwards }) => {
                 let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                net_cmds::cmd_forward_rm(&c, &id, node.as_deref(), false).await
+                forward_cmds::cmd_forward_close(&c, &forwards, session.as_deref(), orphaned, all, node.as_deref()).await
+            }
+            Some(ForwardAction::Add { listen_port, target, node, json }) => {
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
+                forward_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
+            }
+            Some(ForwardAction::Rm { id, node }) => {
+                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
+                forward_cmds::cmd_forward_rm(&c, &id, node.as_deref(), false).await
             }
         },
-        Command::Open { url } => {
+        Command::Open { targets } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            net_cmds::cmd_open(&c, &url, false).await
+            net_cmds::cmd_open(&c, &targets, verbose).await
         }
         Command::Events { json } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
@@ -1164,11 +1582,14 @@ async fn run_main(cli: Cli) -> Result<()> {
         }
         Command::Wait { target, wait_for, node, json } => {
             let wait_dur = match wait_for {
-                Some(raw) => Some(exit::parse_duration(&raw)?),
+                Some(raw) => Some(exit::parse_duration_for_flag("--for", &raw)?),
                 None => None,
             };
+            exit::validate_target(&target)?;
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            let outcome = ws::wait_block(&c, &target, node.as_deref(), wait_dur, false).await?;
+            let outcome = ws::wait_block(&c, &target, node.as_deref(), wait_dur, false)
+                .await
+                .map_err(|e| exit::rewrite_target_error(e, &target, "block, window, or session", true))?;
             if json {
                 if outcome.exit_code == 0 {
                     println!(
@@ -1196,10 +1617,10 @@ async fn run_main(cli: Cli) -> Result<()> {
         Command::Api { action } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             match action {
-                ApiAction::Call { method, args } => {
-                    net_cmds::cmd_api_call(&c, &method, args.as_deref()).await
+                ApiAction::Call { session, method, args } => {
+                    net_cmds::cmd_api_call(&c, &method, args.as_deref(), session.as_deref()).await
                 }
-                ApiAction::List { json } => net_cmds::cmd_api_list(&c, json).await,
+                ApiAction::List { quiet, json } => net_cmds::cmd_api_list(&c, quiet, json).await,
                 ApiAction::Describe { method, json } => {
                     net_cmds::cmd_api_describe(&c, &method, json).await
                 }
@@ -1216,53 +1637,74 @@ async fn run_main(cli: Cli) -> Result<()> {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             net_cmds::cmd_pair(&c, name, ttl_s, addrs, transport, json).await
         }
-        Command::Hosts { action } => match action.unwrap_or(HostsAction::List { json: false }) {
-            HostsAction::List { json } => {
-                let cfg = HostsConfig::load_default();
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                net_cmds::cmd_hosts_list(&c, &cfg, json).await
+        Command::Hosts { json: bare_json, action } => {
+            // Rex parity: `hosts` ignores `-S` / `KORE_SERVER` and manages local hosts only.
+            match action.unwrap_or(HostsAction::List { json: bare_json }) {
+                HostsAction::List { json } => {
+                    let cfg = HostsConfig::load_default();
+                    hosts_cmds::cmd_hosts_list(&cfg, json)
+                }
+                HostsAction::Add { label, endpoints, icon, alias, token: host_tok, node_ip, default, json } => {
+                    let mut cfg = HostsConfig::load_default();
+                    if label.trim().to_ascii_lowercase().starts_with("kore://pair?") {
+                        net_cmds::cmd_hosts_add(
+                            &mut cfg,
+                            label,
+                            endpoints.into_iter().next(),
+                            alias,
+                            host_tok,
+                            tls_fp,
+                            node_ip,
+                            default,
+                            req_timeout,
+                            json,
+                        )
+                        .await
+                    } else if endpoints.is_empty() {
+                        Err(CliExitError::usage(
+                            "requires a LABEL and at least one ENDPOINT (or a kore://pair?... URI)",
+                        )
+                        .into())
+                    } else {
+                        hosts_cmds::cmd_hosts_add(&mut cfg, label, endpoints, icon, host_tok, node_ip, default)
+                    }
+                }
+                HostsAction::Edit { label, new_label, endpoints, icon, token: host_tok, node_ip } => {
+                    let mut cfg = HostsConfig::load_default();
+                    hosts_cmds::cmd_hosts_edit(&mut cfg, label, new_label, endpoints, icon, host_tok, node_ip)
+                }
+                HostsAction::Remove { label } => {
+                    let mut cfg = HostsConfig::load_default();
+                    hosts_cmds::cmd_hosts_remove(&mut cfg, &label)
+                }
+                HostsAction::Check { labels, json } => {
+                    let cfg = HostsConfig::load_default();
+                    hosts_cmds::cmd_hosts_check(&cfg, &labels, req_timeout, json).await
+                }
+                HostsAction::Default { alias } => {
+                    let mut cfg = HostsConfig::load_default();
+                    hosts_cmds::cmd_hosts_default(&mut cfg, &alias)
+                }
             }
-            HostsAction::Add { target, endpoint, alias, token: host_tok, node_ip, default, json } => {
-                let mut cfg = HostsConfig::load_default();
-                net_cmds::cmd_hosts_add(
-                    &mut cfg,
-                    target,
-                    endpoint,
-                    alias,
-                    host_tok,
-                    tls_fp,
-                    node_ip,
-                    default,
-                    req_timeout,
-                    json,
-                )
-                .await
-            }
-            HostsAction::Rm { alias } => {
-                let mut cfg = HostsConfig::load_default();
-                net_cmds::cmd_hosts_rm(&mut cfg, &alias, false)
-            }
-            HostsAction::Default { alias } => {
-                let mut cfg = HostsConfig::load_default();
-                net_cmds::cmd_hosts_default(&mut cfg, &alias, false)
-            }
-        },
+        }
         Command::Whoami { json } => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             net_cmds::cmd_whoami(&c, &resolved, json).await
         }
-        Command::Skill { action } => match action.unwrap_or(SkillAction::Show) {
-            SkillAction::Show => {
-                skill::show();
+        Command::Skill { action } => match action {
+            None => print_help_and_ok(&["skill"]),
+            Some(SkillAction::Status { project, json }) => skill::status(project, json),
+            Some(SkillAction::Setup { agents, project, dry_run, force, session_naming, json }) => {
+                skill::setup(&agents, project, dry_run, force, session_naming, json)
+            }
+            Some(SkillAction::Remove { agents, project, dry_run, json }) => {
+                skill::remove(&agents, project, dry_run, json)
+            }
+            Some(SkillAction::Show) => {
+                skill::show(false);
                 Ok(())
             }
-            SkillAction::Status { json } => {
-                skill::status(json);
-                Ok(())
-            }
-            SkillAction::Setup { force } => skill::setup(force),
-            SkillAction::Remove { force } => skill::remove(force),
-            SkillAction::HookEnv => {
+            Some(SkillAction::HookEnv) => {
                 hooks::session_start(None);
                 Ok(())
             }
@@ -1273,13 +1715,21 @@ async fn run_main(cli: Cli) -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "version": APP_VERSION,
+                        "kore_version": APP_VERSION,
+                        "platform": platform_string(),
+                        "commit": BUILD_COMMIT,
+                        "built_at": BUILD_TIME,
+                        "dirty": BUILD_DIRTY,
+                        "api_revision": API_REVISION,
                         "protocol": PROTOCOL_VERSION,
                         "vt_engine": vt_ver,
                     }))?
                 );
             } else {
-                println!("kore {APP_VERSION} (protocol v{PROTOCOL_VERSION}, vt {vt_ver})");
+                println!("kore {APP_VERSION}");
+                println!("commit: {BUILD_COMMIT}");
+                println!("built: {BUILD_TIME}");
+                println!("api: revision {API_REVISION} (supports 0 to {API_REVISION})");
             }
             Ok(())
         }
@@ -1301,22 +1751,15 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
             }
             if matched && !resolved.is_empty() {
-                let mut cur: &mut clap::Command = &mut root;
-                for name in &resolved {
-                    cur = cur
-                        .find_subcommand_mut(name)
-                        .expect("validated subcommand exists");
-                }
-                cur.print_long_help()?;
+                print!("{}", cobra_err::render_help_for_path(Cli::command(), &resolved));
             } else {
-                Cli::command().print_long_help()?;
+                print!("{}", cobra_err::render_help_for_path(Cli::command(), &[]));
             }
-            println!();
             Ok(())
         }
         Command::Internal { action } => match action {
-            InternalAction::Skill => {
-                skill::show();
+            InternalAction::Skill { session_naming } => {
+                skill::show(session_naming.unwrap_or(false));
                 Ok(())
             }
             InternalAction::SessionStart { agent } => {
@@ -1331,19 +1774,22 @@ async fn run_main(cli: Cli) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn parse_err_cobra(argv: &[&str]) -> String {
+        let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        let err = Cli::try_parse_from(&owned).err().expect("expected parse error");
+        format_clap_error_body(&err, &owned)
+    }
+
     #[test]
     fn autostart_flag_matches_cobra_bool_semantics() {
-        // Bare `--autostart` is true and does not swallow the subcommand.
         let c1 = Cli::try_parse_from(["kore", "--autostart", "ls"]).expect("bare --autostart");
         assert!(c1.autostart);
         assert!(matches!(c1.cmd, Command::Ls { .. }));
 
-        // `--autostart=false` sets false.
         let c2 = Cli::try_parse_from(["kore", "--autostart=false", "ls"]).expect("--autostart=false");
         assert!(!c2.autostart);
         assert!(matches!(c2.cmd, Command::Ls { .. }));
 
-        // Space-separated `--autostart false ls` must be rejected (`false` is treated as subcommand).
         assert!(Cli::try_parse_from(["kore", "--autostart", "false", "ls"]).is_err());
     }
 
@@ -1366,12 +1812,14 @@ mod tests {
     }
 
     #[test]
-    fn no_global_json_flag_and_subcommand_usage_includes_kore() {
+    fn no_global_json_flag_and_cobra_error_wording_golden() {
         // Root must NOT accept global `--json` (matching Rex).
         assert!(Cli::try_parse_from(["kore", "--json", "ls"]).is_err());
         assert!(Cli::try_parse_from(["kore", "send", "blk", "hi", "--json"]).is_err());
         assert!(Cli::try_parse_from(["kore", "kill", "blk", "--json"]).is_err());
         assert!(Cli::try_parse_from(["kore", "capture", "blk", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["kore", "forward", "open", "8080", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["kore", "forward", "share", "8080", "--json"]).is_err());
 
         // Subcommands that Rex gives `--json` still accept it.
         assert!(Cli::try_parse_from(["kore", "ls", "--json"]).is_ok());
@@ -1379,26 +1827,95 @@ mod tests {
         assert!(Cli::try_parse_from(["kore", "version", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "wait", "blk", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "split", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "hosts", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "hosts", "check", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "forward", "ls", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "skill", "setup", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "skill", "remove", "--json"]).is_ok());
 
-        // Usage helper preserves full binary + subcommand name (`kore ls`).
+        // Usage helper preserves full binary + subcommand name and uses `[flags]`.
         let (path, usage) = invoked_command_usage(&["kore".into(), "ls".into()]);
         assert_eq!(path, "kore ls");
-        assert!(usage.starts_with("kore ls"), "unexpected usage: {usage}");
+        assert_eq!(usage, "kore ls [flags]");
 
-        // L5(b): Missing-arg clap errors preserve detail lines such as `<COMMAND>...`.
-        let Err(err) = Cli::try_parse_from(["kore", "run"]) else {
-            panic!("expected clap parse error for missing command");
-        };
-        let body = format_clap_error_body(&err);
-        assert!(
-            body.contains("<COMMAND>..."),
-            "clap error body dropped missing argument details: {body:?}"
+        // P1-10: Cobra golden error wording
+        assert_eq!(parse_err_cobra(&["kore", "--version"]), "unknown flag: --version");
+        assert_eq!(parse_err_cobra(&["kore", "ls", "--no-such-flag"]), "unknown flag: --no-such-flag");
+        assert_eq!(parse_err_cobra(&["kore", "capture", "--ansi"]), "unknown flag: --ansi");
+        assert_eq!(parse_err_cobra(&["kore", "resize", "-s", "x"]), "unknown shorthand flag: 's' in -s");
+        assert_eq!(parse_err_cobra(&["kore", "nosuchcmd"]), r#"unknown command "nosuchcmd" for "kore""#);
+        assert_eq!(parse_err_cobra(&["kore", "ls", "extra"]), r#"unknown command "extra" for "kore ls""#);
+        assert_eq!(parse_err_cobra(&["kore", "wait"]), "accepts 1 arg(s), received 0");
+        assert_eq!(parse_err_cobra(&["kore", "run"]), "command is required after --");
+        assert_eq!(
+            parse_err_cobra(&["kore", "--color", "purple", "ls"]),
+            r#"invalid argument "purple" for "--color" flag: invalid color mode "purple" (want auto, always, or never)"#
         );
     }
 
     #[test]
+    fn help_layout_has_options_global_options_flags_and_kore_only_markers() {
+        let root_help = cobra_err::render_help_for_path(Cli::command(), &[]);
+        assert!(root_help.contains("Global options:"), "missing Global options:\n{root_help}");
+        assert!(root_help.contains("[flags]"), "expected [flags] in usage:\n{root_help}");
+        assert!(!root_help.contains("[OPTIONS]"), "found clap [OPTIONS] in help:\n{root_help}");
+
+        for ko in ["daemon", "relay", "attach", "wake", "layout"] {
+            let line = root_help
+                .lines()
+                .find(|l| l.trim_start().starts_with(ko))
+                .unwrap_or_else(|| panic!("missing command {ko} in root help"));
+            assert!(
+                line.contains("[Kore-only]"),
+                "command {ko} not marked [Kore-only]: {line}"
+            );
+        }
+
+        let ls_help = cobra_err::render_help_for_path(Cli::command(), &["ls".into()]);
+        assert!(ls_help.contains("Options:"), "ls help missing Options:\n{ls_help}");
+        assert!(ls_help.contains("Global options:"), "ls help missing Global options:\n{ls_help}");
+        assert!(ls_help.contains("kore ls [flags]"), "ls usage missing [flags]:\n{ls_help}");
+
+        // Every visible subcommand's flags must have a help description.
+        let mut root = Cli::command();
+        root.build();
+        for sub in root.get_subcommands() {
+            if sub.is_hide_set() {
+                continue;
+            }
+            for arg in sub.get_arguments() {
+                if arg.is_hide_set() || arg.get_id() == "help" {
+                    continue;
+                }
+                assert!(
+                    arg.get_help().is_some(),
+                    "command '{}' arg '{}' is missing a help description",
+                    sub.get_name(),
+                    arg.get_id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multicall_kore_open_rewrites_to_open_subcommand() {
+        let rewritten = normalize_multicall_args(vec![
+            "/usr/local/bin/kore-open".into(),
+            "https://example.com".into(),
+            "README.md".into(),
+        ]);
+        assert_eq!(rewritten, vec!["kore", "open", "https://example.com", "README.md"]);
+        let parsed = Cli::try_parse_from(&rewritten).expect("kore-open parse");
+        match parsed.cmd {
+            Command::Open { targets } => {
+                assert_eq!(targets, vec!["https://example.com", "README.md"]);
+            }
+            _ => panic!("expected Command::Open"),
+        }
+    }
+
+    #[test]
     fn daemon_boolish_env_flags_accept_1_and_0() {
-        // L3: `BoolishValueParser` accepts `1`/`0`/`true`/`false` for KORE_ALLOW_ROOT/PLAINTEXT.
         let p = clap::builder::BoolishValueParser::new();
         use clap::builder::TypedValueParser as _;
         let cmd = Cli::command();
@@ -1429,7 +1946,8 @@ mod tests {
         assert!(matches!(
             c2.cmd,
             Command::Hosts {
-                action: Some(HostsAction::Add { default: true, json: true, .. })
+                action: Some(HostsAction::Add { default: true, json: true, .. }),
+                ..
             }
         ));
 
