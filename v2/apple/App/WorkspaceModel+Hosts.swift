@@ -341,12 +341,12 @@ extension WorkspaceModel {
     /// Returns an error message on failure, or `nil` on success.
     func pairAndConnect(uriString: String, label: String? = nil) async -> String? {
         let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "请输入 kore://pair 配对 URI" }
+        guard !trimmed.isEmpty else { return ShellL10n.tr("hosts.connect.error_pair_empty") }
         do {
             let uri = try KorePairingURI(parsing: trimmed)
             return await pair(uri, label: label?.isEmpty == false ? label : uri.name)
         } catch {
-            return "配对链接无效：\(error.localizedDescription)"
+            return ShellL10n.tr("hosts.connect.error_pair_invalid", error.localizedDescription)
         }
     }
 
@@ -354,7 +354,7 @@ extension WorkspaceModel {
     /// with its Bearer Token and immediately connects. Returns an error message on failure, or `nil` on success.
     func connectAndSave(urlString: String, token: String, name: String?) async -> String? {
         let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return "请输入服务器地址" }
+        guard !trimmedURL.isEmpty else { return ShellL10n.tr("hosts.connect.error_url_empty") }
         var draft = KoreHostDraft(address: trimmedURL)
         draft.name = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         draft.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -371,7 +371,7 @@ extension WorkspaceModel {
             reloadHosts()
             hostErrors[saved.id] = nil
             await connect(toHost: saved.id)
-            return connected ? nil : (hostErrors[saved.id] ?? error ?? "无法连接目标服务器")
+            return connected ? nil : (hostErrors[saved.id] ?? error ?? ShellL10n.tr("hosts.connect.error_unreachable"))
         }
     }
 

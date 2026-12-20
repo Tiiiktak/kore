@@ -43,7 +43,7 @@ struct PaneCardView: View {
                     // coordinate space so buttons remain clickable in the top titlebar band.
                     .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
                     .overlay(alignment: .bottom) {
-                        PaneHeaderProgressBar(progress: model.terminalPanes[id]?.progress)
+                        PaneHeaderProgressBar(entry: model.livePanes.entry(for: id))
                     }
             } else if leadingReserve > 0 {
                 // Keep top lines of terminal output clear of macOS traffic lights & collapsed capsule.
@@ -167,12 +167,12 @@ struct PaneCardView: View {
                     Image(systemName: "wifi.exclamationmark")
                         .font(.system(size: 28, weight: .light))
                         .foregroundStyle(.orange)
-                    Text(model.remoteHostBadge(for: id).map { "\($0) 暂不可达" } ?? "主机暂不可达")
+                    Text(model.remoteHostBadge(for: id).map { ShellL10n.tr("pane.unreachable.host", $0) } ?? ShellL10n.tr("pane.unreachable.default"))
                         .font(.headline)
-                    Text("正在等待远端守护进程恢复连接。")
+                    Text(ShellL10n.tr("pane.unreachable.desc"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("重试") {
+                    Button(ShellL10n.tr("pane.unreachable.retry")) {
                         Task { await model.refresh() }
                     }
                     .controlSize(.small)
@@ -205,11 +205,14 @@ enum PaneHeaderMetrics {
 }
 
 /// Thin 2px OSC 9;4 accent progress bar along the bottom edge of a pane header.
+/// Observes only its own `PaneLiveEntry` (`@Observable`) so keystrokes never fan out to `PaneCardView`.
 private struct PaneHeaderProgressBar: View {
-    let progress: KoreTerminalProgressState?
+    let entry: PaneLiveEntry
 
     var body: some View {
-        if let progress, let state = progress.state, state != .remove {
+        let progress = entry.progress
+        let state = progress.state
+        if state != .remove {
             let tint: Color = state == .error ? .red : (state == .pause ? .orange : .accentColor)
             GeometryReader { proxy in
                 ZStack(alignment: .leading) {
@@ -380,10 +383,10 @@ struct PaneMoveHandle: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("Move \(title)"))
+        .accessibilityLabel(Text(ShellL10n.tr("pane.move.a11y", title)))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { model.select(block: id) }
-        .accessibilityAction(named: Text("Rename Pane")) { PaneCommand.rename.perform(on: id, in: model) }
+        .accessibilityAction(named: Text(ShellL10n.tr("pane.rename.a11y"))) { PaneCommand.rename.perform(on: id, in: model) }
     }
 }
 
@@ -652,7 +655,7 @@ struct PaneHeaderButtons: View {
                     PaneHeaderButton(
                         command: .float,
                         symbol: "minus",
-                        title: "最小化浮动窗口",
+                        title: ShellL10n.tr("pane.minimize_floating"),
                         shortcut: WorkspaceActions.shared.shortcutLabel("pane.minimize_floating"),
                         selected: false,
                         enabled: model.connected
@@ -669,7 +672,7 @@ struct PaneHeaderButtons: View {
                 PaneHeaderButton(
                     command: .resetTerminal,
                     symbol: "magnifyingglass",
-                    title: "关闭查找",
+                    title: ShellL10n.tr("pane.find.close"),
                     shortcut: "⌘F",
                     selected: true,
                     enabled: model.connected

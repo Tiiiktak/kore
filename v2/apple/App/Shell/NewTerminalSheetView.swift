@@ -34,9 +34,9 @@ struct NewTerminalPopoverView: View {
     private var submitLabel: String {
         let trimmedCmd = customCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         if activePreset.driver != "shell" && trimmedCmd.isEmpty {
-            return "启动 \(activePreset.label)"
+            return ShellL10n.tr("new_terminal.launch_preset", activePreset.label)
         }
-        return split != nil ? "分屏终端" : "新建终端"
+        return split != nil ? ShellL10n.tr("new_terminal.split_button") : ShellL10n.tr("new_terminal.new_button")
     }
 
     private var matchingTabs: [(tab: KoreTabRef, title: String, subtitle: String, block: KorePaneInfo?)] {
@@ -129,7 +129,7 @@ struct NewTerminalPopoverView: View {
 
             // Agent Presets (calm flat selection tiles inside system glass popover)
             VStack(alignment: .leading, spacing: 6) {
-                Text("启动预设 (Agent / Shell)")
+                Text(ShellL10n.tr("new_terminal.presets.header"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.secondaryText)
 
@@ -177,7 +177,7 @@ struct NewTerminalPopoverView: View {
                         Image(systemName: "folder")
                             .font(.system(size: 11))
                             .foregroundStyle(theme.secondaryText)
-                        TextField("~ 或工作目录路径", text: $cwd)
+                        TextField(ShellL10n.tr("new_terminal.cwd.placeholder"), text: $cwd)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12, design: .monospaced))
                             .onSubmit { Task { await launch() } }
@@ -244,7 +244,7 @@ struct NewTerminalPopoverView: View {
 
             // Custom Name + Custom Command
             HStack(spacing: 6) {
-                TextField("自定义名称（可选）", text: $customName)
+                TextField(ShellL10n.tr("new_terminal.name.placeholder"), text: $customName)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .padding(.horizontal, 8)
@@ -253,7 +253,7 @@ struct NewTerminalPopoverView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(theme.divider, lineWidth: 0.6))
                     .onSubmit { Task { await launch() } }
 
-                TextField("自定义命令（可选）", text: $customCommand)
+                TextField(ShellL10n.tr("new_terminal.command.placeholder"), text: $customCommand)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5, design: .monospaced))
                     .padding(.horizontal, 8)
@@ -317,7 +317,7 @@ struct NewTerminalPopoverView: View {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 11))
                             .foregroundStyle(theme.tertiaryText)
-                        TextField("切换到已有终端或会话…", text: $quickSwitchQuery)
+                        TextField(ShellL10n.tr("new_terminal.quick_switch.placeholder"), text: $quickSwitchQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 11.5))
                     }

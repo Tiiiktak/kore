@@ -212,3 +212,247 @@
 "panel.context.rename" = "重命名面板…";
 "panel.context.share" = "分享会话链接…";
 
+/* Command Palette & iPad Shortcuts */
+"palette.overview" = "总览面板";
+"palette.files" = "远端文件浏览器";
+"palette.browser" = "嵌入式预览浏览器";
+"palette.hosts" = "主机与配对控制中心";
+"palette.share" = "分享当前会话";
+"ipad.copy_tab_link" = "复制标签链接";
+
+/* Common Actions */
+"common.cancel" = "取消";
+"common.ok" = "确定";
+"common.save" = "保存";
+"common.close" = "关闭";
+"common.edit" = "编辑";
+"common.delete" = "删除";
+"common.remove" = "移除";
+"common.retry" = "重试";
+"common.refresh" = "刷新";
+"common.connect" = "连接";
+"common.disconnect" = "断开";
+"common.pair" = "配对";
+"common.pairing" = "配对中…";
+"common.optional" = "(可选)";
+
+/* Sidebar Menus & Project Groups */
+"sidebar.empty.projects" = "暂无项目目录";
+"sidebar.project.new_terminal_at" = "在 %@ 新建终端";
+"sidebar.project.start_terminal_at" = "在 %@ 启动终端";
+"sidebar.project.launch_terminal" = "启动终端 (%@)";
+"sidebar.project.new_terminal_here" = "在此目录新建终端";
+"sidebar.project.unpin" = "取消置顶";
+"sidebar.session.expand" = "展开会话";
+"sidebar.session.collapse" = "折叠会话";
+"sidebar.menu.tab.rename" = "重命名标签页…";
+"sidebar.menu.tab.mute" = "静音标签页";
+"sidebar.menu.tab.unmute" = "取消静音";
+"sidebar.menu.tab.mark_read" = "标为已读";
+"sidebar.menu.tab.mark_unread" = "标为未读";
+"sidebar.menu.tab.move_up" = "上移标签页";
+"sidebar.menu.tab.move_down" = "下移标签页";
+"sidebar.menu.tab.move_to_session" = "移动到会话";
+"sidebar.menu.tab.move_to_new_window" = "移动到新窗口";
+"sidebar.menu.tab.close_others" = "关闭其他标签页";
+"sidebar.menu.session.new_tab_here" = "在此会话新建标签页";
+"sidebar.menu.session.rename" = "重命名会话…";
+"sidebar.menu.session.copy_link" = "复制会话链接";
+"sidebar.menu.session.move_up" = "上移会话";
+"sidebar.menu.session.move_down" = "下移会话";
+"sidebar.menu.session.close" = "关闭会话";
+"sidebar.menu.session.new" = "新建会话";
+"sidebar.menu.hosts_manage" = "主机与配对管理…";
+"sidebar.menu.host_add" = "添加远端主机…";
+"sidebar.hosts.connect_or_pair" = "连接或配对主机…";
+
+/* Split Layout & Find */
+"pane.restore_floating" = "恢复 %@";
+"pane.new_floating" = "新建浮动面板";
+"pane.find.placeholder" = "在终端中查找…";
+"pane.default_terminal" = "终端";
+"pane.default_tab" = "标签页";
+
+/* New Terminal Sheet */
+"new_terminal.launch_preset" = "启动 %@";
+"new_terminal.split_button" = "分屏终端";
+"new_terminal.new_button" = "新建终端";
+"new_terminal.presets.header" = "启动预设 (Agent / Shell)";
+"new_terminal.cwd.header" = "工作目录";
+"new_terminal.cwd.placeholder" = "~ 或工作目录路径";
+"new_terminal.advanced.header" = "高级选项";
+"new_terminal.name.placeholder" = "自定义名称（可选）";
+"new_terminal.command.placeholder" = "自定义命令（可选）";
+"new_terminal.command.placeholder_example" = "自定义命令（可选，如 claude --resume）";
+"new_terminal.nav_title" = "新建终端 / Agent";
+
+/* Overview Dashboard Extended */
+"overview.local_host" = "本机";
+"overview.current_host" = "当前主机";
+"overview.all_hosts" = "全部机器";
+"overview.hosts_tabs_summary" = "%d 台主机 · %d 个标签";
+"overview.host_sessions_panes" = "%d 会话 · %d 面板";
+"overview.new_terminal_on_host" = "在 %@ 新建终端";
+"overview.shell_terminal" = "Shell 终端";
+"overview.panes_short" = "%d 窗格";
+"overview.empty.subtitle" = "新建一个原生终端或 Agent 会话，或接入更多远程机器。";
+
+/* Live Host Telemetry Card */
+"telemetry.online" = "在线";
+"telemetry.offline" = "离线";
+"telemetry.terminal_compact" = "终端";
+"telemetry.uptime" = "运行 %@";
+"telemetry.cores" = "%d 核";
+"telemetry.memory" = "内存";
+"telemetry.disk" = "磁盘";
+"telemetry.pending" = "等待采集";
+"telemetry.collecting" = "正在采集主机实时遥测 (/api/v2/sysinfo)…";
+"telemetry.no_data" = "暂未收到遥测数据";
+"telemetry.host_offline" = "主机当前离线";
+"telemetry.sessions_badge" = "%d 会话";
+"telemetry.panes_badge" = "%d 面板";
+"telemetry.refresh.a11y" = "刷新遥测数据";
+
+/* Embedded Browser Extended */
+"browser.dev_ports" = "开发端口";
+"browser.load_failed" = "页面加载失败";
+"browser.empty.title" = "内置开发浏览器";
+"browser.empty.desc" = "输入端口（如 5173）或任意 URL，或点击下方快捷开发端口立即预览。";
+"browser.error.invalid_url" = "无效的网址：%@";
+"browser.error.ticket_failed" = "无法获取预览代理票据：%@";
+"browser.error.proxy_url_failed" = "无法构建守护进程代理地址";
+"browser.error.ticket_rejected" = "获取预览票据失败";
+
+/* Remote Files Extended */
+"files.error.disconnected" = "未连接到 Kore 守护进程";
+"files.error.disconnected_prompt" = "尚未连接到 Kore 守护进程，请先连接主机。";
+"files.error.not_connected" = "尚未连接到 Kore 守护进程";
+"files.error.invalid_endpoint" = "无效的守护进程地址";
+"files.error.invalid_encoding" = "响应数据解码失败";
+"files.error.invalid_response" = "守护进程响应格式无效";
+"files.error.read_roots" = "读取根目录失败";
+"files.error.read_dir" = "读取目录失败";
+"files.error.read_file" = "读取文件失败";
+"files.error.download" = "下载文件失败";
+"files.error.search" = "搜索文件失败";
+"files.error.write_file" = "写入文件失败";
+"files.error.mkdir" = "创建目录失败";
+"files.error.rename" = "重命名失败";
+"files.error.delete" = "删除失败";
+"files.delete.confirm_title" = "确认删除「%@」？";
+"files.delete.permanent" = "永久删除";
+"files.delete.confirm_message" = "此操作会直接删除远端主机上的文件或目录，无法撤销。";
+"files.rename.title" = "重命名";
+"files.rename.placeholder" = "新名称";
+"files.rename.message" = "请输入「%@」的新名称";
+"files.toast.saved" = "文件已保存";
+"files.toast.saved_named" = "已保存 %@";
+"files.toast.save_failed" = "保存失败：%@";
+"files.toast.path_copied" = "已复制路径";
+"files.toast.content_copied" = "已复制文件内容";
+"files.toast.mkdir_ok" = "已创建目录 %@";
+"files.toast.mkdir_failed" = "创建目录失败：%@";
+"files.toast.renamed" = "已重命名为 %@";
+"files.toast.rename_failed" = "重命名失败：%@";
+"files.toast.deleted" = "已删除";
+"files.toast.delete_failed" = "删除失败：%@";
+"files.toast.uploaded_count" = "已上传 %d 个文件";
+"files.toast.upload_failed" = "上传失败：%@";
+"files.toast.downloaded_to" = "已下载到 %@";
+"files.toast.download_failed" = "下载失败：%@";
+"files.dir.loading" = "正在读取目录…";
+"files.dir.empty" = "空目录";
+"files.search.no_matches" = "没有找到匹配「%@」的文件";
+"files.kind.folder" = "文件夹";
+"files.action.open_dir" = "打开目录";
+"files.action.preview" = "预览";
+"files.action.download" = "下载";
+"files.action.download_file" = "下载文件";
+"files.action.copy_path" = "复制路径";
+"files.action.copy_content" = "复制文件内容";
+"files.preview.truncated_notice" = "文件超过 512 KB，当前仅预览前段内容；请点击下载获取完整文件。";
+"files.preview.loading_content" = "正在加载文件内容…";
+"files.preview.loading_short" = "正在读取…";
+"files.preview.loading_image" = "正在加载图片…";
+"files.preview.empty_title" = "选择一个文件以预览、编辑或下载";
+"files.preview.empty_desc" = "支持代码行号、在线保存 (⌘S)、Markdown 渲染与图片缩放预览";
+"files.preview.unsaved_help" = "有未保存的更改";
+"files.preview.source" = "源码";
+"files.preview.rendered" = "渲染";
+"files.preview.binary_title" = "二进制文件（%@）";
+"files.preview.binary_desc" = "暂不支持文本预览，可点击下载查看完整文件。";
+"files.upload.panel_title" = "选择要上传到 %@ 的文件";
+"files.upload.progress" = "正在上传 %@ (%d/%d)…";
+"files.upload.progress_pct" = "正在上传 %@ (%d/%d) · %d%%";
+"files.time.just_now" = "刚刚";
+"files.time.minutes_ago" = "%d 分钟前";
+"files.time.hours_ago" = "%d 小时前";
+"files.time.days_ago" = "%d 天前";
+
+/* Host Editor, Connect Screen & Host Manager */
+"hosts.editor.title_edit" = "编辑主机";
+"hosts.editor.title_add" = "添加远端主机";
+"hosts.editor.subtitle" = "更改将安全保存在本机。";
+"hosts.editor.section_details" = "主机详情";
+"hosts.editor.address" = "地址";
+"hosts.editor.address_a11y" = "主机地址";
+"hosts.editor.name" = "名称";
+"hosts.editor.name_a11y" = "主机名称";
+"hosts.editor.fingerprint" = "证书指纹";
+"hosts.editor.fingerprint_placeholder" = "sha256:…（可选）";
+"hosts.editor.fingerprint_a11y" = "TLS 证书指纹";
+"hosts.editor.fingerprint_help" = "服务器的 SHA-256 证书指纹。留空则在首次连接时提示信任该证书。";
+"hosts.editor.pair_link_help" = "Kore 将兑换该配对链接，并将返回的令牌安全保存至本机配置。";
+"hosts.editor.remove_button" = "删除主机";
+"hosts.editor.remove_ellipsis" = "删除主机…";
+"hosts.editor.remove_confirm_title" = "确定删除「%@」？";
+"hosts.editor.remove_confirm_message" = "删除主机仅移除本机配置和已保存令牌，远端服务器上的会话仍会继续运行。";
+"hosts.editor.auth_method" = "认证方式";
+"hosts.editor.auth_token" = "访问令牌";
+"hosts.editor.auth_pairing_code" = "配对码";
+"hosts.editor.pairing_code_placeholder" = "由 `kore pair` 生成";
+"hosts.editor.token_saved_placeholder" = "已安全保存于本机";
+"hosts.editor.token_input_placeholder" = "输入守护进程 Token";
+"hosts.editor.pairing_code_help" = "输入服务器上 `kore pair` 打印的配对码，Kore 将自动兑换并安全保存令牌。";
+"hosts.editor.token_keep_help" = "留空则继续保留已保存的令牌。";
+"hosts.editor.token_save_help" = "令牌将安全保存在本机受保护配置中。";
+"hosts.connect.tagline" = "多机终端与 Agent 协作工作台";
+"hosts.connect.quick_pair" = "快速配对 (kore://pair)";
+"hosts.connect.scan_qr" = "扫码";
+"hosts.connect.pair_uri_placeholder" = "粘贴 kore://pair?... 配对 URI";
+"hosts.connect.server_url" = "服务器地址 (Server URL)";
+"hosts.connect.server_url_placeholder" = "https://host:8198 或 relay://...";
+"hosts.connect.bearer_token" = "访问令牌 (Bearer Token)";
+"hosts.connect.bearer_token_placeholder" = "输入 Daemon Bearer Token";
+"hosts.connect.hide_token" = "隐藏 Token";
+"hosts.connect.show_token" = "显示 Token";
+"hosts.connect.profile_name" = "配置名称";
+"hosts.connect.profile_name_optional" = "配置名称 (可选)";
+"hosts.connect.profile_name_placeholder" = "例如：主工作站 / GPU 集群";
+"hosts.connect.connecting" = "正在连接…";
+"hosts.connect.saved_servers" = "已保存的服务器";
+"hosts.connect.saved_count" = "%d 个";
+"hosts.connect.edit_profile" = "编辑服务器配置";
+"hosts.connect.delete_profile" = "删除服务器配置";
+"hosts.connect.error_network_token" = "连接失败，请检查网络或 Token";
+"hosts.connect.error_pair_connect" = "配对成功但连接失败";
+"hosts.connect.error_auth" = "连接或鉴权失败，请检查地址与 Bearer Token";
+"hosts.connect.error_pair_empty" = "请输入 kore://pair 配对 URI";
+"hosts.connect.error_pair_invalid" = "配对链接无效：%@";
+"hosts.connect.error_url_empty" = "请输入服务器地址";
+"hosts.connect.error_unreachable" = "无法连接目标服务器";
+"hosts.manager.title" = "主机与配对管理";
+"hosts.manager.add_host" = "添加主机";
+"hosts.manager.pair_placeholder" = "粘贴 kore://pair?... 快速配对新主机";
+"hosts.manager.empty_title" = "尚未保存远程主机";
+"hosts.manager.empty_desc" = "粘贴 kore://pair 链接或点击右上角“添加主机”接入更多机器。";
+"hosts.manager.status_active" = "当前活动";
+"hosts.manager.status_background" = "后台已连";
+
+/* iOS Terminal Fullscreen Menu */
+"ios.terminal.back_home" = "返回首页";
+"ios.terminal.new_agent" = "新建终端 / Agent…";
+"ios.terminal.hide_composer" = "隐藏多行输入";
+"ios.terminal.show_composer" = "打开多行输入";
+
+

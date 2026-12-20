@@ -447,7 +447,7 @@ struct LiveHostTelemetryCard: View {
                     .frame(width: 8, height: 8)
             }
             .frame(width: 16, height: 16)
-            .accessibilityLabel(online ? "在线" : "离线")
+            .accessibilityLabel(online ? ShellL10n.tr("telemetry.online") : ShellL10n.tr("telemetry.offline"))
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -478,7 +478,7 @@ struct LiveHostTelemetryCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .semibold))
-                        Text(isCompact ? "终端" : "新建终端")
+                        Text(isCompact ? ShellL10n.tr("telemetry.terminal_compact") : ShellL10n.tr("overview.new_terminal"))
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(theme.primaryText)
@@ -491,7 +491,7 @@ struct LiveHostTelemetryCard: View {
                 .buttonStyle(.plain)
                 .disabled(!online)
                 .opacity(online ? 1 : 0.45)
-                .accessibilityLabel("在 \(hostLabel) 新建终端")
+                .accessibilityLabel(ShellL10n.tr("overview.new_terminal_on_host", hostLabel))
             }
         }
     }
@@ -515,10 +515,10 @@ struct LiveHostTelemetryCard: View {
 
     private var uptimePillText: String? {
         if let up = metrics?.formattedUptime {
-            return "运行 \(up)"
+            return ShellL10n.tr("telemetry.uptime", up)
         }
         if let cpus = metrics?.cpus, cpus > 0 {
-            return "\(cpus) Cores"
+            return ShellL10n.tr("telemetry.cores", cpus)
         }
         return nil
     }
@@ -564,7 +564,7 @@ struct LiveHostTelemetryCard: View {
                         tint: cpuBarColor(m.cpuPercent)
                     )
                     metricBarRow(
-                        title: "内存",
+                        title: ShellL10n.tr("telemetry.memory"),
                         icon: "memorychip",
                         percent: m.memoryPercent,
                         detail: m.memTotalKB > 0
@@ -573,7 +573,7 @@ struct LiveHostTelemetryCard: View {
                         tint: usageBarColor(m.memoryPercent, normal: Color(koreHex: 0x3B82F6))
                     )
                     metricBarRow(
-                        title: "磁盘",
+                        title: ShellL10n.tr("telemetry.disk"),
                         icon: "internaldrive",
                         percent: m.diskPercent,
                         detail: m.diskTotalKB > 0
@@ -605,23 +605,23 @@ struct LiveHostTelemetryCard: View {
                         tint: cpuBarColor(m.cpuPercent)
                     )
                     metricTile(
-                        title: "内存",
+                        title: ShellL10n.tr("telemetry.memory"),
                         icon: "memorychip",
                         percent: m.memoryPercent,
                         primaryValue: m.memTotalKB > 0 ? String(format: "%.0f%%", m.memoryPercent) : "—",
                         secondaryValue: m.memTotalKB > 0
                             ? "\(KoreTelemetryNodeSysinfo.formatGigabytes(m.memUsedGB)) / \(KoreTelemetryNodeSysinfo.formatGigabytes(m.memTotalGB))"
-                            : "等待采集",
+                            : ShellL10n.tr("telemetry.pending"),
                         tint: usageBarColor(m.memoryPercent, normal: Color(koreHex: 0x3B82F6))
                     )
                     metricTile(
-                        title: "磁盘",
+                        title: ShellL10n.tr("telemetry.disk"),
                         icon: "internaldrive",
                         percent: m.diskPercent,
                         primaryValue: m.diskTotalKB > 0 ? String(format: "%.0f%%", m.diskPercent) : "—",
                         secondaryValue: m.diskTotalKB > 0
                             ? "\(KoreTelemetryNodeSysinfo.formatGigabytes(m.diskUsedGB)) / \(KoreTelemetryNodeSysinfo.formatGigabytes(m.diskTotalGB))"
-                            : "等待采集",
+                            : ShellL10n.tr("telemetry.pending"),
                         tint: usageBarColor(m.diskPercent, normal: Color(koreHex: 0x8B5CF6))
                     )
                     if let gpuAvg = m.gpuAveragePercent {
@@ -640,14 +640,14 @@ struct LiveHostTelemetryCard: View {
             HStack(spacing: 8) {
                 if isLoading {
                     ProgressView().controlSize(.small)
-                    Text("正在采集主机实时遥测 (/api/v2/sysinfo)…")
+                    Text(ShellL10n.tr("telemetry.collecting"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(theme.secondaryText)
                 } else {
                     Image(systemName: online ? "waveform.path.ecg" : "wifi.slash")
                         .font(.system(size: 12))
                         .foregroundStyle(theme.tertiaryText)
-                    Text(online ? "暂未收到遥测数据" : "主机当前离线")
+                    Text(online ? ShellL10n.tr("telemetry.no_data") : ShellL10n.tr("telemetry.host_offline"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -757,8 +757,8 @@ struct LiveHostTelemetryCard: View {
 
     private var footerSection: some View {
         HStack(spacing: 8) {
-            statBadge(icon: "rectangle.stack", text: "\(sessionCount) 会话")
-            statBadge(icon: "uiwindow.split.2x1", text: "\(paneCount) 面板")
+            statBadge(icon: "rectangle.stack", text: ShellL10n.tr("telemetry.sessions_badge", sessionCount))
+            statBadge(icon: "uiwindow.split.2x1", text: ShellL10n.tr("telemetry.panes_badge", paneCount))
 
             if isCompact, let uptimePillText {
                 statBadge(icon: "clock", text: uptimePillText)
@@ -785,7 +785,7 @@ struct LiveHostTelemetryCard: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isLoading)
-                .accessibilityLabel("刷新遥测数据")
+                .accessibilityLabel(ShellL10n.tr("telemetry.refresh.a11y"))
             }
         }
     }
@@ -850,7 +850,7 @@ struct LiveWorkspaceTelemetryCard: View {
         if let friendly = model.friendlyHostLabel(for: nil), !friendly.isEmpty { return friendly }
         if let active = model.activeHost { return active.label }
         if let host = model.host?.hostname, !host.isEmpty { return host }
-        return "当前主机"
+        return ShellL10n.tr("overview.current_host")
     }
 
     private var transportBadge: String {

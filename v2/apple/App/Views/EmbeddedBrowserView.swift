@@ -255,6 +255,7 @@ struct EmbeddedBrowserView: View {
     @State private var loadingTicket: Bool = false
     @State private var discoveredPorts: [KoreBrowserPortInfo] = []
     @State private var containerWidth: CGFloat = 900
+    @State private var lastReportedURL: String? = nil
     @FocusState private var addressFocused: Bool
 
     private var compactProxyLabel: Bool { containerWidth < 580 }
@@ -343,8 +344,10 @@ struct EmbeddedBrowserView: View {
             controller.tlsPin = activeEndpoint?.tlsPin
             useDaemonProxy = isRemoteDaemon
             if !initialURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let normalizedInit = Self.normalizeTargetURL(initialURL)
+                lastReportedURL = normalizedInit
                 addressText = initialURL
-                navigate(to: initialURL)
+                navigate(to: initialURL, reportChange: false)
             }
         }
         .task(id: model.activeHostID) {
@@ -361,7 +364,10 @@ struct EmbeddedBrowserView: View {
             if !newURL.contains("/api/v2/wview/") {
                 addressText = newURL
                 activeDisplayURL = newURL
-                onURLChanged?(newURL)
+                if lastReportedURL != newURL {
+                    lastReportedURL = newURL
+                    onURLChanged?(newURL)
+                }
             }
         }
     }
@@ -565,7 +571,7 @@ struct EmbeddedBrowserView: View {
                     Image(systemName: "bolt.horizontal.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                    Text("开发端口")
+                    Text(ShellL10n.tr("browser.dev_ports"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -655,7 +661,7 @@ struct EmbeddedBrowserView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(.red)
             VStack(alignment: .leading, spacing: 2) {
-                Text("页面加载失败")
+                Text(ShellL10n.tr("browser.load_failed"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
                 Text(message)
@@ -675,7 +681,7 @@ struct EmbeddedBrowserView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .semibold))
-                    Text("重试")
+                    Text(ShellL10n.tr("common.retry"))
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(Color.white)
@@ -703,10 +709,10 @@ struct EmbeddedBrowserView: View {
             Image(systemName: "globe")
                 .font(.system(size: 38, weight: .light))
                 .foregroundStyle(Color.accentColor.opacity(0.75))
-            Text("内置开发浏览器")
+            Text(ShellL10n.tr("browser.empty.title"))
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(theme.primaryText)
-            Text("输入端口（如 5173）或任意 URL，或点击下方快捷开发端口立即预览。")
+            Text(ShellL10n.tr("browser.empty.desc"))
                 .font(.system(size: 12))
                 .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
@@ -736,15 +742,19 @@ struct EmbeddedBrowserView: View {
 
     // MARK: - Navigation & Daemon Proxy Integration
 
-    private func navigate(to rawInput: String) {
+    private func navigate(to rawInput: String, reportChange: Bool = true) {
         let normalized = Self.normalizeTargetURL(rawInput)
         guard !normalized.isEmpty else { return }
         addressText = normalized
         activeDisplayURL = normalized
         addressFocused = false
+        if reportChange, lastReportedURL != normalized {
+            lastReportedURL = normalized
+            onURLChanged?(normalized)
+        }
 
         guard let targetURL = URL(string: normalized) else {
-            controller.loadError = "无效的网址：\(normalized)"
+            controller.loadError = ShellL10n.tr("browser.error.invalid_url", normalized)
             return
         }
 
@@ -768,13 +778,13 @@ struct EmbeddedBrowserView: View {
                 ticket = try await fetchWviewTicket(endpoint: endpoint)
                 wviewTicket = ticket
             } catch {
-                controller.loadError = "无法获取预览代理票据：\(error.localizedDescription)"
+                controller.loadError = ShellL10n.tr("browser.error.ticket_failed", error.localizedDescription)
                 return
             }
         }
 
         guard let proxied = Self.buildWviewProxyURL(endpoint: endpoint, ticket: ticket, target: targetURL) else {
-            controller.loadError = "无法构建守护进程代理地址"
+            controller.loadError = ShellL10n.tr("browser.error.proxy_url_failed")
             return
         }
         controller.load(url: proxied)
@@ -792,7 +802,7 @@ struct EmbeddedBrowserView: View {
         let data = try await client.send(path: "/api/v2/wview-ticket")
         let resp = try JSONDecoder().decode(Resp.self, from: data)
         guard resp.ok, let ticket = resp.ticket, !ticket.isEmpty else {
-            throw KoreAPIError.rejected(message: resp.error ?? "获取预览票据失败")
+            throw KoreAPIError.rejected(message: resp.error ?? ShellL10n.trSync("browser.error.ticket_rejected"))
         }
         return ticket
     }

@@ -552,7 +552,7 @@ private struct MinimizedFloatingDockTray: View {
                 .buttonStyle(.plain)
                 .koreGlassSurface(.interactive(), in: Capsule())
                 .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
-                .help("恢复 \(title)")
+                .help(ShellL10n.tr("pane.restore_floating", title))
             }
 
             Button {
@@ -567,7 +567,7 @@ private struct MinimizedFloatingDockTray: View {
             .buttonStyle(.plain)
             .koreGlassSurface(.interactive(), in: Circle())
             .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
-            .help("新建浮动面板")
+            .help(ShellL10n.tr("pane.new_floating"))
         }
     }
 }

@@ -45,36 +45,36 @@ struct HostEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(isEditing ? "编辑主机" : "添加远端主机").font(.system(size: 13, weight: .semibold))
-                Text("更改将安全保存在本机。").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(isEditing ? ShellL10n.tr("hosts.editor.title_edit") : ShellL10n.tr("hosts.editor.title_add")).font(.system(size: 13, weight: .semibold))
+                Text(ShellL10n.tr("hosts.editor.subtitle")).font(.system(size: 11)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 6)
             Form {
-                Section("主机详情") {
-                    TextField("地址", text: $draft.address, prompt: Text("https://host:8198, ssh://me@host, relay://…, unix://…, kore://pair…"))
+                Section(ShellL10n.tr("hosts.editor.section_details")) {
+                    TextField(ShellL10n.tr("hosts.editor.address"), text: $draft.address, prompt: Text("https://host:8198, ssh://me@host, relay://…, unix://…, kore://pair…"))
                         .focused($focus, equals: .address)
-                        .accessibilityLabel("主机地址")
-                    TextField("名称", text: $draft.name, prompt: Text(namePlaceholder))
+                        .accessibilityLabel(ShellL10n.tr("hosts.editor.address_a11y"))
+                    TextField(ShellL10n.tr("hosts.editor.name"), text: $draft.name, prompt: Text(namePlaceholder))
                         .focused($focus, equals: .name)
-                        .accessibilityLabel("主机名称")
+                        .accessibilityLabel(ShellL10n.tr("hosts.editor.name_a11y"))
                 }
                 if !draft.isPairingLink {
                     credentialSection
                 }
                 if draft.showsFingerprint {
                     Section {
-                        TextField("证书指纹", text: $draft.fingerprint, prompt: Text("sha256:…（可选）"))
+                        TextField(ShellL10n.tr("hosts.editor.fingerprint"), text: $draft.fingerprint, prompt: Text(ShellL10n.tr("hosts.editor.fingerprint_placeholder")))
                             .font(.system(size: 12, design: .monospaced))
                             .focused($focus, equals: .fingerprint)
-                            .accessibilityLabel("TLS 证书指纹")
+                            .accessibilityLabel(ShellL10n.tr("hosts.editor.fingerprint_a11y"))
                     } footer: {
-                        Text("服务器的 SHA-256 证书指纹。留空则在首次连接时提示信任该证书。")
+                        Text(ShellL10n.tr("hosts.editor.fingerprint_help"))
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
                 if draft.isPairingLink {
                     Section {
-                        Text("Kore 将兑换该配对链接，并将返回的令牌安全保存至系统钥匙串。")
+                        Text(ShellL10n.tr("hosts.editor.pair_link_help"))
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
@@ -96,39 +96,39 @@ struct HostEditorSheet: View {
         .onAppear { focus = draft.address.isEmpty ? .address : (isEditing ? .name : .token) }
         .onChange(of: draft) { _, _ in problem = nil }
         .alert(removeTitle, isPresented: $confirmRemove) {
-            Button("取消", role: .cancel) {}
-            Button("删除主机", role: .destructive) {
+            Button(ShellL10n.tr("common.cancel"), role: .cancel) {}
+            Button(ShellL10n.tr("hosts.editor.remove_button"), role: .destructive) {
                 if let id = draft.editingID { model.removeHost(id) }
                 dismiss()
             }
         } message: {
-            Text("删除主机仅移除本机配置和钥匙串令牌，远端服务器上的会话仍会继续运行。")
+            Text(ShellL10n.tr("hosts.editor.remove_confirm_message"))
         }
     }
 
     @ViewBuilder private var credentialSection: some View {
         Section {
             if draft.canUsePairingCode {
-                Picker("认证方式", selection: $draft.credential) {
-                    Text("访问令牌").tag(KoreHostDraft.Credential.token)
-                    Text("配对码").tag(KoreHostDraft.Credential.pairingCode)
+                Picker(ShellL10n.tr("hosts.editor.auth_method"), selection: $draft.credential) {
+                    Text(ShellL10n.tr("hosts.editor.auth_token")).tag(KoreHostDraft.Credential.token)
+                    Text(ShellL10n.tr("hosts.editor.auth_pairing_code")).tag(KoreHostDraft.Credential.pairingCode)
                 }
                 .pickerStyle(.segmented)
             }
             if usesCode {
-                TextField("配对码", text: $draft.pairingCode, prompt: Text("由 `kore pair` 生成"))
+                TextField(ShellL10n.tr("hosts.editor.auth_pairing_code"), text: $draft.pairingCode, prompt: Text(ShellL10n.tr("hosts.editor.pairing_code_placeholder")))
                     .font(.system(size: 12, design: .monospaced))
                     .focused($focus, equals: .code)
             } else {
-                SecureField("访问令牌", text: $draft.token,
-                            prompt: Text(draft.hasSavedToken ? "已保存于钥匙串" : "输入守护进程 Token"))
+                SecureField(ShellL10n.tr("hosts.editor.auth_token"), text: $draft.token,
+                            prompt: Text(draft.hasSavedToken ? ShellL10n.tr("hosts.editor.token_saved_placeholder") : ShellL10n.tr("hosts.editor.token_input_placeholder")))
                     .focused($focus, equals: .token)
-                    .accessibilityLabel("访问令牌")
+                    .accessibilityLabel(ShellL10n.tr("hosts.editor.auth_token"))
             }
         } footer: {
             Text(usesCode
-                 ? "输入服务器上 `kore pair` 打印的配对码，Kore 将自动兑换并保存令牌到钥匙串。"
-                 : (isEditing ? "留空则继续保留已保存的令牌。" : "令牌将安全保存在系统钥匙串中。"))
+                 ? ShellL10n.tr("hosts.editor.pairing_code_help")
+                 : (isEditing ? ShellL10n.tr("hosts.editor.token_keep_help") : ShellL10n.tr("hosts.editor.token_save_help")))
                 .font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
@@ -136,12 +136,12 @@ struct HostEditorSheet: View {
     private var buttons: some View {
         HStack(spacing: 8) {
             if isEditing {
-                Button("删除主机…") { confirmRemove = true }
+                Button(ShellL10n.tr("hosts.editor.remove_ellipsis")) { confirmRemove = true }
                     .disabled(working)
             }
             Spacer()
             if working { ProgressView().controlSize(.small) }
-            Button("取消", role: .cancel) { dismiss() }
+            Button(ShellL10n.tr("common.cancel"), role: .cancel) { dismiss() }
                 .keyboardShortcut(.cancelAction)
             Button(primaryTitle) { Task { await submit() } }
                 .keyboardShortcut(.defaultAction)
@@ -152,18 +152,18 @@ struct HostEditorSheet: View {
     }
 
     private var primaryTitle: String {
-        if draft.isPairingLink || usesCode { return "配对" }
-        return isEditing ? "保存" : "连接"
+        if draft.isPairingLink || usesCode { return ShellL10n.tr("common.pair") }
+        return isEditing ? ShellL10n.tr("common.save") : ShellL10n.tr("common.connect")
     }
 
     private var namePlaceholder: String {
         if case .success(let address) = draft.classified { return address.suggestedName }
-        return "主机名称"
+        return ShellL10n.tr("hosts.editor.name_a11y")
     }
 
     private var removeTitle: String {
         let name = draft.editingID.flatMap { model.host(id: $0)?.label } ?? draft.name
-        return "确定删除「\(name)」？"
+        return ShellL10n.tr("hosts.editor.remove_confirm_title", name)
     }
 
     private func submit() async {
@@ -458,12 +458,12 @@ struct ConnectEmptyState: View {
     private func connectingCard(hostID: String) -> some View {
         VStack(spacing: 14) {
             KoreLogoMark(size: 44)
-            Text("正在连接到 \(model.host(id: hostID)?.label ?? "主机")…")
+            Text(ShellL10n.tr("connect.connecting", model.host(id: hostID)?.label ?? ShellL10n.tr("connect.default_host")))
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(theme.primaryText)
             ProgressView()
                 .controlSize(.regular)
-            Button("取消") {
+            Button(ShellL10n.tr("connect.cancel")) {
                 model.disconnect(host: hostID)
             }
             .koreGlassButton()
@@ -487,7 +487,7 @@ struct ConnectEmptyState: View {
                     Text("Kore")
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(theme.primaryText)
-                    Text("多机终端与 Agent 协作工作台")
+                    Text(ShellL10n.tr("hosts.connect.tagline"))
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -530,13 +530,13 @@ struct ConnectEmptyState: View {
                     Image(systemName: "link")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                    Text("快速配对 (kore://pair)")
+                    Text(ShellL10n.tr("hosts.connect.quick_pair"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                 }
 
                 HStack(spacing: 8) {
-                    TextField("粘贴 kore://pair?... 配对 URI", text: $pairURI)
+                    TextField(ShellL10n.tr("hosts.connect.pair_uri_placeholder"), text: $pairURI)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12, design: .monospaced))
                         .padding(.horizontal, 10)
@@ -553,7 +553,7 @@ struct ConnectEmptyState: View {
                     Button {
                         Task { await submitPair() }
                     } label: {
-                        Text("配对")
+                        Text(ShellL10n.tr("common.pair"))
                             .font(.system(size: 12, weight: .medium))
                             .padding(.horizontal, 10)
                             .frame(height: 32)
@@ -575,7 +575,7 @@ struct ConnectEmptyState: View {
             // Manual Connection Form
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("服务器地址 (Server URL)")
+                    Text(ShellL10n.tr("hosts.connect.server_url"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                     TextField("http:// / https:// / ssh:// / mosh:// / relay://", text: $serverURL)
@@ -589,15 +589,15 @@ struct ConnectEmptyState: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("访问令牌 (Bearer Token)")
+                    Text(ShellL10n.tr("hosts.connect.bearer_token"))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                     HStack(spacing: 6) {
                         Group {
                             if showToken {
-                                TextField("输入 Daemon Bearer Token", text: $token)
+                                TextField(ShellL10n.tr("hosts.connect.bearer_token_placeholder"), text: $token)
                             } else {
-                                SecureField("输入 Daemon Bearer Token", text: $token)
+                                SecureField(ShellL10n.tr("hosts.connect.bearer_token_placeholder"), text: $token)
                             }
                         }
                         .textFieldStyle(.plain)
@@ -614,7 +614,7 @@ struct ConnectEmptyState: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help(showToken ? "隐藏 Token" : "显示 Token")
+                        .help(showToken ? ShellL10n.tr("hosts.connect.hide_token") : ShellL10n.tr("hosts.connect.show_token"))
                     }
                     .padding(.leading, 11)
                     .padding(.trailing, 6)
@@ -625,14 +625,14 @@ struct ConnectEmptyState: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 4) {
-                        Text("配置名称")
+                        Text(ShellL10n.tr("hosts.connect.profile_name"))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(theme.secondaryText)
-                        Text("(可选)")
+                        Text(ShellL10n.tr("common.optional"))
                             .font(.system(size: 11))
                             .foregroundStyle(theme.tertiaryText)
                     }
-                    TextField("例如：主工作站 / GPU 集群", text: $profileName)
+                    TextField(ShellL10n.tr("hosts.connect.profile_name_placeholder"), text: $profileName)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
                         .padding(.horizontal, 11)
@@ -648,9 +648,9 @@ struct ConnectEmptyState: View {
                     HStack(spacing: 6) {
                         if busy {
                             ProgressView().controlSize(.small)
-                            Text("正在连接…")
+                            Text(ShellL10n.tr("hosts.connect.connecting"))
                         } else {
-                            Text("连接并保存")
+                            Text(ShellL10n.tr("sidebar.server.connect_save"))
                             Image(systemName: "arrow.right")
                                 .font(.system(size: 12, weight: .semibold))
                         }
@@ -675,11 +675,11 @@ struct ConnectEmptyState: View {
     private var savedHostsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("已保存的服务器")
+                Text(ShellL10n.tr("hosts.connect.saved_servers"))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(theme.secondaryText)
                 Spacer()
-                Text("\(sortedHosts.count) 个")
+                Text(ShellL10n.tr("hosts.connect.saved_count", sortedHosts.count))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.tertiaryText)
             }
@@ -741,7 +741,7 @@ struct ConnectEmptyState: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("编辑服务器配置")
+                        .help(ShellL10n.tr("hosts.connect.edit_profile"))
 
                         Button {
                             shell.hostToRemove = profile
@@ -753,7 +753,7 @@ struct ConnectEmptyState: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("删除服务器配置")
+                        .help(ShellL10n.tr("hosts.connect.delete_profile"))
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -845,7 +845,7 @@ struct HostsManagerSheet: View {
                     Image(systemName: "server.rack")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                    Text("主机与配对管理")
+                    Text(ShellL10n.tr("hosts.manager.title"))
                         .font(.system(size: 15, weight: .semibold))
                 }
                 Spacer()
@@ -853,7 +853,7 @@ struct HostsManagerSheet: View {
                     dismiss()
                     shell.addHost()
                 } label: {
-                    Label("添加主机", systemImage: "plus")
+                    Label(ShellL10n.tr("hosts.manager.add_host"), systemImage: "plus")
                         .font(.system(size: 12, weight: .medium))
                 }
                 .koreGlassButton(prominent: true)
@@ -873,11 +873,11 @@ struct HostsManagerSheet: View {
                 Image(systemName: "link")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.accentColor)
-                TextField("粘贴 kore://pair?... 快速配对新主机", text: $pairInput)
+                TextField(ShellL10n.tr("hosts.manager.pair_placeholder"), text: $pairInput)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
                     .onSubmit { Task { await redeemPair() } }
-                Button(pairing ? "配对中…" : "配对") {
+                Button(pairing ? ShellL10n.tr("common.pairing") : ShellL10n.tr("common.pair")) {
                     Task { await redeemPair() }
                 }
                 .koreGlassButton()
@@ -904,9 +904,9 @@ struct HostsManagerSheet: View {
                             Image(systemName: "network")
                                 .font(.system(size: 26, weight: .light))
                                 .foregroundStyle(.secondary)
-                            Text("尚未保存远程主机")
+                            Text(ShellL10n.tr("hosts.manager.empty_title"))
                                 .font(.system(size: 13, weight: .medium))
-                            Text("粘贴 kore://pair 链接或点击右上角“添加主机”接入更多机器。")
+                            Text(ShellL10n.tr("hosts.manager.empty_desc"))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -942,14 +942,14 @@ struct HostsManagerSheet: View {
                         .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                     if isActive {
-                        Text("当前活动")
+                        Text(ShellL10n.tr("hosts.manager.status_active"))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.green)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.green.opacity(0.14), in: Capsule())
                     } else if isPooled {
-                        Text("后台已连")
+                        Text(ShellL10n.tr("hosts.manager.status_background"))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
@@ -974,11 +974,11 @@ struct HostsManagerSheet: View {
             if isConnecting {
                 ProgressView().controlSize(.small)
             } else if isActive {
-                Button("断开") { model.disconnect(host: profile.id) }
+                Button(ShellL10n.tr("common.disconnect")) { model.disconnect(host: profile.id) }
                     .koreGlassButton()
                     .controlSize(.small)
             } else {
-                Button("连接") {
+                Button(ShellL10n.tr("common.connect")) {
                     Task {
                         await model.connect(toHost: profile.id)
                         if model.connected { dismiss() }
@@ -997,7 +997,7 @@ struct HostsManagerSheet: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
-            .help("编辑")
+            .help(ShellL10n.tr("common.edit"))
 
             Button {
                 shell.hostToRemove = profile
@@ -1007,7 +1007,7 @@ struct HostsManagerSheet: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
-            .help("移除")
+            .help(ShellL10n.tr("common.remove"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)

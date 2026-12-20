@@ -91,13 +91,13 @@ actor KoreRemoteFSClient {
         var errorDescription: String? {
             switch self {
             case .disconnected:
-                return "未连接到 Kore 守护进程"
+                return ShellL10n.trSync("files.error.disconnected")
             case .invalidEndpoint:
-                return "无效的守护进程地址"
+                return ShellL10n.trSync("files.error.invalid_endpoint")
             case .server(let msg):
                 return msg
             case .invalidEncoding:
-                return "响应数据解码失败"
+                return ShellL10n.trSync("files.error.invalid_encoding")
             }
         }
     }
@@ -153,7 +153,7 @@ actor KoreRemoteFSClient {
         } catch let err as KoreAPIError {
             switch err {
             case .invalidResponse:
-                throw ClientError.server("守护进程响应格式无效")
+                throw ClientError.server(ShellL10n.trSync("files.error.invalid_response"))
             case .server(_, let message), .rejected(let message):
                 throw ClientError.server(message)
             }
@@ -170,7 +170,7 @@ actor KoreRemoteFSClient {
         let qs = Self.buildQuery([("node_ip", nodeIP)])
         let path = qs.isEmpty ? "/api/v2/fs/roots" : "/api/v2/fs/roots?\(qs)"
         let resp: Resp = try await sendJSON(path: path)
-        guard resp.ok else { throw ClientError.server(resp.error ?? "读取根目录失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.read_roots")) }
         return resp.roots ?? []
     }
 
@@ -196,7 +196,7 @@ actor KoreRemoteFSClient {
         }
         let qs = Self.buildQuery(pairs)
         let resp: Resp = try await sendJSON(path: "/api/v2/fs/list?\(qs)")
-        guard resp.ok else { throw ClientError.server(resp.error ?? "读取目录失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.read_dir")) }
         return (resp.path ?? targetPath, resp.entries ?? [], resp.truncated ?? false)
     }
 
@@ -215,7 +215,7 @@ actor KoreRemoteFSClient {
         }
         let qs = Self.buildQuery([("node_ip", nodeIP), ("path", filePath)])
         let resp: Resp = try await sendJSON(path: "/api/v2/fs/read?\(qs)")
-        guard resp.ok else { throw ClientError.server(resp.error ?? "读取文件失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.read_file")) }
         return KoreRemoteFilePreview(
             path: resp.path ?? filePath,
             content: resp.content ?? resp.text ?? "",
@@ -252,7 +252,7 @@ actor KoreRemoteFSClient {
                 ("len", String(Self.readbChunkSize))
             ])
             let resp: Resp = try await sendJSON(path: "/api/v2/fs/readb?\(qs)")
-            guard resp.ok else { throw ClientError.server(resp.error ?? "下载文件失败") }
+            guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.download")) }
             if let b64 = resp.data, !b64.isEmpty {
                 guard let chunk = Data(base64Encoded: b64) else {
                     throw ClientError.invalidEncoding
@@ -285,7 +285,7 @@ actor KoreRemoteFSClient {
             ("limit", String(limit))
         ])
         let resp: Resp = try await sendJSON(path: "/api/v2/fs/search?\(qs)")
-        guard resp.ok else { throw ClientError.server(resp.error ?? "搜索文件失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.search")) }
         return resp.items ?? []
     }
 
@@ -312,7 +312,7 @@ actor KoreRemoteFSClient {
             ]
             if !nodeIP.isEmpty { body["node_ip"] = nodeIP }
             let resp: Resp = try await sendJSON(path: "/api/v2/fs/upload", method: "POST", body: body)
-            guard resp.ok else { throw ClientError.server(resp.error ?? "写入文件失败") }
+            guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.write_file")) }
             offset = end
             onProgress?(min(1.0, Double(offset) / Double(total)))
         } while offset < data.count
@@ -327,7 +327,7 @@ actor KoreRemoteFSClient {
         var body: [String: Any] = ["path": remotePath]
         if !nodeIP.isEmpty { body["node_ip"] = nodeIP }
         let resp: Resp = try await sendJSON(path: "/api/v2/fs/mkdir", method: "POST", body: body)
-        guard resp.ok else { throw ClientError.server(resp.error ?? "创建目录失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.mkdir")) }
     }
 
     // POST /api/v2/fs/rename
@@ -339,7 +339,7 @@ actor KoreRemoteFSClient {
         var body: [String: Any] = ["path": sourcePath, "dst": destinationPath]
         if !nodeIP.isEmpty { body["node_ip"] = nodeIP }
         let resp: Resp = try await sendJSON(path: "/api/v2/fs/rename", method: "POST", body: body)
-        guard resp.ok else { throw ClientError.server(resp.error ?? "重命名失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.rename")) }
     }
 
     // POST /api/v2/fs/delete
@@ -351,7 +351,7 @@ actor KoreRemoteFSClient {
         var body: [String: Any] = ["path": remotePath]
         if !nodeIP.isEmpty { body["node_ip"] = nodeIP }
         let resp: Resp = try await sendJSON(path: "/api/v2/fs/delete", method: "POST", body: body)
-        guard resp.ok else { throw ClientError.server(resp.error ?? "删除失败") }
+        guard resp.ok else { throw ClientError.server(resp.error ?? ShellL10n.trSync("files.error.delete")) }
     }
 }
 
@@ -422,6 +422,7 @@ struct RemoteFilesView: View {
 
     @State private var compactShowingPreview = false
     @State private var containerWidth: CGFloat = 900
+    @State private var lastReportedPath: String? = nil
 
     #if os(iOS)
     @State private var showFileImporter = false
@@ -551,7 +552,9 @@ struct RemoteFilesView: View {
             if w > 0 { containerWidth = w }
         }
         .onAppear {
-            currentPath = initialPath.isEmpty ? "~" : initialPath
+            let startPath = initialPath.isEmpty ? "~" : initialPath
+            currentPath = startPath
+            lastReportedPath = startPath
             bootstrapClientAndLoad()
         }
         .onDisappear {
@@ -579,34 +582,34 @@ struct RemoteFilesView: View {
             scheduleRemoteSearch(newValue)
         }
         .confirmationDialog(
-            "确认删除「\(deleteCandidateName)」？",
+            ShellL10n.tr("files.delete.confirm_title", deleteCandidateName),
             isPresented: Binding(
                 get: { deleteCandidatePath != nil },
                 set: { if !$0 { deleteCandidatePath = nil } }
             ),
             titleVisibility: .visible
         ) {
-            Button("永久删除", role: .destructive) {
+            Button(ShellL10n.tr("files.delete.permanent"), role: .destructive) {
                 if let path = deleteCandidatePath {
                     deleteCandidatePath = nil
                     Task { await deleteEntry(at: path) }
                 }
             }
-            Button("取消", role: .cancel) {
+            Button(ShellL10n.tr("common.cancel"), role: .cancel) {
                 deleteCandidatePath = nil
             }
         } message: {
-            Text("此操作会直接删除远端主机上的文件或目录，无法撤销。")
+            Text(ShellL10n.tr("files.delete.confirm_message"))
         }
         .alert(
-            "重命名",
+            ShellL10n.tr("files.rename.title"),
             isPresented: Binding(
                 get: { renameTarget != nil },
                 set: { if !$0 { renameTarget = nil } }
             )
         ) {
-            TextField("新名称", text: $renameInput)
-            Button("确定") {
+            TextField(ShellL10n.tr("files.rename.placeholder"), text: $renameInput)
+            Button(ShellL10n.tr("common.ok")) {
                 if let target = renameTarget {
                     let nextName = renameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     renameTarget = nil
@@ -615,9 +618,9 @@ struct RemoteFilesView: View {
                     }
                 }
             }
-            Button("取消", role: .cancel) { renameTarget = nil }
+            Button(ShellL10n.tr("common.cancel"), role: .cancel) { renameTarget = nil }
         } message: {
-            Text("请输入「\(renameTarget?.name ?? "")」的新名称")
+            Text(ShellL10n.tr("files.rename.message", renameTarget?.name ?? ""))
         }
         #if os(iOS)
         .fileImporter(
@@ -640,9 +643,9 @@ struct RemoteFilesView: View {
         ) { result in
             switch result {
             case .success:
-                showToast("文件已保存")
+                showToast(ShellL10n.tr("files.toast.saved"))
             case .failure(let error):
-                showToast("保存失败：\(error.localizedDescription)", isError: true)
+                showToast(ShellL10n.tr("files.toast.save_failed", error.localizedDescription), isError: true)
             }
         }
         #endif
@@ -667,7 +670,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .help("显示工作区栏")
+                    .help(ShellL10n.tr("files.sidebar.show"))
                 }
 
                 if isSinglePaneLayout && compactShowingPreview {
@@ -679,7 +682,7 @@ struct RemoteFilesView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 12, weight: .semibold))
-                            Text("文件列表")
+                            Text(ShellL10n.tr("files.back_to_list"))
                                 .font(.system(size: 12.5, weight: .medium))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -704,7 +707,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .help("返回上级目录")
+                    .help(ShellL10n.tr("files.parent_dir.help"))
 
                     // Roots menu if multiple roots available
                     if !roots.isEmpty {
@@ -721,7 +724,7 @@ struct RemoteFilesView: View {
                                 Image(systemName: "folder.badge.gearshape")
                                     .font(.system(size: 11.5, weight: .semibold))
                                 if !isNarrowToolbar {
-                                    Text("根目录")
+                                    Text(ShellL10n.tr("files.roots.title"))
                                         .font(.system(size: 12, weight: .medium))
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
@@ -734,7 +737,7 @@ struct RemoteFilesView: View {
                             .contentShape(Capsule())
                         }
                         .menuStyle(.borderlessButton)
-                        .help("切换根目录")
+                        .help(ShellL10n.tr("files.roots.help"))
                     }
                 }
 
@@ -810,7 +813,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(showHidden ? Color.accentColor : theme.secondaryText)
-                    .help(showHidden ? "隐藏点文件" : "显示隐藏文件")
+                    .help(showHidden ? ShellL10n.tr("files.hidden.hide") : ShellL10n.tr("files.hidden.show"))
 
                     Button {
                         Task { await loadDirectory(currentPath) }
@@ -828,7 +831,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .help("刷新目录")
+                    .help(ShellL10n.tr("files.refresh.help"))
 
                     Button {
                         newFolderName = ""
@@ -842,7 +845,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .help("新建文件夹")
+                    .help(ShellL10n.tr("files.mkdir.title"))
                     .popover(isPresented: $showMkdirPopover, arrowEdge: .bottom) {
                         mkdirPopoverContent
                     }
@@ -858,7 +861,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .help("上传文件到当前目录")
+                    .help(ShellL10n.tr("files.upload.help"))
 
                     if let onOpenTerminalAtPath, !showSecondaryToolbarRow {
                         Button {
@@ -868,7 +871,7 @@ struct RemoteFilesView: View {
                                 Image(systemName: "terminal.fill")
                                     .font(.system(size: 11.5, weight: .semibold))
                                 if !isNarrowToolbar {
-                                    Text("在此打开终端")
+                                    Text(ShellL10n.tr("files.open_terminal"))
                                         .font(.system(size: 12, weight: .semibold))
                                         .lineLimit(1)
                                         .fixedSize(horizontal: true, vertical: false)
@@ -881,7 +884,7 @@ struct RemoteFilesView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("在 \(currentPath) 打开新终端")
+                        .help(ShellL10n.tr("files.open_terminal.help", currentPath))
                     }
 
                     if let onClose {
@@ -894,7 +897,7 @@ struct RemoteFilesView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(theme.secondaryText)
-                        .help("关闭文件浏览器")
+                        .help(ShellL10n.tr("files.close.help"))
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -910,7 +913,7 @@ struct RemoteFilesView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "terminal.fill")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("在此打开终端")
+                                Text(ShellL10n.tr("files.open_terminal"))
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -922,7 +925,7 @@ struct RemoteFilesView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("在 \(currentPath) 打开新终端")
+                        .help(ShellL10n.tr("files.open_terminal.help", currentPath))
                     }
                 }
             }
@@ -934,7 +937,7 @@ struct RemoteFilesView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(theme.tertiaryText)
-            TextField("搜索文件…", text: $searchQuery)
+            TextField(ShellL10n.tr("files.search.placeholder"), text: $searchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(theme.primaryText)
@@ -968,7 +971,7 @@ struct RemoteFilesView: View {
                 Image(systemName: "folder.badge.plus")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.accent)
-                Text("新建文件夹")
+                Text(ShellL10n.tr("files.mkdir.title"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
             }
@@ -978,7 +981,7 @@ struct RemoteFilesView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
-            TextField("文件夹名称", text: $newFolderName)
+            TextField(ShellL10n.tr("files.mkdir.placeholder"), text: $newFolderName)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12.5))
                 .onSubmit {
@@ -987,7 +990,7 @@ struct RemoteFilesView: View {
 
             HStack {
                 Spacer()
-                Button("取消") {
+                Button(ShellL10n.tr("files.mkdir.cancel")) {
                     showMkdirPopover = false
                 }
                 .koreGlassButton()
@@ -998,7 +1001,7 @@ struct RemoteFilesView: View {
                     if creatingFolder {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text("创建")
+                        Text(ShellL10n.tr("files.mkdir.create"))
                     }
                 }
                 .koreGlassButton(tint: theme.accent, prominent: true)
@@ -1044,12 +1047,12 @@ struct RemoteFilesView: View {
         VStack(spacing: 0) {
             // Sub-header status bar
             HStack(spacing: 6) {
-                Text(searchQuery.trimmingCharacters(in: .whitespaces).isEmpty ? "目录内容" : "搜索结果")
+                Text(searchQuery.trimmingCharacters(in: .whitespaces).isEmpty ? ShellL10n.tr("files.list.header") : ShellL10n.tr("files.search.header"))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
                 Spacer()
                 let count = searchQuery.trimmingCharacters(in: .whitespaces).isEmpty ? entries.count : searchHits.count
-                Text("\(count) 项\(dirTruncated ? "（已截断）" : "")")
+                Text(dirTruncated ? ShellL10n.tr("files.items_count_truncated", count) : ShellL10n.tr("files.items_count", count))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(theme.tertiaryText)
             }
@@ -1067,7 +1070,7 @@ struct RemoteFilesView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondaryText)
                         .multilineTextAlignment(.center)
-                    Button("重试") {
+                    Button(ShellL10n.tr("common.retry")) {
                         Task { await loadDirectory(currentPath) }
                     }
                     .koreGlassButton(tint: theme.accent, prominent: true)
@@ -1077,7 +1080,7 @@ struct RemoteFilesView: View {
             } else if loadingDir && entries.isEmpty {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("正在读取目录…")
+                    Text(ShellL10n.tr("files.dir.loading"))
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -1089,7 +1092,7 @@ struct RemoteFilesView: View {
                     Image(systemName: "folder")
                         .font(.system(size: 28))
                         .foregroundStyle(theme.tertiaryText.opacity(0.6))
-                    Text("空目录")
+                    Text(ShellL10n.tr("files.dir.empty"))
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -1108,13 +1111,13 @@ struct RemoteFilesView: View {
                                     deleteCandidateName = entry.name
                                     deleteCandidatePath = fullPath
                                 } label: {
-                                    Label("删除", systemImage: "trash")
+                                    Label(ShellL10n.tr("common.delete"), systemImage: "trash")
                                 }
                                 if !entry.isDirectory {
                                     Button {
                                         Task { await downloadAndSaveFile(path: fullPath) }
                                     } label: {
-                                        Label("下载", systemImage: "arrow.down.circle")
+                                        Label(ShellL10n.tr("files.action.download"), systemImage: "arrow.down.circle")
                                     }
                                     .tint(.blue)
                                 }
@@ -1122,9 +1125,9 @@ struct RemoteFilesView: View {
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 Button {
                                     Self.copyToPasteboard(fullPath)
-                                    showToast("已复制路径")
+                                    showToast(ShellL10n.tr("files.toast.path_copied"))
                                 } label: {
-                                    Label("复制路径", systemImage: "doc.on.doc")
+                                    Label(ShellL10n.tr("files.action.copy_path"), systemImage: "doc.on.doc")
                                 }
                                 .tint(.indigo)
                             }
@@ -1161,7 +1164,7 @@ struct RemoteFilesView: View {
         ScrollView {
             LazyVStack(spacing: 2) {
                 if searchHits.isEmpty && !searching {
-                    Text("没有找到匹配「\(searchQuery)」的文件")
+                    Text(ShellL10n.tr("files.search.no_matches", searchQuery))
                         .font(.system(size: 12))
                         .foregroundStyle(theme.tertiaryText)
                         .padding(.vertical, 28)
@@ -1251,7 +1254,7 @@ struct RemoteFilesView: View {
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(theme.tertiaryText)
                         } else {
-                            Text("文件夹")
+                            Text(ShellL10n.tr("files.kind.folder"))
                                 .font(.system(size: 10))
                                 .foregroundStyle(theme.tertiaryText)
                         }
@@ -1293,45 +1296,45 @@ struct RemoteFilesView: View {
                 Button {
                     Task { await loadDirectory(fullPath) }
                 } label: {
-                    Label("打开目录", systemImage: "folder")
+                    Label(ShellL10n.tr("files.action.open_dir"), systemImage: "folder")
                 }
                 if let onOpenTerminalAtPath {
                     Button {
                         onOpenTerminalAtPath(fullPath)
                     } label: {
-                        Label("在此打开终端", systemImage: "terminal")
+                        Label(ShellL10n.tr("files.open_terminal"), systemImage: "terminal")
                     }
                 }
             } else {
                 Button {
                     Task { await openFilePreview(fullPath) }
                 } label: {
-                    Label("预览", systemImage: "eye")
+                    Label(ShellL10n.tr("files.action.preview"), systemImage: "eye")
                 }
                 Button {
                     Task { await downloadAndSaveFile(path: fullPath) }
                 } label: {
-                    Label("下载", systemImage: "arrow.down.circle")
+                    Label(ShellL10n.tr("files.action.download"), systemImage: "arrow.down.circle")
                 }
             }
             Button {
                 Self.copyToPasteboard(fullPath)
-                showToast("已复制路径")
+                showToast(ShellL10n.tr("files.toast.path_copied"))
             } label: {
-                Label("复制路径", systemImage: "doc.on.doc")
+                Label(ShellL10n.tr("files.action.copy_path"), systemImage: "doc.on.doc")
             }
             Button {
                 renameInput = entry.name
                 renameTarget = entry
             } label: {
-                Label("重命名", systemImage: "pencil")
+                Label(ShellL10n.tr("files.rename.title"), systemImage: "pencil")
             }
             Divider()
             Button(role: .destructive) {
                 deleteCandidateName = entry.name
                 deleteCandidatePath = fullPath
             } label: {
-                Label("删除", systemImage: "trash")
+                Label(ShellL10n.tr("common.delete"), systemImage: "trash")
             }
         }
     }
@@ -1349,7 +1352,7 @@ struct RemoteFilesView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(.orange)
-                        Text("文件超过 512 KB，当前仅预览前段内容；请点击下载获取完整文件。")
+                        Text(ShellL10n.tr("files.preview.truncated_notice"))
                             .font(.system(size: 11))
                             .foregroundStyle(.orange)
                         Spacer()
@@ -1364,7 +1367,7 @@ struct RemoteFilesView: View {
             } else if loadingFile {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("正在加载文件内容…")
+                    Text(ShellL10n.tr("files.preview.loading_content"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -1386,10 +1389,10 @@ struct RemoteFilesView: View {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.system(size: 34))
                         .foregroundStyle(theme.tertiaryText.opacity(0.55))
-                    Text("选择一个文件以预览、编辑或下载")
+                    Text(ShellL10n.tr("files.preview.empty_title"))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
-                    Text("支持代码行号、在线保存 (⌘S)、Markdown 渲染与图片缩放预览")
+                    Text(ShellL10n.tr("files.preview.empty_desc"))
                         .font(.system(size: 11.5))
                         .foregroundStyle(theme.tertiaryText)
                         .multilineTextAlignment(.center)
@@ -1425,7 +1428,7 @@ struct RemoteFilesView: View {
                         Circle()
                             .fill(Color.orange)
                             .frame(width: 6, height: 6)
-                            .help("有未保存的更改")
+                            .help(ShellL10n.tr("files.preview.unsaved_help"))
                     }
                 }
                 Text("\(file.path) · \(Self.formatByteCount(file.size))")
@@ -1448,7 +1451,7 @@ struct RemoteFilesView: View {
                         HStack(spacing: 4) {
                             Image(systemName: markdownRendered ? "chevron.left.forwardslash.chevron.right" : "doc.richtext")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text(markdownRendered ? "源码" : "渲染")
+                            Text(markdownRendered ? ShellL10n.tr("files.preview.source") : ShellL10n.tr("files.preview.rendered"))
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                         .foregroundStyle(theme.primaryText)
@@ -1467,7 +1470,7 @@ struct RemoteFilesView: View {
                             isEditing = false
                             draftContent = file.content
                         } label: {
-                            Text("取消")
+                            Text(ShellL10n.tr("common.cancel"))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(theme.secondaryText)
                                 .padding(.horizontal, 9)
@@ -1487,7 +1490,7 @@ struct RemoteFilesView: View {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
                                 }
-                                Text("保存")
+                                Text(ShellL10n.tr("common.save"))
                                     .font(.system(size: 11.5, weight: .semibold))
                             }
                             .foregroundStyle(Color.white)
@@ -1508,7 +1511,7 @@ struct RemoteFilesView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "pencil")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("编辑")
+                                Text(ShellL10n.tr("common.edit"))
                                     .font(.system(size: 11.5, weight: .medium))
                             }
                             .foregroundStyle(theme.primaryText)
@@ -1525,7 +1528,7 @@ struct RemoteFilesView: View {
                 if !file.binary && !file.isImage {
                     Button {
                         Self.copyToPasteboard(isEditing ? draftContent : file.content)
-                        showToast("已复制文件内容")
+                        showToast(ShellL10n.tr("files.toast.content_copied"))
                     } label: {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 11.5, weight: .medium))
@@ -1535,7 +1538,7 @@ struct RemoteFilesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .help("复制文件内容")
+                    .help(ShellL10n.tr("files.action.copy_content"))
                 }
 
                 // Download
@@ -1557,7 +1560,7 @@ struct RemoteFilesView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(theme.primaryText)
                 .disabled(downloadingFile)
-                .help("下载文件")
+                .help(ShellL10n.tr("files.action.download_file"))
             }
         }
         .padding(.horizontal, 12)
@@ -1569,7 +1572,7 @@ struct RemoteFilesView: View {
         if loadingFile {
             VStack(spacing: 10) {
                 ProgressView()
-                Text("正在读取…")
+                Text(ShellL10n.tr("files.preview.loading_short"))
                     .font(.system(size: 12))
                     .foregroundStyle(theme.secondaryText)
             }
@@ -1581,16 +1584,16 @@ struct RemoteFilesView: View {
                 Image(systemName: "doc.zipper")
                     .font(.system(size: 36))
                     .foregroundStyle(theme.tertiaryText)
-                Text("二进制文件（\(Self.formatByteCount(file.size))）")
+                Text(ShellL10n.tr("files.preview.binary_title", Self.formatByteCount(file.size)))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.primaryText)
-                Text("暂不支持文本预览，可点击下载查看完整文件。")
+                Text(ShellL10n.tr("files.preview.binary_desc"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.secondaryText)
                 Button {
                     Task { await downloadAndSaveFile(path: file.path) }
                 } label: {
-                    Label("下载文件", systemImage: "arrow.down.circle.fill")
+                    Label(ShellL10n.tr("files.action.download_file"), systemImage: "arrow.down.circle.fill")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(Color.white)
                         .padding(.horizontal, 14)
@@ -1677,7 +1680,7 @@ struct RemoteFilesView: View {
                 } else {
                     VStack(spacing: 10) {
                         ProgressView()
-                        Text("正在加载图片…")
+                        Text(ShellL10n.tr("files.preview.loading_image"))
                             .font(.system(size: 12))
                             .foregroundStyle(theme.secondaryText)
                     }
@@ -1778,7 +1781,7 @@ struct RemoteFilesView: View {
 
     private func bootstrapClientAndLoad() {
         guard resolveClient() != nil else {
-            dirError = "尚未连接到 Kore 守护进程，请先连接主机。"
+            dirError = ShellL10n.tr("files.error.disconnected_prompt")
             return
         }
         Task {
@@ -1799,7 +1802,7 @@ struct RemoteFilesView: View {
 
     private func loadDirectory(_ path: String, hidden: Bool? = nil) async {
         guard let fs = resolveClient() else {
-            dirError = "尚未连接到 Kore 守护进程"
+            dirError = ShellL10n.tr("files.error.not_connected")
             return
         }
         loadingDir = true
@@ -1814,7 +1817,15 @@ struct RemoteFilesView: View {
             currentPath = result.resolvedPath
             entries = result.entries
             dirTruncated = result.truncated
-            onPathChanged?(result.resolvedPath)
+            if lastReportedPath != result.resolvedPath {
+                // Skip initial ~ -> /home/... auto-resolution when user didn't navigate away,
+                // unless initialPath was explicitly different and non-tilde.
+                let isInitialTildeResolution = (lastReportedPath == "~" && path == "~")
+                lastReportedPath = result.resolvedPath
+                if !isInitialTildeResolution {
+                    onPathChanged?(result.resolvedPath)
+                }
+            }
         } catch {
             dirError = error.localizedDescription
         }
@@ -1900,10 +1911,10 @@ struct RemoteFilesView: View {
             current.mtime = UInt64(Date().timeIntervalSince1970)
             preview = current
             isEditing = false
-            showToast("已保存 \(current.fileName)")
+            showToast(ShellL10n.tr("files.toast.saved_named", current.fileName))
             await loadDirectory(currentPath)
         } catch {
-            showToast("保存失败：\(error.localizedDescription)", isError: true)
+            showToast(ShellL10n.tr("files.toast.save_failed", error.localizedDescription), isError: true)
         }
     }
 
@@ -1917,10 +1928,10 @@ struct RemoteFilesView: View {
             try await fs.makeDirectory(path: Self.joinPath(currentPath, name), nodeIP: nodeIP)
             showMkdirPopover = false
             newFolderName = ""
-            showToast("已创建目录 \(name)")
+            showToast(ShellL10n.tr("files.toast.mkdir_ok", name))
             await loadDirectory(currentPath)
         } catch {
-            showToast("创建目录失败：\(error.localizedDescription)", isError: true)
+            showToast(ShellL10n.tr("files.toast.mkdir_failed", error.localizedDescription), isError: true)
         }
     }
 
@@ -1931,10 +1942,10 @@ struct RemoteFilesView: View {
         do {
             try await fs.rename(from: src, to: dst, nodeIP: nodeIP)
             if selectedPath == src { selectedPath = dst }
-            showToast("已重命名为 \(nextName)")
+            showToast(ShellL10n.tr("files.toast.renamed", nextName))
             await loadDirectory(currentPath)
         } catch {
-            showToast("重命名失败：\(error.localizedDescription)", isError: true)
+            showToast(ShellL10n.tr("files.toast.rename_failed", error.localizedDescription), isError: true)
         }
     }
 
@@ -1948,17 +1959,17 @@ struct RemoteFilesView: View {
                 imageData = nil
                 isEditing = false
             }
-            showToast("已删除")
+            showToast(ShellL10n.tr("files.toast.deleted"))
             await loadDirectory(currentPath)
         } catch {
-            showToast("删除失败：\(error.localizedDescription)", isError: true)
+            showToast(ShellL10n.tr("files.toast.delete_failed", error.localizedDescription), isError: true)
         }
     }
 
     private func triggerUploadPicker() {
         #if os(macOS)
         let panel = NSOpenPanel()
-        panel.title = "选择要上传到 \(currentPath) 的文件"
+        panel.title = ShellL10n.tr("files.upload.panel_title", currentPath)
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
@@ -1982,18 +1993,18 @@ struct RemoteFilesView: View {
                 }.value
                 let filename = url.lastPathComponent
                 let remotePath = Self.joinPath(currentPath, filename)
-                uploadStatus = "正在上传 \(filename) (\(index + 1)/\(urls.count))…"
+                uploadStatus = ShellL10n.tr("files.upload.progress", filename, index + 1, urls.count)
                 try await fs.writeFile(path: remotePath, data: data, nodeIP: nodeIP) { progress in
                     let pct = Int(round(progress * 100))
                     Task { @MainActor in
-                        uploadStatus = "正在上传 \(filename) (\(index + 1)/\(urls.count)) · \(pct)%"
+                        uploadStatus = ShellL10n.tr("files.upload.progress_pct", filename, index + 1, urls.count, pct)
                     }
                 }
             }
-            showToast("已上传 \(urls.count) 个文件")
+            showToast(ShellL10n.tr("files.toast.uploaded_count", urls.count))
             await loadDirectory(currentPath)
         } catch {
-            showToast("上传失败：\(error.localizedDescription)", isError: true)
+            showToast(ShellL10n.tr("files.toast.upload_failed", error.localizedDescription), isError: true)
         }
     }
 
@@ -2012,7 +2023,7 @@ struct RemoteFilesView: View {
                 try await Task.detached(priority: .userInitiated) {
                     try data.write(to: destination, options: .atomic)
                 }.value
-                showToast("已下载到 \(destination.lastPathComponent)")
+                showToast(ShellL10n.tr("files.toast.downloaded_to", destination.lastPathComponent))
             }
             #else
             exportFileName = fileName.isEmpty ? "download" : fileName
@@ -2020,7 +2031,7 @@ struct RemoteFilesView: View {
             showFileExporter = true
             #endif
         } catch {
-            showToast("下载失败：\(error.localizedDescription)", isError: true)
+            showToast(ShellL10n.tr("files.toast.download_failed", error.localizedDescription), isError: true)
         }
     }
 
@@ -2077,14 +2088,15 @@ struct RemoteFilesView: View {
         return fmt
     }()
 
+    @MainActor
     private static func formatRelativeTime(_ unixSeconds: UInt64) -> String {
         guard unixSeconds > 0 else { return "" }
         let now = Date().timeIntervalSince1970
         let diff = max(0, Int(now - Double(unixSeconds)))
-        if diff < 60 { return "刚刚" }
-        if diff < 3600 { return "\(diff / 60) 分钟前" }
-        if diff < 86400 { return "\(diff / 3600) 小时前" }
-        if diff < 86400 * 30 { return "\(diff / 86400) 天前" }
+        if diff < 60 { return ShellL10n.tr("files.time.just_now") }
+        if diff < 3600 { return ShellL10n.tr("files.time.minutes_ago", diff / 60) }
+        if diff < 86400 { return ShellL10n.tr("files.time.hours_ago", diff / 3600) }
+        if diff < 86400 * 30 { return ShellL10n.tr("files.time.days_ago", diff / 86400) }
         let date = Date(timeIntervalSince1970: Double(unixSeconds))
         return isoDayFormatter.string(from: date)
     }

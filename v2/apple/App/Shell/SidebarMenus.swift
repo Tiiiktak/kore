@@ -23,10 +23,10 @@ enum SidebarMenus {
             let select = { model.select(tab: tab) }
             let isMuted = model.mutedTabs.contains(tab)
             let isUnread = model.unreadTabs.contains(tab)
-            ActionItem("client.tab.rename", title: "重命名标签页…", before: select)
-            ActionItem("client.tab.mute", title: isMuted ? "取消静音" : "静音标签页", before: select)
-            ActionItem("client.tab.unread", title: isUnread ? "标为已读" : "标为未读", before: select)
-            Button("分享会话链接…") {
+            ActionItem("client.tab.rename", title: ShellL10n.tr("sidebar.menu.tab.rename"), before: select)
+            ActionItem("client.tab.mute", title: isMuted ? ShellL10n.tr("sidebar.menu.tab.unmute") : ShellL10n.tr("sidebar.menu.tab.mute"), before: select)
+            ActionItem("client.tab.unread", title: isUnread ? ShellL10n.tr("sidebar.menu.tab.mark_read") : ShellL10n.tr("sidebar.menu.tab.mark_unread"), before: select)
+            Button(ShellL10n.tr("panel.context.share")) {
                 select()
                 let rep = model.representativeBlock(of: tab)
                 let title = model.window(tab).map { SidebarText.tabTitle($0, in: model) }
@@ -34,18 +34,18 @@ enum SidebarMenus {
             }
             .disabled(!model.connected)
             Divider()
-            ActionItem("client.tab.move.backward", title: "上移标签页", before: select)
-            ActionItem("client.tab.move.forward", title: "下移标签页", before: select)
-            Menu("移动到会话") {
+            ActionItem("client.tab.move.backward", title: ShellL10n.tr("sidebar.menu.tab.move_up"), before: select)
+            ActionItem("client.tab.move.forward", title: ShellL10n.tr("sidebar.menu.tab.move_down"), before: select)
+            Menu(ShellL10n.tr("sidebar.menu.tab.move_to_session")) {
                 ForEach(model.sessions.filter { $0 != tab.sessionID }, id: \.self) { session in
                     Button(model.sessionLabel(session)) { model.moveTab(tab, to: session) }
                 }
             }
             .disabled(model.sessions.count < 2)
-            ActionItem("client.tab.move_to_new_window", title: "移动到新窗口", before: select)
+            ActionItem("client.tab.move_to_new_window", title: ShellL10n.tr("sidebar.menu.tab.move_to_new_window"), before: select)
             Divider()
-            ActionItem("client.tab.close", title: "关闭标签页", before: select)
-            ActionItem("client.tab.close_others", title: "关闭其他标签页", before: select)
+            ActionItem("client.tab.close", title: ShellL10n.tr("sidebar.tab.close"), before: select)
+            ActionItem("client.tab.close_others", title: ShellL10n.tr("sidebar.menu.tab.close_others"), before: select)
         }
     }
 
@@ -59,25 +59,25 @@ enum SidebarMenus {
         var body: some View {
             let select = { model.select(session: session) }
             let index = model.sessions.firstIndex(of: session) ?? 0
-            ActionItem("client.tab.new", title: "在此会话新建标签页", before: select, showsShortcut: false)
+            ActionItem("client.tab.new", title: ShellL10n.tr("sidebar.menu.session.new_tab_here"), before: select, showsShortcut: false)
             Divider()
-            ActionItem("session.rename", title: "重命名会话…", before: select)
-            Button("分享会话链接…") {
+            ActionItem("session.rename", title: ShellL10n.tr("sidebar.menu.session.rename"), before: select)
+            Button(ShellL10n.tr("panel.context.share")) {
                 select()
                 let firstBlock = model.view(session)?.activeWindow?.blockIDs.first
                 shell.openShare(sessionID: session, blockID: firstBlock, title: model.sessionLabel(session))
             }
             .disabled(!model.connected)
-            Button("复制会话链接") {
+            Button(ShellL10n.tr("sidebar.menu.session.copy_link")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(model.sessionLink(for: session), forType: .string)
             }
             .disabled(!model.connected)
             Divider()
-            Button("上移会话") { model.moveSession(session, by: -1) }.disabled(index == 0)
-            Button("下移会话") { model.moveSession(session, by: 1) }.disabled(index >= model.sessions.count - 1)
+            Button(ShellL10n.tr("sidebar.menu.session.move_up")) { model.moveSession(session, by: -1) }.disabled(index == 0)
+            Button(ShellL10n.tr("sidebar.menu.session.move_down")) { model.moveSession(session, by: 1) }.disabled(index >= model.sessions.count - 1)
             Divider()
-            ActionItem("session.close", title: "关闭会话", before: select)
+            ActionItem("session.close", title: ShellL10n.tr("sidebar.menu.session.close"), before: select)
         }
     }
 
@@ -89,16 +89,16 @@ enum SidebarMenus {
         let session: String?
 
         var body: some View {
-            ActionItem("client.tab.new", title: "新建标签页")
+            ActionItem("client.tab.new", title: ShellL10n.tr("workspace.empty.tabs.action"))
             Divider()
-            ActionItem("session.rename", title: "重命名会话…")
-            ActionItem("session.close", title: "关闭会话")
+            ActionItem("session.rename", title: ShellL10n.tr("sidebar.menu.session.rename"))
+            ActionItem("session.close", title: ShellL10n.tr("sidebar.menu.session.close"))
             Divider()
-            Button("新建会话") { Task { await shell.newSession(model) } }
+            Button(ShellL10n.tr("sidebar.menu.session.new")) { Task { await shell.newSession(model) } }
                 .keyboardShortcut(WorkspaceActions.shared.shortcut("session.new"))
                 .disabled(!WorkspaceActions.shared.canPerform(KoreActionInvocation(action: "session.new")))
-            Button("主机与配对管理…") { shell.openHostsCenter() }
-            ActionItem("client.host.add", title: "添加远端主机…")
+            Button(ShellL10n.tr("sidebar.menu.hosts_manage")) { shell.openHostsCenter() }
+            ActionItem("client.host.add", title: ShellL10n.tr("sidebar.menu.host_add"))
             Divider()
             CustomizeViewMenu()
         }

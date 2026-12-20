@@ -17,11 +17,11 @@ struct OverviewDashboardView: View {
     @Environment(\.shellTitlebarReserve) private var titlebarReserve
 
     enum StatusFilter: String, CaseIterable, Identifiable {
-        case all = "全部"
-        case attention = "等待处理"
-        case working = "运行中"
-        case done = "已完成"
-        case idle = "空闲"
+        case all
+        case attention
+        case working
+        case done
+        case idle
 
         var id: String { rawValue }
     }
@@ -50,7 +50,7 @@ struct OverviewDashboardView: View {
 
     private var allItems: [OverviewItem] {
         let activeHostKey = model.activeHostID ?? model.host?.hostID ?? "local"
-        let activeHostName = model.friendlyHostLabel(for: nil) ?? "本机"
+        let activeHostName = model.friendlyHostLabel(for: nil) ?? ShellL10n.tr("overview.local_host")
 
         return model.tabOrder.map { tab in
             let win = model.window(tab)
@@ -118,7 +118,7 @@ struct OverviewDashboardView: View {
 
     private var hostSummaries: [HostSummary] {
         if model.hosts.isEmpty {
-            let name = model.friendlyHostLabel(for: nil) ?? "当前主机"
+            let name = model.friendlyHostLabel(for: nil) ?? ShellL10n.tr("overview.current_host")
             return [
                 HostSummary(
                     id: model.host?.hostID ?? "local",
@@ -244,7 +244,7 @@ struct OverviewDashboardView: View {
 
     @ViewBuilder
     private var headerBar: some View {
-        if contentWidth < 640 {
+        if contentWidth < 780 {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     overviewTitleView
@@ -423,11 +423,11 @@ struct OverviewDashboardView: View {
                                 Image(systemName: "square.stack.3d.up")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(Color.accentColor)
-                                Text("全部机器")
+                                Text(ShellL10n.tr("overview.all_hosts"))
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(theme.primaryText)
                             }
-                            Text("\(hostSummaries.count) 台主机 · \(allItems.count) 个标签")
+                            Text(ShellL10n.tr("overview.hosts_tabs_summary", hostSummaries.count, allItems.count))
                                 .font(.system(size: 11))
                                 .foregroundStyle(theme.secondaryText)
                         }
@@ -470,7 +470,7 @@ struct OverviewDashboardView: View {
                                         .padding(.vertical, 1.5)
                                         .background(Color.primary.opacity(0.06), in: Capsule())
                                 }
-                                Text("\(host.sessionCount) 会话 · \(host.paneCount) 面板")
+                                Text(ShellL10n.tr("overview.host_sessions_panes", host.sessionCount, host.paneCount))
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(theme.secondaryText)
                             }
@@ -494,7 +494,7 @@ struct OverviewDashboardView: View {
                                 .background(ShellColors.chromeControl(scheme), in: Circle())
                         }
                         .buttonStyle(.plain)
-                        .help("在 \(host.label) 新建终端")
+                        .help(ShellL10n.tr("overview.new_terminal_on_host", host.label))
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -561,7 +561,7 @@ struct OverviewDashboardView: View {
                         }
                         .foregroundStyle(theme.secondaryText)
                     } else {
-                        Text("Shell 终端")
+                        Text(ShellL10n.tr("overview.shell_terminal"))
                             .font(.system(size: 11))
                             .foregroundStyle(theme.tertiaryText)
                     }
@@ -569,7 +569,7 @@ struct OverviewDashboardView: View {
                     Spacer(minLength: 4)
 
                     if item.paneCount > 1 {
-                        Text("\(item.paneCount) 窗格")
+                        Text(ShellL10n.tr("overview.panes_short", item.paneCount))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(theme.tertiaryText)
                             .padding(.horizontal, 6)
@@ -598,14 +598,14 @@ struct OverviewDashboardView: View {
             Image(systemName: "terminal")
                 .font(.system(size: 32, weight: .light))
                 .foregroundStyle(theme.tertiaryText)
-            Text(statusFilter != .all || hostFilterID != nil ? "没有符合筛选的会话" : "还没有运行中的会话")
+            Text(statusFilter != .all || hostFilterID != nil ? ShellL10n.tr("overview.empty.filtered") : ShellL10n.tr("overview.empty.all"))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(theme.primaryText)
-            Text("新建一个原生终端或 Agent 会话，或接入更多远程机器。")
+            Text(ShellL10n.tr("overview.empty.subtitle"))
                 .font(.system(size: 12))
                 .foregroundStyle(theme.secondaryText)
             if statusFilter != .all || hostFilterID != nil {
-                Button("清除筛选") {
+                Button(ShellL10n.tr("overview.clear_filters")) {
                     statusFilter = .all
                     hostFilterID = nil
                 }
@@ -615,7 +615,7 @@ struct OverviewDashboardView: View {
                     shell.newTerminalDefaultCwd = nil
                     shell.showNewTerminalPopover = true
                 } label: {
-                    Label("新建终端", systemImage: "plus")
+                    Label(ShellL10n.tr("overview.new_terminal"), systemImage: "plus")
                 }
                 .koreGlassButton(prominent: true)
             }
@@ -656,10 +656,10 @@ struct OverviewDashboardView: View {
         // Reserve status pills strictly for active/blocked/error/done states; idle stays calm.
         if state != .idle {
             let label: String = switch state {
-            case .blocked: "等待处理"
-            case .error: "异常"
-            case .working: "运行中"
-            case .done: "已完成"
+            case .blocked: ShellL10n.tr("activity.blocked")
+            case .error: ShellL10n.tr("activity.error")
+            case .working: ShellL10n.tr("activity.working")
+            case .done: ShellL10n.tr("activity.done")
             case .idle: ""
             }
             let color: Color = switch state {

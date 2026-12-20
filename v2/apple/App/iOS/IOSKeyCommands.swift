@@ -1056,7 +1056,7 @@ final class IOSWorkspaceActions: ObservableObject {
             if let id = selected, let key = args?["key"]?.stringValue,
                let event = KoreIOSKeyChord.keyEvent(forSpelling: key) {
                 if event.modifiers.contains(.option), !KoreOptionAsAlt.effective().treatsOptionAsAlt(event.modifiers) {
-                    let modeBits = model.terminalPanes[id]?.viewport.modeBits ?? 0
+                    let modeBits = model.livePanes.paneState(for: id)?.viewport.modeBits ?? 0
                     let encoder = KoreKeyEncoder(options: KoreKeyEncoderOptions(modeBits: modeBits), optionAsAlt: .both)
                     let bytes = encoder.encode(event)
                     if !bytes.isEmpty {
@@ -1161,12 +1161,12 @@ final class IOSWorkspaceActions: ObservableObject {
     }
 
     private func longerSide(of id: String) -> String {
-        guard let viewport = model?.terminalPanes[id]?.viewport, viewport.rows > 0 else { return "right" }
+        guard let viewport = model?.livePanes.paneState(for: id)?.viewport, viewport.rows > 0 else { return "right" }
         return viewport.cols >= viewport.rows * 2 ? "right" : "down"
     }
 
     private func pageRows(_ id: String) -> Int {
-        max(1, (model?.terminalPanes[id]?.viewport.rows ?? 24) - 1)
+        max(1, (model?.livePanes.paneState(for: id)?.viewport.rows ?? 24) - 1)
     }
 }
 

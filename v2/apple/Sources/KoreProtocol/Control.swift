@@ -307,7 +307,8 @@ public struct KoreControlEvent: Equatable, Sendable {
         case "session_event":
             switch sessionEventType {
             case "session_view_changed", "session_label_changed", "window_created", "window_closed",
-                 "window_label_changed", "active_window_changed", "block_created", "block_closed":
+                 "window_label_changed", "active_window_changed", "block_created", "block_closed",
+                 "block_config_changed":
                 return true
             default:
                 return false

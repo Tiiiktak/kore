@@ -1708,7 +1708,7 @@ final class WorkspaceModel: ObservableObject {
 
     private func showUndoBanner(label: String) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let banner = KoreUndoCloseBanner(label: trimmed.isEmpty ? "终端" : trimmed)
+        let banner = KoreUndoCloseBanner(label: trimmed.isEmpty ? ShellL10n.tr("pane.default_terminal") : trimmed)
         undoBanner = banner
         undoBannerDismissTask?.cancel()
         undoBannerDismissTask = Task { [weak self] in
@@ -1978,7 +1978,7 @@ final class WorkspaceModel: ObservableObject {
                 if !b.title.isEmpty { return b.title }
                 if !b.label.isEmpty { return b.label }
             }
-            return win?.label ?? "标签页"
+            return win?.label ?? ShellL10n.tr("pane.default_tab")
         }()
         let snapshotView = views[tab.sessionID]
         let snapshotSelectedBlock = selectedBlock

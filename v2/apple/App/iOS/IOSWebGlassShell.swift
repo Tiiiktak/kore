@@ -70,7 +70,7 @@ struct IOSWebGlassConnectScreen: View {
                     Text("Kore")
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(theme.primaryText)
-                    Text("多机终端与 Agent 协作工作台")
+                    Text(ShellL10n.tr("hosts.connect.tagline"))
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -106,7 +106,7 @@ struct IOSWebGlassConnectScreen: View {
                     Image(systemName: "link")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                    Text("快速配对 (kore://pair)")
+                    Text(ShellL10n.tr("hosts.connect.quick_pair"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                     Spacer()
@@ -116,7 +116,7 @@ struct IOSWebGlassConnectScreen: View {
                         HStack(spacing: 4) {
                             Image(systemName: "qrcode.viewfinder")
                                 .font(.system(size: 12, weight: .semibold))
-                            Text("扫码")
+                            Text(ShellL10n.tr("hosts.connect.scan_qr"))
                                 .font(.system(size: 11.5, weight: .medium))
                         }
                         .foregroundStyle(Color.accentColor)
@@ -129,7 +129,7 @@ struct IOSWebGlassConnectScreen: View {
 
                 KoreGlassContainer(spacing: 6) {
                     HStack(spacing: 8) {
-                        TextField("粘贴 kore://pair?... 配对 URI", text: $pairURI)
+                        TextField(ShellL10n.tr("hosts.connect.pair_uri_placeholder"), text: $pairURI)
                             .font(.system(size: 13, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -143,7 +143,7 @@ struct IOSWebGlassConnectScreen: View {
                         Button {
                             Task { await submitPair() }
                         } label: {
-                            Text("配对")
+                            Text(ShellL10n.tr("common.pair"))
                                 .font(.system(size: 13, weight: .semibold))
                                 .padding(.horizontal, 12)
                                 .frame(height: 36)
@@ -162,10 +162,10 @@ struct IOSWebGlassConnectScreen: View {
             // Manual Server URL / Token / Name Form
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("服务器地址 (Server URL)")
+                    Text(ShellL10n.tr("hosts.connect.server_url"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
-                    TextField("https://host:8198 或 relay://...", text: $serverURL)
+                    TextField(ShellL10n.tr("hosts.connect.server_url_placeholder"), text: $serverURL)
                         .font(.system(size: 14, design: .monospaced))
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -176,15 +176,15 @@ struct IOSWebGlassConnectScreen: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("访问令牌 (Bearer Token)")
+                    Text(ShellL10n.tr("hosts.connect.bearer_token"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
                     HStack(spacing: 6) {
                         Group {
                             if showToken {
-                                TextField("输入 Daemon Bearer Token", text: $token)
+                                TextField(ShellL10n.tr("hosts.connect.bearer_token_placeholder"), text: $token)
                             } else {
-                                SecureField("输入 Daemon Bearer Token", text: $token)
+                                SecureField(ShellL10n.tr("hosts.connect.bearer_token_placeholder"), text: $token)
                             }
                         }
                         .font(.system(size: 14, design: .monospaced))
@@ -208,10 +208,10 @@ struct IOSWebGlassConnectScreen: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("配置名称 (可选)")
+                    Text(ShellL10n.tr("hosts.connect.profile_name_optional"))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
-                    TextField("例如：主工作站 / GPU 集群", text: $profileName)
+                    TextField(ShellL10n.tr("hosts.connect.profile_name_placeholder"), text: $profileName)
                         .font(.system(size: 14))
                         .padding(.horizontal, 12)
                         .frame(height: 40)
@@ -224,9 +224,9 @@ struct IOSWebGlassConnectScreen: View {
                     HStack(spacing: 6) {
                         if busy {
                             ProgressView().tint(.white)
-                            Text("正在连接…")
+                            Text(ShellL10n.tr("hosts.connect.connecting"))
                         } else {
-                            Text("连接并保存")
+                            Text(ShellL10n.tr("sidebar.server.connect_save"))
                             Image(systemName: "arrow.right")
                                 .font(.system(size: 13, weight: .semibold))
                         }
@@ -251,11 +251,11 @@ struct IOSWebGlassConnectScreen: View {
     private var savedHostsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("已保存的服务器")
+                Text(ShellL10n.tr("hosts.connect.saved_servers"))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
                 Spacer()
-                Text("\(hostStore.hosts.count) 个")
+                Text(ShellL10n.tr("hosts.connect.saved_count", hostStore.hosts.count))
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(theme.tertiaryText)
             }
@@ -272,7 +272,7 @@ struct IOSWebGlassConnectScreen: View {
                                 await hostStore.connect(model, to: profile)
                                 switchingHostID = nil
                                 if !model.connected {
-                                    localError = model.error ?? "连接失败，请检查网络或 Token"
+                                    localError = model.error ?? ShellL10n.tr("hosts.connect.error_network_token")
                                 }
                             }
                         } label: {
@@ -362,7 +362,7 @@ struct IOSWebGlassConnectScreen: View {
             lifecycle.markUserConnecting()
             await hostStore.connect(model, to: host)
             if !model.connected {
-                localError = model.error ?? "配对成功但连接失败"
+                localError = model.error ?? ShellL10n.tr("hosts.connect.error_pair_connect")
             }
         } catch {
             localError = error.localizedDescription
@@ -389,7 +389,7 @@ struct IOSWebGlassConnectScreen: View {
             lifecycle.markUserConnecting()
             await hostStore.connect(model, to: saved)
             if !model.connected {
-                localError = model.error ?? "连接或鉴权失败，请检查地址与 Bearer Token"
+                localError = model.error ?? ShellL10n.tr("hosts.connect.error_auth")
             }
         } catch {
             localError = error.localizedDescription
@@ -428,9 +428,9 @@ struct IOSNewTerminalSheet: View {
     private var submitLabel: String {
         let trimmed = customCommand.trimmingCharacters(in: .whitespacesAndNewlines)
         if activePreset.driver != "shell" && trimmed.isEmpty {
-            return "启动 \(activePreset.label)"
+            return ShellL10n.tr("new_terminal.launch_preset", activePreset.label)
         }
-        return "新建终端"
+        return ShellL10n.tr("new_terminal.new_button")
     }
 
     var body: some View {
@@ -439,7 +439,7 @@ struct IOSNewTerminalSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if !hostStore.hosts.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("目标主机")
+                            Text(ShellL10n.tr("new_terminal.target_host"))
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(theme.secondaryText)
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -475,7 +475,7 @@ struct IOSNewTerminalSheet: View {
 
                     // Agent Presets (calm flat selection tiles inside system sheet)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("启动预设 (Agent / Shell)")
+                        Text(ShellL10n.tr("new_terminal.presets.header"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), spacing: 8)], spacing: 8) {
@@ -516,13 +516,13 @@ struct IOSNewTerminalSheet: View {
 
                     // Working Directory + Recent Chips
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("工作目录")
+                        Text(ShellL10n.tr("new_terminal.cwd.header"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
                         HStack(spacing: 8) {
                             Image(systemName: "folder")
                                 .foregroundStyle(theme.secondaryText)
-                            TextField("~ 或工作目录路径", text: $cwd)
+                            TextField(ShellL10n.tr("new_terminal.cwd.placeholder"), text: $cwd)
                                 .font(.system(size: 14, design: .monospaced))
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
@@ -555,16 +555,16 @@ struct IOSNewTerminalSheet: View {
 
                     // Custom Name & Command
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("高级选项")
+                        Text(ShellL10n.tr("new_terminal.advanced.header"))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
-                        TextField("自定义名称（可选）", text: $customName)
+                        TextField(ShellL10n.tr("new_terminal.name.placeholder"), text: $customName)
                             .font(.system(size: 14))
                             .padding(.horizontal, 12)
                             .frame(height: 40)
                             .background(fieldBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                        TextField("自定义命令（可选，如 claude --resume）", text: $customCommand)
+                        TextField(ShellL10n.tr("new_terminal.command.placeholder_example"), text: $customCommand)
                             .font(.system(size: 14, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -635,11 +635,11 @@ struct IOSNewTerminalSheet: View {
                 }
                 .padding(18)
             }
-            .navigationTitle("新建终端 / Agent")
+            .navigationTitle(ShellL10n.tr("new_terminal.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+                    Button(ShellL10n.tr("common.close")) { dismiss() }
                 }
             }
         }
@@ -708,14 +708,14 @@ struct IOSWebGlassHomeView: View {
 
     private var needsAttention: Bool {
         model.allPaneIDs.contains { bid in
-            let st = IOSActivityState(block: model.block(bid), pane: model.terminalPanes[bid])
+            let st = IOSActivityState(block: model.block(bid), pane: model.livePanes.paneState(for: bid))
             return st == .blocked || st == .error
         }
     }
 
     private var doneSomewhere: Bool {
         model.allPaneIDs.contains { bid in
-            IOSActivityState(block: model.block(bid), pane: model.terminalPanes[bid]) == .done
+            IOSActivityState(block: model.block(bid), pane: model.livePanes.paneState(for: bid)) == .done
         }
     }
 
@@ -744,10 +744,10 @@ struct IOSWebGlassHomeView: View {
             }
         }
         .background(LuminousGlassBackdrop(ignoresSafeArea: true))
-        .alert("置顶项目目录", isPresented: $showPinAlert) {
+        .alert(ShellL10n.tr("sidebar.pin.title"), isPresented: $showPinAlert) {
             TextField("/path/to/project", text: $pinPathText)
-            Button("取消", role: .cancel) {}
-            Button("添加") {
+            Button(ShellL10n.tr("common.cancel"), role: .cancel) {}
+            Button(ShellL10n.tr("sidebar.pin.add")) {
                 model.pinProject(hostID: hostStore.activeHostID ?? model.host?.hostID ?? "local", path: pinPathText)
                 shell.sidebarMode = .project
             }
@@ -810,7 +810,7 @@ struct IOSWebGlassHomeView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14))
                         .foregroundStyle(theme.tertiaryText)
-                    TextField("搜索项目或工作区…", text: $searchText)
+                    TextField(ShellL10n.tr("ios.search.placeholder"), text: $searchText)
                         .font(.system(size: 15))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -972,14 +972,14 @@ struct IOSWebGlassSidebarView: View {
 
     private var needsAttention: Bool {
         model.allPaneIDs.contains { bid in
-            let st = IOSActivityState(block: model.block(bid), pane: model.terminalPanes[bid])
+            let st = IOSActivityState(block: model.block(bid), pane: model.livePanes.paneState(for: bid))
             return st == .blocked || st == .error
         }
     }
 
     private var doneSomewhere: Bool {
         model.allPaneIDs.contains { bid in
-            IOSActivityState(block: model.block(bid), pane: model.terminalPanes[bid]) == .done
+            IOSActivityState(block: model.block(bid), pane: model.livePanes.paneState(for: bid)) == .done
         }
     }
 
@@ -995,7 +995,7 @@ struct IOSWebGlassSidebarView: View {
             HStack(spacing: 6) {
                 Menu {
                     if hostStore.hosts.isEmpty {
-                        Text("暂无已保存服务器")
+                        Text(ShellL10n.tr("sidebar.server.empty"))
                     } else {
                         ForEach(hostStore.hosts) { profile in
                             Button {
@@ -1017,7 +1017,7 @@ struct IOSWebGlassSidebarView: View {
                     Button {
                         onOpenConnect()
                     } label: {
-                        Label("连接或配对主机…", systemImage: "plus")
+                        Label(ShellL10n.tr("sidebar.hosts.connect_or_pair"), systemImage: "plus")
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -1066,7 +1066,7 @@ struct IOSWebGlassSidebarView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12))
                         .foregroundStyle(theme.tertiaryText)
-                    TextField("搜索项目或工作区…", text: $searchText)
+                    TextField(ShellL10n.tr("ios.search.placeholder"), text: $searchText)
                         .font(.system(size: 12.5))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -1149,9 +1149,9 @@ struct IOSWebGlassSidebarView: View {
             HStack(spacing: 6) {
                 KoreGlassContainer(spacing: 2) {
                     HStack(spacing: 2) {
-                        sidebarModePill(.workspace, title: "工作区", badge: false)
-                        sidebarModePill(.activity, title: "活动", badge: needsAttention)
-                        sidebarModePill(.project, title: "项目", badge: false)
+                        sidebarModePill(.workspace, title: ShellL10n.tr("sidebar.mode.workspace"), badge: false)
+                        sidebarModePill(.activity, title: ShellL10n.tr("sidebar.mode.activity"), badge: needsAttention)
+                        sidebarModePill(.project, title: ShellL10n.tr("sidebar.mode.project"), badge: false)
                     }
                     .padding(2)
                     .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
@@ -1201,10 +1201,10 @@ struct IOSWebGlassSidebarView: View {
             .padding(.vertical, 8)
         }
         .background(sidebarBg.ignoresSafeArea())
-        .alert("置顶项目目录", isPresented: $showPinAlert) {
+        .alert(ShellL10n.tr("sidebar.pin.title"), isPresented: $showPinAlert) {
             TextField("/path/to/project", text: $pinPathText)
-            Button("取消", role: .cancel) {}
-            Button("添加") {
+            Button(ShellL10n.tr("common.cancel"), role: .cancel) {}
+            Button(ShellL10n.tr("sidebar.pin.add")) {
                 model.pinProject(hostID: hostStore.activeHostID ?? model.host?.hostID ?? "local", path: pinPathText)
                 shell.sidebarMode = .project
             }
@@ -1295,7 +1295,7 @@ private struct IOSWebGlassListContent: View {
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 10) {
             if !model.connected {
-                Text("未连接到服务器")
+                Text(ShellL10n.tr("sidebar.disconnected.title"))
                     .font(.system(size: 13))
                     .foregroundStyle(theme.tertiaryText)
                     .padding(.vertical, 20)
@@ -1320,7 +1320,7 @@ private struct IOSWebGlassListContent: View {
             return (sid, tabs)
         }
         if sessions.isEmpty {
-            emptyLabel(query.isEmpty ? "暂无会话" : "没有匹配的工作区")
+            emptyLabel(query.isEmpty ? ShellL10n.tr("sidebar.empty.sessions") : ShellL10n.tr("sidebar.empty.matches"))
         } else {
             ForEach(sessions, id: \.0) { sid, tabs in
                 let key = "ws:\(sid)"
@@ -1346,10 +1346,19 @@ private struct IOSWebGlassListContent: View {
     }
 
     private enum ActivityBucket: String, CaseIterable {
-        case attention = "需要处理"
-        case working = "运行中"
-        case done = "已完成"
-        case idle = "空闲"
+        case attention
+        case working
+        case done
+        case idle
+
+        @MainActor var localizedTitle: String {
+            switch self {
+            case .attention: return ShellL10n.tr("activity.bucket.attention")
+            case .working: return ShellL10n.tr("activity.working")
+            case .done: return ShellL10n.tr("activity.done")
+            case .idle: return ShellL10n.tr("activity.idle")
+            }
+        }
 
         var tint: Color {
             switch self {
@@ -1365,7 +1374,7 @@ private struct IOSWebGlassListContent: View {
     private var activitySections: some View {
         let items: [(KoreTabRef, ActivityBucket)] = model.tabOrder.filter(matchesSearch).map { tab in
             let rep = model.representativeBlock(of: tab)
-            let st = rep.flatMap { IOSActivityState(block: model.block($0), pane: model.terminalPanes[$0]) } ?? .idle
+            let st = rep.flatMap { IOSActivityState(block: model.block($0), pane: model.livePanes.paneState(for: $0)) } ?? .idle
             let bucket: ActivityBucket = switch st {
             case .blocked, .error: .attention
             case .working: .working
@@ -1376,14 +1385,14 @@ private struct IOSWebGlassListContent: View {
         }
         let populated = ActivityBucket.allCases.filter { b in items.contains { $0.1 == b } }
         if populated.isEmpty {
-            emptyLabel("暂无活动会话")
+            emptyLabel(ShellL10n.tr("sidebar.empty.activity"))
         } else {
             ForEach(populated, id: \.self) { b in
                 let rows = items.filter { $0.1 == b }.map(\.0)
                 let key = "act:\(b.rawValue)"
                 let collapsed = collapsedKeys.contains(key)
                 VStack(alignment: .leading, spacing: 6) {
-                    sectionHeader(title: b.rawValue, count: rows.count, dot: b.tint, collapsed: collapsed, onToggle: { toggle(key) }, onPlus: nil)
+                    sectionHeader(title: b.localizedTitle, count: rows.count, dot: b.tint, collapsed: collapsed, onToggle: { toggle(key) }, onPlus: nil)
                     if !collapsed {
                         VStack(spacing: 6) {
                             ForEach(rows, id: \.self) { tab in
@@ -1400,7 +1409,7 @@ private struct IOSWebGlassListContent: View {
     private var projectSections: some View {
         let grouped = buildProjectGroups()
         if grouped.isEmpty {
-            emptyLabel("暂无项目目录")
+            emptyLabel(ShellL10n.tr("sidebar.empty.projects"))
         } else {
             ForEach(grouped, id: \.path) { group in
                 let key = "proj:\(group.path)"
@@ -1419,7 +1428,7 @@ private struct IOSWebGlassListContent: View {
                             Button { onNewInPath(group.path) } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "plus.circle")
-                                    Text("在 \(group.path) 启动终端")
+                                    Text(ShellL10n.tr("sidebar.project.start_terminal_at", group.path))
                                         .lineLimit(1)
                                 }
                                 .font(.system(size: 12.5))
@@ -1516,7 +1525,7 @@ private struct IOSWebGlassListContent: View {
     private func tabRowCard(tab: KoreTabRef, twoLine: Bool) -> some View {
         let paneID = model.representativeBlock(of: tab) ?? tab.windowID
         let block = model.block(paneID)
-        let pane = model.terminalPanes[paneID]
+        let pane = model.livePanes.paneState(for: paneID)
         let kind = IOSProgramKind(block: block)
         let state = IOSActivityState(block: block, pane: pane)
         let title = IOSBlockPresentation.tabTitle(tab, model: model)
@@ -1594,23 +1603,23 @@ private struct IOSWebGlassListContent: View {
             Button {
                 shell.openShare(sessionID: tab.sessionID, blockID: paneID, title: title)
             } label: {
-                Label("分享会话链接…", systemImage: "square.and.arrow.up")
+                Label(ShellL10n.tr("panel.context.share"), systemImage: "square.and.arrow.up")
             }
             Divider()
             Button {
                 Task { await model.split(block: paneID, direction: "right") }
             } label: {
-                Label("向右分屏", systemImage: "rectangle.split.2x1")
+                Label(ShellL10n.tr("panel.context.split_right"), systemImage: "rectangle.split.2x1")
             }
             Button {
                 Task { await model.split(block: paneID, direction: "down") }
             } label: {
-                Label("向下分屏", systemImage: "rectangle.split.1x2")
+                Label(ShellL10n.tr("panel.context.split_down"), systemImage: "rectangle.split.1x2")
             }
             Button(role: .destructive) {
                 Task { await model.closeTab(tab) }
             } label: {
-                Label("关闭标签页", systemImage: "xmark")
+                Label(ShellL10n.tr("sidebar.tab.close"), systemImage: "xmark")
             }
         }
     }
@@ -1644,12 +1653,21 @@ struct IOSOverviewDashboardView: View {
     var onSwitchToProjects: (() -> Void)? = nil
 
     enum StatusFilter: String, CaseIterable, Identifiable {
-        case all = "全部"
-        case attention = "等待处理"
-        case working = "运行中"
-        case done = "已完成"
-        case idle = "空闲"
+        case all
+        case attention
+        case working
+        case done
+        case idle
         var id: String { rawValue }
+        @MainActor var localizedTitle: String {
+            switch self {
+            case .all: return ShellL10n.tr("overview.filter.all")
+            case .attention: return ShellL10n.tr("overview.filter.attention")
+            case .working: return ShellL10n.tr("overview.filter.working")
+            case .done: return ShellL10n.tr("overview.filter.done")
+            case .idle: return ShellL10n.tr("overview.filter.idle")
+            }
+        }
     }
 
     @State private var statusFilter: StatusFilter = .all
@@ -1672,7 +1690,7 @@ struct IOSOverviewDashboardView: View {
         model.tabOrder.compactMap { tab in
             guard let paneID = model.representativeBlock(of: tab) else { return nil }
             let block = model.block(paneID)
-            let state = IOSActivityState(block: block, pane: model.terminalPanes[paneID]) ?? .idle
+            let state = IOSActivityState(block: block, pane: model.livePanes.paneState(for: paneID)) ?? .idle
             return CardItem(
                 id: "\(tab.sessionID)::\(tab.windowID)",
                 tab: tab,
@@ -1728,9 +1746,9 @@ struct IOSOverviewDashboardView: View {
                             Image(systemName: "terminal")
                                 .font(.system(size: 30, weight: .light))
                                 .foregroundStyle(theme.tertiaryText)
-                            Text(statusFilter == .all ? "还没有运行中的会话" : "没有符合筛选的会话")
+                            Text(statusFilter == .all ? ShellL10n.tr("overview.empty.all") : ShellL10n.tr("overview.empty.filtered"))
                                 .font(.system(size: 14, weight: .semibold))
-                            Button("新建终端") {
+                            Button(ShellL10n.tr("overview.new_terminal")) {
                                 shell.newTerminalDefaultCwd = nil
                                 shell.showNewTerminalSheet = true
                             }
@@ -1852,7 +1870,7 @@ struct IOSOverviewDashboardView: View {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
-                    Text("总览")
+                    Text(ShellL10n.tr("overview.title"))
                         .font(.system(size: 17, weight: .semibold))
                 }
 
@@ -1865,7 +1883,7 @@ struct IOSOverviewDashboardView: View {
                         refreshing = false
                     }
                 } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+                    Label(ShellL10n.tr("overview.refresh"), systemImage: "arrow.clockwise")
                         .font(.system(size: 13, weight: .medium))
                         .padding(.horizontal, 10)
                         .frame(height: 32)
@@ -1876,7 +1894,7 @@ struct IOSOverviewDashboardView: View {
                     shell.newTerminalDefaultCwd = nil
                     shell.showNewTerminalSheet = true
                 } label: {
-                    Label("新建终端", systemImage: "plus")
+                    Label(ShellL10n.tr("overview.new_terminal"), systemImage: "plus")
                         .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 12)
                         .frame(height: 32)
@@ -1901,7 +1919,7 @@ struct IOSOverviewDashboardView: View {
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Text(f.rawValue)
+                            Text(f.localizedTitle)
                                 .font(.system(size: 12.5, weight: active ? .semibold : .medium))
                             Text("\(cnt)")
                                 .font(.system(size: 11.5, design: .monospaced))
@@ -1968,7 +1986,7 @@ struct IOSOverviewDashboardView: View {
                     }
                     Spacer()
                     if item.paneCount > 1 {
-                        Text("\(item.paneCount) 窗格")
+                        Text(ShellL10n.tr("overview.panes_short", item.paneCount))
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(theme.tertiaryText)
                     }
@@ -1997,17 +2015,17 @@ struct IOSWebGlassFooterBar: View {
     let onOpenConnect: () -> Void
 
     private var health: (color: Color, label: String) {
-        if !model.connected { return (.red, "未连接") }
+        if !model.connected { return (.red, ShellL10n.tr("sidebar.health.disconnected")) }
         switch model.terminalState {
         case .open:
-            if let rtt = model.terminalRTTms { return (.green, "已连接 · \(rtt)ms") }
-            return (.green, "已连接")
+            if let rtt = model.terminalRTTms { return (.green, ShellL10n.tr("sidebar.health.connected_rtt", rtt)) }
+            return (.green, ShellL10n.tr("sidebar.health.connected"))
         case .connecting, .reconnecting:
-            return (.orange, "重连中…")
+            return (.orange, ShellL10n.tr("sidebar.health.reconnecting"))
         case .failed:
-            return (.red, "流已断开")
+            return (.red, ShellL10n.tr("sidebar.health.stream_failed"))
         case .idle:
-            return (.green, "已连接")
+            return (.green, ShellL10n.tr("sidebar.health.connected"))
         }
     }
 
@@ -2018,7 +2036,7 @@ struct IOSWebGlassFooterBar: View {
                     HStack(spacing: 5) {
                         Image(systemName: "gearshape")
                             .font(.system(size: 13))
-                        Text("设置")
+                        Text(ShellL10n.tr("sidebar.footer.settings"))
                             .font(.system(size: 12.5, weight: .medium))
                     }
                     .foregroundStyle(theme.primaryText)
@@ -2066,7 +2084,7 @@ struct IOSUndoCloseBanner: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Text("已关闭「\(banner.label)」")
+            Text(ShellL10n.tr("workspace.undo.closed", banner.label))
                 .font(.system(size: 12.5))
                 .foregroundStyle(.white)
                 .lineLimit(1)
@@ -2077,7 +2095,7 @@ struct IOSUndoCloseBanner: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.uturn.backward")
                         .font(.system(size: 11, weight: .semibold))
-                    Text("撤销")
+                    Text(ShellL10n.tr("workspace.undo.action"))
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .padding(.horizontal, 10)
@@ -2115,7 +2133,7 @@ struct IOSInlineFindBar: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.white.opacity(0.7))
 
-            TextField("在终端中查找…", text: $shell.findQuery)
+            TextField(ShellL10n.tr("pane.find.placeholder"), text: $shell.findQuery)
                 .font(.system(size: 13.5))
                 .foregroundStyle(.white)
                 .textInputAutocapitalization(.never)

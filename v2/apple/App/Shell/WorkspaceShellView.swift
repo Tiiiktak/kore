@@ -422,7 +422,7 @@ struct WorkspaceShellView: View {
                             .foregroundStyle(Color.accentColor)
                             .padding(.top, 2)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(note.title.isEmpty ? "终端通知" : note.title)
+                            Text(note.title.isEmpty ? ShellL10n.tr("workspace.notification.default_title") : note.title)
                                 .font(.system(size: 12, weight: .semibold))
                                 .lineLimit(1)
                             if !note.body.isEmpty {
@@ -439,7 +439,7 @@ struct WorkspaceShellView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("关闭通知")
+                        .accessibilityLabel(ShellL10n.tr("workspace.notification.dismiss"))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -465,11 +465,11 @@ struct WorkspaceShellView: View {
         } else if model.sessions.isEmpty {
             emptyCard {
                 ContentUnavailableView {
-                    Label("暂无会话", systemImage: "terminal")
+                    Label(ShellL10n.tr("workspace.empty.sessions.title"), systemImage: "terminal")
                 } description: {
-                    Text("新建一个原生终端或启动 AI Agent 会话。")
+                    Text(ShellL10n.tr("workspace.empty.sessions.desc"))
                 } actions: {
-                    Button("新建终端") {
+                    Button(ShellL10n.tr("workspace.empty.sessions.action")) {
                         shell.newTerminalDefaultCwd = nil
                         shell.showNewTerminalPopover = true
                     }
@@ -480,9 +480,9 @@ struct WorkspaceShellView: View {
             // A session with no windows (all its blocks are detached).
             emptyCard {
                 ContentUnavailableView {
-                    Label("暂无标签页", systemImage: "rectangle.on.rectangle")
+                    Label(ShellL10n.tr("workspace.empty.tabs.title"), systemImage: "rectangle.on.rectangle")
                 } actions: {
-                    Button("新建标签页") { Task { await model.newTab() } }
+                    Button(ShellL10n.tr("workspace.empty.tabs.action")) { Task { await model.newTab() } }
                         .koreGlassButton(prominent: true)
                 }
             }
@@ -499,13 +499,13 @@ struct WorkspaceShellView: View {
     @ViewBuilder private var banners: some View {
         VStack(spacing: 6) {
             if let error = model.error {
-                Notice(symbol: "exclamationmark.triangle", text: error, action: ("关闭", { model.error = nil }))
+                Notice(symbol: "exclamationmark.triangle", text: error, action: (ShellL10n.tr("workspace.banner.dismiss"), { model.error = nil }))
             }
             if model.connected, case .failed(let message) = model.terminalState, model.terminalShouldRetry {
-                Notice(symbol: "wifi.exclamationmark", text: "连接已断开：\(message)",
-                       action: ("重新连接", { model.reconnectTerminal() }))
+                Notice(symbol: "wifi.exclamationmark", text: ShellL10n.tr("workspace.banner.disconnected", message),
+                       action: (ShellL10n.tr("workspace.banner.reconnect"), { model.reconnectTerminal() }))
             } else if model.connected, case .reconnecting = model.terminalState {
-                Notice(symbol: "arrow.triangle.2.circlepath", text: "正在重连…", action: nil)
+                Notice(symbol: "arrow.triangle.2.circlepath", text: ShellL10n.tr("workspace.banner.reconnecting"), action: nil)
             }
         }
         .padding(.top, 14)
@@ -593,7 +593,7 @@ private struct SidebarResizeHandle: View {
                     width = ShellMetrics.sidebarWidth
                 }
             }
-            .help("拖拽调整宽度 · 双击还原")
+            .help(ShellL10n.tr("shell.sidebar.resize.help"))
             .offset(x: isRightDocked ? -3 : 3)
     }
 }
@@ -635,7 +635,7 @@ struct UndoCloseFloatingBanner: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Text("已关闭「\(banner.label)」")
+            Text(ShellL10n.tr("workspace.undo.closed", banner.label))
                 .font(.system(size: 12))
                 .foregroundStyle(theme.primaryText)
                 .lineLimit(1)
@@ -646,7 +646,7 @@ struct UndoCloseFloatingBanner: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.uturn.backward")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("撤销")
+                    Text(ShellL10n.tr("workspace.undo.action"))
                         .font(.system(size: 11.5, weight: .semibold))
                     Text("⇧⌘Z")
                         .font(.system(size: 10, design: .monospaced))
@@ -667,7 +667,7 @@ struct UndoCloseFloatingBanner: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("忽略撤销提示")
+            .help(ShellL10n.tr("workspace.undo.dismiss"))
         }
         .padding(.leading, 14)
         .padding(.trailing, 8)
@@ -699,7 +699,7 @@ private struct HorizontalTabStrip: View {
                 stripIconButton(
                     symbol: "sidebar.leading",
                     active: false,
-                    help: "隐藏工具栏 (⌘B)"
+                    help: ShellL10n.tr("shell.toolbar.hide")
                 ) {
                     WorkspaceActions.shared.perform("client.sidebar.toggle")
                 }
@@ -708,7 +708,7 @@ private struct HorizontalTabStrip: View {
                     stripIconButton(
                         symbol: "square.grid.2x2",
                         active: shell.mainView == .overview,
-                        help: "总览"
+                        help: ShellL10n.tr("shell.toolbar.overview")
                     ) {
                         shell.mainView = (shell.mainView == .overview) ? .workspace : .overview
                     }
@@ -775,7 +775,7 @@ private struct HorizontalTabStrip: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(theme.primaryText)
                 .disabled(!model.connected)
-                .help("新建终端 / 启动 Agent")
+                .help(ShellL10n.tr("shell.toolbar.new_terminal"))
                 .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: isTop ? .bottom : .top) {
                     NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
                         shell.showNewTerminalPopover = false
@@ -788,7 +788,7 @@ private struct HorizontalTabStrip: View {
                 stripIconButton(
                     symbol: "server.rack",
                     active: shell.showHostsManagerSheet,
-                    help: "主机、配对、转发与通知中心"
+                    help: ShellL10n.tr("shell.toolbar.hosts")
                 ) {
                     shell.openHostsCenter(tab: .hosts)
                 }
@@ -796,7 +796,7 @@ private struct HorizontalTabStrip: View {
                 stripIconButton(
                     symbol: "gearshape",
                     active: false,
-                    help: "设置 (⌘,)"
+                    help: ShellL10n.tr("shell.toolbar.settings")
                 ) {
                     WorkspaceActions.shared.perform("client.settings")
                 }

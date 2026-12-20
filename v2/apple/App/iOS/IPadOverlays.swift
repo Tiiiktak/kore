@@ -37,11 +37,11 @@ struct IPadCommandPaletteOverlay: View {
             return CommandEntry(id: info.name, title: title, category: category, shortcut: shortcut)
         }
         let workbenchExtras: [(id: String, title: String, keywords: String)] = [
-            ("kore.overview.toggle", "总览面板 · Overview Dashboard", "overview dashboard hosts telemetry 总览"),
-            ("kore.files.open", "远端文件浏览器 · Remote Files", "files explorer remote directory 远端 文件 浏览"),
-            ("kore.browser.open", "嵌入式预览浏览器 · Preview Browser", "browser web preview port localhost 浏览器 预览"),
-            ("kore.hosts.center", "主机与配对控制中心 · Host Command Center", "hosts pairing qr tunnel notifications 主机 配对 转发 通知"),
-            ("kore.session.share", "分享当前会话 · Share Session", "share link session readonly 分享 会话"),
+            ("kore.overview.toggle", ShellL10n.tr("palette.overview"), "overview dashboard hosts telemetry 总览"),
+            ("kore.files.open", ShellL10n.tr("palette.files"), "files explorer remote directory 远端 文件 浏览"),
+            ("kore.browser.open", ShellL10n.tr("palette.browser"), "browser web preview port localhost 浏览器 预览"),
+            ("kore.hosts.center", ShellL10n.tr("palette.hosts"), "hosts pairing qr tunnel notifications 主机 配对 转发 通知"),
+            ("kore.session.share", ShellL10n.tr("palette.share"), "share link session readonly 分享 会话"),
         ]
         for extra in workbenchExtras {
             if extra.id != "kore.hosts.center" && !model.connected { continue }

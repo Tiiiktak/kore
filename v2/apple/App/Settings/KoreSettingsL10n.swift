@@ -96,6 +96,9 @@ final class SettingsLanguageStore: ObservableObject {
     }
 
     func localized(_ key: String, fallback: String? = nil) -> String {
+        // Subscribe any SwiftUI View reading SettingsL10n.tr(...) to @Observable KoreLocalizationStore
+        // so language switches re-render every view immediately even without @ObservedObject.
+        _ = KoreLocalizationStore.shared.resolvedLanguageCode
         let missingSentinel = "__KORE_L10N_MISSING__"
         let result = activeBundle.localizedString(forKey: key, value: missingSentinel, table: "Settings")
         if result != missingSentinel {

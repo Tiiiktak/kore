@@ -173,7 +173,7 @@ struct IOSSessionsListView: View {
         return model.tabs(in: session).compactMap { tab -> IOSTabRow? in
             guard let pane = model.representativeBlock(of: tab), let block = model.block(pane) else { return nil }
             let panes = model.window(tab)?.blockIDs ?? [pane]
-            let state = IOSActivityState(block: block, pane: model.terminalPanes[pane])
+            let state = IOSActivityState(block: block, pane: model.livePanes.paneState(for: pane))
 
             if isAgentFocusActive && hasExplicitCodingAgents {
                 guard panes.contains(where: { IOSProgramKind(block: model.block($0)).isCodingAgent }) else { return nil }
@@ -183,7 +183,7 @@ struct IOSSessionsListView: View {
             case .all:
                 break
             case .attention:
-                guard panes.contains(where: { unreadTracker.hasUnreadAttention(block: model.block($0), pane: model.terminalPanes[$0]) }) else { return nil }
+                guard panes.contains(where: { unreadTracker.hasUnreadAttention(block: model.block($0), pane: model.livePanes.paneState(for: $0)) }) else { return nil }
             case .working:
                 if state != .working { return nil }
             }
@@ -361,7 +361,7 @@ struct IOSSessionsListView: View {
     private func tabRow(_ row: IOSTabRow) -> some View {
         let blockID = row.paneID
         let block = model.block(blockID)
-        let pane = model.terminalPanes[blockID]
+        let pane = model.livePanes.paneState(for: blockID)
         let state = IOSActivityState(block: block, pane: pane)
         let kind = IOSProgramKind(block: block)
         let activeSelection = selectedBlockID ?? model.selectedBlock
@@ -452,7 +452,7 @@ struct IOSSessionsListView: View {
 
         let hasUnread = unreadTracker.hasUnreadAttention(
             block: block,
-            pane: model.terminalPanes[blockID],
+            pane: model.livePanes.paneState(for: blockID),
             isCurrentlyViewed: isCurrentlyViewed
         )
 
@@ -521,7 +521,7 @@ struct IOSSessionsListView: View {
 
         let hasUnread = unreadTracker.hasUnreadAttention(
             block: block,
-            pane: model.terminalPanes[blockID],
+            pane: model.livePanes.paneState(for: blockID),
             isCurrentlyViewed: isCurrentlyViewed
         )
 

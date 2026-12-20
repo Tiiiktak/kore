@@ -395,23 +395,24 @@ struct ShellSidebar: View {
 
     private func modeSegment(_ mode: ShellState.SidebarMode, title: String, badge: Bool) -> some View {
         let active = shell.sidebarMode == mode
+        let isEnglish = ShellL10n.activeLanguageCode == "en"
         return Button {
             withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84)) {
                 shell.sidebarMode = mode
             }
         } label: {
-            HStack(spacing: 3.5) {
+            HStack(spacing: 3) {
                 Text(title)
-                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                    .font(.system(size: isEnglish ? 10.5 : 11, weight: active ? .semibold : .medium))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                 if badge {
                     Circle()
                         .fill(Color.orange)
-                        .frame(width: 5, height: 5)
+                        .frame(width: 4.5, height: 4.5)
                 }
             }
-            .padding(.horizontal, 7.5)
+            .padding(.horizontal, isEnglish ? 6 : 7)
             .frame(height: 22)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
             .background {
@@ -517,13 +518,13 @@ struct ShellSidebar: View {
 
     private var disconnectedPrompt: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("未连接到服务器")
+            Text(ShellL10n.tr("sidebar.disconnected.title"))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(theme.secondaryText)
-            Text("在右侧连接或使用 kore://pair 快速配对主机。")
+            Text(ShellL10n.tr("sidebar.disconnected.desc"))
                 .font(.system(size: 11))
                 .foregroundStyle(theme.tertiaryText)
-            Button("添加 / 配对主机…") { shell.showHostsManagerSheet = true }
+            Button(ShellL10n.tr("sidebar.disconnected.action")) { shell.showHostsManagerSheet = true }
                 .koreGlassButton()
                 .controlSize(.small)
         }
@@ -580,7 +581,7 @@ private struct ServerProfileMenuPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(adding ? "连接新服务器" : "服务器配置")
+                Text(adding ? ShellL10n.tr("sidebar.server.connect_new") : ShellL10n.tr("sidebar.server.title"))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
                 Spacer()
@@ -605,7 +606,7 @@ private struct ServerProfileMenuPopover: View {
                 ScrollView {
                     VStack(spacing: 3) {
                         if model.hosts.isEmpty {
-                            Text("暂无已保存服务器")
+                            Text(ShellL10n.tr("sidebar.server.empty"))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(theme.tertiaryText)
                                 .frame(maxWidth: .infinity)
@@ -662,7 +663,7 @@ private struct ServerProfileMenuPopover: View {
                         HStack(spacing: 7) {
                             Image(systemName: "plus")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text("连接其他服务器…")
+                            Text(ShellL10n.tr("sidebar.server.connect_other"))
                                 .font(.system(size: 12, weight: .medium))
                             Spacer()
                         }
@@ -680,7 +681,7 @@ private struct ServerProfileMenuPopover: View {
                         HStack(spacing: 7) {
                             Image(systemName: "qrcode")
                                 .font(.system(size: 11, weight: .semibold))
-                            Text("配对与主机管理…")
+                            Text(ShellL10n.tr("sidebar.server.manage"))
                                 .font(.system(size: 12, weight: .medium))
                             Spacer()
                         }
@@ -694,10 +695,10 @@ private struct ServerProfileMenuPopover: View {
                 .padding(6)
             } else {
                 VStack(spacing: 8) {
-                    TextField("名称（可选，如 GPU 集群）", text: $name)
+                    TextField(ShellL10n.tr("sidebar.server.name_placeholder"), text: $name)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12))
-                    TextField("https://host:port 或 kore://pair?...", text: $url)
+                    TextField(ShellL10n.tr("sidebar.server.url_placeholder"), text: $url)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                     SecureField("Bearer Token", text: $token)
@@ -712,7 +713,7 @@ private struct ServerProfileMenuPopover: View {
                     Button {
                         Task { await quickConnect() }
                     } label: {
-                        Text(connecting ? "连接中…" : "连接并保存")
+                        Text(connecting ? ShellL10n.tr("sidebar.server.connecting") : ShellL10n.tr("sidebar.server.connect_save"))
                             .frame(maxWidth: .infinity)
                     }
                     .koreGlassButton(prominent: true)
@@ -755,25 +756,26 @@ private struct WebStyleSidebarFooter: View {
 
     private var healthInfo: (color: Color, label: String, compactLabel: String) {
         if !model.connected {
-            return (.red, "未连接", "未连")
+            return (.red, ShellL10n.tr("sidebar.health.disconnected"), ShellL10n.tr("sidebar.health.disconnected.compact"))
         }
         switch model.terminalState {
         case .open:
             if let rtt = model.terminalRTTms {
-                return (.green, "已连接 · \(rtt)ms", "\(rtt)ms")
+                return (.green, ShellL10n.tr("sidebar.health.connected_rtt", rtt), "\(rtt)ms")
             }
-            return (.green, "已连接", "在线")
+            return (.green, ShellL10n.tr("sidebar.health.connected"), ShellL10n.tr("sidebar.health.connected.compact"))
         case .connecting, .reconnecting:
-            return (.orange, "重连中…", "重连")
+            return (.orange, ShellL10n.tr("sidebar.health.reconnecting"), ShellL10n.tr("sidebar.health.reconnecting.compact"))
         case .failed:
-            return (.red, "流已断开", "断开")
+            return (.red, ShellL10n.tr("sidebar.health.stream_failed"), ShellL10n.tr("sidebar.health.stream_failed.compact"))
         case .idle:
-            return (.green, "已连接", "在线")
+            return (.green, ShellL10n.tr("sidebar.health.connected"), ShellL10n.tr("sidebar.health.connected.compact"))
         }
     }
 
     var body: some View {
-        let compactFooter = footerWidth < 232
+        let compactFooter = footerWidth < 264
+        let iconOnlySettings = footerWidth < 224
         HStack(spacing: 6) {
             Button {
                 WorkspaceActions.shared.perform("client.settings")
@@ -781,20 +783,22 @@ private struct WebStyleSidebarFooter: View {
                 HStack(spacing: 5) {
                     Image(systemName: "gearshape")
                         .font(.system(size: 12))
-                    Text("设置")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    if !iconOnlySettings {
+                        Text(ShellL10n.tr("sidebar.footer.settings"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
                 .foregroundStyle(theme.secondaryText)
-                .padding(.horizontal, 9)
-                .frame(height: 26)
+                .padding(.horizontal, iconOnlySettings ? 0 : 9)
+                .frame(width: iconOnlySettings ? 26 : nil, height: 26)
                 .background(ShellColors.chromeControl(scheme), in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SidebarPressableButtonStyle())
             .layoutPriority(1)
-            .help("设置 (⌘,)")
+            .help(ShellL10n.tr("shell.toolbar.settings"))
 
             Button {
                 shell.openHostsCenter(tab: .hosts)
@@ -806,8 +810,8 @@ private struct WebStyleSidebarFooter: View {
                     .background(ShellColors.chromeControl(scheme), in: Circle())
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .help("主机、配对、转发与通知中心")
+            .buttonStyle(SidebarPressableButtonStyle())
+            .help(ShellL10n.tr("shell.toolbar.hosts"))
 
             Spacer(minLength: 2)
 
@@ -831,8 +835,8 @@ private struct WebStyleSidebarFooter: View {
                 .background(ShellColors.chromeControl(scheme), in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .help("主机状态：\(healthInfo.label)")
+            .buttonStyle(SidebarPressableButtonStyle())
+            .help(ShellL10n.tr("sidebar.footer.status_help", healthInfo.label))
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
             if w > 0 { footerWidth = w }
@@ -903,7 +907,7 @@ private struct ProjectGroupedList: View {
 
     var body: some View {
         if groups.isEmpty {
-            Text("暂无项目目录")
+            Text(ShellL10n.tr("sidebar.empty.projects"))
                 .font(.system(size: 12))
                 .foregroundStyle(theme.tertiaryText)
                 .padding(.horizontal, 16)
@@ -937,7 +941,7 @@ private struct ProjectGroupedList: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("在 \(group.path) 新建终端")
+                    .help(ShellL10n.tr("sidebar.project.new_terminal_at", group.path))
 
                     Button {
                         shell.toggleCollapsed(key)
@@ -956,12 +960,12 @@ private struct ProjectGroupedList: View {
                 .contentShape(Rectangle())
                 .onTapGesture { shell.toggleCollapsed(key) }
                 .contextMenu {
-                    Button("在此目录新建终端") {
+                    Button(ShellL10n.tr("sidebar.project.new_terminal_here")) {
                         shell.newTerminalDefaultCwd = group.path
                         shell.showNewTerminalPopover = true
                     }
                     if let pinID = group.pinnedID {
-                        Button("取消置顶", role: .destructive) {
+                        Button(ShellL10n.tr("sidebar.project.unpin"), role: .destructive) {
                             model.unpinProject(id: pinID)
                         }
                     }
@@ -976,7 +980,7 @@ private struct ProjectGroupedList: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "plus.circle")
                                     .font(.system(size: 11))
-                                Text("启动终端 (\(group.path))")
+                                Text(ShellL10n.tr("sidebar.project.launch_terminal", group.path))
                                     .font(.system(size: 11.5))
                                     .lineLimit(1)
                             }
@@ -1114,7 +1118,7 @@ private struct SessionHeaderRow: View {
     var body: some View {
         let collapsed = shell.collapsedSessions.contains(session)
         let label = model.sessionLabel(session)
-        let help = collapsed ? "展开会话" : "折叠会话"
+        let help = collapsed ? ShellL10n.tr("sidebar.session.expand") : ShellL10n.tr("sidebar.session.collapse")
         HStack(spacing: 2) {
             Text(label)
                 .font(.system(size: 11.5, weight: .semibold))
@@ -1122,7 +1126,7 @@ private struct SessionHeaderRow: View {
                 .lineLimit(1)
                 .padding(.leading, 6)
             Spacer(minLength: 0)
-            ToolbarIconButton(symbol: "plus", title: "新建标签页", width: 22, height: 18, symbolSize: 11) {
+            ToolbarIconButton(symbol: "plus", title: ShellL10n.tr("workspace.empty.tabs.action"), width: 22, height: 18, symbolSize: 11) {
                 Task { await model.newTab(in: session) }
             }
             .disabled(!model.connected)
@@ -1606,7 +1610,7 @@ private struct TabProgressIndicator: View {
     var body: some View {
         switch progress.state {
         case .indeterminate:
-            ProgressView().controlSize(.mini).help("执行中")
+            ProgressView().controlSize(.mini).help(ShellL10n.tr("sidebar.tab.progress.running"))
         case .set, .pause, .error:
             let fraction = min(max(Double(progress.progress) / 100.0, 0), 1)
             let tint: Color = progress.state == .error ? .red : (progress.state == .pause ? .orange : .accentColor)
@@ -1618,7 +1622,7 @@ private struct TabProgressIndicator: View {
                     .rotationEffect(.degrees(-90))
             }
             .frame(width: 12, height: 12)
-            .help("进度：\(max(0, progress.progress))%")
+            .help(ShellL10n.tr("sidebar.tab.progress.percent", max(0, progress.progress)))
         default:
             EmptyView()
         }
@@ -1649,7 +1653,7 @@ private struct TabExitCodePill: View {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 10))
                 .foregroundStyle(.green.opacity(0.8))
-                .help("上一条命令执行成功 (退出码 0)")
+                .help(ShellL10n.tr("sidebar.tab.exit_ok"))
         } else {
             Text("\(code)")
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
@@ -1657,7 +1661,7 @@ private struct TabExitCodePill: View {
                 .padding(.vertical, 1)
                 .background(Color.red.opacity(0.18), in: Capsule())
                 .foregroundStyle(.red)
-                .help("上一条命令退出码：\(code)")
+                .help(ShellL10n.tr("sidebar.tab.exit_code", code))
         }
     }
 }
@@ -1720,16 +1724,6 @@ enum ActivityState: Int, Comparable, CaseIterable {
         case .working: return "Working"
         case .done: return "Done"
         case .idle: return "Idle"
-        }
-    }
-
-    var chineseTitle: String {
-        switch self {
-        case .blocked: return "等待处理"
-        case .error: return "异常"
-        case .working: return "运行中"
-        case .done: return "已完成"
-        case .idle: return "空闲"
         }
     }
 
@@ -1847,7 +1841,7 @@ private struct ActivityGroupHeader: View {
 
     var body: some View {
         let collapsed = shell.collapsedSessions.contains(key)
-        let help = collapsed ? "展开分组" : "折叠分组"
+        let help = collapsed ? ShellL10n.tr("sidebar.group.expand") : ShellL10n.tr("sidebar.group.collapse")
         HStack(spacing: 6) {
             Circle()
                 .fill(tint)

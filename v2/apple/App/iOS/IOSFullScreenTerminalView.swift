@@ -66,7 +66,7 @@ struct IOSFullScreenTerminalView: View {
         var waiting = false
         var done = false
         for bid in model.allPaneIDs where bid != activeBlockID {
-            let st = IOSActivityState(block: model.block(bid), pane: model.terminalPanes[bid])
+            let st = IOSActivityState(block: model.block(bid), pane: model.livePanes.paneState(for: bid))
             if st == .blocked || st == .error { waiting = true }
             else if st == .done { done = true }
         }
@@ -263,10 +263,10 @@ struct IOSFullScreenTerminalView: View {
         let title = IOSBlockPresentation.displayTitle(activeBlock, fallback: activeBlockID)
         let cwd = IOSBlockPresentation.abbreviatedCwd(activeBlock)
         let kind = IOSProgramKind(block: activeBlock)
-        let state = IOSActivityState(block: activeBlock, pane: model.terminalPanes[activeBlockID])
+        let state = IOSActivityState(block: activeBlock, pane: model.livePanes.paneState(for: activeBlockID))
         let hasUnread = unreadTracker.hasUnreadAttention(
             block: activeBlock,
-            pane: model.terminalPanes[activeBlockID],
+            pane: model.livePanes.paneState(for: activeBlockID),
             isCurrentlyViewed: scenePhase == .active
         )
 
@@ -300,7 +300,7 @@ struct IOSFullScreenTerminalView: View {
                     Button {
                         onBack()
                     } label: {
-                        Label("返回首页", systemImage: "house")
+                        Label(ShellL10n.tr("ios.terminal.back_home"), systemImage: "house")
                     }
                 }
                 .accessibilityLabel("Open Navigation Drawer")
@@ -400,18 +400,18 @@ struct IOSFullScreenTerminalView: View {
                     Button {
                         Task { await splitPane(direction: "right") }
                     } label: {
-                        Label("向右分屏", systemImage: "rectangle.split.2x1")
+                        Label(ShellL10n.tr("panel.context.split_right"), systemImage: "rectangle.split.2x1")
                     }
                     Button {
                         Task { await splitPane(direction: "down") }
                     } label: {
-                        Label("向下分屏", systemImage: "rectangle.split.1x2")
+                        Label(ShellL10n.tr("panel.context.split_down"), systemImage: "rectangle.split.1x2")
                     }
                     Button {
                         Task { await model.toggleFloat(block: activeBlockID) }
                     } label: {
                         Label(
-                            isFloating ? "停靠面板" : "浮动面板",
+                            isFloating ? ShellL10n.tr("panel.context.dock") : ShellL10n.tr("panel.context.float"),
                             systemImage: isFloating ? "rectangle.inset.filled" : "macwindow.on.rectangle"
                         )
                     }
@@ -419,14 +419,14 @@ struct IOSFullScreenTerminalView: View {
                     Button {
                         Task { await model.newFloatingLayer() }
                     } label: {
-                        Label("新建浮动面板", systemImage: "plus.rectangle.on.rectangle")
+                        Label(ShellL10n.tr("pane.new_floating"), systemImage: "plus.rectangle.on.rectangle")
                     }
                     Button {
                         Task { await model.zoom(block: activeBlockID) }
                     } label: {
                         let zoomed = zoomedBlockID == activeBlockID
                         Label(
-                            zoomed ? "还原缩放" : "缩放面板",
+                            zoomed ? ShellL10n.tr("panel.context.restore") : ShellL10n.tr("panel.context.zoom"),
                             systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
                         )
                     }
@@ -434,14 +434,14 @@ struct IOSFullScreenTerminalView: View {
                         shell.newTerminalDefaultCwd = activeBlock?.cwd
                         shell.showNewTerminalSheet = true
                     } label: {
-                        Label("新建终端 / Agent…", systemImage: "plus.square")
+                        Label(ShellL10n.tr("ios.terminal.new_agent"), systemImage: "plus.square")
                     }
                     Button {
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                             shell.composerExpanded.toggle()
                         }
                     } label: {
-                        Label(shell.composerExpanded ? "隐藏多行输入" : "打开多行输入", systemImage: "text.bubble")
+                        Label(shell.composerExpanded ? ShellL10n.tr("ios.terminal.hide_composer") : ShellL10n.tr("ios.terminal.show_composer"), systemImage: "text.bubble")
                     }
 
                     Divider()
@@ -449,17 +449,17 @@ struct IOSFullScreenTerminalView: View {
                     Button {
                         shell.openSettings()
                     } label: {
-                        Label("设置", systemImage: "gearshape")
+                        Label(ShellL10n.tr("sidebar.footer.settings"), systemImage: "gearshape")
                     }
                     Button {
                         UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: activeBlock?.sessionID, blockID: activeBlockID)
                     } label: {
-                        Label("复制标签链接", systemImage: "link")
+                        Label(ShellL10n.tr("ipad.copy_tab_link"), systemImage: "link")
                     }
                     Button {
                         Task { await model.refresh() }
                     } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
+                        Label(ShellL10n.tr("common.refresh"), systemImage: "arrow.clockwise")
                     }
 
                     Divider()
@@ -467,7 +467,7 @@ struct IOSFullScreenTerminalView: View {
                     Button(role: .destructive) {
                         Task { await model.closeBlock(activeBlockID) }
                     } label: {
-                        Label("关闭面板", systemImage: "xmark")
+                        Label(ShellL10n.tr("panel.context.close"), systemImage: "xmark")
                     }
                 } label: {
                     Image(systemName: "ellipsis")

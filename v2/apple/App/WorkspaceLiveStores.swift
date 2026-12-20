@@ -94,13 +94,16 @@ final class PaneLiveStateStore {
 
     @ObservationIgnored
     private var entries: [String: PaneLiveEntry] = [:]
+    @ObservationIgnored
+    private var latestPanes: [String: KoreTerminalPaneState] = [:]
 
-    /// Returns a stable per-pane `@Observable` entry without subscribing to other panes.
+    /// Returns a stable per-pane `@Observable` entry without subscribing to other panes
+    /// or to the full `panes` dictionary.
     func entry(for blockID: String) -> PaneLiveEntry {
         if let existing = entries[blockID] {
             return existing
         }
-        let created = PaneLiveEntry(blockID: blockID, state: panes[blockID])
+        let created = PaneLiveEntry(blockID: blockID, state: latestPanes[blockID])
         entries[blockID] = created
         return created
     }
@@ -133,6 +136,7 @@ final class PaneLiveStateStore {
         for (id, entry) in entries where incoming[id] == nil {
             entry.apply(nil)
         }
+        latestPanes = incoming
         if panes != incoming {
             panes = incoming
         }
@@ -153,6 +157,7 @@ final class PaneLiveStateStore {
         if terminalState != .idle { terminalState = .idle }
         if terminalShouldRetry { terminalShouldRetry = false }
         if !terminalNotifications.isEmpty { terminalNotifications = [] }
+        latestPanes.removeAll()
         if !panes.isEmpty { panes = [:] }
         for entry in entries.values {
             entry.apply(nil)

@@ -419,10 +419,10 @@ struct IPadWorkspaceView: View {
         let title = IOSBlockPresentation.displayTitle(block, fallback: model.connected ? "Terminal" : "Kore")
         let cwd = IOSBlockPresentation.abbreviatedCwd(block)
         let kind = IOSProgramKind(block: block)
-        let state = IOSActivityState(block: block, pane: model.terminalPanes[id])
+        let state = IOSActivityState(block: block, pane: model.livePanes.paneState(for: id))
         let hasUnread = unreadTracker.hasUnreadAttention(
             block: block,
-            pane: model.terminalPanes[id],
+            pane: model.livePanes.paneState(for: id),
             isCurrentlyViewed: scenePhase == .active
         )
         let paneCount = max(1, shownWindow?.blockIDs.count ?? 1)
@@ -548,7 +548,7 @@ struct IPadWorkspaceView: View {
                                 }
                             }
                         } label: {
-                            Label(shell.findBarBlockID == activeID ? "关闭查找" : "在终端中查找…", systemImage: "magnifyingglass")
+                            Label(shell.findBarBlockID == activeID ? ShellL10n.tr("pane.find.close") : ShellL10n.tr("pane.find.placeholder"), systemImage: "magnifyingglass")
                         }
                         Button {
                             withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
@@ -888,7 +888,7 @@ private struct IPadPaneCardView: View {
                     Button {
                         Task { await model.split(block: id, direction: "right") }
                     } label: {
-                        Label("Split Right", systemImage: "rectangle.split.2x1")
+                        Label(ShellL10n.tr("panel.context.split_right"), systemImage: "rectangle.split.2x1")
                     }
                     Button {
                         Task { await model.split(block: id, direction: "down") }
@@ -911,7 +911,7 @@ private struct IPadPaneCardView: View {
                     } label: {
                         let zoomed = model.zoomedBlock(inWindowOf: id) == id
                         Label(
-                            zoomed ? "Unzoom Pane" : "Zoom Pane",
+                            zoomed ? ShellL10n.tr("panel.context.restore") : ShellL10n.tr("panel.context.zoom"),
                             systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
                         )
                     }
@@ -919,12 +919,12 @@ private struct IPadPaneCardView: View {
                     Button {
                         UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: block?.sessionID, blockID: id)
                     } label: {
-                        Label("Copy Tab Link", systemImage: "link")
+                        Label(ShellL10n.tr("ipad.copy_tab_link"), systemImage: "link")
                     }
                     Button(role: .destructive) {
                         Task { await model.closeBlock(id) }
                     } label: {
-                        Label("Close Pane", systemImage: "xmark")
+                        Label(ShellL10n.tr("panel.context.close"), systemImage: "xmark")
                     }
                 } label: {
                     Image(systemName: "ellipsis")
