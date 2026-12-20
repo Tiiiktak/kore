@@ -27,12 +27,12 @@ enum PaneCommand: CaseIterable {
         case .zoom: return "pane.zoom"
         case .close: return "pane.close"
         case .rename: return "pane.rename"
-        case .resetTerminal: return nil
+        case .resetTerminal: return "pane.reset"
         }
     }
 
     /// Rex's titles (the header's help text and both context menus).
-    func title(zoomed: Bool = false) -> String {
+    func title(zoomed: Bool = false, floating: Bool = false) -> String {
         switch self {
         case .copy: return "Copy"
         case .paste: return "Paste"
@@ -40,7 +40,7 @@ enum PaneCommand: CaseIterable {
         case .splitLeft: return "Split Left"
         case .splitDown: return "Split Down"
         case .splitUp: return "Split Up"
-        case .float: return "Float Pane"
+        case .float: return floating ? "Dock Pane" : "Float Pane"
         case .zoom: return zoomed ? "Restore Pane" : "Zoom Pane"
         case .close: return "Close Pane"
         case .resetTerminal: return "Reset Terminal"
@@ -49,8 +49,8 @@ enum PaneCommand: CaseIterable {
     }
 
     /// "Split Right (⌘D)", as Rex's header help shows it.
-    @MainActor func help(zoomed: Bool = false) -> String {
-        let title = title(zoomed: zoomed)
+    @MainActor func help(zoomed: Bool = false, floating: Bool = false) -> String {
+        let title = title(zoomed: zoomed, floating: floating)
         guard let shortcut = shortcutLabel else { return title }
         return "\(title) (\(shortcut))"
     }
@@ -60,19 +60,19 @@ enum PaneCommand: CaseIterable {
     }
 
     /// Whether the command can run for pane `id`. Rex disables Float, Zoom
-    /// and Close while the tab has one pane; a floating pane can't float
-    /// again. Kore has no backend for Reset Terminal yet.
+    /// and Close while the tab has one pane; a floating pane can always be
+    /// docked back into the tiled layout.
     @MainActor func isEnabled(for id: String, in model: WorkspaceModel, hasSelection: Bool = false) -> Bool {
-        guard model.connected, model.block(id) != nil else { return false }
+        guard model.connected, let block = model.block(id) else { return false }
         let panes = PaneCommand.paneCount(model)
         switch self {
         case .copy: return hasSelection
         case .paste: return NSPasteboard.general.string(forType: .string)?.isEmpty == false
         case .splitRight, .splitLeft, .splitDown, .splitUp: return !model.busy
-        case .float: return panes >= 2 && model.block(id)?.layerKind == .tiled
+        case .float: return block.layerKind == .floating || panes >= 2
         case .zoom: return panes >= 2 || model.effectiveZoomedBlock == id
         case .close: return panes >= 2
-        case .resetTerminal: return false
+        case .resetTerminal: return true
         case .rename: return true
         }
     }
@@ -84,7 +84,7 @@ enum PaneCommand: CaseIterable {
         case .rename:
             WorkspaceActions.shared.presentRename(blockID: id)
         case .resetTerminal:
-            break
+            WorkspaceActions.shared.perform("pane.reset")
         default:
             if let action { WorkspaceActions.shared.perform(action) }
         }
@@ -111,9 +111,10 @@ struct PaneHeaderMenu: View {
 
     var body: some View {
         let zoomed = model.effectiveZoomedBlock == id
+        let floating = model.block(id)?.layerKind == .floating
         ForEach(Array(PaneCommand.headerMenu.enumerated()), id: \.offset) { _, command in
             if let command {
-                Button(command.title(zoomed: zoomed)) { command.perform(on: id, in: model) }
+                Button(command.title(zoomed: zoomed, floating: floating)) { command.perform(on: id, in: model) }
                     .disabled(!command.isEnabled(for: id, in: model))
             } else {
                 Divider()
@@ -129,11 +130,12 @@ enum PaneMenus {
     static func make(_ commands: [PaneCommand?], blockID id: String, hasSelection: Bool) -> NSMenu? {
         guard let model = WorkspaceActions.shared.model else { return nil }
         let zoomed = model.effectiveZoomedBlock == id
+        let floating = model.block(id)?.layerKind == .floating
         let menu = NSMenu(title: "Pane")
         menu.autoenablesItems = false
         for command in commands {
             guard let command else { menu.addItem(.separator()); continue }
-            let item = ClosureMenuItem(title: command.title(zoomed: zoomed)) { [weak model] in
+            let item = ClosureMenuItem(title: command.title(zoomed: zoomed, floating: floating)) { [weak model] in
                 guard let model else { return }
                 command.perform(on: id, in: model)
             }

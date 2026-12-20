@@ -172,6 +172,8 @@ public final class KoreTerminalStreamController: ObservableObject {
     private var historyLoading: Set<String> = []
     private var lastLayoutRevision: UInt64 = 0
     private var nextSubID: UInt16 = 1
+    private var nextControlCallID: UInt64 = 1
+    private var pendingControlCalls: [String: CheckedContinuation<KoreControlResponse, Error>] = [:]
 
     // Test hooks.
     /// Acks for these `client_seq`s are ignored, as if they were lost.
@@ -779,6 +781,78 @@ public final class KoreTerminalStreamController: ObservableObject {
         streams[blockID]?.render?.selectedText()
     }
 
+    /// Sends DEC focus reporting (`\e[I` / `\e[O`) when mode 1004 is enabled
+    /// on the pane's VT engine (or viewport mode bits).
+    @discardableResult
+    public func sendFocus(blockID: String, focused: Bool) -> Bool {
+        let enabled: Bool
+        if let engine = streams[blockID]?.render?.engine {
+            enabled = engine.focusReportingEnabled
+        } else {
+            enabled = ((panes[blockID]?.viewport.modeBits ?? 0) & KoreTerminalMode.focusEvents) != 0
+        }
+        guard enabled else { return false }
+        let seq = focused ? "\u{1B}[I" : "\u{1B}[O"
+        return sendInput(blockID: blockID, bytes: Data(seq.utf8), sequenced: false)
+    }
+
+    /// Resets the local VT engine and clears cached scrollback/selection for `blockID`.
+    public func resetLocalTerminal(blockID: String) {
+        if let render = streams[blockID]?.render {
+            render.resetTerminal()
+            screens[blockID]?.selection = nil
+            screens[blockID]?.scrollOffset = 0
+            coalescer.markDirty(blockID)
+        }
+        panes[blockID]?.viewport.ansi.removeAll()
+        panes[blockID]?.scrollback.reset()
+        panes[blockID]?.programStatus.clear()
+        panes[blockID]?.progress.clear()
+    }
+
+    public func searchMatches(blockID: String, query: String, caseSensitive: Bool = false) -> [KoreTerminalPaneRenderState.SearchMatch] {
+        streams[blockID]?.render?.searchMatches(for: query, caseSensitive: caseSensitive) ?? []
+    }
+
+    public func scrollToDocumentRow(blockID: String, row: Int) {
+        guard let render = streams[blockID]?.render else { return }
+        if render.scrollToDocumentRow(row) {
+            coalescer.markDirty(blockID)
+        }
+    }
+
+    public func visibleFindHighlights(blockID: String, matches: [KoreTerminalPaneRenderState.SearchMatch],
+                                      currentIndex: Int?) -> [KoreFindHighlight] {
+        streams[blockID]?.render?.visibleFindHighlights(for: matches, currentIndex: currentIndex) ?? []
+    }
+
+    public func hyperlink(at point: KoreGridPoint, blockID: String) -> KoreHoveredLink? {
+        streams[blockID]?.render?.hyperlink(at: point)
+    }
+
+    /// Calls a control-plane method over the live WebSocket (`t: "request"`),
+    /// required by daemon methods marked `WsOnly` (`client.undo_close`,
+    /// `focus_history.reverse`, etc.).
+    public func callControl(method: String, payload: [String: KoreJSONValue] = [:]) async throws -> KoreControlResponse {
+        guard isBound, let socket else { throw KoreWebSocketError.notStarted }
+        let id = "rpc-\(nextControlCallID)"
+        nextControlCallID &+= 1
+        let data = try JSONEncoder().encode(KoreJSONValue.object(payload))
+        let request = KoreControlRequest(id: id, method: method, payload: data)
+        return try await withCheckedThrowingContinuation { continuation in
+            pendingControlCalls[id] = continuation
+            Task {
+                do {
+                    try await socket.sendRequest(request)
+                } catch {
+                    if let pending = self.pendingControlCalls.removeValue(forKey: id) {
+                        pending.resume(throwing: error)
+                    }
+                }
+            }
+        }
+    }
+
     /// The pane's engine state, for tests and diagnostics.
     public func renderState(for blockID: String) -> KoreTerminalPaneRenderState? {
         streams[blockID]?.render
@@ -991,8 +1065,16 @@ public final class KoreTerminalStreamController: ObservableObject {
                 handleDisconnect(message: "event gap")
             }
         case "response":
-            guard let response = KoreControlResponse(json: object),
-                  let outcome = control.receive(response) else { return }
+            guard let response = KoreControlResponse(json: object) else { return }
+            if let continuation = pendingControlCalls.removeValue(forKey: response.id) {
+                if let error = response.error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: response)
+                }
+                return
+            }
+            guard let outcome = control.receive(response) else { return }
             switch outcome {
             case let .bootstrapped(released):
                 applyControlEvents(released)
@@ -1269,6 +1351,11 @@ public final class KoreTerminalStreamController: ObservableObject {
         }
         socket = nil
         isBound = false
+        let dropped = pendingControlCalls
+        pendingControlCalls.removeAll()
+        for continuation in dropped.values {
+            continuation.resume(throwing: KoreWebSocketError.closed)
+        }
         lastPingSentAt = nil
         subscribed.removeAll()
         for id in historyLoading { panes[id]?.scrollback.cancelLoadPage() }

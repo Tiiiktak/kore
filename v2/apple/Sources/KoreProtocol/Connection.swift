@@ -7,13 +7,14 @@ import FoundationNetworking
 public struct KoreEndpoint: Sendable {
     public let baseURL: URL
     public let tlsPin: KoreTLSPin?
+    public let relayHostID: String?
     private let token: String
 
     public enum EndpointError: Error, Equatable {
         case invalidURL
     }
 
-    public init(baseURL: URL, token: String, tlsPin: KoreTLSPin? = nil) throws {
+    public init(baseURL: URL, token: String, tlsPin: KoreTLSPin? = nil, relayHostID: String? = nil) throws {
         guard let scheme = baseURL.scheme?.lowercased(), ["http", "https"].contains(scheme),
               baseURL.host != nil, baseURL.user == nil, baseURL.password == nil,
               baseURL.query == nil, baseURL.fragment == nil else {
@@ -24,14 +25,21 @@ public struct KoreEndpoint: Sendable {
         }
         self.baseURL = baseURL
         self.tlsPin = tlsPin
+        self.relayHostID = relayHostID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? relayHostID : nil
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public init(spec: KoreEndpointSpec, token: String) throws {
-        guard case .http(let http) = spec, let url = http.baseURL else {
+        switch spec {
+        case .http(let http):
+            guard let url = http.baseURL else { throw EndpointError.invalidURL }
+            try self.init(baseURL: url, token: token, tlsPin: http.tlsPin, relayHostID: nil)
+        case .relay(let relay):
+            guard let url = relay.baseURL else { throw EndpointError.invalidURL }
+            try self.init(baseURL: url, token: token, tlsPin: relay.tlsPin, relayHostID: relay.hostID)
+        default:
             throw EndpointError.invalidURL
         }
-        try self.init(baseURL: url, token: token, tlsPin: http.tlsPin)
     }
 
     /// Build a `URLSession` honoring `tlsPin` when present, or `.shared` otherwise.
@@ -41,10 +49,26 @@ public struct KoreEndpoint: Sendable {
     }
 
     /// Paths are appended beneath any base path, so reverse proxy prefixes remain intact.
+    /// For `relay://` endpoints, REST paths are rewritten under `/api/relay/{host_id}/...`.
     public func request(path: String, method: String = "GET", body: Data? = nil) throws -> URLRequest {
-        guard path.hasPrefix("/"), !path.hasPrefix("//"),
+        let effectivePath: String
+        if let relayHostID, !path.hasPrefix("/ws/client/") {
+            let encodedID = KoreEndpointSpec.percentEncode(relayHostID)
+            if path.hasPrefix("/api/relay/") {
+                effectivePath = path
+            } else if path.hasPrefix("/api/") {
+                effectivePath = "/api/relay/\(encodedID)/" + String(path.dropFirst("/api/".count))
+            } else if path == "/api" {
+                effectivePath = "/api/relay/\(encodedID)"
+            } else {
+                effectivePath = "/api/relay/\(encodedID)" + path
+            }
+        } else {
+            effectivePath = path
+        }
+        guard effectivePath.hasPrefix("/"), !effectivePath.hasPrefix("//"),
               var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let relative = URLComponents(string: path), relative.scheme == nil,
+              let relative = URLComponents(string: effectivePath), relative.scheme == nil,
               relative.host == nil, relative.fragment == nil else {
             throw EndpointError.invalidURL
         }
@@ -62,7 +86,13 @@ public struct KoreEndpoint: Sendable {
     }
 
     public func webSocketRequest() throws -> URLRequest {
-        var request = try request(path: "/ws")
+        let wsPath: String
+        if let relayHostID {
+            wsPath = "/ws/client/\(KoreEndpointSpec.percentEncode(relayHostID))"
+        } else {
+            wsPath = "/ws"
+        }
+        var request = try request(path: wsPath)
         guard let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             throw EndpointError.invalidURL
         }

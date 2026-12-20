@@ -163,6 +163,21 @@ public final class KoreTerminalPaneRenderState {
         markChanged()
     }
 
+    /// Resets the local VT engine (RIS) without waiting for a new snapshot so
+    /// subsequent output paints on a clean screen immediately.
+    public func resetTerminal() {
+        engine.reset()
+        sourceID = KoreTerminalGrid.makeSourceID()
+        scrollOffset = 0
+        clearSelection()
+        historyCutoff = 0
+        serverHistory.removeAll()
+        serverCells.removeAll()
+        recomputeServerLines()
+        lastHistoryCount = 0
+        markChanged()
+    }
+
     public func resize(cols: Int, rows: Int) {
         guard cols > 0, rows > 0, cols != engine.cols || rows != engine.rows else { return }
         let colsChanged = cols != engine.cols
@@ -453,6 +468,150 @@ public final class KoreTerminalPaneRenderState {
             parts.append(text)
         }
         return parts.joined(separator: "\n")
+    }
+
+    // MARK: - Search & Hyperlinks
+
+    public struct SearchMatch: Equatable, Hashable, Sendable {
+        public var documentRow: Int
+        public var cols: Range<Int>
+
+        public init(documentRow: Int, cols: Range<Int>) {
+            self.documentRow = documentRow
+            self.cols = cols
+        }
+    }
+
+    /// Finds every occurrence of `query` across loaded server history, engine
+    /// scrollback, and the active screen, returning matches ordered top-to-bottom.
+    public func searchMatches(for query: String, caseSensitive: Bool = false) -> [SearchMatch] {
+        guard !query.isEmpty else { return [] }
+        anchorToHistory()
+        let options: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+        var matches: [SearchMatch] = []
+        let serverRows = documentServerRows
+        let history = engineHistoryRows
+        let engineHistory = history > 0 ? engine.historyRows(0..<history) : []
+        let liveGrid = engine.snapshotGrid()
+
+        func scan(cells: [KoreCell], documentRow: Int) {
+            guard !cells.isEmpty else { return }
+            var text = ""
+            var colStarts: [String.Index] = []
+            var colIndices: [Int] = []
+            for (col, cell) in cells.enumerated() where cell.width > 0 {
+                let piece = cell.text.isEmpty ? " " : cell.text
+                colStarts.append(text.endIndex)
+                colIndices.append(col)
+                text.append(piece)
+            }
+            guard !text.isEmpty else { return }
+            var searchStart = text.startIndex
+            while searchStart < text.endIndex,
+                  let range = text.range(of: query, options: options, range: searchStart..<text.endIndex) {
+                let startPos = colStarts.lastIndex { $0 <= range.lowerBound } ?? 0
+                let endPos = colStarts.lastIndex { $0 < range.upperBound } ?? startPos
+                let startCol = colIndices[startPos]
+                let endCellCol = colIndices[endPos]
+                let endSpan = max(1, Int(cells[endCellCol].width))
+                let endCol = min(cols, endCellCol + endSpan)
+                if startCol < endCol {
+                    matches.append(SearchMatch(documentRow: documentRow, cols: startCol..<endCol))
+                }
+                searchStart = range.upperBound
+            }
+        }
+
+        for row in 0..<serverRows {
+            scan(cells: serverRow(row), documentRow: row)
+        }
+        for (offset, rowCells) in engineHistory.enumerated() {
+            scan(cells: rowCells, documentRow: serverRows + offset)
+        }
+        for row in 0..<liveGrid.rows {
+            scan(cells: Array(liveGrid.row(row)), documentRow: serverRows + history + row)
+        }
+        return matches
+    }
+
+    /// Scrolls the viewport so `documentRow` is visible (centered when possible).
+    @discardableResult
+    public func scrollToDocumentRow(_ documentRow: Int) -> Bool {
+        anchorToHistory()
+        let total = documentRowCount
+        guard total > 0 else { return false }
+        let clamped = min(max(0, documentRow), total - 1)
+        let desiredTop = min(max(0, clamped - rows / 2), maxScrollOffset)
+        let desiredOffset = maxScrollOffset - desiredTop
+        guard desiredOffset != scrollOffset else { return false }
+        scrollOffset = desiredOffset
+        markChanged()
+        return true
+    }
+
+    /// Converts document-space matches to viewport-relative highlights for Metal.
+    public func visibleFindHighlights(for matches: [SearchMatch], currentIndex: Int?) -> [KoreFindHighlight] {
+        guard !matches.isEmpty else { return [] }
+        let top = publishedTop
+        let bottom = top + rows
+        var out: [KoreFindHighlight] = []
+        for (index, match) in matches.enumerated() where match.documentRow >= top && match.documentRow < bottom {
+            out.append(KoreFindHighlight(
+                row: match.documentRow - top,
+                cols: match.cols,
+                isCurrent: index == currentIndex
+            ))
+        }
+        return out
+    }
+
+    private static let linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    /// Resolves an OSC 8 hyperlink or regex/NSDataDetector URL under viewport `point`.
+    public func hyperlink(at point: KoreGridPoint) -> KoreHoveredLink? {
+        guard let grid, point.row >= 0, point.row < grid.rows, point.col >= 0, point.col < grid.cols else { return nil }
+        let rowCells = Array(grid.row(point.row))
+        var col = point.col
+        if rowCells[col].width == 0, col > 0 { col -= 1 }
+        if let raw = rowCells[col].hyperlink, !raw.isEmpty, let url = Self.resolvedURL(raw) {
+            var lo = col
+            while lo > 0, rowCells[lo - 1].hyperlink == raw { lo -= 1 }
+            var hi = col + max(1, Int(rowCells[col].width))
+            while hi < rowCells.count, rowCells[hi].hyperlink == raw { hi += max(1, Int(rowCells[hi].width)) }
+            return KoreHoveredLink(row: point.row, cols: lo..<min(grid.cols, hi), url: url)
+        }
+        // Fallback: NSDataDetector URL detection on the row's plain text.
+        var line = ""
+        var colOffsets: [(col: Int, span: Int, range: Range<Int>)] = []
+        var utf16Len = 0
+        for (index, cell) in rowCells.enumerated() where cell.width > 0 {
+            let piece = cell.text.isEmpty ? " " : cell.text
+            let len = (piece as NSString).length
+            colOffsets.append((index, Int(cell.width), utf16Len..<(utf16Len + len)))
+            line.append(piece)
+            utf16Len += len
+        }
+        guard let detector = Self.linkDetector, utf16Len > 0 else { return nil }
+        let matches = detector.matches(in: line, options: [], range: NSRange(location: 0, length: utf16Len))
+        for match in matches {
+            guard let url = match.url else { continue }
+            let startUTF16 = match.range.location
+            let endUTF16 = match.range.location + match.range.length
+            guard let first = colOffsets.first(where: { $0.range.upperBound > startUTF16 }),
+                  let last = colOffsets.last(where: { $0.range.lowerBound < endUTF16 }) else { continue }
+            let colRange = first.col..<min(grid.cols, last.col + last.span)
+            if colRange.contains(col) {
+                return KoreHoveredLink(row: point.row, cols: colRange, url: url)
+            }
+        }
+        return nil
+    }
+
+    private static func resolvedURL(_ raw: String) -> URL? {
+        if let url = URL(string: raw), url.scheme != nil { return url }
+        if let encoded = raw.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+           let url = URL(string: encoded), url.scheme != nil { return url }
+        return nil
     }
 
     // MARK: - Private

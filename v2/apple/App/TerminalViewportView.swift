@@ -1,4 +1,5 @@
 import SwiftUI
+import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
@@ -99,7 +100,7 @@ struct TerminalStatusBadge: View {
             if let pane, !pane.input.pending.isEmpty {
                 Label("\(pane.input.pending.count)", systemImage: "arrow.triangle.2.circlepath")
                     .labelStyle(.iconOnly)
-                    .help("有 \(pane.input.pending.count) 个输入等待确认")
+                    .help("Pending input acknowledgements: \(pane.input.pending.count)")
             }
             Circle()
                 .fill(pane?.started == true ? .green : .orange)
@@ -107,7 +108,7 @@ struct TerminalStatusBadge: View {
         }
         .font(.caption)
         .padding(8)
-        .background(.regularMaterial, in: Capsule())
+        .koreGlassSurface(.interactive(), in: .capsule)
         .padding(8)
         .allowsHitTesting(false)
     }
@@ -177,6 +178,16 @@ struct TerminalPointerConfig {
     var onMouse: (KoreMouseAction, KoreMouseButton?, KoreGridPoint, KoreMouseModifiers, _ buttonsHeld: Bool) -> Void
     /// Whether a wheel or pan would do anything right now.
     var acceptsWheel: () -> Bool
+    /// Resolves an OSC 8 or detected URL at a viewport cell.
+    var hyperlinkAt: (KoreGridPoint) -> KoreHoveredLink? = { _ in nil }
+    /// Notifies the view when the hovered link changes so Metal underlines it.
+    var onHoveredLinkChange: (KoreHoveredLink?) -> Void = { _ in }
+    /// Opens a clicked/tapped hyperlink URL.
+    var onOpenURL: (URL) -> Void = { _ in }
+    /// Emits DEC focus reporting (`\e[I` / `\e[O`) when mode 1004 is enabled.
+    var onFocusChange: (Bool) -> Void = { _ in }
+    /// Smooth pinch-to-zoom delta in font points.
+    var onPinchZoom: (Double) -> Void = { _ in }
 
     /// The cell under `point`, a top-left-origin location in the view.
     /// Rows and columns may be negative or past the grid; callers clamp.
@@ -308,6 +319,10 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     private var scrollRemainder: CGFloat = 0
     private var autoscrollTimer: Timer?
     private var lastDragPoint: CGPoint?
+    private var hoveredLink: KoreHoveredLink?
+    private var lastHoverCell: KoreGridPoint?
+    private var lastReportedFocus: Bool?
+    private var windowObservers: [NSObjectProtocol] = []
 
     /// Internal so tests and the app's debug hooks can drive composition.
     private(set) lazy var composer = KoreTextInputComposer { [weak self] output in
@@ -326,7 +341,6 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         addTrackingArea(cursor)
         cursorArea = cursor
         if let trackingArea { removeTrackingArea(trackingArea) }
-        guard isActive else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
@@ -334,6 +348,39 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         )
         addTrackingArea(area)
         trackingArea = area
+    }
+
+    private func reportFocus(_ focused: Bool) {
+        guard lastReportedFocus != focused else { return }
+        lastReportedFocus = focused
+        pointer?.onFocusChange(focused)
+    }
+
+    private func updateHoverLink(at cell: KoreGridPoint?, commandHeld: Bool) {
+        lastHoverCell = cell
+        let next: KoreHoveredLink? = cell.flatMap { pointer?.hyperlinkAt($0) }
+        if next != hoveredLink {
+            hoveredLink = next
+            pointer?.onHoveredLinkChange(next)
+        }
+        if next != nil && commandHeld {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.iBeam.set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        updateHoverLink(at: nil, commandHeld: false)
+        super.mouseExited(with: event)
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard let pointer else { super.magnify(with: event); return }
+        let delta = Double(event.magnification) * 14.0
+        if abs(delta) > 0.01 {
+            pointer.onPinchZoom(delta)
+        }
     }
 
     /// Shift bypasses mouse reporting so text can still be selected.
@@ -353,6 +400,11 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
             window?.makeFirstResponder(self)
         }
         isSelecting = false
+        if event.modifierFlags.contains(.command), let pointer,
+           let link = pointer.hyperlinkAt(cell(event)) {
+            pointer.onOpenURL(link.url)
+            return
+        }
         if reportsMouse(event) {
             press(.left, event)
         } else if let pointer {
@@ -367,6 +419,11 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         stopAutoscroll()
         if isSelecting {
             isSelecting = false
+            if KoreSettingsWindowController.shared.store.bool(forKey: "terminal.selection.copy_on_select"),
+               let text = pointer?.selectedText(), !text.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
         } else {
             release(.left, event)
         }
@@ -391,7 +448,11 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        NSCursor.iBeam.set()
+        if hoveredLink != nil && event.modifierFlags.contains(.command) {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.iBeam.set()
+        }
     }
 
     override func rightMouseUp(with event: NSEvent) {
@@ -420,10 +481,12 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        let currentCell = cell(event)
+        updateHoverLink(at: currentCell, commandHeld: event.modifierFlags.contains(.command))
         guard reportsMouse(event), let pointer else { super.mouseMoved(with: event); return }
         // Only modes 1003 and 1002 (with a button held) report motion; the
         // encoder decides and drops motion within one cell.
-        pointer.onMouse(.motion, nil, cell(event), Self.modifiers(event.modifierFlags), false)
+        pointer.onMouse(.motion, nil, currentCell, Self.modifiers(event.modifierFlags), false)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -477,15 +540,33 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil {
+        for token in windowObservers { NotificationCenter.default.removeObserver(token) }
+        windowObservers.removeAll()
+        if let window {
+            let center = NotificationCenter.default
+            windowObservers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.window?.firstResponder === self { self.reportFocus(true) }
+                }
+            })
+            windowObservers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reportFocus(false)
+                }
+            })
+        } else {
             stopAutoscroll()
             isSelecting = false
+            updateHoverLink(at: nil, commandHeld: false)
+            reportFocus(false)
             endComposition()
         }
     }
 
     isolated deinit {
         autoscrollTimer?.invalidate()
+        for token in windowObservers { NotificationCenter.default.removeObserver(token) }
     }
 
     private func topLeftPoint(_ event: NSEvent) -> CGPoint {
@@ -541,6 +622,7 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
     }
 
     override func flagsChanged(with event: NSEvent) {
+        updateHoverLink(at: lastHoverCell, commandHeld: event.modifierFlags.contains(.command))
         // Modifier presses only produce bytes in kitty report-all mode.
         if isActive, let keyboard, !composer.hasMarkedText, let key = KoreMacKeyInput.modifierKeyEvent(event) {
             keyboard.onKey(key)
@@ -580,7 +662,16 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         return true
     }
 
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted, window?.isKeyWindow != false {
+            reportFocus(true)
+        }
+        return accepted
+    }
+
     override func resignFirstResponder() -> Bool {
+        reportFocus(false)
         endComposition()
         return super.resignFirstResponder()
     }
@@ -808,6 +899,9 @@ final class TerminalInputUIView: UIView, UITextInput {
     private lazy var scrollPanDelegate = ScrollPanDelegate(view: self)
     private var scrollRemainder: CGFloat = 0
     private var lastPanY: CGFloat = 0
+    private var lastReportedFocus: Bool?
+    private var lastPinchScale: CGFloat = 1.0
+    private var pendingLongPressURL: URL?
     /// Presses the encoder handled, so their releases go to it too.
     private var encodedPresses: [ObjectIdentifier: KoreKeyEvent] = [:]
     /// Presses consumed by `KoreKeyRouter`, so repeats route and releases don't leak to `super`.
@@ -829,6 +923,9 @@ final class TerminalInputUIView: UIView, UITextInput {
     private var repeatingTarget: RepeatTarget?
     private var repeatDelayTimer: Timer?
     private var repeatIntervalTimer: Timer?
+    private var autoscrollTimer: Timer?
+    private var isDraggingSelection = false
+    private var lastSelectionPoint: CGPoint?
     private var loadedAccessoryView: IOSTerminalInputAccessoryView?
     private lazy var glassAccessoryView: IOSTerminalInputAccessoryView = {
         let bar = IOSTerminalInputAccessoryView(pasteTarget: self, stickyModifiers: activeStickyModifiers)
@@ -892,6 +989,7 @@ final class TerminalInputUIView: UIView, UITextInput {
         center.addObserver(self, selector: #selector(handleAppResignActive(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
         center.addObserver(self, selector: #selector(handleSceneWillDeactivate(_:)), name: UIScene.willDeactivateNotification, object: nil)
         center.addObserver(self, selector: #selector(handleWindowDidResignKey(_:)), name: UIWindow.didResignKeyNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleWindowDidBecomeKey(_:)), name: UIWindow.didBecomeKeyNotification, object: nil)
     }
 
     @available(*, unavailable)
@@ -903,10 +1001,18 @@ final class TerminalInputUIView: UIView, UITextInput {
         NotificationCenter.default.removeObserver(self)
         repeatDelayTimer?.invalidate()
         repeatIntervalTimer?.invalidate()
+        autoscrollTimer?.invalidate()
+    }
+
+    private func reportFocus(_ focused: Bool) {
+        guard lastReportedFocus != focused else { return }
+        lastReportedFocus = focused
+        pointer?.onFocusChange(focused)
     }
 
     @objc private func handleAppResignActive(_ note: Notification) {
         stopKeyRepeat()
+        reportFocus(false)
     }
 
     @objc private func handleSceneWillDeactivate(_ note: Notification) {
@@ -914,6 +1020,7 @@ final class TerminalInputUIView: UIView, UITextInput {
             return
         }
         stopKeyRepeat()
+        reportFocus(false)
     }
 
     @objc private func handleWindowDidResignKey(_ note: Notification) {
@@ -921,6 +1028,14 @@ final class TerminalInputUIView: UIView, UITextInput {
             return
         }
         stopKeyRepeat()
+        reportFocus(false)
+    }
+
+    @objc private func handleWindowDidBecomeKey(_ note: Notification) {
+        if let became = note.object as? UIWindow, let myWindow = window, became !== myWindow {
+            return
+        }
+        if isFirstResponder { reportFocus(true) }
     }
 
     override func didMoveToWindow() {
@@ -932,6 +1047,8 @@ final class TerminalInputUIView: UIView, UITextInput {
             }
         } else {
             stopKeyRepeat()
+            stopSelectionAutoscroll()
+            isDraggingSelection = false
             IOSTerminalFocusCoordinator.shared.unregister(self)
         }
     }
@@ -959,7 +1076,23 @@ final class TerminalInputUIView: UIView, UITextInput {
         let menu = UIEditMenuInteraction(delegate: nil)
         addInteraction(menu)
         editMenu = menu
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
+
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+
+        let tripleTap = UITapGestureRecognizer(target: self, action: #selector(handleTripleTap(_:)))
+        tripleTap.numberOfTapsRequired = 3
+
+        doubleTap.require(toFail: tripleTap)
+        singleTap.require(toFail: doubleTap)
+
+        addGestureRecognizer(singleTap)
+        addGestureRecognizer(doubleTap)
+        addGestureRecognizer(tripleTap)
+
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.maximumNumberOfTouches = 1
         pan.delegate = scrollPanDelegate
@@ -968,12 +1101,60 @@ final class TerminalInputUIView: UIView, UITextInput {
         let press = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         press.minimumPressDuration = 0.35
         addGestureRecognizer(press)
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        addGestureRecognizer(pinch)
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         pointer?.onActivate()
+        if let pointer {
+            let cell = pointer.cell(at: gesture.location(in: self))
+            if !pointer.reportsMouse(), let link = pointer.hyperlinkAt(cell) {
+                pointer.onHoveredLinkChange(link)
+                pointer.onOpenURL(link.url)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.pointer?.onHoveredLinkChange(nil)
+                }
+                return
+            }
+        }
         pointer?.onSelectionClear()
         becomeFirstResponder()
+    }
+
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        guard let pointer else { return }
+        pointer.onActivate()
+        let location = gesture.location(in: self)
+        let cell = pointer.cell(at: location)
+        pointer.onSelectionBegin(cell, false, .word)
+        editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
+    }
+
+    @objc private func handleTripleTap(_ gesture: UITapGestureRecognizer) {
+        guard let pointer else { return }
+        pointer.onActivate()
+        let location = gesture.location(in: self)
+        let cell = pointer.cell(at: location)
+        pointer.onSelectionBegin(cell, false, .line)
+        editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard let pointer else { return }
+        switch gesture.state {
+        case .began:
+            lastPinchScale = gesture.scale
+        case .changed:
+            let ratio = gesture.scale / max(0.01, lastPinchScale)
+            let delta = Double((ratio - 1.0) * 14.0)
+            if abs(delta) >= 0.2 {
+                pointer.onPinchZoom(delta)
+                lastPinchScale = gesture.scale
+            }
+        default:
+            lastPinchScale = 1.0
+        }
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -1006,21 +1187,81 @@ final class TerminalInputUIView: UIView, UITextInput {
         case .began:
             // Selecting does not raise the keyboard; only a tap does.
             pointer.onActivate()
+            isDraggingSelection = true
+            lastSelectionPoint = location
+            let link = pointer.hyperlinkAt(cell)
+            pendingLongPressURL = link?.url
+            pointer.onHoveredLinkChange(link)
             pointer.onSelectionBegin(cell, false, .word)
         case .changed:
+            lastSelectionPoint = location
             pointer.onSelectionExtend(cell)
+            if shouldAutoscroll(at: location, cell: cell, pointer: pointer) {
+                startSelectionAutoscroll()
+            } else {
+                stopSelectionAutoscroll()
+            }
         case .ended:
+            isDraggingSelection = false
+            stopSelectionAutoscroll()
             pointer.onSelectionExtend(cell)
             editMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: location))
         default:
+            isDraggingSelection = false
+            stopSelectionAutoscroll()
             break
         }
+    }
+
+    private func shouldAutoscroll(at location: CGPoint, cell: KoreGridPoint, pointer: TerminalPointerConfig) -> Bool {
+        let edgeBand: CGFloat = max(28, pointer.cellSize.height * 1.5)
+        if location.y < edgeBand {
+            let aboveCell = KoreGridPoint(row: -1, col: cell.col)
+            return pointer.onAutoscroll(aboveCell)
+        }
+        if location.y > bounds.height - edgeBand {
+            let belowRow = Int(ceil(bounds.height / max(1, pointer.cellSize.height))) + 1
+            let belowCell = KoreGridPoint(row: belowRow, col: cell.col)
+            return pointer.onAutoscroll(belowCell)
+        }
+        return pointer.onAutoscroll(cell)
+    }
+
+    private func startSelectionAutoscroll() {
+        guard autoscrollTimer == nil else { return }
+        autoscrollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                guard self.isDraggingSelection, self.window != nil,
+                      let pointer = self.pointer, let point = self.lastSelectionPoint else {
+                    self.stopSelectionAutoscroll()
+                    return
+                }
+                let cell = pointer.cell(at: point)
+                if !self.shouldAutoscroll(at: point, cell: cell, pointer: pointer) {
+                    self.stopSelectionAutoscroll()
+                }
+            }
+        }
+    }
+
+    private func stopSelectionAutoscroll() {
+        autoscrollTimer?.invalidate()
+        autoscrollTimer = nil
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(copy(_:)) { return pointer?.selectedText()?.isEmpty == false }
         if action == #selector(paste(_:)) { return isActive && UIPasteboard.general.hasStrings }
+        if action == #selector(openDetectedLink(_:)) { return pendingLongPressURL != nil }
         return super.canPerformAction(action, withSender: sender)
+    }
+
+    @objc private func openDetectedLink(_ sender: Any?) {
+        guard let url = pendingLongPressURL else { return }
+        pendingLongPressURL = nil
+        pointer?.onHoveredLinkChange(nil)
+        pointer?.onOpenURL(url)
     }
 
     override func copy(_ sender: Any?) {
@@ -1065,7 +1306,15 @@ final class TerminalInputUIView: UIView, UITextInput {
         }
     }
 
+    @discardableResult
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { reportFocus(true) }
+        return accepted
+    }
+
     override func resignFirstResponder() -> Bool {
+        reportFocus(false)
         endComposition()
         stopKeyRepeat()
         activeStickyModifiers.clear()

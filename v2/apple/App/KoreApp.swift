@@ -37,6 +37,9 @@ struct KoreApp: App {
                         actions.install(model: model)
                         actions.openWindow = { openWindow(id: "workspace") }
                     }
+                    .onOpenURL { url in
+                        Task { await model.handleIncomingURL(url) }
+                    }
                     #endif
                     #if DEBUG && os(macOS)
                     .onAppear {
@@ -63,10 +66,8 @@ struct KoreApp: App {
     @ViewBuilder private var root: some View {
         #if os(macOS)
         WorkspaceShellView()
-        #elseif os(iOS)
-        IOSWorkspaceRootView()
         #else
-        WorkspaceView()
+        IOSWorkspaceRootView()
         #endif
     }
 }

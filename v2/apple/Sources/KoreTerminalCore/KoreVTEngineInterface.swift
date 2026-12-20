@@ -46,6 +46,8 @@ public protocol KoreVTEngineInterface: AnyObject {
 
     /// Whether a mouse tracking mode (9, 1000, 1002 or 1003) is on.
     var reportsMouse: Bool { get }
+    /// Whether DEC focus reporting (mode 1004) is enabled.
+    var focusReportingEnabled: Bool { get }
     /// Encodes one mouse event at a 0-based screen cell, clamped into the
     /// grid first. `button` nil is motion with no button; `buttonsHeld` says
     /// whether any button is down (drag reporting in mode 1002). Returns

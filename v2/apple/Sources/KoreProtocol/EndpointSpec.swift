@@ -7,6 +7,7 @@ public enum KoreTransportKind: String, Codable, Sendable, Equatable, CaseIterabl
     case https
     case ssh
     case mosh
+    case relay
 
     public init?(parsing raw: String) {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -15,6 +16,7 @@ public enum KoreTransportKind: String, Codable, Sendable, Equatable, CaseIterabl
         case "https", "wss", "tls": self = .https
         case "ssh": self = .ssh
         case "mosh": self = .mosh
+        case "relay", "relays": self = .relay
         default: return nil
         }
     }
@@ -274,10 +276,67 @@ public enum KoreEndpointSpec: Sendable, Equatable {
         }
     }
 
+    public struct RelaySpec: Sendable, Equatable {
+        public let tls: Bool
+        public let host: String
+        public let port: UInt16?
+        public let hostID: String
+        public let basePath: String
+        public let tlsPin: KoreTLSPin?
+
+        public init(
+            tls: Bool = true,
+            host: String,
+            port: UInt16? = nil,
+            hostID: String,
+            basePath: String = "",
+            tlsPin: KoreTLSPin? = nil
+        ) {
+            self.tls = tls
+            self.host = host
+            self.port = port
+            self.hostID = hostID
+            self.basePath = basePath
+            self.tlsPin = tlsPin
+        }
+
+        public var baseURLString: String {
+            let scheme = tls ? "https" : "http"
+            let formattedHost = KoreEndpointSpec.formatHostForURL(host)
+            let authority = port.map { "\(formattedHost):\($0)" } ?? formattedHost
+            return "\(scheme)://\(authority)\(basePath)"
+        }
+
+        public var baseURL: URL? {
+            URL(string: baseURLString)
+        }
+
+        public var restPathPrefix: String {
+            "/api/relay/\(KoreEndpointSpec.percentEncode(hostID))"
+        }
+
+        public var wsPath: String {
+            "/ws/client/\(KoreEndpointSpec.percentEncode(hostID))"
+        }
+
+        public var uriString: String {
+            let scheme = tls ? "relay" : "relay"
+            let formattedHost = KoreEndpointSpec.formatHostForURL(host)
+            let authority = port.map { "\(formattedHost):\($0)" } ?? formattedHost
+            var out = "\(scheme)://\(authority)\(basePath)/\(KoreEndpointSpec.percentEncode(hostID))"
+            var params: [String] = []
+            if !tls { params.append("tls=false") }
+            if let pin = tlsPin { params.append("fp=\(KoreEndpointSpec.percentEncode(pin.canonical))") }
+            if !params.isEmpty { out += "?" + params.joined(separator: "&") }
+            return out
+        }
+    }
+
     case unix(path: String)
     case http(HttpSpec)
     case ssh(SshSpec)
     case mosh(MoshSpec)
+    case relay(RelaySpec)
 
     public var transportKind: KoreTransportKind {
         switch self {
@@ -285,12 +344,16 @@ public enum KoreEndpointSpec: Sendable, Equatable {
         case .http(let h): return h.tls ? .https : .http
         case .ssh: return .ssh
         case .mosh: return .mosh
+        case .relay: return .relay
         }
     }
 
     public var tlsPin: KoreTLSPin? {
-        if case .http(let h) = self { return h.tlsPin }
-        return nil
+        switch self {
+        case .http(let h): return h.tlsPin
+        case .relay(let r): return r.tlsPin
+        default: return nil
+        }
     }
 
     public var uriString: String {
@@ -299,6 +362,7 @@ public enum KoreEndpointSpec: Sendable, Equatable {
         case .http(let h): return h.uriString
         case .ssh(let s): return s.uriString
         case .mosh(let m): return m.uriString
+        case .relay(let r): return r.uriString
         }
     }
 
@@ -324,6 +388,8 @@ public enum KoreEndpointSpec: Sendable, Equatable {
             self = try Self.parseSsh(rest)
         case "mosh":
             self = try Self.parseMosh(rest)
+        case "relay", "relays":
+            self = try Self.parseRelay(rest, defaultTLS: true)
         default:
             throw KoreEndpointSpecError.unsupportedScheme(scheme)
         }
@@ -500,6 +566,85 @@ public enum KoreEndpointSpec: Sendable, Equatable {
             udpPort: udpPort,
             identity: identity,
             block: block
+        ))
+    }
+
+    private static func parseRelay(_ rest: String, defaultTLS: Bool) throws -> KoreEndpointSpec {
+        guard !rest.contains("#") else {
+            throw KoreEndpointSpecError.invalidAuthority("fragments are not allowed")
+        }
+        let (beforeQuery, query) = splitOnce(rest, on: "?")
+        let (authority, pathPart): (String, String)
+        if let slash = beforeQuery.firstIndex(of: "/") {
+            authority = String(beforeQuery[..<slash])
+            pathPart = String(beforeQuery[slash...])
+        } else {
+            authority = beforeQuery
+            pathPart = ""
+        }
+        if authority.contains("@") {
+            throw KoreEndpointSpecError.embeddedCredentials
+        }
+        let (host, port) = try parseHostAndOptionalPort(authority)
+
+        var tls = defaultTLS
+        var pin: KoreTLSPin?
+        var queryHostID: String?
+        if let query {
+            for (k, v) in parseQueryPairs(query) {
+                switch k {
+                case "fp", "tls_fingerprint":
+                    pin = try KoreTLSPin(parsing: v)
+                case "host_id", "host":
+                    guard !v.isEmpty else {
+                        throw KoreEndpointSpecError.invalidQueryParameter(name: k, reason: "host_id must not be empty")
+                    }
+                    queryHostID = v
+                case "tls":
+                    switch v.lowercased() {
+                    case "1", "true", "yes": tls = true
+                    case "0", "false", "no": tls = false
+                    default:
+                        throw KoreEndpointSpecError.invalidQueryParameter(name: "tls", reason: "expected true or false")
+                    }
+                case "insecure":
+                    if v == "1" || v.lowercased() == "true" { tls = false }
+                default:
+                    throw KoreEndpointSpecError.invalidQueryParameter(
+                        name: k,
+                        reason: "unexpected query parameter on relay:// endpoint"
+                    )
+                }
+            }
+        }
+        if pin != nil && !tls {
+            throw KoreEndpointSpecError.invalidQueryParameter(
+                name: "fp",
+                reason: "TLS fingerprint pinning requires TLS-enabled relay://"
+            )
+        }
+
+        let segments = pathPart.split(separator: "/").map(String.init)
+        let hostID: String
+        let basePath: String
+        if let qid = queryHostID {
+            hostID = qid
+            basePath = segments.isEmpty ? "" : "/" + segments.joined(separator: "/")
+        } else if let last = segments.last, !last.isEmpty {
+            hostID = last.removingPercentEncoding ?? last
+            let prefixSegments = segments.dropLast()
+            basePath = prefixSegments.isEmpty ? "" : "/" + prefixSegments.joined(separator: "/")
+        } else {
+            throw KoreEndpointSpecError.invalidAuthority("relay:// requires a target host_id path segment (e.g. relay://relay.example.com/host-1)")
+        }
+
+        return .relay(RelaySpec(
+            tls: tls,
+            host: host,
+            port: port,
+            hostID: hostID,
+            basePath: basePath,
+            tlsPin: pin
         ))
     }
 

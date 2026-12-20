@@ -10,6 +10,8 @@ final class KoreSettingsViewModel: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var showingSearchResults: Bool = false
     @Published var spotlightID: String?
+    /// Set by Command Palette (`⌘↩`) to jump directly into recording an action's shortcut.
+    @Published var editingShortcutActionID: String?
 
     init(initialTab: KoreSettingsTab = .general) {
         self.history = KoreSettingsNavigationHistory(initial: initialTab)
@@ -91,47 +93,44 @@ struct KoreSettingsRootView: View {
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .toolbar {
+            settingsToolbar
+        }
         .environment(\.koreAppearanceStyle, appearanceStyle)
         .environment(\.koreTheme, activeTheme)
         .preferredColorScheme(preferredScheme)
         .frame(minWidth: 720, minHeight: 500)
     }
 
-    // MARK: - Sidebar
-
-    private var sidebar: some View {
-        VStack(spacing: 10) {
-            // Top bar: Back / Forward history controls (sits below macOS traffic lights).
-            HStack(spacing: 4) {
-                Spacer()
-                Button {
-                    viewModel.goBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 24, height: 22)
-                }
-                .koreGlassButton()
-                .disabled(!viewModel.canGoBack)
-                .keyboardShortcut("[", modifiers: .command)
-                .help("Back")
-                .accessibilityLabel("Back")
-
-                Button {
-                    viewModel.goForward()
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 24, height: 22)
-                }
-                .koreGlassButton()
-                .disabled(!viewModel.canGoForward)
-                .keyboardShortcut("]", modifiers: .command)
-                .help("Forward")
-                .accessibilityLabel("Forward")
+    @ToolbarContentBuilder
+    private var settingsToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button {
+                viewModel.goBack()
+            } label: {
+                Image(systemName: "chevron.left")
             }
-            .padding(.top, 10)
-            .padding(.horizontal, 12)
+            .disabled(!viewModel.canGoBack)
+            .keyboardShortcut("[", modifiers: .command)
+            .help("Back")
+            .accessibilityLabel("Back")
 
-            // Live search field across all 9 tabs.
+            Button {
+                viewModel.goForward()
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .disabled(!viewModel.canGoForward)
+            .keyboardShortcut("]", modifiers: .command)
+            .help("Forward")
+            .accessibilityLabel("Forward")
+        }
+
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.flexible)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
@@ -141,6 +140,7 @@ struct KoreSettingsRootView: View {
                     set: { viewModel.updateSearch($0) }
                 ))
                 .textFieldStyle(.plain)
+                .frame(width: 180)
                 if viewModel.isSearching {
                     Button {
                         viewModel.updateSearch("")
@@ -153,13 +153,14 @@ struct KoreSettingsRootView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
-            )
-            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+        }
+    }
 
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        VStack(spacing: 8) {
             // Category list.
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -193,11 +194,12 @@ struct KoreSettingsRootView: View {
                     }
                 }
                 .padding(.horizontal, 10)
+                .padding(.top, 10)
                 .padding(.bottom, 12)
             }
             .koreScrollEdgeSoft([.top, .bottom])
         }
-        .padding(.top, 24)
+        .padding(.top, 38)
         .background(
             KoreSidebarBackdrop(tintTheme: tintWithTheme)
                 .ignoresSafeArea()
@@ -291,6 +293,16 @@ struct KoreSettingsRootView: View {
 
         return ScrollViewReader { proxy in
             Form {
+                if tab == .remoteHosts {
+                    RemoteHostsSettingsSection()
+                }
+                if tab == .shortcuts {
+                    ShortcutsSettingsSection(spotlightActionID: $viewModel.editingShortcutActionID)
+                }
+                if tab == .themes {
+                    ThemesGallerySettingsSection()
+                }
+
                 ForEach(groups) { group in
                     Section(group.title) {
                         ForEach(group.settings) { descriptor in
@@ -303,6 +315,10 @@ struct KoreSettingsRootView: View {
                             .id(descriptor.key)
                         }
                     }
+                }
+
+                if tab == .interface {
+                    AdvancedAppearanceSettingsSection()
                 }
 
                 ForEach(placeholders) { section in

@@ -33,26 +33,34 @@ import KoreDesign
 /// the dark glass (32 / 124).
 struct WindowBackdrop: View {
     @EnvironmentObject private var shell: ShellState
+    @ObservedObject private var advanced = KoreAdvancedAppearanceStore.shared
+    @ObservedObject private var settings = KoreSettingsWindowController.shared.store
+    @ObservedObject private var themes = KoreThemeSelectionStore.shared
     @Environment(\.koreAppearanceStyle) private var style
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         if style == .glass, !reduceTransparency {
-            let tuning = GlassTuning(scheme)
-            HStack(spacing: 0) {
-                if shell.sidebarVisible {
-                    ZStack {
-                        GlassBackdropRepresentable().saturation(tuning.sidebarSaturation)
+            let tuning = GlassTuning(scheme, blur: advanced.backgroundBlur, transparency: advanced.windowTransparency)
+            let tintColor: NSColor? = settings.bool(forKey: "interface.appearance.tint")
+                ? NSColor(PaneTheme.terminalFill(scheme, glass: true)).withAlphaComponent(advanced.tintStrength * 0.45)
+                : nil
+            ZStack {
+                BatchedWindowGlassBackdrop(
+                    sidebarVisible: shell.sidebarVisible,
+                    sidebarWidth: shell.sidebarWidth,
+                    tintColor: tintColor
+                )
+                HStack(spacing: 0) {
+                    if shell.sidebarVisible {
                         tuning.sidebarTone.opacity(tuning.sidebarVeil)
+                            .frame(width: shell.sidebarWidth)
                     }
-                    .frame(width: shell.sidebarWidth)
-                }
-                ZStack {
-                    GlassBackdropRepresentable().saturation(tuning.canvasSaturation)
                     tuning.canvasTone.opacity(tuning.canvasVeil)
                 }
             }
+            .id(themes.darkThemeID + ":" + themes.lightThemeID)
         } else {
             ShellColors.canvas(scheme)
         }
@@ -68,14 +76,18 @@ struct GlassTuning {
     var canvasVeil: Double
     var canvasSaturation: Double
 
-    init(_ scheme: ColorScheme) {
+    init(_ scheme: ColorScheme, blur: Double = 0.5, transparency: Double = 0.12) {
         let dark = scheme == .dark
         let prefix = dark ? "KoreDark" : "Kore"
+        let baseSidebarVeil = Self.tuning(prefix + "SidebarVeil", dark ? 0.71 : 0.64)
+        let baseCanvasVeil = Self.tuning(prefix + "CanvasVeil", dark ? 0.75 : 0.69)
+        // Map user sliders smoothly around Rex's calibrated defaults.
+        let veilScale = max(0.22, min(1.15, (1.0 - (transparency - 0.12) * 0.85) * (0.85 + blur * 0.3)))
         sidebarTone = Self.grey(Self.tuning(prefix + "SidebarTone", dark ? 16 : 255))
-        sidebarVeil = Self.tuning(prefix + "SidebarVeil", dark ? 0.71 : 0.64)
+        sidebarVeil = min(0.95, baseSidebarVeil * veilScale)
         sidebarSaturation = Self.tuning(prefix + "SidebarSaturation", dark ? 0.3 : 0.4)
         canvasTone = Self.grey(Self.tuning(prefix + "CanvasGrey", dark ? 11 : 229))
-        canvasVeil = Self.tuning(prefix + "CanvasVeil", dark ? 0.75 : 0.69)
+        canvasVeil = min(0.95, baseCanvasVeil * veilScale)
         canvasSaturation = Self.tuning(prefix + "CanvasSaturation", 0.3)
     }
 
@@ -93,22 +105,82 @@ struct GlassTuning {
     }
 }
 
-private struct GlassBackdropRepresentable: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = 0
-            return glass
-        }
-        let visual = NSVisualEffectView()
-        visual.material = .underWindowBackground
-        visual.blendingMode = .behindWindow
-        visual.state = .followsWindowActiveState
-        return visual
+/// Official AppKit Liquid Glass container (`NSGlassEffectContainerView` on
+/// macOS 26+) batching the sidebar and canvas `NSGlassEffectView`s into a
+/// single GPU pass, with a clean `NSVisualEffectView` fallback on macOS 15.
+private struct BatchedWindowGlassBackdrop: NSViewRepresentable {
+    let sidebarVisible: Bool
+    let sidebarWidth: CGFloat
+    let tintColor: NSColor?
+
+    func makeNSView(context: Context) -> ContainerHost {
+        let host = ContainerHost()
+        host.configure(sidebarVisible: sidebarVisible, sidebarWidth: sidebarWidth, tintColor: tintColor)
+        return host
     }
 
-    func updateNSView(_ view: NSView, context: Context) {}
+    func updateNSView(_ view: ContainerHost, context: Context) {
+        view.configure(sidebarVisible: sidebarVisible, sidebarWidth: sidebarWidth, tintColor: tintColor)
+    }
+
+    final class ContainerHost: NSView {
+        private let glassContainer = KorePaneGlassContainerView()
+        private let sidebarSurface: NSView
+        private let canvasSurface: NSView
+        private var sidebarVisible = true
+        private var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
+
+        override init(frame frameRect: NSRect) {
+            if #available(macOS 26.0, *) {
+                let s = NSGlassEffectView()
+                s.style = .regular
+                s.cornerRadius = 0
+                let c = NSGlassEffectView()
+                c.style = .regular
+                c.cornerRadius = 0
+                sidebarSurface = s
+                canvasSurface = c
+            } else {
+                let s = NSVisualEffectView()
+                s.material = .sidebar
+                s.blendingMode = .behindWindow
+                s.state = .followsWindowActiveState
+                let c = NSVisualEffectView()
+                c.material = .underWindowBackground
+                c.blendingMode = .behindWindow
+                c.state = .followsWindowActiveState
+                sidebarSurface = s
+                canvasSurface = c
+            }
+            super.init(frame: frameRect)
+            glassContainer.frame = bounds
+            glassContainer.autoresizingMask = [.width, .height]
+            addSubview(glassContainer)
+            glassContainer.contentView.addSubview(sidebarSurface)
+            glassContainer.contentView.addSubview(canvasSurface)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+        func configure(sidebarVisible: Bool, sidebarWidth: CGFloat, tintColor: NSColor?) {
+            self.sidebarVisible = sidebarVisible
+            self.sidebarWidth = sidebarWidth
+            sidebarSurface.isHidden = !sidebarVisible
+            if #available(macOS 26.0, *) {
+                (sidebarSurface as? NSGlassEffectView)?.tintColor = tintColor
+                (canvasSurface as? NSGlassEffectView)?.tintColor = tintColor
+            }
+            needsLayout = true
+        }
+
+        override func layout() {
+            super.layout()
+            let rect = glassContainer.contentView.bounds
+            let splitX = sidebarVisible ? min(sidebarWidth, rect.width) : 0
+            sidebarSurface.frame = NSRect(x: 0, y: 0, width: splitX, height: rect.height)
+            canvasSurface.frame = NSRect(x: splitX, y: 0, width: max(0, rect.width - splitX), height: rect.height)
+        }
+    }
 }
 
 /// How a pane card is filled for the current interface style.
@@ -128,6 +200,7 @@ private struct GlassBackdropRepresentable: NSViewRepresentable {
 struct PaneFill: Equatable {
     var opacity: Double
     var terminalIsClear: Bool
+    var cornerRadiusOverride: CGFloat?
 
     /// The card fill's opacity in `scheme`: the pane tint opacity, scaled
     /// so the default 0.88 gives the measured 0.6 / 0.5.
@@ -136,12 +209,15 @@ struct PaneFill: Equatable {
         return opacity * (scheme == .dark ? 0.5 : 0.6) / 0.88
     }
 
-    static let opaque = PaneFill(opacity: 1, terminalIsClear: false)
+    static let opaque = PaneFill(opacity: 1, terminalIsClear: false, cornerRadiusOverride: nil)
 
     static func resolve(style: KoreAppearanceStyle, reduceTransparency: Bool,
-                        appearance: KoreAdvancedAppearance = KoreAdvancedAppearance()) -> PaneFill {
-        guard style == .glass, !reduceTransparency else { return .opaque }
-        return PaneFill(opacity: appearance.paneTintOpacity, terminalIsClear: true)
+                        appearance: KoreAdvancedAppearance = KoreAdvancedAppearance(),
+                        cornerRadiusOverride: CGFloat? = nil) -> PaneFill {
+        guard style == .glass, !reduceTransparency else {
+            return PaneFill(opacity: 1, terminalIsClear: false, cornerRadiusOverride: cornerRadiusOverride)
+        }
+        return PaneFill(opacity: appearance.paneTintOpacity, terminalIsClear: true, cornerRadiusOverride: cornerRadiusOverride)
     }
 }
 

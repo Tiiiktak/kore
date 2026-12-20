@@ -476,6 +476,11 @@ public final class KoreVTEngine: KoreVTEngineInterface {
         getBool(GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING)
     }
 
+    /// Whether DEC focus reporting (mode 1004) is enabled.
+    public var focusReportingEnabled: Bool {
+        mode(.focusEvent)
+    }
+
     /// Encodes one mouse event at a 0-based screen cell with libghostty's
     /// mouse encoder, using the tracking mode (9/1000/1002/1003) and format
     /// (X10/1005/1006/1015/1016) the program set. The cell is clamped into

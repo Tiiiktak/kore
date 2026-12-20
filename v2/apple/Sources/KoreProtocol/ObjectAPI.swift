@@ -98,12 +98,16 @@ public struct KoreObjectAPI: Sendable {
                                              "layout": layout.json], as: Created.self).blockIDs?.first
     }
 
-    public func closeBlock(session: String, block: String) async throws {
-        try await call("block.close", ["session_id": .string(session), "block_id": .string(block)])
+    public func closeBlock(session: String, block: String, undoable: Bool = true) async throws {
+        var payload: [String: KoreJSONValue] = ["session_id": .string(session), "block_id": .string(block)]
+        if undoable { payload["undoable"] = .bool(true) }
+        try await call("block.close", payload)
     }
 
-    public func closeWindow(session: String, window: String) async throws {
-        try await call("session.close_window", ["session_id": .string(session), "window_id": .string(window)])
+    public func closeWindow(session: String, window: String, undoable: Bool = true) async throws {
+        var payload: [String: KoreJSONValue] = ["session_id": .string(session), "window_id": .string(window)]
+        if undoable { payload["undoable"] = .bool(true) }
+        try await call("session.close_window", payload)
     }
 
     /// `session.move_window`: before `before`, or last when nil.
@@ -126,8 +130,10 @@ public struct KoreObjectAPI: Sendable {
         try await call("session.move", payload)
     }
 
-    public func destroySession(_ session: String) async throws {
-        try await call("session.destroy", ["session_id": .string(session)])
+    public func destroySession(_ session: String, undoable: Bool = true) async throws {
+        var payload: [String: KoreJSONValue] = ["session_id": .string(session)]
+        if undoable { payload["undoable"] = .bool(true) }
+        try await call("session.destroy", payload)
     }
 
     /// `session.zoom_block`; `zoom: nil` toggles.
@@ -165,13 +171,69 @@ public struct KoreObjectAPI: Sendable {
                                                "bounds": [.number(bounds.x), .number(bounds.y), .number(bounds.w), .number(bounds.h)]])
     }
 
+    public func unfloatBlock(session: String, block: String) async throws {
+        try await call("session.unfloat_block", ["session_id": .string(session), "block_id": .string(block)])
+    }
+
+    @discardableResult
+    public func newLayer(session: String, bounds: KoreRect, layout: KoreLayoutSpec = .shell,
+                         focus: Bool = true, window: String? = nil) async throws -> KoreNewLayerResult {
+        var payload: [String: KoreJSONValue] = [
+            "session_id": .string(session),
+            "bounds": [.number(bounds.x), .number(bounds.y), .number(bounds.w), .number(bounds.h)],
+            "layout": layout.json,
+            "focus": .bool(focus)
+        ]
+        if let window { payload["window_id"] = .string(window) }
+        return try await call("session.new_layer", payload, as: KoreNewLayerResult.self)
+    }
+
+    public func setLayerBounds(session: String, layer: String, bounds: KoreRect) async throws {
+        try await call("session.resize_layer", ["session_id": .string(session), "layer_id": .string(layer),
+                                                "bounds": [.number(bounds.x), .number(bounds.y), .number(bounds.w), .number(bounds.h)]])
+    }
+
     public func raiseLayer(session: String, layer: String) async throws {
         try await call("session.raise_layer", ["session_id": .string(session), "layer_id": .string(layer)])
+    }
+
+    public func lowerLayer(session: String, layer: String, relativeLayer: String? = nil) async throws {
+        var payload: [String: KoreJSONValue] = ["session_id": .string(session), "layer_id": .string(layer)]
+        if let relativeLayer { payload["relative_layer_id"] = .string(relativeLayer) }
+        try await call("session.lower_layer", payload)
     }
 
     public func setLayerState(session: String, layer: String, state: KoreLayerState, focus: Bool = false) async throws {
         try await call("session.set_layer_state", ["session_id": .string(session), "layer_id": .string(layer),
                                                    "state": .string(state.rawValue), "focus": .bool(focus)])
+    }
+
+    @discardableResult
+    public func undoClose() async throws -> KoreObjectUndoCloseResult {
+        try await call("client.undo_close", [:], as: KoreObjectUndoCloseResult.self)
+    }
+
+    @discardableResult
+    public func reverseFocusHistory(cursor: UInt64? = nil, sessionID: String? = nil, windowID: String? = nil,
+                                    notSessionID: String? = nil, notWindowID: String? = nil) async throws -> KoreFocusHistoryReverseResult {
+        var payload: [String: KoreJSONValue] = [:]
+        if let cursor { payload["cursor"] = .number(Double(cursor)) }
+        if let sessionID { payload["session_id"] = .string(sessionID) }
+        if let windowID { payload["window_id"] = .string(windowID) }
+        if let notSessionID { payload["not_session_id"] = .string(notSessionID) }
+        if let notWindowID { payload["not_window_id"] = .string(notWindowID) }
+        return try await call("focus_history.reverse", payload, as: KoreFocusHistoryReverseResult.self)
+    }
+
+    @discardableResult
+    public func callBlockMethod(session: String, block: String, method: String, args: KoreJSONValue? = nil) async throws -> Data {
+        var payload: [String: KoreJSONValue] = [
+            "session_id": .string(session),
+            "block_id": .string(block),
+            "method": .string(method)
+        ]
+        if let args { payload["args"] = args }
+        return try await call("block.method", payload)
     }
 
     public func setLabel(session: String, label: String) async throws {
@@ -198,5 +260,59 @@ public struct KoreObjectAPI: Sendable {
                 ?? c.decodeIfPresent(Session.self, forKey: .session)?.sessionID
             blockIDs = try c.decodeIfPresent([String].self, forKey: .blockIDs)
         }
+    }
+}
+
+public struct KoreNewLayerResult: Codable, Equatable, Sendable {
+    public var layerID: String
+    public var blockIDs: [String]
+    public var revision: UInt64?
+
+    public init(layerID: String, blockIDs: [String] = [], revision: UInt64? = nil) {
+        self.layerID = layerID
+        self.blockIDs = blockIDs
+        self.revision = revision
+    }
+
+    enum CodingKeys: String, CodingKey { case layerID = "layer_id", blockIDs = "block_ids", revision }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layerID = try c.decodeIfPresent(String.self, forKey: .layerID) ?? ""
+        blockIDs = try c.decodeIfPresent([String].self, forKey: .blockIDs) ?? []
+        revision = try c.decodeIfPresent(UInt64.self, forKey: .revision)
+    }
+}
+
+public struct KoreObjectUndoCloseResult: Codable, Equatable, Sendable {
+    public var sessionID: String?
+    public var windowID: String?
+    public var blockID: String?
+
+    public init(sessionID: String? = nil, windowID: String? = nil, blockID: String? = nil) {
+        self.sessionID = sessionID
+        self.windowID = windowID
+        self.blockID = blockID
+    }
+
+    enum CodingKeys: String, CodingKey { case sessionID = "session_id", windowID = "window_id", blockID = "block_id" }
+}
+
+public struct KoreFocusHistoryReverseResult: Codable, Equatable, Sendable {
+    public var reversed: Bool
+    public var sessionID: String?
+    public var windowID: String?
+    public var blockID: String?
+    public var cursor: UInt64?
+
+    public init(reversed: Bool, sessionID: String? = nil, windowID: String? = nil, blockID: String? = nil, cursor: UInt64? = nil) {
+        self.reversed = reversed
+        self.sessionID = sessionID
+        self.windowID = windowID
+        self.blockID = blockID
+        self.cursor = cursor
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case reversed, sessionID = "session_id", windowID = "window_id", blockID = "block_id", cursor
     }
 }

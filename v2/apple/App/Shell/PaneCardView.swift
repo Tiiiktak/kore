@@ -17,6 +17,7 @@ import KoreTerminalCore
 /// on unfocused cards.
 struct PaneCardView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @ObservedObject private var themes = KoreThemeSelectionStore.shared
     @Environment(\.korePaneDensity) private var density
     @Environment(\.korePaneHeaderVisibility) private var headerVisibility
     @Environment(\.colorScheme) private var scheme
@@ -27,7 +28,7 @@ struct PaneCardView: View {
     private var isFocused: Bool { model.selectedBlock == id }
     private var block: KorePaneInfo? { model.block(id) }
     private var glass: Bool { fill.terminalIsClear }
-    private var radius: CGFloat { density.paneRadius }
+    private var radius: CGFloat { fill.cornerRadiusOverride ?? density.paneRadius }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -84,7 +85,33 @@ struct PaneCardView: View {
         .padding(.horizontal, density.terminalPaddingH)
         .padding(.vertical, density.terminalPaddingV)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .simultaneousGesture(TapGesture().onEnded { model.select(block: id) })
+        .overlay {
+            if !model.isBlockReachable(id) {
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.orange)
+                    Text(model.remoteHostBadge(for: id).map { "\($0) Unreachable" } ?? "Host Unreachable")
+                        .font(.headline)
+                    Text("Waiting for this remote daemon to reconnect.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Retry") {
+                        Task { await model.refresh() }
+                    }
+                    .controlSize(.small)
+                    .koreGlassButton()
+                }
+                .padding(20)
+                .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+        .simultaneousGesture(TapGesture().onEnded {
+            model.select(block: id)
+            if let found = model.floatingLayer(containing: id) {
+                Task { await model.raiseLayer(session: found.sessionID, layer: found.layer.layerID) }
+            }
+        })
     }
 }
 
@@ -118,6 +145,20 @@ struct PaneHeaderView: View {
         HStack(spacing: 0) {
             PaneMoveHandle(id: id)
                 .layoutPriority(1)
+            if let badge = model.remoteHostBadge(for: id) {
+                HStack(spacing: 3) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(badge)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .padding(.leading, 6)
+            }
             PaneHeaderDragArea(blockID: id)
                 .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -144,14 +185,17 @@ struct PaneHeaderView: View {
 struct PaneMoveHandle: View {
     @EnvironmentObject private var model: WorkspaceModel
     @Environment(\.paneMoveDrop) private var drop
+    @Environment(\.floatingLayerDrag) private var floatingDrag
     let id: String
     @State private var hovering = false
     @State private var dragging = false
 
     var body: some View {
-        let title = PaneTitle.headerTitle(model.block(id), fallback: id)
+        let block = model.block(id)
+        let isFloating = block?.layerKind == .floating
+        let title = PaneTitle.headerTitle(block, fallback: id)
         HStack(spacing: PaneHeaderMetrics.titleGap) {
-            Image(systemName: hovering || dragging ? "arrow.up.and.down.and.arrow.left.and.right" : PaneTitle.glyph(model.block(id)))
+            Image(systemName: hovering || dragging ? "arrow.up.and.down.and.arrow.left.and.right" : PaneTitle.glyph(block))
                 .font(.system(size: hovering || dragging ? 11 : 13, weight: .regular))
                 .foregroundStyle(.secondary)
                 .frame(width: 16, height: 16)
@@ -177,8 +221,9 @@ struct PaneMoveHandle: View {
         .overlay {
             GeometryReader { proxy in
                 PaneMoveDragArea(blockID: id,
+                                 isFloating: isFloating,
                                  origin: proxy.frame(in: .named(PaneMoveDrop.space)).origin,
-                                 dragging: $dragging, drop: drop)
+                                 dragging: $dragging, drop: drop, floatingDrag: floatingDrag)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -194,28 +239,35 @@ struct PaneMoveHandle: View {
 /// click renames it, and a right click opens the header menu.
 struct PaneMoveDragArea: NSViewRepresentable {
     let blockID: String
+    let isFloating: Bool
     /// The handle's origin in `PaneMoveDrop.space`.
     let origin: CGPoint
     @Binding var dragging: Bool
     let drop: PaneMoveDrop
+    let floatingDrag: FloatingLayerDrag
 
     func makeNSView(context: Context) -> HandleView { update(HandleView()) }
     func updateNSView(_ view: HandleView, context: Context) { _ = update(view) }
 
     private func update(_ view: HandleView) -> HandleView {
         view.blockID = blockID
+        view.isFloating = isFloating
         view.origin = origin
         view.drop = drop
+        view.floatingDrag = floatingDrag
         view.setDragging = { dragging = $0 }
         return view
     }
 
     final class HandleView: NSView {
         var blockID = ""
+        var isFloating = false
         var origin = CGPoint.zero
         var drop = PaneMoveDrop()
+        var floatingDrag = FloatingLayerDrag()
         var setDragging: (Bool) -> Void = { _ in }
         private var downPoint: CGPoint?
+        private var downWindowPoint: NSPoint?
         private var dragging = false
 
         override var isFlipped: Bool { true }
@@ -263,6 +315,7 @@ struct PaneMoveDragArea: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             downPoint = convert(event.locationInWindow, from: nil)
+            downWindowPoint = event.locationInWindow
             dragging = false
             lock()
             guard let model = WorkspaceActions.shared.model else { return }
@@ -270,27 +323,44 @@ struct PaneMoveDragArea: NSViewRepresentable {
                 PaneCommand.rename.perform(on: blockID, in: model)
             } else {
                 model.select(block: blockID)
+                if isFloating, let found = model.floatingLayer(containing: blockID) {
+                    Task { await model.raiseLayer(session: found.sessionID, layer: found.layer.layerID) }
+                }
             }
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard let start = downPoint else { return }
+            guard let start = downPoint, let winStart = downWindowPoint else { return }
             let now = convert(event.locationInWindow, from: nil)
             if !dragging, hypot(now.x - start.x, now.y - start.y) < 4 { return }
             if !dragging { dragging = true; setDragging(true) }
-            drop.changed(blockID, spacePoint(event))
+            if isFloating {
+                // Window Y grows upward; layout Y grows downward.
+                let delta = CGSize(width: event.locationInWindow.x - winStart.x,
+                                   height: winStart.y - event.locationInWindow.y)
+                floatingDrag.changed(blockID, delta)
+            } else {
+                drop.changed(blockID, spacePoint(event))
+            }
         }
 
         override func mouseUp(with event: NSEvent) {
             defer {
                 downPoint = nil
+                downWindowPoint = nil
                 dragging = false
                 let inside = bounds.contains(convert(event.locationInWindow, from: nil))
                 if !inside { unlock() }
             }
             guard dragging else { return }
             setDragging(false)
-            drop.ended(blockID, spacePoint(event))
+            if isFloating, let winStart = downWindowPoint {
+                let delta = CGSize(width: event.locationInWindow.x - winStart.x,
+                                   height: winStart.y - event.locationInWindow.y)
+                floatingDrag.ended(blockID, delta)
+            } else {
+                drop.ended(blockID, spacePoint(event))
+            }
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {
@@ -306,36 +376,78 @@ struct PaneMoveDrop {
     var ended: (String, CGPoint) -> Void = { _, _ in }
 }
 
-extension EnvironmentValues {
-    @Entry var paneMoveDrop = PaneMoveDrop()
+/// Interactive drag-move for floating pane headers; `WindowLayoutView` provides it.
+struct FloatingLayerDrag {
+    var changed: (String, CGSize) -> Void = { _, _ in }
+    var ended: (String, CGSize) -> Void = { _, _ in }
 }
 
-/// The header's empty stretch: drags the window (the header sits in the
-/// title bar's band) and opens the header menu on a right click.
+extension EnvironmentValues {
+    @Entry var paneMoveDrop = PaneMoveDrop()
+    @Entry var floatingLayerDrag = FloatingLayerDrag()
+}
+
+/// The header's empty stretch: drags the window for tiled panes, or moves the
+/// floating layer when the pane is floating, and opens the header menu on a
+/// right click.
 struct PaneHeaderDragArea: NSViewRepresentable {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.floatingLayerDrag) private var floatingDrag
     let blockID: String
 
     func makeNSView(context: Context) -> DragView {
         let view = DragView()
-        view.blockID = blockID
+        update(view)
         return view
     }
 
-    func updateNSView(_ view: DragView, context: Context) { view.blockID = blockID }
+    func updateNSView(_ view: DragView, context: Context) { update(view) }
+
+    private func update(_ view: DragView) {
+        view.blockID = blockID
+        view.isFloating = model.block(blockID)?.layerKind == .floating
+        view.floatingDrag = floatingDrag
+    }
 
     final class DragView: NSView {
         var blockID = ""
+        var isFloating = false
+        var floatingDrag = FloatingLayerDrag()
+        private var dragStart: NSPoint?
         // `false`, and the drag is started by hand in `mouseDown`. A view in
         // the title bar's band that answers `true` makes AppKit treat the
         // band around it as a drag region, buttons included, so real clicks
         // on the header buttons moved the window instead of pressing them.
         override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override func mouseDown(with event: NSEvent) {
-            if let model = WorkspaceActions.shared.model { model.select(block: blockID) }
-            if event.clickCount == 2 {
+            if let model = WorkspaceActions.shared.model {
+                model.select(block: blockID)
+                if isFloating, let found = model.floatingLayer(containing: blockID) {
+                    Task { await model.raiseLayer(session: found.sessionID, layer: found.layer.layerID) }
+                }
+            }
+            if isFloating {
+                dragStart = event.locationInWindow
+            } else if event.clickCount == 2 {
                 window?.performZoom(nil)
             } else {
                 window?.performDrag(with: event)
+            }
+        }
+        override func mouseDragged(with event: NSEvent) {
+            guard isFloating, let start = dragStart else { return }
+            let delta = CGSize(width: event.locationInWindow.x - start.x,
+                               height: start.y - event.locationInWindow.y)
+            floatingDrag.changed(blockID, delta)
+        }
+        override func mouseUp(with event: NSEvent) {
+            guard isFloating, let start = dragStart else { return }
+            dragStart = nil
+            let delta = CGSize(width: event.locationInWindow.x - start.x,
+                               height: start.y - event.locationInWindow.y)
+            if hypot(delta.width, delta.height) >= 2 {
+                floatingDrag.ended(blockID, delta)
             }
         }
         override func menu(for event: NSEvent) -> NSMenu? {
@@ -344,31 +456,67 @@ struct PaneHeaderDragArea: NSViewRepresentable {
     }
 }
 
+/// Keys for Customize View > Pane Buttons.
+enum PaneButtonVisibility {
+    static let splitRightKey = "kore.pane.buttons.splitRight"
+    static let splitDownKey = "kore.pane.buttons.splitDown"
+    static let floatKey = "kore.pane.buttons.float"
+    static let zoomKey = "kore.pane.buttons.zoom"
+    static let minimizeKey = "kore.pane.buttons.minimize"
+    static let closeKey = "kore.pane.buttons.close"
+}
+
 /// Rex's pane header actions, left to right: Split Right, Split Down,
-/// Float, Zoom, Close. With one pane in the tab Float, Zoom and Close are
-/// disabled; a zoomed pane shows only Restore Pane (selected) and Close.
+/// Float/Dock, Minimize (when floating), Zoom, Close. With one pane in the tab
+/// Float (when tiled), Zoom and Close are disabled; a floating pane's Float
+/// button switches to Dock Pane (always enabled); a zoomed pane shows only
+/// Restore Pane (selected) and Close.
 struct PaneHeaderButtons: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @AppStorage(PaneButtonVisibility.splitRightKey) private var showSplitRight = true
+    @AppStorage(PaneButtonVisibility.splitDownKey) private var showSplitDown = true
+    @AppStorage(PaneButtonVisibility.floatKey) private var showFloat = true
+    @AppStorage(PaneButtonVisibility.zoomKey) private var showZoom = true
+    @AppStorage(PaneButtonVisibility.minimizeKey) private var showMinimize = true
+    @AppStorage(PaneButtonVisibility.closeKey) private var showClose = true
     let id: String
 
     var body: some View {
         let zoomed = model.effectiveZoomedBlock == id
+        let floating = model.block(id)?.layerKind == .floating
         HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
             if !zoomed {
-                button(.splitRight, "rectangle.split.2x1")
-                button(.splitDown, "rectangle.split.1x2")
-                button(.float, "macwindow.on.rectangle")
-                button(.zoom, "arrow.up.left.and.arrow.down.right")
+                if showSplitRight { button(.splitRight, "rectangle.split.2x1") }
+                if showSplitDown { button(.splitDown, "rectangle.split.1x2") }
+                if showFloat {
+                    button(.float, floating ? "rectangle.inset.filled" : "macwindow.on.rectangle",
+                           floating: floating, selected: floating)
+                }
+                if floating && showMinimize {
+                    PaneHeaderButton(
+                        command: .float,
+                        symbol: "minus",
+                        title: "Minimize Floating Window",
+                        shortcut: WorkspaceActions.shared.shortcutLabel("pane.minimize_floating"),
+                        selected: false,
+                        enabled: model.connected
+                    ) {
+                        model.select(block: id)
+                        WorkspaceActions.shared.perform("pane.minimize_floating")
+                    }
+                }
+                if showZoom { button(.zoom, "arrow.up.left.and.arrow.down.right") }
             } else {
-                button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true)
+                button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true, selected: true)
             }
-            button(.close, "xmark")
+            if showClose { button(.close, "xmark") }
         }
     }
 
-    private func button(_ command: PaneCommand, _ symbol: String, zoomed: Bool = false) -> some View {
-        PaneHeaderButton(command: command, symbol: symbol, title: command.title(zoomed: zoomed),
-                         shortcut: command.shortcutLabel, selected: zoomed,
+    private func button(_ command: PaneCommand, _ symbol: String, zoomed: Bool = false,
+                        floating: Bool = false, selected: Bool = false) -> some View {
+        PaneHeaderButton(command: command, symbol: symbol, title: command.title(zoomed: zoomed, floating: floating),
+                         shortcut: command.shortcutLabel, selected: selected,
                          enabled: command.isEnabled(for: id, in: model)) {
             command.perform(on: id, in: model)
         }

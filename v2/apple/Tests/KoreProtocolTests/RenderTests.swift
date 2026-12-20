@@ -1610,5 +1610,24 @@ final class TerminalMTKViewTests: XCTestCase {
         wait(for: [drainedAgain], timeout: 2)
         XCTAssertEqual(delivered.count, 1, "an unchanged layout is not reported again")
     }
+
+    func testHoveredLinkAndFindHighlightOverlays() throws {
+        let grid = KoreTerminalGrid(cols: 20, rows: 4)
+        let metrics = KoreCellMetrics(cellWidth: 16, cellHeight: 32, baseline: 24,
+                                      underlineY: 27, strikethroughY: 16, strokeThickness: 2, scale: 2)
+        let link = KoreHoveredLink(row: 1, cols: 2..<10, url: URL(string: "https://example.com")!)
+        let linkRects = KoreOverlayBuilder.hoveredLink(link, grid: grid, metrics: metrics, theme: .standard)
+        XCTAssertEqual(linkRects.count, 1)
+        XCTAssertEqual(linkRects[0].origin.x, 32)
+        XCTAssertEqual(linkRects[0].size.x, 128)
+
+        let highlights = [
+            KoreFindHighlight(row: 0, cols: 0..<4, isCurrent: false),
+            KoreFindHighlight(row: 2, cols: 5..<9, isCurrent: true),
+        ]
+        let findRects = KoreOverlayBuilder.findHighlights(highlights, grid: grid, metrics: metrics, theme: .standard)
+        XCTAssertEqual(findRects.count, 2)
+        XCTAssertNotEqual(findRects[0].color, findRects[1].color)
+    }
 }
 #endif

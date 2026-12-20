@@ -189,6 +189,9 @@ private struct SidebarTopRow: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
     @ObservedObject private var actions = WorkspaceActions.shared
+    @Environment(\.koreAppearanceStyle) private var style
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = true
     @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
     @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
     @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
@@ -196,6 +199,18 @@ private struct SidebarTopRow: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
+            if style == .glass, !reduceTransparency, #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 6) {
+                    buttonRow
+                }
+            } else {
+                buttonRow
+            }
+        }
+    }
+
+    private var buttonRow: some View {
+        ZStack(alignment: .topLeading) {
             ForEach(Array(buttons.enumerated()), id: \.element.id) { index, button in
                 let right = SidebarMetrics.topRowTrailing - CGFloat(buttons.count - 1 - index) * SidebarMetrics.topButtonWidth
                 ToolbarIconButton(symbol: button.symbol, title: button.label, tooltip: button.tooltip,
@@ -215,6 +230,18 @@ private struct SidebarTopRow: View {
 
     private var buttons: [Item] {
         var items: [Item] = []
+        if showNavigation {
+            items.append(Item(id: "nav-back", symbol: "chevron.left", label: "Back",
+                              tooltip: "Previous Focused Pane", height: 24, value: nil,
+                              enabled: model.connected && model.canNavigateBack) {
+                WorkspaceActions.shared.perform("client.navigation.back")
+            })
+            items.append(Item(id: "nav-forward", symbol: "chevron.right", label: "Forward",
+                              tooltip: "Next Focused Pane", height: 24, value: nil,
+                              enabled: model.connected && model.canNavigateForward) {
+                WorkspaceActions.shared.perform("client.navigation.forward")
+            })
+        }
         let activity = shell.showsActivity
         if showActivity {
             items.append(Item(id: "activity", symbol: activity ? "bolt.horizontal.fill" : "bolt.horizontal",
@@ -262,6 +289,7 @@ struct SidebarToggleButton: View {
 
 /// The keys of Customize View > Tab Buttons (Rex's top-row buttons).
 enum SidebarTabButtons {
+    static let navigationKey = "kore.sidebar.tabButtons.navigation"
     static let activityKey = "kore.sidebar.tabButtons.activity"
     static let paletteKey = "kore.sidebar.tabButtons.palette"
     static let newTabKey = "kore.sidebar.tabButtons.newTab"
@@ -463,6 +491,7 @@ private struct SessionHeaderRow: View {
     let session: String
     let first: Bool
     @State private var hovering = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         let collapsed = shell.collapsedSessions.contains(session)
@@ -487,6 +516,10 @@ private struct SessionHeaderRow: View {
             .opacity(hovering || collapsed ? 1 : 0)
         }
         .frame(height: SidebarMetrics.headerHeight)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isDropTargeted ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
         .contentShape(Rectangle())
         .onTapGesture { shell.toggleCollapsed(session) }
         .accessibilityElement(children: .contain)
@@ -498,6 +531,12 @@ private struct SessionHeaderRow: View {
         .padding(.top, first ? SidebarMetrics.firstHeaderTop : SidebarMetrics.headerGap)
         .padding(.bottom, 2)
         .contextMenu { SidebarMenus.SessionHeader(session: session) }
+        .dropDestination(for: String.self) { items, _ in
+            guard let payload = items.first, let source = KoreTabRef.fromTransferPayload(payload),
+                  source.sessionID != session else { return false }
+            model.moveTab(source, to: session)
+            return true
+        } isTargeted: { isDropTargeted = $0 }
     }
 }
 
@@ -512,6 +551,7 @@ struct TabRow: View {
     let tab: KoreTabRef
     var twoLine = false
     @State private var hovering = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         let window = model.window(tab)
@@ -519,32 +559,67 @@ struct TabRow: View {
         let selected = model.selectedTab == tab
         let title = window.map { SidebarText.tabTitle($0, in: model) } ?? tab.windowID
         let state = ActivityState(window: window, in: model)
-        HStack(spacing: 6) {
-            Image(systemName: PaneTitle.glyph(focused))
-                .font(.system(size: 12))
-                .foregroundStyle(theme.secondaryText)
-                .frame(width: 16, height: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if twoLine {
-                    Text([model.sessionLabel(tab.sessionID), state?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.system(size: 11))
+        let progress = model.tabProgress(for: tab)
+        let exitCode = model.tabExitCode(for: tab)
+        let isUnread = model.tabHasUnread(tab)
+        let isMuted = model.mutedTabs.contains(tab)
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: PaneTitle.glyph(focused))
+                        .font(.system(size: 12))
                         .foregroundStyle(theme.secondaryText)
+                        .frame(width: 16, height: 16)
+                    if isUnread {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 2, y: -1)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 13, weight: isUnread ? .semibold : .regular))
+                        .foregroundStyle(theme.primaryText)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                    if twoLine {
+                        Text([model.sessionLabel(tab.sessionID), state?.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 2)
+                if hovering {
+                    ToolbarIconButton(symbol: "xmark", title: "Close Tab",
+                                      tooltip: "Close Tab", width: 16, height: 16, symbolSize: 9) {
+                        Task { await model.closeTab(tab) }
+                    }
+                } else {
+                    HStack(spacing: 4) {
+                        if isMuted {
+                            Image(systemName: "bell.slash")
+                                .font(.system(size: 10))
+                                .foregroundStyle(theme.tertiaryText)
+                        }
+                        if let progress {
+                            TabProgressIndicator(progress: progress)
+                        } else if let exitCode, exitCode != 0 {
+                            TabExitCodePill(code: exitCode)
+                        } else if let state, state != .idle {
+                            ActivityBadge(state: state)
+                        } else if let exitCode, exitCode == 0 {
+                            TabExitCodePill(code: 0)
+                        }
+                    }
                 }
             }
-            Spacer(minLength: 2)
-            if hovering {
-                ToolbarIconButton(symbol: "xmark", title: "Close Tab",
-                                  tooltip: "Close Tab", width: 16, height: 16, symbolSize: 9) {
-                    Task { await model.closeTab(tab) }
-                }
-            } else if let state, state != .idle {
-                ActivityBadge(state: state)
+            if let progress, progress.state == .set || progress.state == .pause || progress.state == .error,
+               progress.progress >= 0 {
+                TabProgressBar(progress: progress)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
             }
         }
         .padding(.leading, 9)
@@ -554,10 +629,21 @@ struct TabRow: View {
             RowCapsule(selected: selected, hovering: hovering)
                 .padding(.vertical, -1)
         }
+        .overlay(
+            RoundedRectangle(cornerRadius: SidebarMetrics.capsuleRadius, style: .continuous)
+                .strokeBorder(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
         .contentShape(Rectangle())
         .onTapGesture { model.select(tab: tab) }
         .rexPreview(title)
         .onHover { hovering = $0 }
+        .draggable(tab.transferPayload)
+        .dropDestination(for: String.self) { items, _ in
+            guard let payload = items.first, let source = KoreTabRef.fromTransferPayload(payload),
+                  source != tab else { return false }
+            model.dropTab(source, onto: tab)
+            return true
+        } isTargeted: { isDropTargeted = $0 }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(title))
         .accessibilityValue(Text(state?.title ?? ""))
@@ -565,6 +651,85 @@ struct TabRow: View {
         .padding(.horizontal, SidebarMetrics.capsuleInset)
         .padding(.bottom, SidebarMetrics.rowPitch - SidebarMetrics.rowHeight)
         .contextMenu { SidebarMenus.TabRow(tab: tab) }
+    }
+}
+
+private extension KoreTabRef {
+    var transferPayload: String { "kore-tab:\(sessionID):::\(windowID)" }
+
+    static func fromTransferPayload(_ raw: String) -> KoreTabRef? {
+        guard raw.hasPrefix("kore-tab:") else { return nil }
+        let body = raw.dropFirst("kore-tab:".count)
+        guard let range = body.range(of: ":::") else { return nil }
+        let sid = String(body[..<range.lowerBound])
+        let wid = String(body[range.upperBound...])
+        guard !sid.isEmpty, !wid.isEmpty else { return nil }
+        return KoreTabRef(sessionID: sid, windowID: wid)
+    }
+}
+
+/// Compact OSC 9;4 progress ring / spinner for sidebar tab rows.
+private struct TabProgressIndicator: View {
+    let progress: KoreTerminalProgressState
+
+    var body: some View {
+        switch progress.state {
+        case .indeterminate:
+            ProgressView().controlSize(.mini).help("In Progress")
+        case .set, .pause, .error:
+            let fraction = min(max(Double(progress.progress) / 100.0, 0), 1)
+            let tint: Color = progress.state == .error ? .red : (progress.state == .pause ? .orange : .accentColor)
+            ZStack {
+                Circle().stroke(tint.opacity(0.22), lineWidth: 2)
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 12, height: 12)
+            .help("Progress: \(max(0, progress.progress))%")
+        default:
+            EmptyView()
+        }
+    }
+}
+
+/// Slim bottom OSC 9;4 progress bar inside a sidebar tab row.
+private struct TabProgressBar: View {
+    let progress: KoreTerminalProgressState
+
+    var body: some View {
+        let fraction = min(max(Double(progress.progress) / 100.0, 0), 1)
+        let tint: Color = progress.state == .error ? .red : (progress.state == .pause ? .orange : .accentColor)
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(tint.opacity(0.18))
+                Capsule().fill(tint).frame(width: proxy.size.width * fraction)
+            }
+        }
+        .frame(height: 2)
+    }
+}
+
+/// Compact OSC 133 command exit-code pill on a sidebar tab row.
+private struct TabExitCodePill: View {
+    let code: Int32
+
+    var body: some View {
+        if code == 0 {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.green.opacity(0.8))
+                .help("Last command succeeded (exit 0)")
+        } else {
+            Text("\(code)")
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.red.opacity(0.18), in: Capsule())
+                .foregroundStyle(.red)
+                .help("Last command exited with \(code)")
+        }
     }
 }
 

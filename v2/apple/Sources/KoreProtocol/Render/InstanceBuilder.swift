@@ -252,6 +252,47 @@ public enum KoreOverlayBuilder {
         return rects
     }
 
+    /// Underlay rects for search matches in the visible grid.
+    public static func findHighlights(_ highlights: [KoreFindHighlight], grid: KoreTerminalGrid,
+                                      metrics: KoreCellMetrics, theme: KoreRenderTheme) -> [KoreRectInstance] {
+        guard !highlights.isEmpty, grid.cols > 0, grid.rows > 0 else { return [] }
+        let otherColor = KoreColorResolver.rgba(KoreANSIColor(red: 0.95, green: 0.78, blue: 0.22), alpha: 0.34)
+        let currentColor = KoreColorResolver.rgba(KoreANSIColor(red: 1.0, green: 0.56, blue: 0.14), alpha: 0.62)
+        var rects: [KoreRectInstance] = []
+        rects.reserveCapacity(highlights.count)
+        for item in highlights {
+            guard item.row >= 0, item.row < grid.rows else { continue }
+            let lo = max(0, item.cols.lowerBound)
+            let hi = min(grid.cols, item.cols.upperBound)
+            guard lo < hi else { continue }
+            rects.append(KoreRectInstance(
+                origin: SIMD2(Float(lo) * metrics.cellWidth, Float(item.row) * metrics.cellHeight),
+                size: SIMD2(Float(hi - lo) * metrics.cellWidth, metrics.cellHeight),
+                color: item.isCurrent ? currentColor : otherColor
+            ))
+        }
+        return rects
+    }
+
+    /// Crisp underline overlay for a hovered OSC 8 or detected hyperlink.
+    public static func hoveredLink(_ link: KoreHoveredLink?, grid: KoreTerminalGrid,
+                                   metrics: KoreCellMetrics, theme: KoreRenderTheme) -> [KoreRectInstance] {
+        guard let link, grid.cols > 0, grid.rows > 0,
+              link.row >= 0, link.row < grid.rows else { return [] }
+        let lo = max(0, link.cols.lowerBound)
+        let hi = min(grid.cols, link.cols.upperBound)
+        guard lo < hi else { return [] }
+        let color = KoreColorResolver.rgba(theme.cursorColor, alpha: 0.92)
+        let thickness = max(metrics.strokeThickness, max(1, (metrics.scale * 1.25).rounded()))
+        let y = min(Float(link.row) * metrics.cellHeight + metrics.underlineY,
+                    Float(link.row + 1) * metrics.cellHeight - thickness)
+        return [KoreRectInstance(
+            origin: SIMD2(Float(lo) * metrics.cellWidth, y),
+            size: SIMD2(Float(hi - lo) * metrics.cellWidth, thickness),
+            color: color
+        )]
+    }
+
     /// - Parameters:
     ///   - focused: unfocused terminals draw a block cursor as a hollow box.
     ///   - blinkOn: `false` hides a blinking cursor for this frame.

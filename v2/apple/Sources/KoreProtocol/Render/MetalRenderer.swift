@@ -46,6 +46,8 @@ public final class KoreMetalRenderer {
         return alpha.isFinite ? min(1, max(0, alpha)) : 0
     }
     public var selection: KoreGridSelection?
+    public var hoveredLink: KoreHoveredLink?
+    public var findHighlights: [KoreFindHighlight] = []
     public var focused = true
     public var blinkOn = true
     /// Grid origin inside the render target, in pixels.
@@ -424,20 +426,24 @@ public final class KoreMetalRenderer {
         var cursor: KoreCursorInstances
     }
 
-    /// Rect layout: selection, cursor underlay, cursor overlay, preedit
-    /// backgrounds, preedit decorations.
+    /// Rect layout: findHighlights + selection, cursor underlay,
+    /// hoveredLink + cursor overlay, preedit backgrounds, preedit decorations.
     private func buildOverlays(preedit: KorePreeditInstances) -> Overlays {
         guard let grid else {
             return Overlays(rects: [], selectionCount: 0, underlayCount: 0, overlayCount: 0, cursor: KoreCursorInstances())
         }
+        let findRects = KoreOverlayBuilder.findHighlights(findHighlights, grid: grid, metrics: metrics, theme: theme)
         let selected = KoreOverlayBuilder.selection(selection, grid: grid, metrics: metrics, theme: theme)
+        let linkUnderline = KoreOverlayBuilder.hoveredLink(hoveredLink, grid: grid, metrics: metrics, theme: theme)
         // A shown preedit draws its own caret instead of the cursor.
         let cursor = preedit.isEmpty
             ? KoreOverlayBuilder.cursor(for: grid, metrics: metrics, theme: theme, focused: focused, blinkOn: blinkOn)
             : KoreCursorInstances()
-        return Overlays(rects: selected + cursor.underlay + cursor.overlay + preedit.backgrounds + preedit.decorations,
-                        selectionCount: selected.count, underlayCount: cursor.underlay.count,
-                        overlayCount: cursor.overlay.count, preeditBackgroundCount: preedit.backgrounds.count,
+        let underSelection = findRects + selected
+        let overDecor = linkUnderline + cursor.overlay
+        return Overlays(rects: underSelection + cursor.underlay + overDecor + preedit.backgrounds + preedit.decorations,
+                        selectionCount: underSelection.count, underlayCount: cursor.underlay.count,
+                        overlayCount: overDecor.count, preeditBackgroundCount: preedit.backgrounds.count,
                         preeditDecorationCount: preedit.decorations.count, cursor: cursor)
     }
 

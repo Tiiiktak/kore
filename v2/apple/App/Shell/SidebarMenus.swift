@@ -20,9 +20,11 @@ enum SidebarMenus {
 
         var body: some View {
             let select = { model.select(tab: tab) }
+            let isMuted = model.mutedTabs.contains(tab)
+            let isUnread = model.unreadTabs.contains(tab)
             ActionItem("client.tab.rename", title: "Rename Tab…", before: select)
-            ActionItem("client.tab.mute", title: "Mute Tab", before: select)
-            ActionItem("client.tab.unread", title: "Mark as Unread", before: select)
+            ActionItem("client.tab.mute", title: isMuted ? "Unmute Tab" : "Mute Tab", before: select)
+            ActionItem("client.tab.unread", title: isUnread ? "Mark as Read" : "Mark as Unread", before: select)
             Divider()
             ActionItem("client.tab.move.backward", title: "Move Tab Up", before: select)
             ActionItem("client.tab.move.forward", title: "Move Tab Down", before: select)
@@ -32,8 +34,10 @@ enum SidebarMenus {
                 }
             }
             .disabled(model.sessions.count < 2)
+            ActionItem("client.tab.move_to_new_window", title: "Move Tab to New Window", before: select)
             Divider()
             ActionItem("client.tab.close", title: "Close Tab", before: select)
+            ActionItem("client.tab.close_others", title: "Close Other Tabs", before: select)
         }
     }
 
@@ -49,7 +53,11 @@ enum SidebarMenus {
             ActionItem("client.tab.new", title: "New Tab in Session", before: select, showsShortcut: false)
             Divider()
             ActionItem("session.rename", title: "Rename Session…", before: select)
-            Button("Copy Session Link") {}.disabled(true)
+            Button("Copy Session Link") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(model.sessionLink(for: session), forType: .string)
+            }
+            .disabled(!model.connected)
             Divider()
             Button("Move Session Up") { model.moveSession(session, by: -1) }.disabled(index == 0)
             Button("Move Session Down") { model.moveSession(session, by: 1) }.disabled(index >= model.sessions.count - 1)
@@ -110,9 +118,16 @@ enum SidebarMenus {
 /// menu's items plus Tab Buttons and Pane Buttons.
 struct CustomizeViewMenu: View {
     @ObservedObject private var settings = KoreSettingsWindowController.shared.store
+    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = true
     @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
     @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
     @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
+    @AppStorage(PaneButtonVisibility.splitRightKey) private var showSplitRight = true
+    @AppStorage(PaneButtonVisibility.splitDownKey) private var showSplitDown = true
+    @AppStorage(PaneButtonVisibility.floatKey) private var showFloat = true
+    @AppStorage(PaneButtonVisibility.zoomKey) private var showZoom = true
+    @AppStorage(PaneButtonVisibility.minimizeKey) private var showMinimize = true
+    @AppStorage(PaneButtonVisibility.closeKey) private var showClose = true
 
     var body: some View {
         Menu("Customize View") {
@@ -147,20 +162,19 @@ struct CustomizeViewMenu: View {
             }
             Divider()
             Menu("Tab Buttons") {
-                // Kore has no back/forward navigation buttons yet.
-                Toggle("Navigation", isOn: .constant(false)).disabled(true)
+                Toggle("Navigation", isOn: $showNavigation)
                 Divider()
                 Toggle("Activity", isOn: $showActivity)
                 Toggle("Command Palette", isOn: $showPalette)
                 Toggle("New Tab", isOn: $showNewTab)
             }
             Menu("Pane Buttons") {
-                // The pane header doesn't read these yet; shown as Rex's
-                // defaults, all on.
-                ForEach(["Split Right", "Split Down", "Float Pane", "Zoom Pane", "Minimize Floating Window", "Close Pane"],
-                        id: \.self) { title in
-                    Toggle(title, isOn: .constant(true)).disabled(true)
-                }
+                Toggle("Split Right", isOn: $showSplitRight)
+                Toggle("Split Down", isOn: $showSplitDown)
+                Toggle("Float Pane", isOn: $showFloat)
+                Toggle("Zoom Pane", isOn: $showZoom)
+                Toggle("Minimize Floating Window", isOn: $showMinimize)
+                Toggle("Close Pane", isOn: $showClose)
             }
         }
     }

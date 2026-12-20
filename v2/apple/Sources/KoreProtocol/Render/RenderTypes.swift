@@ -187,6 +187,33 @@ public struct KoreGridPoint: Equatable, Hashable, Comparable, Sendable {
     }
 }
 
+/// A hovered OSC 8 or detected URL span in viewport coordinates, drawn with a
+/// crisp underline by the Metal renderer.
+public struct KoreHoveredLink: Equatable, Hashable, Sendable {
+    public var row: Int
+    public var cols: Range<Int>
+    public var url: URL
+
+    public init(row: Int, cols: Range<Int>, url: URL) {
+        self.row = row
+        self.cols = cols
+        self.url = url
+    }
+}
+
+/// One search match highlight in viewport coordinates, drawn behind glyphs.
+public struct KoreFindHighlight: Equatable, Hashable, Sendable {
+    public var row: Int
+    public var cols: Range<Int>
+    public var isCurrent: Bool
+
+    public init(row: Int, cols: Range<Int>, isCurrent: Bool = false) {
+        self.row = row
+        self.cols = cols
+        self.isCurrent = isCurrent
+    }
+}
+
 /// An inclusive range of selected cells, either in reading order (the usual
 /// drag selection) or as a rectangular block.
 public struct KoreGridSelection: Equatable, Sendable {

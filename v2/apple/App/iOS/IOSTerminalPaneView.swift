@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
@@ -131,6 +132,7 @@ private struct IOSTerminalMetalScreenView: View {
     @State private var layout: KoreTerminalLayout?
     @State private var markedText = ""
     @State private var markedCaret: Int?
+    @State private var hoveredLink: KoreHoveredLink?
     @State private var reporterToken = UUID()
     @Environment(\.koreTerminalFont) private var font
     @Environment(\.scenePhase) private var scenePhase
@@ -175,6 +177,7 @@ private struct IOSTerminalMetalScreenView: View {
             KoreMetalTerminalView(
                 grid: screen.grid ?? Self.emptyGrid,
                 selection: screen.selection,
+                hoveredLink: hoveredLink,
                 isFocused: isActive,
                 preedit: preedit,
                 fontName: font.name,
@@ -200,6 +203,43 @@ private struct IOSTerminalMetalScreenView: View {
                 pointer: pointer,
                 stickyModifiers: stickyModifiers
             )
+        }
+        .overlay(alignment: .topLeading) {
+            if let badge = model.remoteHostBadge(for: id) {
+                HStack(spacing: 4) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(badge)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .koreGlassSurface(.regular, in: .capsule)
+                .padding(8)
+            }
+        }
+        .overlay {
+            if !model.isBlockReachable(id) {
+                VStack(spacing: 10) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(.orange)
+                    Text(model.remoteHostBadge(for: id).map { "\($0) Unreachable" } ?? "Host Unreachable")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text("Waiting for this remote daemon to reconnect.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.7))
+                    Button("Retry") {
+                        Task { await model.refresh() }
+                    }
+                    .koreGlassButton()
+                }
+                .padding(20)
+                .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
         }
         .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
         .onAppear {
@@ -239,9 +279,9 @@ private struct IOSTerminalMetalScreenView: View {
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .koreGlassSurface(.interactive(), in: .capsule)
                 .padding(8)
             }
         }
@@ -281,7 +321,14 @@ private struct IOSTerminalMetalScreenView: View {
             selectedText: { model.terminalSelectedText(blockID: id) },
             reportsMouse: { model.terminalReportsMouse(blockID: id) },
             onMouse: { model.sendTerminalMouse(blockID: id, $0, button: $1, cell: $2, modifiers: $3, buttonsHeld: $4) },
-            acceptsWheel: { model.terminalCanScroll(blockID: id) }
+            acceptsWheel: { model.terminalCanScroll(blockID: id) },
+            hyperlinkAt: { model.terminalHyperlink(at: $0, blockID: id) },
+            onHoveredLinkChange: { hoveredLink = $0 },
+            onOpenURL: { model.openURL($0) },
+            onFocusChange: { model.sendTerminalFocus(blockID: id, focused: $0) },
+            onPinchZoom: { delta in
+                IOSWorkspaceActions.shared.adjustPinchFontSize(by: delta)
+            }
         )
     }
 

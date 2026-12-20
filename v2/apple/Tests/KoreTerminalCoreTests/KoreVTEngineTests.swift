@@ -606,6 +606,41 @@ final class KoreVTEngineTests: XCTestCase {
         XCTAssertEqual(KoreVTEngine.decodePwd("file://host"), "file://host")
     }
 
+    func testFocusReportingMode1004() {
+        let engine = KoreVTEngine(cols: 40, rows: 10)
+        XCTAssertFalse(engine.focusReportingEnabled)
+        engine.feed("\u{1B}[?1004h")
+        XCTAssertTrue(engine.focusReportingEnabled)
+        engine.feed("\u{1B}[?1004l")
+        XCTAssertFalse(engine.focusReportingEnabled)
+    }
+
+    func testSearchMatchesAndHyperlinkDetection() throws {
+        let state = KoreTerminalPaneRenderState(cols: 60, rows: 6)
+        state.apply(try snapshot([
+            "size": ["cols": 60, "rows": 6, "pixel_w": 480, "pixel_h": 96],
+            "viewport_ansi": "Visit https://kore.example.com/docs today\r\nSecond line with kore match"
+        ]))
+        _ = state.publish()
+
+        let matches = state.searchMatches(for: "kore", caseSensitive: false)
+        XCTAssertEqual(matches.count, 2)
+        let highlights = state.visibleFindHighlights(for: matches, currentIndex: 1)
+        XCTAssertEqual(highlights.count, 2)
+        XCTAssertEqual(highlights.filter(\.isCurrent).count, 1)
+
+        let link = state.hyperlink(at: KoreGridPoint(row: 0, col: 10))
+        XCTAssertEqual(link?.url.absoluteString, "https://kore.example.com/docs")
+    }
+
+    func testOptionAsAltSettingMapping() {
+        XCTAssertEqual(KoreOptionAsAlt.fromSetting("automatic"), .automatic)
+        XCTAssertEqual(KoreOptionAsAlt.fromSetting("composes_characters"), .none)
+        XCTAssertEqual(KoreOptionAsAlt.fromSetting("sends_alt"), .both)
+        XCTAssertEqual(KoreOptionAsAlt.fromSetting("left_sends_alt"), .left)
+        XCTAssertEqual(KoreOptionAsAlt.fromSetting("right_sends_alt"), .right)
+    }
+
     private static func crc32(_ data: Data) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
         for byte in data {

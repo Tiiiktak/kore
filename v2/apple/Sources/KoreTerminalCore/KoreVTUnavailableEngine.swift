@@ -116,6 +116,7 @@ public final class KoreVTUnavailableEngine: KoreVTEngineInterface {
 
     /// The stub parses no mode changes, so it never reports the mouse.
     public var reportsMouse: Bool { false }
+    public var focusReportingEnabled: Bool { modeBits & KoreTerminalMode.focusEvents != 0 }
 
     public func encodeMouse(_ action: KoreMouseAction, button: KoreMouseButton?, cell: KoreGridPoint,
                             modifiers: KoreMouseModifiers = [], buttonsHeld: Bool = false) -> Data { Data() }

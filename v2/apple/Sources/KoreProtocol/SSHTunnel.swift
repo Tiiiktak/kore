@@ -1,5 +1,23 @@
-#if os(macOS)
 import Foundation
+
+/// An unrecognized SSH server host key returned when OpenSSH rejects a first-time host.
+public struct KoreSSHHostKeyChallenge: Sendable, Equatable, Hashable {
+    public let host: String
+    public let port: UInt16
+    public let keyType: String
+    public let fingerprint: String
+    public let rawKnownHostsLine: String
+
+    public init(host: String, port: UInt16, keyType: String, fingerprint: String, rawKnownHostsLine: String) {
+        self.host = host
+        self.port = port
+        self.keyType = keyType
+        self.fingerprint = fingerprint
+        self.rawKnownHostsLine = rawKnownHostsLine
+    }
+}
+
+#if os(macOS)
 import Darwin
 
 public enum KoreSSHForwardBind: Sendable, Equatable {
@@ -11,6 +29,7 @@ public enum KoreSSHTunnelError: Error, Equatable, LocalizedError {
     case alreadyStarted
     case portAllocationFailed
     case sshExitedEarly(status: Int32, stderr: String)
+    case unknownHostKey(KoreSSHHostKeyChallenge)
     case timedOut(stderr: String)
     case launchFailed(String)
 
@@ -20,6 +39,8 @@ public enum KoreSSHTunnelError: Error, Equatable, LocalizedError {
         case .portAllocationFailed: return "could not allocate an ephemeral local TCP port"
         case .sshExitedEarly(let status, let err):
             return err.isEmpty ? "ssh exited with status \(status)" : "ssh failed (\(status)): \(err)"
+        case .unknownHostKey(let challenge):
+            return "Unknown SSH host key for \(challenge.host) (\(challenge.keyType) \(challenge.fingerprint))"
         case .timedOut(let err):
             return err.isEmpty ? "timed out waiting for ssh tunnel" : "timed out waiting for ssh tunnel: \(err)"
         case .launchFailed(let msg): return "failed to launch ssh: \(msg)"
@@ -136,6 +157,10 @@ public final class KoreSSHTunnel: @unchecked Sendable {
             if !proc.isRunning {
                 let errText = currentStderr()
                 stop()
+                if Self.isUnknownHostKeyError(errText),
+                   let challenge = Self.scanHostKey(host: spec.host, port: spec.sshPort ?? 22) {
+                    throw KoreSSHTunnelError.unknownHostKey(challenge)
+                }
                 throw KoreSSHTunnelError.sshExitedEarly(status: proc.terminationStatus, stderr: errText)
             }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -171,6 +196,94 @@ public final class KoreSSHTunnel: @unchecked Sendable {
     public var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return process?.isRunning ?? false
+    }
+
+    /// Returns true when OpenSSH stderr indicates an unverified/unknown host key
+    /// (as opposed to a changed/MITM key, which displays `REMOTE HOST IDENTIFICATION HAS CHANGED`).
+    public static func isUnknownHostKeyError(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        if lower.contains("remote host identification has changed") || lower.contains("offending ") {
+            return false
+        }
+        return lower.contains("host key verification failed")
+            || lower.contains("authenticity of host")
+            || lower.contains("are you sure you want to continue connecting")
+    }
+
+    /// Probes the remote SSH server's public host key and SHA-256 fingerprint using `ssh-keyscan` + `ssh-keygen`.
+    public static func scanHostKey(host: String, port: UInt16 = 22) -> KoreSSHHostKeyChallenge? {
+        guard !host.isEmpty, !host.hasPrefix("-") else { return nil }
+        let scan = Process()
+        scan.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keyscan")
+        scan.arguments = ["-T", "5", "-p", "\(port)", "-t", "ed25519,ecdsa,rsa", host]
+        let outPipe = Pipe()
+        scan.standardOutput = outPipe
+        scan.standardError = FileHandle.nullDevice
+        do {
+            try scan.run()
+            scan.waitUntilExit()
+        } catch {
+            return nil
+        }
+        let keyData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        guard let output = String(data: keyData, encoding: .utf8) else { return nil }
+        let lines = output.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        guard let chosenLine = lines.first else { return nil }
+        let fields = chosenLine.split(separator: " ")
+        let keyType = fields.count >= 2 ? String(fields[1]) : "ssh"
+
+        // Compute SHA-256 fingerprint via `ssh-keygen -lf -`
+        let kg = Process()
+        kg.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+        kg.arguments = ["-E", "sha256", "-lf", "-"]
+        let inPipe = Pipe()
+        let fpOutPipe = Pipe()
+        kg.standardInput = inPipe
+        kg.standardOutput = fpOutPipe
+        kg.standardError = FileHandle.nullDevice
+        do {
+            try kg.run()
+            inPipe.fileHandleForWriting.write(Data((chosenLine + "\n").utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            kg.waitUntilExit()
+        } catch {
+            return nil
+        }
+        let fpData = fpOutPipe.fileHandleForReading.readDataToEndOfFile()
+        let fpOutput = String(data: fpData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fpTokens = fpOutput.split(separator: " ")
+        let fingerprint = fpTokens.count >= 2 ? String(fpTokens[1]) : fpOutput
+        guard !fingerprint.isEmpty else { return nil }
+        return KoreSSHHostKeyChallenge(
+            host: host,
+            port: port,
+            keyType: keyType,
+            fingerprint: fingerprint,
+            rawKnownHostsLine: chosenLine
+        )
+    }
+
+    /// Appends a user-approved host key line to `~/.ssh/known_hosts` (or a custom path for tests).
+    public static func acceptHostKey(_ challenge: KoreSSHHostKeyChallenge, knownHostsPath: String? = nil) throws {
+        let targetPath = knownHostsPath ?? (NSHomeDirectory() + "/.ssh/known_hosts")
+        let targetURL = URL(fileURLWithPath: targetPath)
+        let dirURL = targetURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            try fm.createDirectory(at: dirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let existing = (try? String(contentsOf: targetURL, encoding: .utf8)) ?? ""
+        let line = challenge.rawKnownHostsLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return }
+        if existing.split(separator: "\n").contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == line }) {
+            return
+        }
+        let prefix = existing.isEmpty || existing.hasSuffix("\n") ? existing : existing + "\n"
+        let updated = prefix + line + "\n"
+        try updated.write(to: targetURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
     }
 
     private func currentStderr() -> String {

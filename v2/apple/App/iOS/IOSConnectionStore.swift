@@ -24,7 +24,7 @@ final class IOSHostStore: ObservableObject {
         var errorDescription: String? {
             switch self {
             case .unsupportedTransport(let kind):
-                return "\(kind) hosts connect from the Mac app. On iPhone and iPad, use an http:// or https:// address."
+                return "\(kind) hosts connect from the Mac app. On iPhone and iPad, use http://, https://, or relay://."
             case .pairingNeedsAddress:
                 return "Enter the host's address to pair with a code."
             }
@@ -58,7 +58,10 @@ final class IOSHostStore: ObservableObject {
     func save(id: String? = nil, label: String, endpoint: String, fingerprint: String?,
               token: String?, makeDefault: Bool = true) throws -> KoreHostProfile {
         let spec = try KoreEndpointSpec.parseOrHostPort(endpoint)
-        guard case .http = spec else { throw HostError.unsupportedTransport(spec.transportKind.rawValue) }
+        switch spec {
+        case .http, .relay: break
+        default: throw HostError.unsupportedTransport(spec.transportKind.rawValue)
+        }
         let existing = id.flatMap(store.host(id:))
         var profile = existing ?? KoreHostProfile(label: label, endpoints: [endpoint])
         profile.label = label
@@ -88,38 +91,68 @@ final class IOSHostStore: ObservableObject {
         (try? store.token(forHostID: host.id)) ?? ""
     }
 
-    /// The first endpoint the app can use: http(s) only, since iOS cannot
-    /// run the ssh client `KoreSSHTunnel` drives.
-    func httpEndpoint(of host: KoreHostProfile) -> KoreEndpointSpec.HttpSpec? {
-        for spec in host.parsedEndpoints() {
-            if case .http(let http) = spec { return http }
+    /// Returns all routes this iOS device can attempt in failover priority order (`http`, `https`, `relay`).
+    func supportedRoutes(of host: KoreHostProfile) -> [KoreHostRoute] {
+        KoreHostRoute.prioritizedRoutes(for: host).filter {
+            switch $0 {
+            case .direct, .relay: return true
+            default: return false
+            }
         }
-        return nil
     }
 
-    /// Loads `host` into the model's connection fields: base URL, token and
-    /// TLS pin (the profile's pin, else one the endpoint carries).
+    /// Loads one route of `host` into the model's connection fields.
     @discardableResult
-    func prepare(_ model: WorkspaceModel, with host: KoreHostProfile) -> Bool {
-        guard let http = httpEndpoint(of: host) else {
+    func prepare(_ model: WorkspaceModel, with host: KoreHostProfile, route: KoreHostRoute? = nil) -> Bool {
+        let chosen = route ?? supportedRoutes(of: host).first
+        guard let chosen else {
             model.error = HostError.unsupportedTransport(host.preferredTransport?.rawValue ?? "this").localizedDescription
             return false
         }
-        model.address = http.baseURLString
+        switch chosen {
+        case .direct(let url, let pin):
+            model.address = url.absoluteString
+            model.relayHostID = nil
+            model.tlsPin = pin
+        case .relay(let spec, let pin):
+            guard let url = spec.baseURL else { return false }
+            model.address = url.absoluteString
+            model.relayHostID = spec.hostID
+            model.tlsPin = pin
+        default:
+            return false
+        }
         model.token = token(for: host)
-        model.tlsPin = http.tls ? (host.tlsPin ?? http.tlsPin) : nil
         activeHostID = host.id
         return true
     }
 
-    /// Connects to `host` and records the connection.
+    /// Connects to `host` with multi-endpoint failover and triggers `model.trustPrompt`
+    /// if an unpinned HTTPS server presents an untrusted certificate.
     func connect(_ model: WorkspaceModel, to host: KoreHostProfile) async {
-        guard prepare(model, with: host) else { return }
-        await model.connect()
-        if model.connected {
-            try? store.markConnected(id: host.id)
-            try? store.setDefault(id: host.id)
-            reload()
+        let routes = supportedRoutes(of: host)
+        guard !routes.isEmpty else {
+            model.error = HostError.unsupportedTransport(host.preferredTransport?.rawValue ?? "this").localizedDescription
+            return
+        }
+        for route in routes {
+            guard prepare(model, with: host, route: route) else { continue }
+            await model.connect()
+            if model.connected {
+                try? store.markConnected(id: host.id)
+                try? store.setDefault(id: host.id)
+                reload()
+                return
+            }
+            if let pin = model.lastUntrustedCertificate, host.tlsPin == nil {
+                model.trustPrompt = KoreTrustPrompt(
+                    hostID: host.id,
+                    hostName: host.label,
+                    address: host.primaryEndpoint ?? model.address,
+                    pin: pin
+                )
+                return
+            }
         }
     }
 
@@ -344,11 +377,16 @@ final class IOSPreferences: ObservableObject {
 
     private enum Keys {
         static let appearance = "KoreIOSAppearance"
+        static let appearanceStyle = "KoreIOSAppearanceStyle"
         static let terminalFontSize = "KoreIOSTerminalFontSize"
     }
 
     @Published var appearance: Appearance {
         didSet { UserDefaults.standard.set(appearance.rawValue, forKey: Keys.appearance) }
+    }
+
+    @Published var appearanceStyle: KoreAppearanceStyle {
+        didSet { UserDefaults.standard.set(appearanceStyle.rawValue, forKey: Keys.appearanceStyle) }
     }
 
     @Published var baseFontSize: Double {
@@ -366,6 +404,9 @@ final class IOSPreferences: ObservableObject {
     private init() {
         let rawAppearance = UserDefaults.standard.string(forKey: Keys.appearance) ?? Appearance.system.rawValue
         self.appearance = Appearance(rawValue: rawAppearance) ?? .system
+
+        let rawStyle = UserDefaults.standard.string(forKey: Keys.appearanceStyle) ?? KoreAppearanceStyle.glass.rawValue
+        self.appearanceStyle = KoreAppearanceStyle(rawValue: rawStyle) ?? .glass
 
         let storedSize = UserDefaults.standard.double(forKey: Keys.terminalFontSize)
         self.baseFontSize = storedSize >= 8 ? min(storedSize, 32) : 13

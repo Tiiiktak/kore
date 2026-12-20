@@ -52,16 +52,42 @@ public enum KoreOptionAsAlt: String, CaseIterable, Sendable {
     /// Layouts where `automatic` means Alt (Rex and Ghostty's list).
     public static let altLayouts: Set<String> = ["com.apple.keylayout.US", "com.apple.keylayout.USInternational"]
 
-    /// The stored setting; `automatic` when unset or unknown, as in Rex.
-    public static func current(_ defaults: UserDefaults = .standard) -> KoreOptionAsAlt {
-        guard let raw = defaults.string(forKey: defaultsKey)?.lowercased() else { return .automatic }
-        switch raw {
-        case "true", "yes", "1", "both": return .both
-        case "false", "no", "0", "none": return .none
-        case "left": return .left
-        case "right": return .right
+    /// Maps Rex's `terminal.keyboard.option` setting choice value to `KoreOptionAsAlt`.
+    public static func fromSetting(_ raw: String) -> KoreOptionAsAlt {
+        switch raw.lowercased() {
+        case "composes_characters", "false", "no", "0", "none": return .none
+        case "sends_alt", "true", "yes", "1", "both": return .both
+        case "left_sends_alt", "left": return .left
+        case "right_sends_alt", "right": return .right
         default: return .automatic
         }
+    }
+
+    /// Optional hook set by the app shell to read `KoreSettingsStore`'s
+    /// `terminal.keyboard.option` value live. When set and returning a value,
+    /// `effective(_:)` uses it (unless an explicit defaults override is present).
+    private static let providerLock = NSLock()
+    nonisolated(unsafe) private static var _settingProvider: (@Sendable () -> KoreOptionAsAlt?)?
+
+    public static func setSettingProvider(_ provider: (@Sendable () -> KoreOptionAsAlt?)?) {
+        providerLock.lock()
+        _settingProvider = provider
+        providerLock.unlock()
+    }
+
+    private static func providedSetting() -> KoreOptionAsAlt? {
+        providerLock.lock()
+        let provider = _settingProvider
+        providerLock.unlock()
+        return provider?()
+    }
+
+    /// The stored setting; `automatic` when unset or unknown, as in Rex.
+    public static func current(_ defaults: UserDefaults = .standard) -> KoreOptionAsAlt {
+        if let raw = defaults.string(forKey: defaultsKey) {
+            return fromSetting(raw)
+        }
+        return providedSetting() ?? .automatic
     }
 
     /// The setting with `automatic` decided by the keyboard layout (a
