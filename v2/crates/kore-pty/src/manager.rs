@@ -27,12 +27,14 @@ use crate::shim::{
     update_shim_meta, write_frame, ShimStoredMeta, C2S_KILL_AND_EXIT, C2S_RESIZE,
 };
 use crate::store::VtStore;
-pub use crate::types::{BlockAttach, BlockEvent, CreateBlockOpts, GlobalBlockEvent};
+pub use crate::types::{
+    BlockAttach, BlockEvent, ClipboardEntry, CreateBlockOpts, GlobalBlockEvent,
+};
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
-    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, BellScanner, ManagedBlock,
-    ResizeLease, ServerEnv, ShimCtrl, ShimInput, DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES,
-    RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
+    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, BellScanner, ClipboardRing,
+    ManagedBlock, Osc52Scanner, ResizeLease, ServerEnv, ShimCtrl, ShimInput, DEFAULT_RING_BYTES,
+    DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
 };
 
 /// Send a geometry change to a block's shim. While input is backpressured on
@@ -230,6 +232,40 @@ impl PtyManager {
         map.get(block_id).map(|b| b.osc7577.records().to_vec())
     }
 
+    /// Read an OSC 52 clipboard entry for `block_id` (`None` or `Some(0)` selects the newest copy).
+    pub fn clipboard_read(
+        &self,
+        block_id: &str,
+        id: Option<u64>,
+    ) -> Result<Option<ClipboardEntry>> {
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get_mut(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        Ok(blk.clipboard.get(id))
+    }
+
+    /// Query terminal input mode flags `(echo, canonical, signals)` derived from live shim termios bits.
+    pub fn terminal_input_mode(&self, block_id: &str) -> Result<(bool, bool, bool)> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        // shim_mode_bits bit 0x01 indicates canonical + echo; default to standard cooked shell flags when running.
+        let cooked = (blk.shim_mode_bits & 0x01) != 0;
+        let signals = cooked || (blk.vt.mode_bits() & kore_proto::model::mode_bits::ALT_SCREEN) == 0;
+        Ok((cooked, cooked, signals))
+    }
+
+    /// Subscribe directly to a block's live `BlockEvent` stream (used by `/ws/data`).
+    pub fn subscribe_block_events(&self, block_id: &str) -> Result<broadcast::Receiver<BlockEvent>> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blk = map
+            .get(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        Ok(blk.tx.subscribe())
+    }
+
     pub async fn create_block(self: &Arc<Self>, opts: CreateBlockOpts) -> Result<BlockInfo> {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         let id = match opts.block_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -367,6 +403,8 @@ impl PtyManager {
             program_status: ProgramStatusState::default(),
             osc7577: Osc7577Scanner::new(resume_token),
             bell_scanner: BellScanner::default(),
+            osc52: Osc52Scanner::default(),
+            clipboard: ClipboardRing::default(),
         };
         let initial_cp = if !opts.ephemeral {
             Some(Self::build_checkpoint(&blk))

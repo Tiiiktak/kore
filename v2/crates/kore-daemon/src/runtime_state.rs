@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kore_proto::object_model::{
-    BlockId, BlockOwner, BlockOwnerChangedPayload, BlockRef, ClientId, ErrorCode, Event,
-    FocusEntry, FocusHistory, FocusHistoryReverseRequest, FocusPlace, NodeId, OwnMode,
+    BlockId, BlockOwner, BlockOwnerChangedPayload, BlockRef, ClientId, DesiredSize, ErrorCode,
+    Event, FocusEntry, FocusHistory, FocusHistoryReverseRequest, FocusPlace, NodeId, OwnMode,
     PrincipalIdentity, RpcError, SessionEvent, SessionId, UNDO_HOLD_SECS,
 };
 use serde_json::Value;
@@ -157,8 +157,21 @@ struct PendingPerform {
     tx: oneshot::Sender<Result<Option<Value>, RpcError>>,
 }
 
+/// Routing entry for a remote federated block hosted on a peer daemon.
+#[derive(Debug, Clone)]
+pub struct RemoteBlockRoute {
+    pub peer_base_url: String,
+    pub peer_token: String,
+    pub peer_node_ip: String,
+    pub peer_session_id: SessionId,
+    pub peer_block_id: BlockId,
+}
+
 struct RuntimeStateInner {
     ownership: BTreeMap<BlockId, BlockOwnership>,
+    desired_sizes: BTreeMap<BlockId, Vec<DesiredSize>>,
+    block_themes: BTreeMap<BlockId, Value>,
+    remote_blocks: BTreeMap<BlockId, RemoteBlockRoute>,
     focus_histories: HashMap<PrincipalIdentity, FocusHistory>,
     undo_stacks: BTreeMap<ClientId, Vec<UndoStackEntry>>,
     undo_ttl: Duration,
@@ -187,6 +200,9 @@ impl RuntimeState {
         Self {
             inner: Arc::new(Mutex::new(RuntimeStateInner {
                 ownership: BTreeMap::new(),
+                desired_sizes: BTreeMap::new(),
+                block_themes: BTreeMap::new(),
+                remote_blocks: BTreeMap::new(),
                 focus_histories: HashMap::new(),
                 undo_stacks: BTreeMap::new(),
                 undo_ttl,
@@ -287,12 +303,92 @@ impl RuntimeState {
         (result, events)
     }
 
-    /// Clear all ownership records for a list of blocks (e.g. permanent close/destroy/transfer).
+    /// Clear all ownership, desired sizes, theme, and remote routing records for blocks.
     pub fn forget_blocks(&self, block_ids: &[BlockId]) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for bid in block_ids {
             g.ownership.remove(bid);
+            g.desired_sizes.remove(bid);
+            g.block_themes.remove(bid);
+            g.remote_blocks.remove(bid);
         }
+    }
+
+    pub fn record_desired_size(
+        &self,
+        block_id: &BlockId,
+        client_id: Option<ClientId>,
+        columns: u32,
+        rows: u32,
+        updated_at: String,
+    ) -> Vec<DesiredSize> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let list = g.desired_sizes.entry(block_id.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|d| d.client_id == client_id) {
+            existing.columns = columns;
+            existing.rows = rows;
+            existing.updated_at = updated_at;
+        } else {
+            list.push(DesiredSize {
+                client_id,
+                columns,
+                rows,
+                updated_at,
+            });
+        }
+        list.clone()
+    }
+
+    pub fn desired_sizes(&self, block_id: &BlockId) -> Vec<DesiredSize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .desired_sizes
+            .get(block_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_block_theme(&self, block_id: &BlockId, theme: Value) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .block_themes
+            .insert(block_id.clone(), theme);
+    }
+
+    pub fn get_block_theme(&self, block_id: &BlockId) -> Option<Value> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .block_themes
+            .get(block_id)
+            .cloned()
+    }
+
+    pub fn register_remote_block(&self, local_block_id: BlockId, route: RemoteBlockRoute) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_blocks
+            .insert(local_block_id, route);
+    }
+
+    pub fn remote_block_route(&self, local_block_id: &BlockId) -> Option<RemoteBlockRoute> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_blocks
+            .get(local_block_id)
+            .cloned()
+    }
+
+    pub fn remove_remote_block(&self, local_block_id: &BlockId) -> Option<RemoteBlockRoute> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_blocks
+            .remove(local_block_id)
     }
 
     /// Release all blocks owned/claimed by `client_id` across the daemon (e.g. client grace expiry).
@@ -331,6 +427,9 @@ impl RuntimeState {
                     g.ownership.remove(&bid);
                 }
             }
+        }
+        for list in g.desired_sizes.values_mut() {
+            list.retain(|d| d.client_id.as_ref() != Some(client_id));
         }
         events
     }

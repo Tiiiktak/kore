@@ -187,6 +187,17 @@ impl PtyManager {
                                         block_id: block_id.clone(),
                                     });
                                 }
+                                for (sel, clip_data) in blk.osc52.feed(&bytes) {
+                                    let total = clip_data.len() as u64;
+                                    let entry = blk.clipboard.push(sel.clone(), clip_data.clone());
+                                    let _ = mgr.global_tx.send(GlobalBlockEvent::ClipboardWritten {
+                                        block_id: block_id.clone(),
+                                        id: entry.id,
+                                        selection: sel,
+                                        data: clip_data,
+                                        total,
+                                    });
+                                }
                                 if blk.osc7577.feed_with_context(
                                     &bytes,
                                     blk.info.pid,

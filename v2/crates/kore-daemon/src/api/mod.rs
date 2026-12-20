@@ -11,6 +11,7 @@ pub mod layout;
 pub mod net;
 pub mod roster;
 pub mod rpc;
+pub mod schema;
 pub mod state;
 
 use axum::http::{HeaderMap, StatusCode};

@@ -1,5 +1,5 @@
-//! Workbench state, shares, BrowserView reverse proxy, undo-close, activity, telemetry, and audio
-//! REST endpoints (`/api/v2/{layout,undo-close,activity,telemetry,audio,shares,share/*,wview*}`, `/s/:token`).
+//! Workbench activity, shares, and BrowserView reverse proxy
+//! REST endpoints (`/api/v2/{activity,shares,share/*,wview*}`, `/s/:token`).
 
 use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -8,25 +8,17 @@ use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use kore_pty::CreateBlockOpts;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 use crate::api::cluster::block_to_session_json;
-use crate::api::{check_auth, remote_peer_for, TokenQ};
+use crate::api::{check_auth, TokenQ};
 use crate::server::{DaemonState, IsLocalUds, EMBEDDED_WORKBENCH_HTML};
-use crate::share_store::unix_now;
-use crate::state_store::UndoCloseRecord;
 use crate::ws::BroadcastEvent;
 
 pub fn routes() -> Router<DaemonState> {
     Router::new()
-        .route("/api/v2/layout", get(api_layout_get).post(api_layout_save))
-        .route("/api/v2/undo-close", get(api_undo_list).post(api_undo_post))
         .route("/api/v2/activity", get(api_activity_list).post(api_activity_post))
-        .route("/api/v2/telemetry", get(api_telemetry_get).post(api_telemetry_post))
-        .route("/api/v2/audio", get(api_audio_get).post(api_audio_set))
         .route("/api/v2/shares", get(api_shares_list).post(api_shares_create))
         .route("/api/v2/shares/revoke", post(api_shares_revoke))
         .route("/s/:token", get(share_page_handler))
@@ -36,158 +28,6 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/wview-ticket", get(api_wview_ticket))
         .route("/api/v2/wview/:ticket/:b64", any(api_wview_proxy_root))
         .route("/api/v2/wview/:ticket/:b64/*rest", any(api_wview_proxy_path))
-}
-
-#[derive(Deserialize)]
-struct LayoutQ {
-    #[serde(default = "default_profile")]
-    profile: String,
-    #[serde(default)]
-    token: Option<String>,
-}
-fn default_profile() -> String {
-    "default".into()
-}
-
-async fn api_layout_get(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<LayoutQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let (revision, payload) = st.store.get_layout(&q.profile);
-    (StatusCode::OK, Json(json!({ "ok": true, "revision": revision, "payload": payload })))
-}
-
-async fn api_layout_save(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let profile = body["profile"].as_str().unwrap_or("default");
-    let payload = body["payload"].clone();
-    let revision = st.store.save_layout(profile, payload.clone());
-    let _ = st.broadcast_tx.send(BroadcastEvent::LayoutSync(json!({
-        "t": "layout_sync",
-        "profile": profile,
-        "revision": revision,
-        "payload": payload,
-    })));
-    (StatusCode::OK, Json(json!({ "ok": true, "revision": revision })))
-}
-
-async fn api_undo_list(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let items = st.store.list_undo_close();
-    (StatusCode::OK, Json(json!({ "ok": true, "entries": items, "items": items })))
-}
-
-async fn api_undo_post(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        let resp = st.cluster.proxy_post(&peer, "/api/v2/undo-close", &body).await;
-        st.notify_roster();
-        return resp;
-    }
-    match body["action"].as_str().unwrap_or("") {
-        "close" => {
-            let name = body["name"].as_str().unwrap_or("");
-            let secs = body["undoable_for_secs"].as_u64().unwrap_or(60).clamp(5, 600);
-            let now = unix_now();
-            let blk = st.pty.get_block(name);
-            let rec = UndoCloseRecord {
-                undo_id: format!("undo_{}", &Uuid::new_v4().simple().to_string()[..10]),
-                node_ip: st.self_ip.clone(),
-                name: blk.as_ref().map(|b| b.name.clone()).unwrap_or_else(|| name.to_string()),
-                entity_id: blk.as_ref().map(|b| b.id.clone()).unwrap_or_default(),
-                label: blk.as_ref().map(|b| b.title.clone()).unwrap_or_default(),
-                provider: blk
-                    .as_ref()
-                    .and_then(|b| b.agent.as_ref().map(|a| a.provider.clone()))
-                    .unwrap_or_else(|| "shell".into()),
-                cwd: blk.as_ref().map(|b| b.cwd.clone()).unwrap_or_default(),
-                closed_at: now,
-                expires_at: now + secs,
-                undoable_for_secs: secs,
-            };
-            if let Some(b) = blk {
-                let _ = st.pty.kill_block(&b.id);
-                st.layout_remove_leaf(&b.id);
-                st.notify_roster();
-            }
-            st.store.push_undo_close(rec.clone());
-            let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({
-                "t": "undo_close",
-                "items": st.store.list_undo_close(),
-            })));
-            (StatusCode::OK, Json(json!({ "ok": true, "entry": rec })))
-        }
-        "restore" => {
-            let undo_id = body["undo_id"].as_str().unwrap_or("");
-            let Some(rec) = st.store.take_undo_close(undo_id) else {
-                return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "undo entry expired or not found" })));
-            };
-            let (block_id, session_id) = st.mint_local_block_ids();
-            match st
-                .pty
-                .create_block(CreateBlockOpts {
-                    block_id,
-                    home_node_id: Some(st.identity.node_id.0.clone()),
-                    name: Some(rec.name.clone()),
-                    session_id,
-                    cwd: if rec.cwd.is_empty() { None } else { Some(rec.cwd) },
-                    command: None,
-                    size: None,
-                    env: Vec::new(),
-                    ephemeral: false,
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok(blk) => {
-                    if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
-                        let _ = st.pty.kill_block(&blk.id);
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
-                        );
-                    }
-                    st.layout_ensure_leaf(&blk.id);
-                    st.notify_roster();
-                    let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({
-                        "t": "undo_close",
-                        "items": st.store.list_undo_close(),
-                    })));
-                    (StatusCode::OK, Json(json!({ "ok": true, "session": block_to_session_json(&st, &blk), "block": blk })))
-                }
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))),
-            }
-        }
-        other => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": format!("unknown action: {other}") }))),
-    }
 }
 
 async fn api_activity_list(
@@ -233,75 +73,6 @@ async fn api_activity_post(
         "records": st.store.list_activities(),
     })));
     (StatusCode::OK, Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-struct TelemetryQ {
-    #[serde(default = "default_tel_limit")]
-    limit: usize,
-    #[serde(default)]
-    token: Option<String>,
-}
-fn default_tel_limit() -> usize {
-    100
-}
-
-async fn api_telemetry_get(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TelemetryQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let events = st.store.tail_telemetry(q.limit);
-    (StatusCode::OK, Json(json!({ "ok": true, "count": events.len(), "events": events })))
-}
-
-async fn api_telemetry_post(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let events = body["events"].as_array().cloned().unwrap_or_else(|| vec![body]);
-    let saved = st.store.append_telemetry(&events);
-    (StatusCode::OK, Json(json!({ "ok": true, "saved": saved })))
-}
-
-async fn api_audio_get(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let (enabled, codec) = st.store.audio_state();
-    (StatusCode::OK, Json(json!({ "ok": true, "enabled": enabled, "codec": codec })))
-}
-
-async fn api_audio_set(
-    State(st): State<DaemonState>,
-    Extension(is_uds): Extension<IsLocalUds>,
-    headers: HeaderMap,
-    Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
-        return e;
-    }
-    let (enabled, codec) = st.store.set_audio_state(
-        body["enabled"].as_bool().unwrap_or(false),
-        body["codec"].as_str().map(String::from),
-    );
-    (StatusCode::OK, Json(json!({ "ok": true, "enabled": enabled, "codec": codec })))
 }
 
 #[derive(Deserialize)]

@@ -452,29 +452,25 @@ pub async fn cmd_open(client: &KoreClient, targets: &[String], verbose: u8) -> R
     }
 
     // Rex: with no app client connected, `open` fails before sending anything.
-    // v2.1 lists clients over `client.list` (`GET /api/v2/clients`).
-    if let Ok(list) = client.api("GET", "/api/v2/clients", None).await {
-        let has_app = list["clients"].as_array().is_some_and(|cs| {
-            cs.iter().any(|c| {
+    // v2.1 lists clients over `client.list` (`GET /api/v2/clients`) and dispatches `client.perform`.
+    let list = client.api("GET", "/api/v2/clients", None).await?;
+    let target_client_id = list["clients"].as_array().and_then(|cs| {
+        cs.iter()
+            .find(|c| {
                 c["info"]["kind"].as_str() == Some("app")
                     && c["connection_state"].as_str().unwrap_or("connected") == "connected"
             })
-        });
-        if !has_app {
-            return Err(CliExitError::not_found(
-                "client target default not found: no app client is connected",
-            )
-            .into());
-        }
-    }
+            .and_then(|c| c["client_id"].as_str())
+            .map(ToString::to_string)
+    });
+    let Some(app_client_id) = target_client_id else {
+        return Err(CliExitError::not_found(
+            "client target default not found: no app client is connected",
+        )
+        .into());
+    };
     for item in &resolved_targets {
-        let resp = client.open_url(item).await?;
-        if resp["delivered"].as_u64() == Some(0) {
-            return Err(CliExitError::not_found(
-                "client target default not found: no app client is connected",
-            )
-            .into());
-        }
+        let _ = client.open_url(&app_client_id, item).await?;
         if verbose > 0 {
             eprintln!("opened {item}");
         }
@@ -1083,6 +1079,17 @@ pub async fn cmd_api_describe(
             .unwrap_or("");
         if !desc.is_empty() {
             println!("{name}\n  {desc}");
+            if let Some(inv) = entry.get("invoke").and_then(|v| v.get("method")).and_then(Value::as_str) {
+                println!("  invoke: {inv}");
+            }
+            if let Some(inp) = entry.get("input_schema").or_else(|| entry.get("args_schema")) {
+                if let Some(props) = inp.get("properties").and_then(Value::as_object) {
+                    if !props.is_empty() {
+                        let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+                        println!("  inputs: {}", keys.join(", "));
+                    }
+                }
+            }
         } else {
             let surface = entry["surface"].as_str().unwrap_or("both");
             let ordered = entry["ordered"].as_bool().unwrap_or(false);

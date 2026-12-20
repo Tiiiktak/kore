@@ -37,9 +37,11 @@ use crate::api::v2_routes;
 use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
 use crate::boot;
 use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
+use crate::data_stream::DataTicketStore;
 use crate::event_bus::EventBus;
 use crate::hosts_store::HostsStore;
 use crate::identity::NodeIdentity;
+use crate::keymap::KeymapStore;
 use crate::layout_tree::LayoutTree;
 use crate::model_store::{object_model_path, ModelStore};
 use crate::notify::NotifyDispatcher;
@@ -59,10 +61,6 @@ use crate::ws::BroadcastEvent;
 
 pub const EMBEDDED_WORKBENCH_HTML: &str =
     include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
-const WEB_DEV_HTML: &str = include_str!("../../../web-dev/index.html");
-const VENDOR_XTERM_JS: &str = include_str!("../../../web-dev/vendor/xterm.js");
-const VENDOR_XTERM_CSS: &str = include_str!("../../../web-dev/vendor/xterm.css");
-const VENDOR_FIT_JS: &str = include_str!("../../../web-dev/vendor/addon-fit.js");
 const PWA_MANIFEST: &str = include_str!("../../../web/public/manifest.webmanifest");
 const PWA_ICON_SVG: &str = include_str!("../../../web/public/icon.svg");
 const PWA_SW_JS: &str = include_str!("../../../web/public/sw.js");
@@ -275,6 +273,10 @@ pub struct DaemonState {
     pub runtime: RuntimeState,
     /// Persistent v2.1 host list store (`hosts.json`).
     pub hosts_store: HostsStore,
+    /// Single-use `/ws/data` ticket store (`data.connect`, `download_begin`, `upload_begin`).
+    pub data_tickets: DataTicketStore,
+    /// `kore.toml` keymap, config action registry, and per-client declared actions/scripts.
+    pub keymap: KeymapStore,
     /// Configurable server limits (64 sessions / 64 windows / 64 panes / 1024 blocks).
     pub limits: kore_proto::object_model::ServerLimits,
     /// Shutdown signal triggered by `server.stop`.
@@ -363,6 +365,8 @@ impl DaemonState {
                     sessions: 0,
                     last_seen: unix_now(),
                     static_peer: true,
+                    host_id: None,
+                    node_id: None,
                 });
             }
         }
@@ -413,6 +417,8 @@ impl DaemonState {
             rpc_idempotency: RpcIdempotencyCache::new(),
             runtime: RuntimeState::new(),
             hosts_store: HostsStore::open(runtime_dir),
+            data_tickets: DataTicketStore::new(),
+            keymap: KeymapStore::open(runtime_dir),
             limits: kore_proto::object_model::ServerLimits::default(),
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             pty,
@@ -1004,31 +1010,101 @@ impl DaemonState {
                         if let Ok(payload) = serde_json::to_value(&last_exit) {
                             st.publish_terminal_block_event(&block_id, "child_exited", payload);
                         }
-                        // Persist `last_exit` on exited blocks in `object_model.json` when present.
                         let bid = BlockId::new(&block_id);
-                        let is_keep_open = st
-                            .model_store
-                            .snapshot()
-                            .block(&bid)
-                            .and_then(|b| b.options.as_ref())
-                            .and_then(|o| o.get("exit"))
-                            .and_then(|v| v.as_str())
-                            == Some("keep_open");
-                        if is_keep_open && st.model_store.path().exists() {
-                            let ms = Arc::clone(&st.model_store);
-                            let le = last_exit.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = ms.mutate_sync(StoreChange::Unrevisioned, |store| {
-                                    if let Some(b) =
-                                        store.blocks.iter_mut().find(|b| b.block_id == bid)
-                                    {
-                                        b.last_exit = Some(le);
+                        let blk_info = st.model_store.snapshot().block(&bid).cloned();
+                        if let Some(blk_entity) = blk_info {
+                            let exit_policy = blk_entity
+                                .options
+                                .as_ref()
+                                .and_then(|o| o.get("exit"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("close");
+                            if exit_policy == "keep_open" {
+                                if st.model_store.path().exists() {
+                                    let ms = Arc::clone(&st.model_store);
+                                    let le = last_exit.clone();
+                                    let bid_c = bid.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = ms.mutate_sync(StoreChange::Unrevisioned, |store| {
+                                            if let Some(b) =
+                                                store.blocks.iter_mut().find(|b| b.block_id == bid_c)
+                                            {
+                                                b.last_exit = Some(le);
+                                            }
+                                            Ok(())
+                                        });
+                                    })
+                                    .await;
+                                }
+                            } else {
+                                // Default (`"close"` or omitted): remove exited block from
+                                // `object_model.json` and emit layout + `block_closed` events.
+                                let req = kore_proto::object_model::BlockCloseRequest {
+                                    session_id: blk_entity.session_id.clone(),
+                                    block_id: Some(bid.clone()),
+                                    window_id: None,
+                                    keep_last: None,
+                                    undoable: None,
+                                };
+                                let st_c = st.clone();
+                                let bid_c = bid.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = st_c.model_store.mutate_and_commit(
+                                        StoreChange::SyncRevision,
+                                        |store| crate::object_ops::op_block_close(store, &req, false),
+                                        |_store, (op, _, _)| {
+                                            st_c.runtime.forget_blocks(&op.kill_blocks);
+                                            st_c.event_bus.publish_batch(op.events.clone());
+                                        },
+                                        |_| {},
+                                    );
+                                    st_c.model_store.set_local_pty(bid_c.clone(), None);
+                                    st_c.input_dedup
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .purge_block(bid_c.as_str());
+                                    let snap = {
+                                        let mut tree = st_c
+                                            .layout_tree
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        tree.remove_leaf(bid_c.as_str()).then(|| tree.clone())
+                                    };
+                                    if let Some(tree) = snap {
+                                        st_c.broadcast_layout_tree(&tree);
                                     }
-                                    Ok(())
-                                });
-                            })
-                            .await;
+                                })
+                                .await;
+                                st.notify_roster();
+                            }
                         }
+                    }
+                    Ok(kore_pty::GlobalBlockEvent::ClipboardWritten {
+                        block_id,
+                        id,
+                        selection,
+                        data,
+                        total,
+                    }) => {
+                        let preview = if data.len() <= 64 * 1024 {
+                            data
+                        } else {
+                            let mut end = 64 * 1024;
+                            while end > 0 && !data.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            data[..end].to_string()
+                        };
+                        st.publish_terminal_block_event(
+                            &block_id,
+                            "clipboard_written",
+                            serde_json::json!({
+                                "id": id,
+                                "selection": selection,
+                                "data": preview,
+                                "total": total,
+                            }),
+                        );
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -1085,13 +1161,10 @@ fn build_router_with_uds(state: DaemonState, is_uds: bool) -> Router {
         .route("/manifest.webmanifest", get(pwa_manifest_handler))
         .route("/icon.svg", get(pwa_icon_handler))
         .route("/sw.js", get(pwa_sw_handler))
-        .route("/dev", get(dev_index_handler))
-        .route("/vendor/xterm.js", get(vendor_xterm_js))
-        .route("/vendor/xterm.css", get(vendor_xterm_css))
-        .route("/vendor/addon-fit.js", get(vendor_fit_js))
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws/data", get(crate::data_stream::ws_data_handler))
         .merge(v2_routes())
         .layer(Extension(IsLocalUds(is_uds)))
         .with_state(state)
@@ -1262,6 +1335,7 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             let expired = grace_state.event_bus.sweep_expired_clients();
             let mut kill_ids = Vec::new();
             for (cid, blocks) in expired {
+                grace_state.keymap.remove_client(&cid);
                 let fail_calls = grace_state.runtime.fail_performs_for_client(&cid);
                 for call_id in fail_calls {
                     grace_state.event_bus.mark_call_ended(&cid, &call_id);
@@ -1400,40 +1474,6 @@ async fn pwa_sw_handler() -> impl IntoResponse {
             (axum::http::header::CACHE_CONTROL, "no-cache"),
         ],
         PWA_SW_JS,
-    )
-}
-
-async fn dev_index_handler() -> impl IntoResponse {
-    Html(WEB_DEV_HTML)
-}
-
-async fn vendor_xterm_js() -> impl IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        VENDOR_XTERM_JS,
-    )
-}
-
-async fn vendor_xterm_css() -> impl IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        VENDOR_XTERM_CSS,
-    )
-}
-
-async fn vendor_fit_js() -> impl IntoResponse {
-    (
-        [
-            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
-        ],
-        VENDOR_FIT_JS,
     )
 }
 

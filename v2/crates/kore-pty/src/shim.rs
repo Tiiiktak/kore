@@ -159,12 +159,14 @@ pub fn ensure_shim_binary(runtime_dir: &Path) -> Result<PathBuf> {
         bail!("no C compiler (gcc/cc) found to build kore-pty-shim");
     };
 
-    let status = Command::new(compiler)
-        .args(["-std=c99", "-O2", "-Wall", "-Wextra"])
+    let mut cmd = Command::new(compiler);
+    cmd.args(["-std=c99", "-O2", "-Wall", "-Wextra"])
         .arg(&src_path)
         .arg("-o")
-        .arg(&tmp_bin)
-        .arg("-lutil")
+        .arg(&tmp_bin);
+    #[cfg(not(target_os = "macos"))]
+    cmd.arg("-lutil");
+    let status = cmd
         .status()
         .with_context(|| format!("invoke {compiler} to compile kore_pty_shim.c"))?;
     let _ = fs::remove_file(&src_path);

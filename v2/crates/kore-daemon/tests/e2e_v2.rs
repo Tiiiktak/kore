@@ -247,7 +247,7 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
         }
     }
 
-    // REST ui-prompt & open-url return explicit 501 not_supported in v2.1 M2 until M3/M4 control RPCs
+    // Dead legacy v2.0 501 stub routes `/api/v2/ui-prompt` and `/api/v2/open-url` are purged in v2.1.0.
     let r_prompt = http
         .post(format!("{base}/api/v2/ui-prompt"))
         .bearer_auth(token)
@@ -255,7 +255,7 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_prompt.status().as_u16(), 501);
+    assert_eq!(r_prompt.status().as_u16(), 404);
     let r_open = http
         .post(format!("{base}/api/v2/open-url"))
         .bearer_auth(token)
@@ -263,7 +263,7 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_open.status().as_u16(), 501);
+    assert_eq!(r_open.status().as_u16(), 404);
 
     let _ = state.pty.kill_block(&blk.id);
     let _ = std::fs::remove_dir_all(&rdir);

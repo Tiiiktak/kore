@@ -7,7 +7,7 @@
 //! - Issued client bearer tokens are persisted ONLY as SHA-256 hashes in
 //!   `<runtime_dir>/state/paired_clients.json` (`0600` atomic write).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +18,10 @@ use kore_proto::pairing::{
     PairedDeviceInfo,
 };
 use kore_proto::qr::render_qr_utf8;
+use kore_proto::rfc3339_from_unix;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::share_store::{read_json, sha256_hex, unix_now, write_json_atomic};
@@ -69,11 +71,23 @@ pub enum ClaimError {
     InvalidCode,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingPairRequest {
+    pub device_id: String,
+    pub name: String,
+    pub code: String,
+    pub client_kind: String,
+    pub requested_at: u64,
+}
+
 struct PairingInner {
     sessions: Vec<PendingPairSession>,
     clients: Vec<PairedClientRecord>,
     failed_by_key: HashMap<String, VecDeque<u64>>,
     failed_global: VecDeque<u64>,
+    open_until: Option<u64>,
+    pending_request: Option<PendingPairRequest>,
+    rejected_devices: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -93,6 +107,9 @@ impl PairingManager {
                 clients,
                 failed_by_key: HashMap::new(),
                 failed_global: VecDeque::new(),
+                open_until: None,
+                pending_request: None,
+                rejected_devices: HashSet::new(),
             })),
         }
     }
@@ -319,6 +336,217 @@ impl PairingManager {
             let _ = write_json_atomic(&self.store_path, &g.clients);
         }
         removed
+    }
+
+    fn build_status_locked(g: &mut PairingInner, now: u64) -> Value {
+        g.sessions.retain(|s| s.expires_at > now);
+        if g.open_until.is_some_and(|exp| exp <= now) {
+            g.open_until = None;
+            g.pending_request = None;
+            g.rejected_devices.clear();
+        }
+        let open_until = g
+            .open_until
+            .or_else(|| g.sessions.iter().map(|s| s.expires_at).max());
+        let is_on = open_until.is_some() || !g.clients.is_empty();
+        let mut obj = serde_json::Map::new();
+        obj.insert("state".into(), json!(if is_on { "on" } else { "off" }));
+        if let Some(exp) = open_until {
+            obj.insert("open_until".into(), json!(rfc3339_from_unix(exp)));
+        }
+        if let Some(ref req) = g.pending_request {
+            obj.insert(
+                "request".into(),
+                json!({
+                    "device_id": req.device_id,
+                    "name": req.name,
+                    "code": req.code,
+                }),
+            );
+        }
+        if !g.clients.is_empty() {
+            let devices: Vec<Value> = g
+                .clients
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.token_id,
+                        "name": c.device_name,
+                        "paired_at": rfc3339_from_unix(c.created_at),
+                    })
+                })
+                .collect();
+            obj.insert("devices".into(), Value::Array(devices));
+        }
+        Value::Object(obj)
+    }
+
+    /// Return Rex-compatible `server.status.pairing` snapshot.
+    pub fn status_json(&self) -> Value {
+        let now = unix_now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::build_status_locked(&mut g, now)
+    }
+
+    /// `server.pairing.open`: open a 5-minute pairing window, replacing any prior link or pending request.
+    pub fn rpc_open(
+        &self,
+        host_id: &str,
+        label: &str,
+        addrs: Vec<String>,
+        tls_fingerprint: Option<String>,
+        transport: Option<TransportKind>,
+    ) -> (Value, String) {
+        let now = unix_now();
+        let ttl_s = 300u64;
+        let expires_at = now + ttl_s;
+        let clean_label: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let code: String = generate_token().chars().take(24).collect();
+        let uri_model = KorePairingUri {
+            host: Some(host_id.to_string()),
+            addrs: addrs.clone(),
+            code: code.clone(),
+            fp: tls_fingerprint,
+            name: (!clean_label.is_empty()).then_some(clean_label),
+            transport,
+            exp: Some(expires_at),
+        };
+        let link = uri_model.to_uri();
+
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.sessions.clear();
+        g.pending_request = None;
+        g.rejected_devices.clear();
+        g.open_until = Some(expires_at);
+        g.sessions.push(PendingPairSession {
+            code,
+            addrs,
+            scope: vec!["terminal".into(), "layout".into(), "fs".into()],
+            expires_at,
+        });
+        let status = Self::build_status_locked(&mut g, now);
+        (status, link)
+    }
+
+    /// Record an incoming device pairing request awaiting `server.pairing.confirm` / `reject`.
+    pub fn submit_pending_request(
+        &self,
+        device_id: String,
+        name: String,
+        client_kind: String,
+    ) -> Result<PendingPairRequest, ClaimError> {
+        let now = unix_now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.open_until.is_none_or(|exp| exp <= now) {
+            return Err(ClaimError::InvalidCode);
+        }
+        if g.rejected_devices.contains(&device_id) {
+            return Err(ClaimError::InvalidCode);
+        }
+        let req = PendingPairRequest {
+            device_id,
+            name,
+            code: random_six_digits(),
+            client_kind,
+            requested_at: now,
+        };
+        g.pending_request = Some(req.clone());
+        Ok(req)
+    }
+
+    /// `server.pairing.confirm`: confirm the pending device request, persist paired device, and close window.
+    pub fn rpc_confirm(&self, device_id: &str) -> Result<(Value, String), &'static str> {
+        let now = unix_now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.open_until.is_some_and(|exp| exp <= now) {
+            g.open_until = None;
+            g.pending_request = None;
+        }
+        let Some(ref pending) = g.pending_request else {
+            return Err("not_found");
+        };
+        if pending.device_id != device_id {
+            return Err("not_found");
+        }
+        let pending = g.pending_request.take().unwrap();
+        g.open_until = None;
+        g.sessions.clear();
+        g.rejected_devices.clear();
+
+        let raw_token = format!("kore_c_{}", generate_token());
+        let rec = PairedClientRecord {
+            token_id: pending.device_id.clone(),
+            device_name: if pending.name.trim().is_empty() {
+                "Kore Client".into()
+            } else {
+                pending.name
+            },
+            client_kind: if pending.client_kind.trim().is_empty() {
+                "app".into()
+            } else {
+                pending.client_kind
+            },
+            scope: vec!["terminal".into(), "layout".into(), "fs".into()],
+            created_at: now,
+            last_used_at: now,
+            token_hash: sha256_hex(&raw_token),
+        };
+        g.clients.retain(|c| c.token_id != rec.token_id);
+        if g.clients.len() >= MAX_PAIRED_CLIENTS {
+            g.clients.remove(0);
+        }
+        g.clients.push(rec);
+        let _ = write_json_atomic(&self.store_path, &g.clients);
+        let status = Self::build_status_locked(&mut g, now);
+        Ok((status, raw_token))
+    }
+
+    /// `server.pairing.reject`: reject the pending device request while keeping the window open.
+    pub fn rpc_reject(&self, device_id: &str) -> Result<Value, &'static str> {
+        let now = unix_now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.open_until.is_some_and(|exp| exp <= now) {
+            g.open_until = None;
+            g.pending_request = None;
+        }
+        let matches_pending = g
+            .pending_request
+            .as_ref()
+            .is_some_and(|p| p.device_id == device_id);
+        if !matches_pending {
+            return Err("not_found");
+        }
+        g.pending_request = None;
+        g.rejected_devices.insert(device_id.to_string());
+        Ok(Self::build_status_locked(&mut g, now))
+    }
+
+    /// `server.pairing.close`: close the active pairing window while keeping already-paired devices.
+    pub fn rpc_close(&self) -> Value {
+        let now = unix_now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.open_until = None;
+        g.pending_request = None;
+        g.sessions.clear();
+        g.rejected_devices.clear();
+        Self::build_status_locked(&mut g, now)
+    }
+
+    /// `server.pairing.remove`: remove a paired device by ID.
+    pub fn rpc_remove(&self, device_id: &str) -> Result<Value, &'static str> {
+        let now = unix_now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = g.clients.len();
+        g.clients.retain(|c| c.token_id != device_id);
+        if g.clients.len() == before {
+            return Err("not_found");
+        }
+        let _ = write_json_atomic(&self.store_path, &g.clients);
+        Ok(Self::build_status_locked(&mut g, now))
     }
 }
 

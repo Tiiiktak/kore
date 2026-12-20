@@ -316,10 +316,11 @@ async fn e2e_multi_host_cluster_federation_and_security() {
     assert!(ren.status().is_success());
     let _ = std::fs::remove_file(&test_dst);
 
+    // Single-use device pairing via `/api/v2/pair` + `/api/v2/pair/claim` (legacy `/api/v2/remote/pair` purged in v2.1.0).
     let pair_v: Value = http
-        .post(format!("{hub_base}/api/v2/remote/pair"))
+        .post(format!("{hub_base}/api/v2/pair"))
         .bearer_auth(token)
-        .json(&json!({ "ttl_s": 120 }))
+        .json(&json!({ "ttl_s": 120, "addrs": [hub_base] }))
         .send()
         .await
         .unwrap()
@@ -327,15 +328,20 @@ async fn e2e_multi_host_cluster_federation_and_security() {
         .await
         .unwrap();
     let code = pair_v["code"].as_str().unwrap();
-    assert!(!pair_v["pair_url"].as_str().unwrap().contains(token));
-    let no_redir = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    assert!(!pair_v["uri"].as_str().unwrap().contains(token));
+    let r1 = http
+        .post(format!("{hub_base}/api/v2/pair/claim"))
+        .json(&json!({ "code": code, "device_name": "ClusterTest", "client_kind": "cli" }))
+        .send()
+        .await
         .unwrap();
-    let r1 = no_redir.get(format!("{hub_base}/pair?code={code}")).send().await.unwrap();
-    assert_eq!(r1.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
-    let r2 = no_redir.get(format!("{hub_base}/pair?code={code}")).send().await.unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::OK);
+    let r2 = http
+        .post(format!("{hub_base}/api/v2/pair/claim"))
+        .json(&json!({ "code": code, "device_name": "ClusterTest", "client_kind": "cli" }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r2.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let _ = peer_state.pty.kill_block(&remote_name);

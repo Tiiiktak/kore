@@ -469,12 +469,14 @@ impl KoreClient {
         self.api("POST", "/api/v2/tunnels", Some(&body)).await
     }
 
-    pub async fn open_url(&self, url: &str) -> Result<Value> {
-        let mut body = json!({ "url": url });
-        if let Some(ref cid) = self.client_target {
-            body["client"] = json!(cid);
-        }
-        self.api("POST", "/api/v2/open-url", Some(&body)).await
+    pub async fn open_url(&self, client_id: &str, url: &str) -> Result<Value> {
+        let body = json!({
+            "client_id": client_id,
+            "action": "app.open",
+            "args": { "url": url },
+            "origin": "api",
+        });
+        self.api("POST", "/api/v2/call/client.perform", Some(&body)).await
     }
 
     // ---- Authoritative Layout Tree ----

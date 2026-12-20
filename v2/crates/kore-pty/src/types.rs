@@ -106,6 +106,13 @@ pub enum GlobalBlockEvent {
         exit_code: i32,
         error: Option<String>,
     },
+    ClipboardWritten {
+        block_id: String,
+        id: u64,
+        selection: String,
+        data: String,
+        total: u64,
+    },
 }
 
 /// Result of attaching to a block: immediate viewport-first snapshot + optional delta + live stream.
@@ -232,6 +239,136 @@ impl BellScanner {
     }
 }
 
+/// Bounded per-block OSC 52 clipboard copy entry.
+#[derive(Debug, Clone)]
+pub struct ClipboardEntry {
+    pub id: u64,
+    pub selection: String,
+    pub data: String,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Osc52Scanner {
+    in_esc: bool,
+    in_osc: bool,
+    osc_esc: bool,
+    buf: Vec<u8>,
+}
+
+const MAX_OSC52_RAW_BYTES: usize = 512 * 1024;
+
+impl Osc52Scanner {
+    /// Scan PTY output bytes for `ESC ] 52 ; <selection> ; <base64> (BEL | ST)` sequences.
+    /// Returns a list of `(selection, decoded_utf8)` copies emitted in this chunk.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
+        use base64::engine::general_purpose::STANDARD as B64;
+
+        let mut out = Vec::new();
+        for &b in bytes {
+            if self.in_osc {
+                if self.osc_esc {
+                    self.osc_esc = false;
+                    if b == b'\\' {
+                        self.in_osc = false;
+                        if let Some(parsed) = Self::parse_osc52(&self.buf, &B64) {
+                            out.push(parsed);
+                        }
+                        self.buf.clear();
+                        continue;
+                    }
+                    // Spurious ESC inside OSC resets scanner.
+                    self.in_osc = false;
+                    self.buf.clear();
+                    if b == b']' {
+                        self.in_osc = true;
+                    }
+                    continue;
+                }
+                if b == 0x07 {
+                    self.in_osc = false;
+                    if let Some(parsed) = Self::parse_osc52(&self.buf, &B64) {
+                        out.push(parsed);
+                    }
+                    self.buf.clear();
+                } else if b == 0x1b {
+                    self.osc_esc = true;
+                } else if self.buf.len() < MAX_OSC52_RAW_BYTES {
+                    self.buf.push(b);
+                }
+                continue;
+            }
+            if self.in_esc {
+                self.in_esc = false;
+                if b == b']' {
+                    self.in_osc = true;
+                    self.buf.clear();
+                } else if b == 0x1b {
+                    self.in_esc = true;
+                }
+                continue;
+            }
+            if b == 0x1b {
+                self.in_esc = true;
+            }
+        }
+        out
+    }
+
+    fn parse_osc52(raw: &[u8], b64: &impl base64::Engine) -> Option<(String, String)> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let rest = s.strip_prefix("52;")?;
+        let (sel, payload) = rest.split_once(';')?;
+        let trimmed = payload.trim();
+        // Query `?` is not a write.
+        if trimmed == "?" {
+            return None;
+        }
+        let cleaned: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let decoded = b64.decode(cleaned.as_bytes()).ok()?;
+        let text = String::from_utf8_lossy(&decoded).into_owned();
+        Some((sel.to_string(), text))
+    }
+}
+
+/// Bounded ring of recent OSC 52 clipboard copies for one terminal block.
+#[derive(Debug, Default)]
+pub(crate) struct ClipboardRing {
+    next_id: u64,
+    entries: std::collections::VecDeque<ClipboardEntry>,
+}
+
+impl ClipboardRing {
+    const MAX_ENTRIES: usize = 16;
+    const TTL: Duration = Duration::from_secs(120);
+
+    pub(crate) fn push(&mut self, selection: String, data: String) -> ClipboardEntry {
+        let now = Instant::now();
+        self.entries.retain(|e| now.duration_since(e.created_at) <= Self::TTL);
+        while self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        let entry = ClipboardEntry {
+            id: self.next_id,
+            selection,
+            data,
+            created_at: now,
+        };
+        self.entries.push_back(entry.clone());
+        entry
+    }
+
+    pub(crate) fn get(&mut self, id: Option<u64>) -> Option<ClipboardEntry> {
+        let now = Instant::now();
+        self.entries.retain(|e| now.duration_since(e.created_at) <= Self::TTL);
+        match id {
+            None | Some(0) => self.entries.back().cloned(),
+            Some(want) => self.entries.iter().find(|e| e.id == want).cloned(),
+        }
+    }
+}
+
 pub(crate) struct ManagedBlock {
     pub(crate) info: BlockInfo,
     pub(crate) command: Vec<String>,
@@ -255,6 +392,8 @@ pub(crate) struct ManagedBlock {
     pub(crate) program_status: ProgramStatusState,
     pub(crate) osc7577: Osc7577Scanner,
     pub(crate) bell_scanner: BellScanner,
+    pub(crate) osc52: Osc52Scanner,
+    pub(crate) clipboard: ClipboardRing,
 }
 
 pub(crate) fn unix_now() -> u64 {
