@@ -190,7 +190,7 @@ async fn api_sysinfo(
             }
         }
     }
-    (StatusCode::OK, Json(json!({ "ok": true, "at": unix_now(), "nodes": nodes })))
+    (StatusCode::OK, Json(json!({ "ok": true, "at": unix_now(), "self_ip": st.self_ip, "nodes": nodes })))
 }
 
 async fn api_join(

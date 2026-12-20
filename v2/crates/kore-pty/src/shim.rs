@@ -393,7 +393,8 @@ pub async fn update_shim_meta(sock_path: &Path, meta: &ShimStoredMeta) -> Result
 }
 
 /// Connect directly to a live shim socket, send `C2S_KILL_AND_EXIT`, and ensure
-/// the socket file is removed. Used by boot step 4 reap and `kore daemon reap --home`.
+/// the socket file is removed. Used by boot step 4 reap, `DELETE /api/v2/blocks/:id`,
+/// and `kore daemon reap --home`.
 pub async fn hangup_shim_socket(sock_path: &Path) -> Result<()> {
     let grace: u32 = 350;
     if let Ok(Ok(mut stream)) =
@@ -401,11 +402,13 @@ pub async fn hangup_shim_socket(sock_path: &Path) -> Result<()> {
     {
         let _ = write_frame(&mut stream, C2S_KILL_AND_EXIT, &grace.to_le_bytes()).await;
     }
-    for _ in 0..20 {
+    // Wait up to 1s (well past the 350ms SIGTERM->SIGKILL grace period on busy CI)
+    // for the shim process to exit and unlink its own socket cleanly.
+    for _ in 0..100 {
         if !sock_path.exists() {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let _ = fs::remove_file(sock_path);
     Ok(())

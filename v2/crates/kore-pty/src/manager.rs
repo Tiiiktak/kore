@@ -1050,6 +1050,26 @@ impl PtyManager {
         Ok(())
     }
 
+    /// Kill a block and await bounded shim socket unlink so callers (such as
+    /// `DELETE /api/v2/blocks/:id`) never leave a racing shim socket behind on
+    /// immediate daemon restarts.
+    pub async fn kill_block_and_wait(&self, block_id: &str) -> Result<()> {
+        let sock_path = {
+            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            let blk = map
+                .remove(block_id)
+                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            if let Some(tx) = &blk.ctrl_tx {
+                let _ = tx.send(ShimCtrl::KillAndExit(350));
+            }
+            blk.sock_path
+        };
+        self.store.remove(block_id);
+        self.store.remove_rekey_aliases_for(block_id);
+        let _ = hangup_shim_socket(&sock_path).await;
+        Ok(())
+    }
+
     /// Snapshot the current live shims and VT checkpoints on this node in the
     /// exact `BTreeMap<BlockId, LocalPty>` shape expected by
     /// `ObjectModelStore::reconcile_boot` and `BootedStore::reconcile_home_list`.
