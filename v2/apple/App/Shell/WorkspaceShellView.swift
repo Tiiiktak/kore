@@ -131,7 +131,7 @@ struct WorkspaceShellView: View {
     private func emptyCard<C: View>(@ViewBuilder _ inner: () -> C) -> some View {
         inner()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(Color(nsColor: .textBackgroundColor), ignoresSafeAreaEdges: [])
             .clipShape(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: ShellMetrics.cardRadius, style: .continuous)
                 .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 1))

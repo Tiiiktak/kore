@@ -34,10 +34,17 @@ struct PaneCardView: View {
             if headerVisibility == .always {
                 PaneHeaderView(id: id, isFocused: isFocused)
                     .frame(height: PaneHeaderMetrics.height(density))
-                    .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.opacity))
+                    // `ignoresSafeAreaEdges: []`: the card sits in the window's
+                    // transparent title bar band, which is top safe area. A
+                    // plain `.background(_:)` extends its fill through that
+                    // band, so the terminal's fill (drawn after the header)
+                    // covered the header buttons, and SwiftUI turned real
+                    // clicks on it into window drags. AXPress skips hit
+                    // testing, which is why only real clicks failed.
+                    .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.opacity), ignoresSafeAreaEdges: [])
             }
             terminal
-                .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.opacity))
+                .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.opacity), ignoresSafeAreaEdges: [])
         }
         .overlay(alignment: .top) {
             if headerVisibility == .onHover, hovering {
@@ -104,18 +111,24 @@ struct PaneHeaderView: View {
     var floating = false
 
     var body: some View {
+        // Rex keeps the buttons pinned to the trailing edge and draws them
+        // over the title when a pane is narrow, so Close and Zoom stay
+        // clickable at any width. In one HStack they were pushed past the
+        // card's edge, where they were clipped but still in the AX tree.
         HStack(spacing: 0) {
             PaneMoveHandle(id: id)
                 .layoutPriority(1)
             PaneHeaderDragArea(blockID: id)
                 .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
-            PaneHeaderButtons(id: id)
-                .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
-                .layoutPriority(2)
         }
         .padding(.leading, PaneHeaderMetrics.glyphLeading - 5)
-        .padding(.bottom, floating ? 0 : PaneHeaderMetrics.contentLift)
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .overlay(alignment: .trailing) {
+            PaneHeaderButtons(id: id)
+                .fixedSize()
+                .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
+        }
+        .padding(.bottom, floating ? 0 : PaneHeaderMetrics.contentLift)
         // Rex dims the unfocused cards' title and buttons.
         .opacity(isFocused ? 1 : 0.5)
         .clipped()
@@ -156,24 +169,133 @@ struct PaneMoveHandle: View {
         .contentShape(Capsule())
         .onHover { hovering = $0 }
         .paneTooltip(title)
-        .gesture(
-            DragGesture(minimumDistance: 4, coordinateSpace: .named(PaneMoveDrop.space))
-                .onChanged { value in
-                    dragging = true
-                    drop.changed(id, value.location)
-                }
-                .onEnded { value in
-                    dragging = false
-                    drop.ended(id, value.location)
-                }
-        )
-        .onTapGesture(count: 2) { PaneCommand.rename.perform(on: id, in: model) }
-        .simultaneousGesture(TapGesture().onEnded { model.select(block: id) })
+        // The handle sits in the title bar's band, where SwiftUI's hosting
+        // view answers `mouseDownCanMoveWindow` with `true`: a SwiftUI
+        // DragGesture here moved the window, not the pane. Rex backs its
+        // title capsule with an AppKit view that answers `false`
+        // (`PaneHeaderTitleCapsuleView`), and so does Kore.
+        .overlay {
+            GeometryReader { proxy in
+                PaneMoveDragArea(blockID: id,
+                                 origin: proxy.frame(in: .named(PaneMoveDrop.space)).origin,
+                                 dragging: $dragging, drop: drop)
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("Move \(title)"))
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { model.select(block: id) }
         .accessibilityAction(named: Text("Rename Pane")) { PaneCommand.rename.perform(on: id, in: model) }
+    }
+}
+
+/// The Move handle's mouse handling. A drag of 4 pt or more moves the
+/// pane next to the pane it's dropped on, a click selects it, a double
+/// click renames it, and a right click opens the header menu.
+struct PaneMoveDragArea: NSViewRepresentable {
+    let blockID: String
+    /// The handle's origin in `PaneMoveDrop.space`.
+    let origin: CGPoint
+    @Binding var dragging: Bool
+    let drop: PaneMoveDrop
+
+    func makeNSView(context: Context) -> HandleView { update(HandleView()) }
+    func updateNSView(_ view: HandleView, context: Context) { _ = update(view) }
+
+    private func update(_ view: HandleView) -> HandleView {
+        view.blockID = blockID
+        view.origin = origin
+        view.drop = drop
+        view.setDragging = { dragging = $0 }
+        return view
+    }
+
+    final class HandleView: NSView {
+        var blockID = ""
+        var origin = CGPoint.zero
+        var drop = PaneMoveDrop()
+        var setDragging: (Bool) -> Void = { _ in }
+        private var downPoint: CGPoint?
+        private var dragging = false
+
+        override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        // The title bar's drag region doesn't consult this view, so a drag
+        // that starts here still moved the window. Like Rex's
+        // `PaneTopWindowDragGuard`, turn window moving off while the
+        // pointer is over the handle, before any mouse-down arrives.
+        private var lockedWindow: NSWindow?
+        private var hoverArea: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let hoverArea { removeTrackingArea(hoverArea) }
+            let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+            addTrackingArea(area)
+            hoverArea = area
+        }
+
+        private func lock() {
+            guard lockedWindow == nil, let window, window.isMovable else { return }
+            window.isMovable = false
+            lockedWindow = window
+        }
+
+        private func unlock() {
+            lockedWindow?.isMovable = true
+            lockedWindow = nil
+        }
+
+        override func mouseEntered(with event: NSEvent) { lock() }
+        override func mouseExited(with event: NSEvent) { if downPoint == nil { unlock() } }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow !== window { unlock() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        private func spacePoint(_ event: NSEvent) -> CGPoint {
+            let local = convert(event.locationInWindow, from: nil)
+            return CGPoint(x: origin.x + local.x, y: origin.y + local.y)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            downPoint = convert(event.locationInWindow, from: nil)
+            dragging = false
+            lock()
+            guard let model = WorkspaceActions.shared.model else { return }
+            if event.clickCount == 2 {
+                PaneCommand.rename.perform(on: blockID, in: model)
+            } else {
+                model.select(block: blockID)
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start = downPoint else { return }
+            let now = convert(event.locationInWindow, from: nil)
+            if !dragging, hypot(now.x - start.x, now.y - start.y) < 4 { return }
+            if !dragging { dragging = true; setDragging(true) }
+            drop.changed(blockID, spacePoint(event))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            defer {
+                downPoint = nil
+                dragging = false
+                let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+                if !inside { unlock() }
+            }
+            guard dragging else { return }
+            setDragging(false)
+            drop.ended(blockID, spacePoint(event))
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            PaneMenus.make(PaneCommand.headerMenu, blockID: blockID, hasSelection: false)
+        }
     }
 }
 

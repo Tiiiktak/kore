@@ -42,6 +42,7 @@ struct KoreApp: App {
                     .onAppear {
                         KoreInputSelfTest.runIfRequested(model: model)
                         KoreKeyDrill.runIfRequested(model: model)
+                        KoreHitDiagnostics.installIfRequested()
                         // Debug: `-KoreOpenSettings interface` opens Settings on that tab.
                         if let tab = UserDefaults.standard.string(forKey: "KoreOpenSettings") {
                             KoreSettingsWindowController.shared.show(tab: KoreSettingsTab(rawValue: tab))
