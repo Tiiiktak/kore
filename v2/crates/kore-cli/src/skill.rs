@@ -106,17 +106,17 @@ pub fn remove_with_opts(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn status(agent: Option<&str>, home: Option<&Path>, json_out: bool) -> Result<()> {
     status_with_opts(agent, home, false, json_out)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn setup(agent: Option<&str>, home: Option<&Path>, force: bool, json_out: bool) -> Result<()> {
     setup_with_opts(agent, home, false, false, force, json_out)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn remove(agent: Option<&str>, home: Option<&Path>, force: bool, json_out: bool) -> Result<()> {
     remove_with_opts(agent, home, false, false, force, json_out)
 }

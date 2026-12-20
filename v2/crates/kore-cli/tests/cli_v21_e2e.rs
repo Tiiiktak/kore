@@ -154,6 +154,7 @@ impl Drop for IsolatedDaemon {
 }
 
 fn kill_stragglers(root: &Path) {
+    let _ = root;
     #[cfg(target_os = "linux")]
     {
         let needle = root.to_string_lossy().to_string();
