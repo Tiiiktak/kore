@@ -40,11 +40,13 @@ use crate::identity::NodeIdentity;
 use crate::layout_tree::LayoutTree;
 use crate::model_store::{object_model_path, ModelStore};
 use crate::notify::NotifyDispatcher;
+use crate::pairing::PairingManager;
 use crate::relay_client::RelayController;
 use crate::runtime_state::RuntimeState;
 use crate::share_store::unix_now;
 use crate::state_store::WorkbenchStore;
 use crate::sysinfo::detect_self_ip;
+use crate::tls::{serve_tls_listener, DaemonTlsIdentity};
 use crate::tunnels::TunnelManager;
 use crate::ws::dedup::InputDedupCache;
 use crate::ws::input_queue::KeyedInputQueues;
@@ -210,6 +212,11 @@ pub struct DaemonConfig {
     pub relay_token: Option<String>,
     pub peers: Vec<String>,
     pub join_url: Option<String>,
+    /// Enable HTTPS + WSS on the TCP `--bind` listener (auto-generates self-signed ECDSA P-256 cert if no cert/key provided).
+    pub tls_enabled: bool,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub tls_sans: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -242,6 +249,10 @@ pub struct DaemonState {
     pub shutdown_notify: Arc<tokio::sync::Notify>,
     pub pty: Arc<PtyManager>,
     pub store: WorkbenchStore,
+    pub pairing: PairingManager,
+    pub tls_enabled: bool,
+    pub tls_fingerprint: Option<String>,
+    pub tls_spki_fingerprint: Option<String>,
     pub cluster: ClusterRegistry,
     pub tunnels: TunnelManager,
     pub notify: NotifyDispatcher,
@@ -303,6 +314,7 @@ impl DaemonState {
         runtime_dir: &Path,
     ) -> Self {
         let store = WorkbenchStore::open(runtime_dir);
+        let pairing = PairingManager::open(&runtime_dir.join("state"));
         let initial_peers = store.list_peers();
         let cluster = ClusterRegistry::new(initial_peers, &token);
         for raw_peer in cli_peers {
@@ -371,6 +383,10 @@ impl DaemonState {
             shutdown_notify: Arc::new(tokio::sync::Notify::new()),
             pty,
             store,
+            pairing,
+            tls_enabled: false,
+            tls_fingerprint: None,
+            tls_spki_fingerprint: None,
             cluster,
             tunnels,
             notify,
@@ -796,7 +812,14 @@ impl DaemonState {
         })
     }
 
-    pub fn authorized(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
+    pub fn with_tls_identity(mut self, cert_fp: String, spki_fp: Option<String>) -> Self {
+        self.tls_enabled = true;
+        self.tls_fingerprint = Some(cert_fp);
+        self.tls_spki_fingerprint = spki_fp;
+        self
+    }
+
+    pub fn authorized_master(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
         if let Some(v) = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
@@ -809,6 +832,23 @@ impl DaemonState {
         }
         if let Some(qt) = q_token {
             return ct_eq(qt, &self.token);
+        }
+        false
+    }
+
+    pub fn authorized(&self, headers: &HeaderMap, q_token: Option<&str>) -> bool {
+        if let Some(v) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+        {
+            if let Some(b) = parse_bearer(v) {
+                if ct_eq(b, &self.token) || self.pairing.verify_client_token(b) {
+                    return true;
+                }
+            }
+        }
+        if let Some(qt) = q_token {
+            return ct_eq(qt, &self.token) || self.pairing.verify_client_token(qt);
         }
         false
     }
@@ -895,7 +935,7 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         boot.identity.node_id.0.clone(),
     );
 
-    let state = DaemonState::new_with_peers(
+    let mut state = DaemonState::new_with_peers(
         cfg.host_id.clone(),
         cfg.label.clone(),
         hostname.clone(),
@@ -909,6 +949,29 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         &cfg.runtime_dir,
     )
     .with_v2_1(boot.identity.clone(), Arc::clone(&boot.model_store));
+
+    let tls_identity = if cfg.tls_enabled || cfg.tls_cert.is_some() || cfg.tls_key.is_some() {
+        let mut sans = cfg.tls_sans.clone();
+        sans.push(self_ip.clone());
+        sans.push(hostname.clone());
+        if let Some(addr) = cfg.bind {
+            let ip_s = addr.ip().to_string();
+            if ip_s != "0.0.0.0" && ip_s != "::" {
+                sans.push(ip_s);
+            }
+        }
+        let id = DaemonTlsIdentity::load_or_create(
+            &cfg.runtime_dir,
+            cfg.tls_cert.as_deref(),
+            cfg.tls_key.as_deref(),
+            &hostname,
+            &sans,
+        )?;
+        state = state.with_tls_identity(id.cert_fingerprint.clone(), id.spki_fingerprint.clone());
+        Some(id)
+    } else {
+        None
+    };
 
     if let Some(join_url) = cfg.join_url.filter(|s| !s.trim().is_empty()) {
         if bound_port == 0 {
@@ -1028,10 +1091,17 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
 
     if let Some(listener) = tcp_listener {
         let bound_addr = listener.local_addr()?;
-        info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening");
         let app = build_router(state);
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
+        if let Some(tls_id) = tls_identity {
+            info!(
+                bind = %bound_addr,
+                uds = %sock_path.display(),
+                host_id = %cfg.host_id,
+                node_id = %boot.identity.node_id.0,
+                tls_fingerprint = %tls_id.cert_fingerprint,
+                "kore-daemon v2 listening (HTTPS + WSS)"
+            );
+            serve_tls_listener(listener, tls_id.acceptor, app, async move {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = shutdown_sig.notified() => {}
@@ -1042,6 +1112,21 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
                 let _ = std::fs::remove_file(&shutdown_sock);
             })
             .await?;
+        } else {
+            info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = shutdown_sig.notified() => {}
+                    }
+                    info!("kore-daemon shutting down; flushing object_model.json & VtStore checkpoints (live shims remain running)");
+                    let _ = shutdown_model.flush_sync();
+                    shutdown_pty.flush_checkpoints();
+                    let _ = std::fs::remove_file(&shutdown_sock);
+                })
+                .await?;
+        }
     } else {
         info!(uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening (local UDS only)");
         tokio::select! {
@@ -1132,6 +1217,8 @@ async fn health_handler(State(st): State<DaemonState>) -> impl IntoResponse {
         "ok": true,
         "version": APP_VERSION,
         "vt_engine": format!("libghostty-vt {}", kore_pty::vt_engine_version()),
+        "tls": st.tls_enabled,
+        "tls_fingerprint": st.tls_fingerprint,
         "host": st.host_info(),
     }))
 }
