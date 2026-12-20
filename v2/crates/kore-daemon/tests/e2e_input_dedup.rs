@@ -71,31 +71,6 @@ where
     panic!("timed out waiting for term_input_ack seq={expect_seq}");
 }
 
-async fn wait_for_hello<S>(stream: &mut S, expect_client_id: Option<&str>) -> Value
-where
-    S: futures_util::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
-{
-    let end = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < end {
-        if let Ok(Some(Ok(WsMsg::Text(t)))) =
-            tokio::time::timeout(Duration::from_millis(400), stream.next()).await
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                if v["t"] == "hello" {
-                    if let Some(cid) = expect_client_id {
-                        if v["client_id"].as_str() == Some(cid) {
-                            return v;
-                        }
-                    } else {
-                        return v;
-                    }
-                }
-            }
-        }
-    }
-    panic!("timed out waiting for hello");
-}
-
 #[tokio::test]
 async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() {
     let rdir = temp_runtime_dir("ws");
@@ -115,6 +90,7 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
             size: Some(PaneSize::clamped(80, 24, 640, 384)),
             env: Vec::new(),
             ephemeral: true,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -124,19 +100,25 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
     let ws_url = format!("ws://{addr}/ws?token={token}");
     let (ws1, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut sink1, mut stream1) = ws1.split();
-    let initial_hello = wait_for_hello(&mut stream1, None).await;
-    let boot_id_1 = initial_hello["boot_id"].as_str().unwrap().to_string();
-    assert!(boot_id_1.starts_with("boot_"));
-
     sink1
         .send(WsMsg::Text(
-            json!({ "t": "hello", "client_id": "apple-client-1", "client_kind": "macos" }).to_string(),
+            json!({
+                "t": "hello",
+                "api_revision": 1,
+                "client": { "kind": "app", "platform": "macos", "instance_id": "apple-client-1" }
+            })
+            .to_string(),
         ))
         .await
         .unwrap();
-    let bound_hello = wait_for_hello(&mut stream1, Some("apple-client-1")).await;
-    assert_eq!(bound_hello["boot_id"], boot_id_1);
-    assert_eq!(bound_hello["dedup_client_id"], "apple-client-1");
+    let welcome1: Value = match stream1.next().await.unwrap().unwrap() {
+        WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected welcome text, got {other:?}"),
+    };
+    assert_eq!(welcome1["t"], "welcome");
+    let boot_id_1 = welcome1["boot_id"].as_str().unwrap().to_string();
+    let cid_1 = welcome1["client"]["id"].as_str().unwrap().to_string();
+    assert!(boot_id_1.starts_with("boot_"));
 
     sink1
         .send(WsMsg::Text(
@@ -175,18 +157,31 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
     drop(stream1);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // --- 2. WS #2 reconnects with SAME client_id -> retransmitted seq=10 MUST be deduped! ---
+    // --- 2. WS #2 reconnects WITHOUT reconnect_token (fresh client_id!) but SAME instance_id -> MUST dedup! ---
     let (ws2, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut sink2, mut stream2) = ws2.split();
-    let _ = wait_for_hello(&mut stream2, None).await;
     sink2
         .send(WsMsg::Text(
-            json!({ "t": "hello", "client_id": "apple-client-1", "client_kind": "macos" }).to_string(),
+            json!({
+                "t": "hello",
+                "api_revision": 1,
+                "client": { "kind": "app", "platform": "macos", "instance_id": "apple-client-1" }
+            })
+            .to_string(),
         ))
         .await
         .unwrap();
-    let h2 = wait_for_hello(&mut stream2, Some("apple-client-1")).await;
-    assert_eq!(h2["boot_id"], boot_id_1);
+    let welcome2: Value = match stream2.next().await.unwrap().unwrap() {
+        WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected welcome text, got {other:?}"),
+    };
+    assert_eq!(welcome2["t"], "welcome");
+    assert_eq!(welcome2["boot_id"], boot_id_1);
+    assert_ne!(
+        welcome2["client"]["id"].as_str().unwrap(),
+        cid_1,
+        "fresh connection without reconnect_token mints a new client_id yet keeps instance_id dedup"
+    );
 
     sink2
         .send(WsMsg::Text(
@@ -217,17 +212,25 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
     drop(sink2);
     drop(stream2);
 
-    // --- 3. WS #3 fresh client restart (NEW client_id) reusing seq=10 -> NOT deduped! ---
+    // --- 3. WS #3 fresh client restart (NEW instance_id) reusing seq=10 -> NOT deduped! ---
     let (ws3, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut sink3, mut stream3) = ws3.split();
-    let _ = wait_for_hello(&mut stream3, None).await;
     sink3
         .send(WsMsg::Text(
-            json!({ "t": "hello", "client_id": "apple-client-2", "client_kind": "macos" }).to_string(),
+            json!({
+                "t": "hello",
+                "api_revision": 1,
+                "client": { "kind": "app", "platform": "macos", "instance_id": "apple-client-2" }
+            })
+            .to_string(),
         ))
         .await
         .unwrap();
-    let _ = wait_for_hello(&mut stream3, Some("apple-client-2")).await;
+    let welcome3: Value = match stream3.next().await.unwrap().unwrap() {
+        WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected welcome text, got {other:?}"),
+    };
+    assert_eq!(welcome3["t"], "welcome");
     sink3
         .send(WsMsg::Text(
             json!({ "t": "sub", "id": "p1", "sub_id": 1, "name": blk.id, "since_seq": 0 }).to_string(),
@@ -243,22 +246,42 @@ async fn e2e_term_input_dedup_across_same_conn_reconnect_restart_and_zero_seq() 
     assert_eq!(ack_new["ok"], true);
     assert_eq!(ack_new["deduped"], false);
 
-    // --- 4. A duplicate hello on the same connection must NOT re-key input dedup ---
+    // --- 4. A duplicate hello on the same connection is rejected and must NOT re-key input dedup ---
     sink3
         .send(WsMsg::Text(
-            json!({ "t": "hello", "client_id": "attacker-rebind", "client_kind": "macos" }).to_string(),
+            json!({
+                "t": "hello",
+                "api_revision": 1,
+                "client": { "kind": "app", "platform": "macos", "instance_id": "attacker-rebind" }
+            })
+            .to_string(),
         ))
         .await
         .unwrap();
-    let rebound_hello = wait_for_hello(&mut stream3, Some("apple-client-2")).await;
-    assert_eq!(rebound_hello["dedup_client_id"], "apple-client-2");
+    let dup_err: Value = loop {
+        match tokio::time::timeout(Duration::from_secs(3), stream3.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            WsMsg::Text(t) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["t"] == "err" {
+                    break v;
+                }
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(dup_err["code"], "bad_request");
     let f10_rebound = BinaryFrame::new(FrameType::TermInput, 1, 10, cmd2.into_bytes()).encode();
     sink3.send(WsMsg::Binary(f10_rebound.to_vec())).await.unwrap();
     let ack_rebound = wait_for_ack(&mut stream3, 10).await;
     assert_eq!(ack_rebound["ok"], true);
     assert_eq!(
         ack_rebound["deduped"], true,
-        "duplicate hello must not bypass the original client_id dedup window"
+        "duplicate hello must not bypass the original instance_id dedup window"
     );
 
     // Wait for shell to flush marker_file and verify EXACT line counts

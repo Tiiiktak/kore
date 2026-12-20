@@ -1,4 +1,4 @@
-//! Daemon-scoped FIFO input queues keyed by `(client_id, block_id)`.
+//! Daemon-scoped FIFO input queues keyed by `(InputDedupKey, block_id)`.
 //!
 //! Keeping input queues on `DaemonState` (rather than per-subscription) guarantees:
 //! - Strict `client_seq` FIFO ordering across WS reconnects (F1): new input on
@@ -22,16 +22,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use kore_proto::object_model::{InputDedupKey, InputVerdict};
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::server::DaemonState;
-use crate::ws::dedup::ReserveVerdict;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox};
 
-/// Bounded FIFO input queue per `(client_id, block_id)` (>= Apple client's 256-item window).
+/// Bounded FIFO input queue per `(InputDedupKey, block_id)` (>= Apple client's 256-item window).
 pub const LOCAL_SUB_INPUT_CAP: usize = 256;
-/// Bounded byte budget per `(client_id, block_id)` input queue (8 MiB).
+/// Bounded byte budget per `(InputDedupKey, block_id)` input queue (8 MiB).
 pub const LOCAL_SUB_INPUT_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Shared byte budget per `block_id` across ALL `client_id`s (32 MiB) so
 /// disconnected clients cannot accumulate unbounded memory on a stalled block (N4).
@@ -113,10 +113,10 @@ struct QueueSlot {
     worker: Mutex<Option<WorkerHandle>>,
 }
 
-/// Thread-safe registry of active `(client_id, block_id)` FIFO input queues.
+/// Thread-safe registry of active `(InputDedupKey, block_id)` FIFO input queues.
 #[derive(Clone, Default)]
 pub struct KeyedInputQueues {
-    inner: Arc<Mutex<HashMap<(String, String), Arc<QueueSlot>>>>,
+    inner: Arc<Mutex<HashMap<(InputDedupKey, String), Arc<QueueSlot>>>>,
     block_bytes: Arc<Mutex<HashMap<String, Arc<AtomicUsize>>>>,
     next_gen: Arc<AtomicU64>,
 }
@@ -136,11 +136,11 @@ impl KeyedInputQueues {
 
     fn get_or_create_slot(
         &self,
-        client_id: &str,
+        dedup_key: &InputDedupKey,
         block_id: &str,
         initial_target: &AckTarget,
     ) -> Arc<QueueSlot> {
-        let key = (client_id.to_string(), block_id.to_string());
+        let key = (dedup_key.clone(), block_id.to_string());
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = g.get(&key) {
             // Never overwrite `fallback_ack` here: only `bind_ack_target` (called
@@ -160,12 +160,12 @@ impl KeyedInputQueues {
         slot
     }
 
-    /// Update the fallback ACK target for an existing `(client_id, block_id)` queue
+    /// Update the fallback ACK target for an existing `(InputDedupKey, block_id)` queue
     /// (called ONLY on `sub` / resubscribe / reconnect so in-flight writes whose
     /// original subscription ended deliver their `term_input_ack` to the newest sub).
-    pub fn bind_ack_target(&self, client_id: &str, block_id: &str, target: AckTarget) {
+    pub fn bind_ack_target(&self, dedup_key: &InputDedupKey, block_id: &str, target: AckTarget) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = g.get(&(client_id.to_string(), block_id.to_string())) {
+        if let Some(slot) = g.get(&(dedup_key.clone(), block_id.to_string())) {
             *slot.fallback_ack.lock().unwrap_or_else(|e| e.into_inner()) = target;
         }
     }
@@ -173,7 +173,7 @@ impl KeyedInputQueues {
     fn ensure_worker(
         &self,
         st: &DaemonState,
-        client_id: &str,
+        dedup_key: &InputDedupKey,
         block_id: &str,
         slot: &Arc<QueueSlot>,
     ) -> mpsc::Sender<QueuedInput> {
@@ -193,7 +193,7 @@ impl KeyedInputQueues {
 
         let registry = self.clone();
         let st_bg = st.clone();
-        let cid = client_id.to_string();
+        let cid = dedup_key.clone();
         let bid = block_id.to_string();
         let slot_bg = Arc::clone(slot);
         tokio::spawn(async move {
@@ -202,7 +202,7 @@ impl KeyedInputQueues {
         tx
     }
 
-    /// Submit one `TERM_INPUT` frame for `(client_id, block_id)`.
+    /// Submit one `TERM_INPUT` frame for `(InputDedupKey, block_id)`.
     ///
     /// Serializes `InputDedupCache::reserve`, transient backpressure checks,
     /// per-key & per-block byte budgets, and `try_send` under one per-key lock.
@@ -211,7 +211,7 @@ impl KeyedInputQueues {
     pub fn submit(
         &self,
         st: &DaemonState,
-        client_id: &str,
+        dedup_key: &InputDedupKey,
         block_id: &str,
         target: AckTarget,
         client_seq: u64,
@@ -222,26 +222,26 @@ impl KeyedInputQueues {
             return;
         }
 
-        let slot = self.get_or_create_slot(client_id, block_id, &target);
+        let slot = self.get_or_create_slot(dedup_key, block_id, &target);
         let _submit_guard = slot.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let verdict = st
             .input_dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .reserve(client_id, block_id, client_seq);
+            .reserve(dedup_key, block_id, client_seq);
         match verdict {
-            ReserveVerdict::Duplicate => {
+            InputVerdict::Duplicate => {
                 drop(_submit_guard);
                 let _ = target.send_ack(client_seq, true, true, None);
                 return;
             }
-            ReserveVerdict::InFlight => {
+            InputVerdict::InFlight => {
                 drop(_submit_guard);
                 let _ = target.send_ack(client_seq, false, false, Some("in_flight"));
                 return;
             }
-            ReserveVerdict::Accept => {}
+            InputVerdict::Write => {}
         }
 
         let byte_len = bytes.len();
@@ -252,7 +252,7 @@ impl KeyedInputQueues {
         });
 
         for attempt in 0..2 {
-            let tx = self.ensure_worker(st, client_id, block_id, &slot);
+            let tx = self.ensure_worker(st, dedup_key, block_id, &slot);
 
             // Auto-clear transient backpressure once the queue/block has room (N1):
             // the daemon never waits forever for a specific rejected seq to be resent.
@@ -275,7 +275,7 @@ impl KeyedInputQueues {
                 st.input_dedup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .rollback(client_id, block_id, client_seq);
+                    .rollback(dedup_key, block_id, client_seq);
                 drop(_submit_guard);
                 let _ = target.send_ack(client_seq, false, false, Some("in_flight"));
                 return;
@@ -296,7 +296,7 @@ impl KeyedInputQueues {
                 st.input_dedup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .rollback(client_id, block_id, client_seq);
+                    .rollback(dedup_key, block_id, client_seq);
                 drop(_submit_guard);
                 let _ = target.send_ack(client_seq, false, false, Some("in_flight"));
                 return;
@@ -314,7 +314,7 @@ impl KeyedInputQueues {
                     st.input_dedup
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .rollback(client_id, block_id, client_seq);
+                        .rollback(dedup_key, block_id, client_seq);
                     drop(_submit_guard);
                     let _ = target.send_ack(client_seq, false, false, Some("in_flight"));
                     return;
@@ -331,7 +331,7 @@ impl KeyedInputQueues {
                     st.input_dedup
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .rollback(client_id, block_id, client_seq);
+                        .rollback(dedup_key, block_id, client_seq);
                     drop(_submit_guard);
                     let _ = target.send_ack(
                         client_seq,
@@ -357,7 +357,7 @@ impl KeyedInputQueues {
         }
     }
 
-    fn detach_worker_if_gen(&self, key: &(String, String), slot: &Arc<QueueSlot>, gen: u64) {
+    fn detach_worker_if_gen(&self, key: &(InputDedupKey, String), slot: &Arc<QueueSlot>, gen: u64) {
         let mut wg = slot.worker.lock().unwrap_or_else(|e| e.into_inner());
         let matches = wg.as_ref().is_some_and(|w| w.gen == gen);
         if matches {
@@ -392,12 +392,12 @@ async fn run_keyed_input_worker(
     registry: KeyedInputQueues,
     gen: u64,
     st: DaemonState,
-    client_id: String,
+    dedup_key: InputDedupKey,
     block_id: String,
     mut rx: mpsc::Receiver<QueuedInput>,
     slot: Arc<QueueSlot>,
 ) {
-    let key = (client_id.clone(), block_id.clone());
+    let key = (dedup_key.clone(), block_id.clone());
 
     loop {
         let item = match tokio::time::timeout(IDLE_WORKER_TIMEOUT, rx.recv()).await {
@@ -438,7 +438,7 @@ async fn run_keyed_input_worker(
                 st.input_dedup
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .rollback(&client_id, &block_id, item.client_seq);
+                    .rollback(&dedup_key, &block_id, item.client_seq);
                 deliver_ack(
                     &item.target,
                     &slot.fallback_ack,
@@ -454,7 +454,7 @@ async fn run_keyed_input_worker(
                 while let Ok(rem) = rx.try_recv() {
                     slot.queued_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
                     slot.block_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
-                    dedup.rollback(&client_id, &block_id, rem.client_seq);
+                    dedup.rollback(&dedup_key, &block_id, rem.client_seq);
                     deliver_ack(
                         &rem.target,
                         &slot.fallback_ack,
@@ -477,9 +477,9 @@ async fn run_keyed_input_worker(
         {
             let mut dedup = st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
             if wait_res.is_ok() {
-                dedup.commit(&client_id, &block_id, item.client_seq);
+                dedup.commit(&dedup_key, &block_id, item.client_seq);
             } else {
-                dedup.rollback(&client_id, &block_id, item.client_seq);
+                dedup.rollback(&dedup_key, &block_id, item.client_seq);
             }
         }
 
@@ -508,7 +508,7 @@ async fn run_keyed_input_worker(
                 while let Ok(rem) = rx.try_recv() {
                     slot.queued_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
                     slot.block_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
-                    dedup.rollback(&client_id, &block_id, rem.client_seq);
+                    dedup.rollback(&dedup_key, &block_id, rem.client_seq);
                     deliver_ack(
                         &rem.target,
                         &slot.fallback_ack,

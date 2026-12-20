@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kore_daemon::auth::AuthContext;
 use kore_daemon::server::DaemonState;
 use kore_daemon::ws::outbox::{PriorityOutbox, WsFrame};
 use kore_daemon::ws::session::run_ws_session;
@@ -110,7 +111,12 @@ struct Sess {
 async fn open_session(st: &DaemonState, client_id: &str) -> Sess {
     let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
     let (outbox, mut out_rx) = PriorityOutbox::new();
-    let task = tokio::spawn(run_ws_session(st.clone(), in_rx, outbox.clone()));
+    let task = tokio::spawn(run_ws_session(
+        st.clone(),
+        AuthContext::local_current_user(None),
+        in_rx,
+        outbox.clone(),
+    ));
     let (ctl_tx, mut ctl) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(f) = out_rx.recv().await {
@@ -121,13 +127,18 @@ async fn open_session(st: &DaemonState, client_id: &str) -> Sess {
             }
         }
     });
-    let _ = ctl.recv().await;
+    // v2.1 ControlHello: the same `instance_id` under the same principal
+    // keys input dedup across reconnects (PROTOCOL_V2.md, Input dedup identity).
     in_tx
-        .send(WsFrame::Text(json!({"t":"hello","client_id":client_id,"client_kind":"macos"}).to_string()))
+        .send(WsFrame::Text(
+            json!({"t":"hello","api_revision":1,
+                   "client":{"kind":"app","platform":"macos","instance_id":client_id}})
+            .to_string(),
+        ))
         .unwrap();
     loop {
         let v: Value = tokio::time::timeout(Duration::from_secs(5), ctl.recv()).await.unwrap().unwrap();
-        if v["t"] == "hello" && v["dedup_client_id"] == client_id {
+        if v["t"] == "welcome" {
             break;
         }
     }

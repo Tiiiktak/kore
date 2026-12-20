@@ -184,6 +184,15 @@ pub enum ClientControl {
         /// subscription. When `name` is empty this creates a layout-only subscription.
         #[serde(default)]
         layout: bool,
+        /// Single-use data ticket from `data.connect` / `session.bootstrap` (v2.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket: Option<String>,
+        /// Data subprotocol (`kore.data.terminal.v2`, `kore.data.bytes.v1`, etc.).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subprotocol: Option<String>,
+        /// Preferred viewport snapshot format (`"koresnp1"` or `"ghostsnp"`, PROTOCOL_V2.md §2.5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_format: Option<String>,
     },
     #[serde(alias = "unsubscribe")]
     Unsub {
@@ -307,6 +316,8 @@ pub enum ServerControl {
         #[serde(default)]
         id: String,
         error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<crate::object_model::ErrorCode>,
     },
     Roster {
         data: Value,
@@ -408,6 +419,9 @@ mod tests {
             since_seq: 42,
             want_scrollback: false,
             layout: false,
+            ticket: None,
+            subprotocol: None,
+            snapshot_format: Some("ghostsnp".into()),
         };
         let s = serde_json::to_string(&msg).unwrap();
         assert!(s.contains("\"t\":\"sub\""));

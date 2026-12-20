@@ -57,6 +57,7 @@ fn sh_opts(name: &str, cols: u16, rows: u16) -> CreateBlockOpts {
         size: Some(PaneSize::clamped(cols, rows, cols * 8, rows * 16)),
         env: Vec::new(),
         ephemeral: false,
+        ..Default::default()
     }
 }
 
@@ -102,13 +103,25 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
     let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}")).await.unwrap();
     let (mut sink, mut stream) = ws.split();
 
-    let hello: Value = match stream.next().await.unwrap().unwrap() {
+    sink.send(WsMsg::Text(
+        json!({
+            "t": "hello",
+            "api_revision": 1,
+            "api_min_revision": 1,
+            "client": { "kind": "app", "platform": "linux", "instance_id": "e2e-ws2" }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let welcome: Value = match stream.next().await.unwrap().unwrap() {
         WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
-        other => panic!("expected hello text, got {other:?}"),
+        other => panic!("expected welcome text, got {other:?}"),
     };
-    assert_eq!(hello["t"], "hello");
-    assert_eq!(hello["proto"], 2);
-    assert_eq!(hello["host_id"], "host-ws2");
+    assert_eq!(welcome["t"], "welcome");
+    assert_eq!(welcome["protocol"], "kore.control.v2");
+    assert_eq!(welcome["api_revision"], 1);
+    assert_eq!(welcome["host_id"], state.identity.host_id.0);
 
     let t0 = Instant::now();
     sink.send(WsMsg::Text(json!({
@@ -234,25 +247,23 @@ async fn e2e_ws_v2_koresnp1_lazy_scrollback_delta_and_broadcast() {
         }
     }
 
-    // Broadcast delivery of ui_prompt & open_url on Tier 0
-    http.post(format!("{base}/api/v2/ui-prompt")).bearer_auth(token)
+    // REST ui-prompt & open-url return explicit 501 not_supported in v2.1 M2 until M3/M4 control RPCs
+    let r_prompt = http
+        .post(format!("{base}/api/v2/ui-prompt"))
+        .bearer_auth(token)
         .json(&json!({ "title": "Confirm", "message": "Ship v2?", "kind": "confirm" }))
-        .send().await.unwrap().error_for_status().unwrap();
-    http.post(format!("{base}/api/v2/open-url")).bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_prompt.status().as_u16(), 501);
+    let r_open = http
+        .post(format!("{base}/api/v2/open-url"))
+        .bearer_auth(token)
         .json(&json!({ "url": "https://kore.local/report" }))
-        .send().await.unwrap().error_for_status().unwrap();
-
-    let (mut saw_prompt, mut saw_open) = (false, false);
-    let b_end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < b_end && !(saw_prompt && saw_open) {
-        if let Ok(Some(Ok(WsMsg::Text(t)))) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
-            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                if v["t"] == "ui_prompt" && v["message"] == "Ship v2?" { saw_prompt = true; }
-                if v["t"] == "open_url" && v["url"] == "https://kore.local/report" { saw_open = true; }
-            }
-        }
-    }
-    assert!(saw_prompt && saw_open);
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_open.status().as_u16(), 501);
 
     let _ = state.pty.kill_block(&blk.id);
     let _ = std::fs::remove_dir_all(&rdir);
@@ -393,7 +404,8 @@ async fn e2e_dynamic_relay_start_stop_and_ws_roundtrip() {
     let blk = state.pty.create_block(sh_opts("via-relay", 80, 24)).await.unwrap();
     let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://127.0.0.1:{relay_port}/ws/client/node-intranet?token={token}")).await.unwrap();
     let (mut sink, mut stream) = ws.split();
-    let _ = stream.next().await;
+    sink.send(WsMsg::Text(json!({ "t": "hello", "api_revision": 1 }).to_string())).await.unwrap();
+    let _welcome = stream.next().await;
 
     sink.send(WsMsg::Text(json!({ "t": "sub", "id": "r1", "sub_id": 3, "name": blk.name, "since_seq": 0 }).to_string())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -429,27 +441,6 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
     let base = format!("http://{addr}");
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    let (ws, _) = tokio_tungstenite::connect_async(&format!("ws://{addr}/ws?token={token}")).await.unwrap();
-    let (_sink, mut stream) = ws.split();
-    let _ = stream.next().await; // hello
-
-    async fn wait_layout_ev<S>(stream: &mut S, expect_rev: u64) -> Value
-    where
-        S: futures_util::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
-    {
-        let end = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < end {
-            if let Ok(Some(Ok(WsMsg::Text(t)))) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
-                if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                    if v["t"] == "layout_tree" && v["tree"]["revision"].as_u64() == Some(expect_rev) {
-                        return v["tree"].clone();
-                    }
-                }
-            }
-        }
-        panic!("timed out waiting for WS layout_tree event rev={expect_rev}");
-    }
-
     // Initial empty tree
     let t0: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
@@ -465,7 +456,6 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
     let direct_tree: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(direct_tree["tree"]["focused_block"], direct);
-    let _ = wait_layout_ev(&mut stream, direct_tree["tree"]["revision"].as_u64().unwrap()).await;
 
     let del_direct = http.delete(format!("{base}/api/v2/blocks/{direct}")).bearer_auth(token)
         .send().await.unwrap();
@@ -481,8 +471,7 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
     assert_eq!(s1["ok"], true);
     let b1 = s1["block_id"].as_str().unwrap().to_string();
     assert_eq!(s1["created_block"]["id"], b1);
-    let ws1 = wait_layout_ev(&mut stream, s1["tree"]["revision"].as_u64().unwrap()).await;
-    assert_eq!(ws1["focused_block"], b1);
+    assert_eq!(s1["tree"]["focused_block"], b1);
 
     // 2. Split right (auto-spawn b2) and down from b2 (auto-spawn b3)
     let s2: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
@@ -490,49 +479,41 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let b2 = s2["block_id"].as_str().unwrap().to_string();
     assert_eq!(s2["created_block"]["id"], b2);
-    let ws2 = wait_layout_ev(&mut stream, s2["tree"]["revision"].as_u64().unwrap()).await;
-    assert_eq!(ws2["root"]["dir"], "row");
+    assert_eq!(s2["tree"]["root"]["dir"], "row");
 
     let s3: Value = http.post(format!("{base}/api/v2/layout/split")).bearer_auth(token)
         .json(&json!({ "block_id": b2, "dir": "down", "ratio": 0.5, "cwd": "/tmp", "name": "pane-c" }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let b3 = s3["block_id"].as_str().unwrap().to_string();
-    let ws3 = wait_layout_ev(&mut stream, s3["tree"]["revision"].as_u64().unwrap()).await;
-    assert_eq!(ws3["focused_block"], b3);
+    assert_eq!(s3["tree"]["focused_block"], b3);
 
     // 3. Directional focus: b3 -> up (b2) -> left (b1) -> next (b2)
     let f1: Value = http.post(format!("{base}/api/v2/layout/focus")).bearer_auth(token)
         .json(&json!({ "target": "up" }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(f1["focused_block"], b2);
-    let _ = wait_layout_ev(&mut stream, f1["tree"]["revision"].as_u64().unwrap()).await;
 
     let f2: Value = http.post(format!("{base}/api/v2/layout/focus")).bearer_auth(token)
         .json(&json!({ "target": "left" }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(f2["focused_block"], b1);
-    let _ = wait_layout_ev(&mut stream, f2["tree"]["revision"].as_u64().unwrap()).await;
 
     // 4. Zoom toggle on/off
     let z1: Value = http.post(format!("{base}/api/v2/layout/zoom")).bearer_auth(token)
         .json(&json!({ "block_id": b1 }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(z1["zoomed_block"], b1);
-    let ws_z1 = wait_layout_ev(&mut stream, z1["tree"]["revision"].as_u64().unwrap()).await;
-    assert_eq!(ws_z1["zoomed_block"], b1);
 
     let z2: Value = http.post(format!("{base}/api/v2/layout/zoom")).bearer_auth(token)
         .json(&json!({ "block_id": b1 }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(z2["zoomed_block"].is_null());
-    let _ = wait_layout_ev(&mut stream, z2["tree"]["revision"].as_u64().unwrap()).await;
 
     // 5. Swap b1 <-> b3
     let sw: Value = http.post(format!("{base}/api/v2/layout/swap")).bearer_auth(token)
         .json(&json!({ "block_a": b1, "block_b": b3 }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(sw["tree"]["root"]["a"]["block_id"], b3);
-    let _ = wait_layout_ev(&mut stream, sw["tree"]["revision"].as_u64().unwrap()).await;
 
     // 6. Resize inner col split for b1 to ratio 0.7
     let rz: Value = http.post(format!("{base}/api/v2/layout/resize")).bearer_auth(token)
@@ -540,23 +521,20 @@ async fn e2e_authoritative_layout_tree_ops_and_ws_broadcast() {
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let col_ratio = rz["tree"]["root"]["b"]["ratio"].as_f64().unwrap();
     assert!((col_ratio - 0.7).abs() < 1e-4, "unexpected col ratio: {col_ratio}");
-    let _ = wait_layout_ev(&mut stream, rz["tree"]["revision"].as_u64().unwrap()).await;
 
     // 7. Move b3 above b2
     let mv: Value = http.post(format!("{base}/api/v2/layout/move")).bearer_auth(token)
         .json(&json!({ "block_id": b3, "target_block_id": b2, "dir": "up" }))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(mv["tree"]["focused_block"], b3);
-    let _ = wait_layout_ev(&mut stream, mv["tree"]["revision"].as_u64().unwrap()).await;
 
-    // 8. Deleting block b3 via /api/v2/blocks/:id collapses it out of layout_tree + broadcasts
+    // 8. Deleting block b3 via /api/v2/blocks/:id collapses it out of layout_tree
     let del_resp = http.delete(format!("{base}/api/v2/blocks/{b3}")).bearer_auth(token)
         .send().await.unwrap();
     assert!(del_resp.status().is_success());
     let after_del: Value = http.get(format!("{base}/api/v2/layout/tree")).bearer_auth(token)
         .send().await.unwrap().json().await.unwrap();
-    let ws_del = wait_layout_ev(&mut stream, after_del["tree"]["revision"].as_u64().unwrap()).await;
-    assert_ne!(ws_del["focused_block"], b3);
+    assert_ne!(after_del["tree"]["focused_block"], b3);
 
     let _ = state.pty.kill_block(&b1);
     let _ = state.pty.kill_block(&b2);
@@ -645,6 +623,7 @@ async fn e2e_layout_tree_restores_and_tracks_wake_and_terminal_exit() {
             updated_at: 1,
             resume_token: String::new(),
             resume_records: Vec::new(),
+            home_node_id: None,
         };
         let snap = ViewportSnapshot {
             size: dormant_size,
@@ -751,13 +730,16 @@ async fn e2e_native_uds_only_http_and_ws_without_tcp() {
     let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/ws", ws_stream)
         .await
         .unwrap();
-    let hello_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+    ws.send(WsMsg::Text(json!({ "t": "hello", "api_revision": 1 }).to_string()))
+        .await
+        .unwrap();
+    let welcome_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    let hello: Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
-    assert_eq!(hello["t"], "hello");
+    let welcome: Value = serde_json::from_str(welcome_msg.to_text().unwrap()).unwrap();
+    assert_eq!(welcome["t"], "welcome");
 
     ws.send(WsMsg::Text(
         json!({
@@ -863,13 +845,13 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
     let block_id = created["block"]["id"].as_str().unwrap().to_string();
     let block_name = created["block"]["name"].as_str().unwrap().to_string();
 
-    // 2. Attach a WS client with roster_sub=true AND terminal sub (so receiver_count() > 0).
+    // 2. Attach a WS client with terminal sub (so receiver_count() > 0).
     let ws_url = format!("ws://{addr}/ws?token={token}");
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
-    ws.send(WsMsg::Text(json!({ "t": "roster_sub" }).to_string()))
+    ws.send(WsMsg::Text(json!({ "t": "hello", "api_revision": 1 }).to_string()))
         .await
         .unwrap();
+    let _welcome = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
     ws.send(WsMsg::Text(
         json!({
             "t": "sub",
@@ -1020,7 +1002,7 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
     }
     assert!(cleared_on_prompt, "expected OSC 133 PromptStart to clear OSC 7501 working state");
 
-    // Now emit `blocked` (`QXBwcm92ZQ==` = "Approve") and verify REST /api/v2/activity + WS `activity` broadcast.
+    // Now emit `blocked` (`QXBwcm92ZQ==` = "Approve") and verify TERM_EVENT metadata + REST /api/v2/activity.
     state
         .pty
         .write_input(
@@ -1033,21 +1015,22 @@ async fn e2e_env_injection_osc7501_server_state_and_osc7577_resume() {
     let mut saw_ws_blocked = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !saw_ws_blocked {
-        if let Ok(Some(Ok(WsMsg::Text(txt)))) =
+        if let Ok(Some(Ok(WsMsg::Binary(bin)))) =
             tokio::time::timeout(Duration::from_millis(250), ws.next()).await
         {
-            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                if v["t"] == "activity"
-                    && v["records"].as_array().is_some_and(|arr| {
-                        arr.iter().any(|r| r["state"] == "blocked" && r["app"] == "claude")
-                    })
-                {
-                    saw_ws_blocked = true;
+            if let Some((kore_daemon::ws::FTYPE_TERM_EVENT, 1, _, pl)) = unpack_frame(&bin) {
+                if let Ok(v) = serde_json::from_slice::<Value>(pl) {
+                    if v["type"] == "program_status"
+                        && v["record"]["state"] == "blocked"
+                        && v["record"]["app"] == "claude"
+                    {
+                        saw_ws_blocked = true;
+                    }
                 }
             }
         }
     }
-    assert!(saw_ws_blocked, "expected WS BroadcastEvent::Activity with blocked record");
+    assert!(saw_ws_blocked, "expected TERM_EVENT program_status with blocked record");
 
     let act_resp: Value = http
         .get(format!("{base}/api/v2/activity"))

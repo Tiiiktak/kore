@@ -253,12 +253,30 @@ async fn api_create_block(
         Err(resp) => return resp,
     };
 
+    let (block_id, session_id) = st.mint_local_block_ids();
     match st
         .pty
-        .create_block(CreateBlockOpts { name: Some(name), session_id: None, cwd, command, size, env, ephemeral })
+        .create_block(CreateBlockOpts {
+            block_id,
+            home_node_id: Some(st.identity.node_id.0.clone()),
+            name: Some(name),
+            session_id,
+            cwd,
+            command,
+            size,
+            env,
+            ephemeral,
+        })
         .await
     {
         Ok(blk) => {
+            if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
+                let _ = st.pty.kill_block(&blk.id);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
+                );
+            }
             if !blk.ephemeral {
                 st.layout_ensure_leaf(&blk.id);
             }
@@ -447,8 +465,23 @@ async fn api_promote_block(
         Ok(b) => b,
         Err(e) => return e,
     };
+    let was_ephemeral = st
+        .pty
+        .get_block(&bid)
+        .map(|b| b.ephemeral)
+        .unwrap_or(true);
     match st.pty.set_ephemeral(&bid, false) {
         Ok(blk) => {
+            if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
+                // Roll back the PTY ephemeral flag & checkpoint on store write failure (N4).
+                if was_ephemeral {
+                    let _ = st.pty.set_ephemeral(&bid, true);
+                }
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
+                );
+            }
             st.notify_roster();
             (StatusCode::OK, Json(json!({ "ok": true, "node_ip": st.self_ip, "name": blk.name, "ephemeral": blk.ephemeral, "block": blk })))
         }

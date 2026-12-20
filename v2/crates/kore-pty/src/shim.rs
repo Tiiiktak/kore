@@ -26,6 +26,7 @@ pub const C2S_GET_META: u8 = 0x05;
 pub const C2S_DETACH: u8 = 0x06;
 pub const C2S_KILL_AND_EXIT: u8 = 0x07;
 pub const C2S_ACK_EXIT: u8 = 0x08;
+pub const C2S_SET_META: u8 = 0x09;
 
 pub const S2C_ATTACH_ACK: u8 = 0x81;
 pub const S2C_DATA: u8 = 0x82;
@@ -86,6 +87,10 @@ pub struct ShimStoredMeta {
     pub provider: String,
     #[serde(default)]
     pub created_at: u64,
+    /// `node_id` of the home daemon whose `object_model.json` owns this block.
+    /// `None` for pre-v2.1 shims (treated as this node's own during boot step 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +369,44 @@ pub async fn probe_shim_meta(sock_path: &Path) -> Result<(ShimMetaBin, Option<Sh
     })
     .await
     .map_err(|_| anyhow!("timed out probing shim socket {}", sock_path.display()))?
+}
+
+/// Non-disruptively rewrite `meta_json` on a running shim (`C2S_SET_META`).
+/// Returns `Ok(true)` if the shim acknowledged the update, or `Ok(false)` if an
+/// older pre-v2.1 shim rejected the opcode (callers also persist `StoredBlockMeta`).
+pub async fn update_shim_meta(sock_path: &Path, meta: &ShimStoredMeta) -> Result<bool> {
+    let payload = serde_json::to_vec(meta)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut stream = UnixStream::connect(sock_path).await?;
+        write_frame(&mut stream, C2S_SET_META, &payload).await?;
+        match read_frame(&mut stream).await? {
+            Some(ShimFrame::Meta { .. }) => Ok(true),
+            Some(ShimFrame::Error(msg)) if msg.contains("unknown frame type") => Ok(false),
+            Some(ShimFrame::Error(msg)) => bail!("SET_META rejected: {msg}"),
+            other => bail!("unexpected SET_META reply: {other:?}"),
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out updating shim meta {}", sock_path.display()))?
+}
+
+/// Connect directly to a live shim socket, send `C2S_KILL_AND_EXIT`, and ensure
+/// the socket file is removed. Used by boot step 4 reap and `kore daemon reap --home`.
+pub async fn hangup_shim_socket(sock_path: &Path) -> Result<()> {
+    let grace: u32 = 350;
+    if let Ok(Ok(mut stream)) =
+        tokio::time::timeout(Duration::from_secs(2), UnixStream::connect(sock_path)).await
+    {
+        let _ = write_frame(&mut stream, C2S_KILL_AND_EXIT, &grace.to_le_bytes()).await;
+    }
+    for _ in 0..20 {
+        if !sock_path.exists() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = fs::remove_file(sock_path);
+    Ok(())
 }
 
 pub fn encode_resize(size: PaneSize) -> [u8; 8] {

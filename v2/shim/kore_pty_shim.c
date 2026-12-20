@@ -45,6 +45,7 @@
 #define C2S_DETACH        0x06
 #define C2S_KILL_AND_EXIT 0x07
 #define C2S_ACK_EXIT      0x08
+#define C2S_SET_META      0x09
 
 #define S2C_ATTACH_ACK    0x81
 #define S2C_DATA          0x82
@@ -681,6 +682,18 @@ static void dispatch_client_frame(ShimState *st, Client *c, uint8_t ftype,
     case C2S_ACK_EXIT: {
         if (!st->child_alive) {
             st->should_exit = true;
+        }
+        break;
+    }
+    case C2S_SET_META: {
+        if (plen >= 2 && plen < sizeof(st->meta_json) &&
+            pl[0] == '{' && pl[plen - 1] == '}') {
+            memcpy(st->meta_json, pl, plen);
+            st->meta_json[plen] = '\0';
+            handle_get_meta(st, c);
+        } else {
+            const char *msg = "invalid meta json";
+            send_frame(st, c, S2C_ERROR, 0, msg, (uint32_t)strlen(msg));
         }
         break;
     }

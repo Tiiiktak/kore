@@ -150,11 +150,14 @@ async fn api_undo_post(
             let Some(rec) = st.store.take_undo_close(undo_id) else {
                 return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "undo entry expired or not found" })));
             };
+            let (block_id, session_id) = st.mint_local_block_ids();
             match st
                 .pty
                 .create_block(CreateBlockOpts {
+                    block_id,
+                    home_node_id: Some(st.identity.node_id.0.clone()),
                     name: Some(rec.name.clone()),
-                    session_id: None,
+                    session_id,
                     cwd: if rec.cwd.is_empty() { None } else { Some(rec.cwd) },
                     command: None,
                     size: None,
@@ -164,6 +167,13 @@ async fn api_undo_post(
                 .await
             {
                 Ok(blk) => {
+                    if let Err(e) = st.model_register_local_block_async(blk.clone()).await {
+                        let _ = st.pty.kill_block(&blk.id);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "ok": false, "error": format!("persist object_model: {e}") })),
+                        );
+                    }
                     st.layout_ensure_leaf(&blk.id);
                     st.notify_roster();
                     let _ = st.broadcast_tx.send(BroadcastEvent::UndoClose(json!({
@@ -325,15 +335,46 @@ async fn api_shares_create(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let (rec, tok) = st.store.shares.create_share(
-        body["node_ip"].as_str().unwrap_or(&st.self_ip).to_string(),
-        body["name"].as_str().unwrap_or("").to_string(),
-        body["scope"].as_str().unwrap_or("read").to_string(),
-        body["ttl_s"].as_u64().unwrap_or(3600),
-        body["label"].as_str().unwrap_or("").to_string(),
-        body["mode"].as_str().unwrap_or("terminal").to_string(),
-        body["default_view"].as_str().unwrap_or("terminal").to_string(),
-    );
+    let raw_name = body["name"].as_str().unwrap_or("").trim();
+    let raw_bid = body["block_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| (!raw_name.is_empty()).then(|| st.pty.resolve_block_id(raw_name)).flatten());
+    let ttl_s = body["ttl_s"].as_u64().unwrap_or(3600);
+    let label = body["label"].as_str().unwrap_or("").to_string();
+
+    let snap = st.model_store.snapshot();
+    let model_blk = raw_bid
+        .as_deref()
+        .and_then(|bid| snap.blocks.iter().find(|b| b.block_id.as_str() == bid))
+        .or_else(|| snap.blocks.iter().find(|b| b.block_id.as_str() == raw_name));
+
+    let (rec, tok) = if let Some(blk) = model_blk {
+        st.store.shares.create_scoped_share(
+            blk.session_id.0.clone(),
+            blk.block_id.0.clone(),
+            ttl_s,
+            label,
+        )
+    } else if let (Some(sid), Some(bid)) = (
+        body["session_id"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+        body["block_id"].as_str().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        st.store
+            .shares
+            .create_scoped_share(sid.to_string(), bid.to_string(), ttl_s, label)
+    } else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "code": "not_found",
+                "error": "share target block not found in object model"
+            })),
+        );
+    };
     let mut v = rec.to_public_json();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("token".into(), json!(tok));
