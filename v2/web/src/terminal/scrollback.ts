@@ -85,7 +85,6 @@ export class ScrollbackPager {
     }
     const chunkEpoch = chunk.epoch && chunk.epoch > 0 ? chunk.epoch : undefined;
     if (this.epoch !== undefined && chunkEpoch !== undefined) {
-      // Ignore delayed Tier-3 chunks from an older epoch; abort pagination if server moved to a newer epoch.
       if (chunkEpoch < this.epoch) return;
       if (chunkEpoch > this.epoch) {
         this.fetching = false;
