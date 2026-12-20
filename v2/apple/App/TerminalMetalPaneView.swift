@@ -2,6 +2,25 @@ import SwiftUI
 import KoreProtocol
 import KoreTerminalCore
 
+/// The terminal font: Settings' `terminal.typography.font` and `.size`,
+/// plus the window's `client.font.increase` / `.decrease` offset.
+struct KoreTerminalFontChoice: Equatable {
+    /// Nil is the system monospaced font (SF Mono).
+    var name: String?
+    var size: CGFloat = 13
+}
+
+private struct KoreTerminalFontKey: EnvironmentKey {
+    static let defaultValue = KoreTerminalFontChoice()
+}
+
+extension EnvironmentValues {
+    var koreTerminalFont: KoreTerminalFontChoice {
+        get { self[KoreTerminalFontKey.self] }
+        set { self[KoreTerminalFontKey.self] = newValue }
+    }
+}
+
 /// A live pane drawn by the Metal renderer from the pane's VT engine grid.
 ///
 /// The view reports how many cells fit (from the renderer's cell metrics)
@@ -32,6 +51,15 @@ private struct TerminalMetalScreenView: View {
     /// IME marked text and its caret (in Characters), drawn at the cursor.
     @State private var markedText = ""
     @State private var markedCaret: Int?
+    @Environment(\.koreTerminalFont) private var font
+    /// Light draws the grid in the light palette (`PaneTheme`).
+    @Environment(\.colorScheme) private var scheme
+    #if os(macOS)
+    @Environment(\.korePaneFill) private var fill
+    private var clearBackground: Bool { fill.terminalIsClear }
+    #else
+    private let clearBackground = false
+    #endif
 
     init(id: String, screen: KoreTerminalPaneScreen?) {
         self.id = id
@@ -57,10 +85,15 @@ private struct TerminalMetalScreenView: View {
     var body: some View {
         ZStack {
             KoreMetalTerminalView(
-                grid: screen.grid ?? Self.emptyGrid,
+                grid: Self.themed(screen.grid ?? Self.emptyGrid, scheme),
                 selection: screen.selection,
                 isFocused: isActive,
                 preedit: preedit,
+                fontName: font.name,
+                fontSize: font.size,
+                theme: Self.renderTheme(scheme),
+                // In Glass the card behind draws the tinted background.
+                drawsOpaqueBackground: !clearBackground,
                 onLayoutChange: { next in
                     layout = next
                     reportSize(next)
@@ -104,6 +137,22 @@ private struct TerminalMetalScreenView: View {
         }
     }
 
+    private static func themed(_ grid: KoreTerminalGrid, _ scheme: ColorScheme) -> KoreTerminalGrid {
+        #if os(macOS)
+        PaneTheme.recolor(grid, for: scheme)
+        #else
+        grid
+        #endif
+    }
+
+    private static func renderTheme(_ scheme: ColorScheme) -> KoreRenderTheme {
+        #if os(macOS)
+        PaneTheme.renderTheme(scheme)
+        #else
+        .standard
+        #endif
+    }
+
     /// The marked text placed at the cursor of the published grid, so it
     /// follows the cursor while output arrives during composition.
     private var preedit: KorePreedit? {
@@ -137,7 +186,7 @@ private struct TerminalMetalScreenView: View {
         VStack(spacing: 8) {
             Image(systemName: "terminal")
                 .font(.title2)
-            Text(pane?.started == true ? "正在等待终端输出" : "正在连接终端")
+            Text(pane?.started == true ? "Waiting for Output" : "Connecting…")
                 .font(.callout.weight(.medium))
             if let error = pane?.lastError, !error.isEmpty {
                 Text(error)

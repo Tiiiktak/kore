@@ -94,7 +94,11 @@ public struct KoreHTTPClient: Sendable {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw KoreAPIError.invalidResponse }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let message = object?["error"] as? String ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+        // v2.0 sends `error` as a string, v2.1 as `{code, message, status}`.
+        let detail = object?["error"] as? [String: Any]
+        let message = object?["error"] as? String
+            ?? detail.map { [$0["code"] as? String, $0["message"] as? String].compactMap { $0 }.joined(separator: ": ") }
+            ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
         guard (200..<300).contains(http.statusCode) else {
             throw KoreAPIError.server(status: http.statusCode, message: message)
         }

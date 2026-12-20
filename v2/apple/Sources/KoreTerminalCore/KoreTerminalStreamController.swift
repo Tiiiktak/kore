@@ -180,6 +180,10 @@ public final class KoreTerminalStreamController: ObservableObject {
     private(set) var connectionsOpened = 0
     /// Sees every event of the current connection before it is handled.
     var onEvent: ((KoreWebSocketEvent) -> Void)?
+    /// Sees the control events applied from the event stream and the
+    /// bootstrap (empty after a bootstrap that released none), so a v2.1
+    /// client can re-read `session.view` when a revision may have moved.
+    public var onControlEvents: (([KoreControlEvent]) -> Void)?
     /// Sees every pane frame with the stream's verdict on it.
     var onUpdate: ((String, BinaryFrame, KoreTerminalPaneStream.Update) -> Void)?
 
@@ -213,11 +217,20 @@ public final class KoreTerminalStreamController: ObservableObject {
     /// tree over REST. `client_seq` counters are the process-wide ones, so
     /// pass `KoreClientIdentity.process(kind:)` or an identity no other
     /// controller of this process uses with another ledger.
+    ///
+    /// `readsLayoutTree: false` is for v2.1 clients, which read
+    /// `session.view` themselves (`onControlEvents`) and never the v2.0
+    /// host layout tree.
     public convenience init(endpoint: KoreEndpoint, identity: KoreClientIdentity, clientKind: String,
-                            session: URLSession, frameScheduler: KoreFrameScheduler? = nil) {
+                            session: URLSession, frameScheduler: KoreFrameScheduler? = nil,
+                            readsLayoutTree: Bool = true) {
         let resources = KoreResources(http: KoreHTTPClient(endpoint: endpoint, session: session))
+        var fetcher: (@Sendable () async throws -> KoreLayoutTree)?
+        if readsLayoutTree {
+            fetcher = { @Sendable in try await resources.layoutTree() }
+        }
         self.init(identity: identity, clientKind: clientKind, frameScheduler: frameScheduler,
-                  clientSeqs: .process, layoutFetcher: { try await resources.layoutTree() }) {
+                  clientSeqs: .process, layoutFetcher: fetcher) {
             try KoreWebSocket(endpoint: endpoint, session: session)
         }
     }
@@ -1298,6 +1311,7 @@ public final class KoreTerminalStreamController: ObservableObject {
     private func applyControlEvents(_ events: [KoreControlEvent]) {
         if sessions != control.sessions { sessions = control.sessions }
         if events.contains(where: \.affectsLayout) { refreshLayout() }
+        onControlEvents?(events)
     }
 
     /// Reads the layout tree with `layoutFetcher`; one read at a time, and

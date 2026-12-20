@@ -1,0 +1,2 @@
+/* The app menu, Dock and About title (Rex: "Rex"). The bundle stays KoreApp.app. */
+"CFBundleName" = "Kore";

@@ -34,7 +34,7 @@ struct TerminalViewportView: View {
                     Image(systemName: "terminal")
                         .font(.title2)
                         .foregroundStyle(.secondary)
-                    Text(pane?.started == true ? "正在等待终端输出" : "正在连接终端")
+                    Text(pane?.started == true ? "Waiting for Output" : "Connecting…")
                         .font(.callout.weight(.medium))
                     if let error = pane?.lastError, !error.isEmpty {
                         Text(error)
@@ -87,6 +87,14 @@ struct TerminalStatusBadge: View {
     let pane: KoreTerminalPaneState?
 
     var body: some View {
+        // Rex shows a badge only while a pane is reconnecting
+        // (`ReconnectingBadge`), never a steady status dot.
+        if pane?.started != true || pane?.input.pending.isEmpty == false {
+            badge
+        }
+    }
+
+    private var badge: some View {
         HStack(spacing: 6) {
             if let pane, !pane.input.pending.isEmpty {
                 Label("\(pane.input.pending.count)", systemImage: "arrow.triangle.2.circlepath")
@@ -290,6 +298,7 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
         }
     }
     private var trackingArea: NSTrackingArea?
+    private var cursorArea: NSTrackingArea?
     /// Buttons whose press was reported to the program, so their release
     /// and drags are reported too.
     private var reportedButtons: Set<KoreMouseButton> = []
@@ -310,6 +319,12 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
+        if let cursorArea { removeTrackingArea(cursorArea) }
+        // Every pane, focused or not, shows the I-beam (SwiftUI's hosting
+        // view would otherwise reset it to the arrow).
+        let cursor = NSTrackingArea(rect: bounds, options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(cursor)
+        cursorArea = cursor
         if let trackingArea { removeTrackingArea(trackingArea) }
         guard isActive else { return }
         let area = NSTrackingArea(
@@ -359,6 +374,24 @@ final class TerminalInputNSView: NSView, NSTextInputClient {
 
     override func rightMouseDown(with event: NSEvent) {
         if reportsMouse(event) { press(.right, event) } else { super.rightMouseDown(with: event) }
+    }
+
+    /// Rex's terminal menu (Copy, Paste, the splits, Float, Zoom, Close
+    /// Pane, Reset Terminal). A program that reports the mouse gets the
+    /// right button instead; Shift still opens the menu.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !reportsMouse(event) else { return nil }
+        let hasSelection = pointer?.selectedText()?.isEmpty == false
+        return PaneMenus.make(PaneCommand.terminalMenu, blockID: blockID, hasSelection: hasSelection)
+    }
+
+    /// Rex shows the I-beam over the terminal.
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.iBeam.set()
     }
 
     override func rightMouseUp(with event: NSEvent) {

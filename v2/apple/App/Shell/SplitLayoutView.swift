@@ -1,0 +1,242 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+import KoreDesign
+import KoreProtocol
+
+/// Draws one window of the v2.1 object model: the tiled layer's panes as
+/// cards separated by gutters, floating layers back to front over it, a
+/// zoomed pane over the whole window, and a draggable divider on each
+/// split. Geometry comes from `KoreWindowLayout`, which follows Rex's
+/// drawing rules for `session.view`. Every visible pane streams live;
+/// focus only moves the keyboard and the border.
+struct WindowLayoutView: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.korePaneDensity) private var density
+    @Environment(\.displayScale) private var displayScale
+    let window: KoreWindowView
+    /// A divider being dragged: its split and the ratio shown meanwhile.
+    @State private var drag: (splitID: String, ratio: Double)?
+    /// Where a pane dragged by its Move handle would land.
+    @State private var drop: PaneDropTarget?
+
+    /// Rex's divider hit band: an AXSplitter 16 pt wide over a 7 pt gutter.
+    static let dividerHitWidth: CGFloat = 16
+
+    var body: some View {
+        GeometryReader { geometry in
+            let gutter = ShellMetrics.gutter(density)
+            // Lay out on a canvas one gutter larger, then inset every card
+            // by half a gutter: outer edges stay flush with the content
+            // area and neighbours get a full gutter between them.
+            let canvas = CGSize(width: geometry.size.width + gutter, height: geometry.size.height + gutter)
+            let shown = drag.map { WindowRatio.apply($0.ratio, toSplit: $0.splitID, in: window) } ?? window
+            let layout = KoreWindowLayout(window: shown, size: canvas, dividerThickness: Self.dividerHitWidth, scale: displayScale)
+            ZStack(alignment: .topLeading) {
+                ForEach(layout.blocks, id: \.blockID) { item in
+                    let frame = item.frame.insetBy(dx: gutter / 2, dy: gutter / 2)
+                    PaneCardView(id: item.blockID)
+                        .frame(width: max(0, frame.width), height: max(0, frame.height))
+                        .overlay { dropHighlight(for: item.blockID) }
+                        .shadow(color: item.layerKind == .floating ? .black.opacity(0.18) : .clear, radius: 14, y: 4)
+                        .position(x: frame.midX - gutter / 2, y: frame.midY - gutter / 2)
+                        .zIndex(Double(item.layerIndex) + (item.isZoomed ? 1000 : 0))
+                }
+                ForEach(layout.dividers, id: \.splitID) { divider in
+                    let frame = divider.frame.offsetBy(dx: -gutter / 2, dy: -gutter / 2)
+                    SplitDivider(direction: divider.direction, ratio: divider.ratio,
+                                 label: dividerLabel(divider.splitID),
+                                 center: CGPoint(x: divider.frame.midX, y: divider.frame.midY),
+                                 onDrag: { point in drag = (divider.splitID, divider.ratio(at: point)) },
+                                 onEnd: {
+                                     guard let final = drag, final.splitID == divider.splitID else { return }
+                                     Task {
+                                         await model.resizeSplit(id: final.splitID, ratio: final.ratio)
+                                         drag = nil
+                                     }
+                                 })
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                        .zIndex(Double(divider.layerIndex) + 0.5)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .coordinateSpace(name: PaneMoveDrop.space)
+            .environment(\.paneMoveDrop, PaneMoveDrop(
+                changed: { id, location in drop = target(for: id, at: location, in: layout, gutter: gutter) },
+                ended: { id, location in
+                    let target = target(for: id, at: location, in: layout, gutter: gutter)
+                    drop = nil
+                    guard let target else { return }
+                    Task { await model.moveBlock(id, beside: target.blockID, direction: target.direction.rawValue) }
+                }))
+        }
+    }
+
+    /// The pane under `location` (other than the dragged one) and the side
+    /// of it nearest the pointer.
+    private func target(for id: String, at location: CGPoint, in layout: KoreWindowLayout, gutter: CGFloat) -> PaneDropTarget? {
+        let point = CGPoint(x: location.x + gutter / 2, y: location.y + gutter / 2)
+        guard layout.zoomedBlockID == nil,
+              let item = layout.blocks.last(where: { $0.blockID != id && $0.frame.contains(point) }) else { return nil }
+        let frame = item.frame
+        let dx = (point.x - frame.midX) / max(frame.width, 1)
+        let dy = (point.y - frame.midY) / max(frame.height, 1)
+        let direction: KoreFocusDirection = abs(dx) >= abs(dy) ? (dx < 0 ? .left : .right) : (dy < 0 ? .up : .down)
+        return PaneDropTarget(blockID: item.blockID, direction: direction)
+    }
+
+    @ViewBuilder private func dropHighlight(for blockID: String) -> some View {
+        if let drop, drop.blockID == blockID {
+            GeometryReader { proxy in
+                let size = proxy.size
+                let rect: CGRect = switch drop.direction {
+                case .left: CGRect(x: 0, y: 0, width: size.width / 2, height: size.height)
+                case .right: CGRect(x: size.width / 2, y: 0, width: size.width / 2, height: size.height)
+                case .up: CGRect(x: 0, y: 0, width: size.width, height: size.height / 2)
+                case .down: CGRect(x: 0, y: size.height / 2, width: size.width, height: size.height / 2)
+                }
+                RoundedRectangle(cornerRadius: density.paneRadius, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .frame(width: rect.width, height: rect.height)
+                    .offset(x: rect.minX, y: rect.minY)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// Rex: "Divider between <a> and <b>", the titles on either side.
+    private func dividerLabel(_ splitID: String) -> String {
+        for layer in window.layers {
+            guard let root = layer.layout, let split = Self.split(splitID, in: root) else { continue }
+            let before = Self.edgeLeaf(split.before, last: true).map { PaneTitle.headerTitle(model.block($0), fallback: $0) }
+            let after = Self.edgeLeaf(split.after, last: false).map { PaneTitle.headerTitle(model.block($0), fallback: $0) }
+            return "Divider between \(before ?? "pane") and \(after ?? "pane")"
+        }
+        return "Divider"
+    }
+
+    private static func split(_ id: String, in node: KoreViewLayoutNode) -> KoreViewSplit? {
+        WorkspaceModel.split(id, in: node)
+    }
+
+    /// The leaf next to the divider: the last one before it, the first after it.
+    private static func edgeLeaf(_ node: KoreViewLayoutNode, last: Bool) -> String? {
+        if let id = node.blockID { return id }
+        guard let split = node.split else { return nil }
+        return last ? edgeLeaf(split.after, last: true) : edgeLeaf(split.before, last: false)
+    }
+}
+
+private struct PaneDropTarget: Equatable {
+    var blockID: String
+    var direction: KoreFocusDirection
+}
+
+/// A divider's hit band: an AppKit view so it can be Rex's AXSplitter
+/// (value = the split's ratio, description "Divider between <a> and <b>")
+/// and own the resize cursor. Dragging moves it; Rex does nothing on a
+/// double click, so neither does this.
+private struct SplitDivider: NSViewRepresentable {
+    let direction: KoreSplitDirection
+    let ratio: Double
+    let label: String
+    /// The divider's centre in layout coordinates.
+    let center: CGPoint
+    /// Where the divider's centre is dragged to, in layout coordinates.
+    let onDrag: (CGPoint) -> Void
+    let onEnd: () -> Void
+
+    func makeNSView(context: Context) -> DividerView { update(DividerView()) }
+    func updateNSView(_ view: DividerView, context: Context) { _ = update(view) }
+
+    private func update(_ view: DividerView) -> DividerView {
+        if view.direction != direction { view.direction = direction; view.window?.invalidateCursorRects(for: view) }
+        view.ratio = ratio
+        view.label = label
+        view.center = center
+        view.onDrag = onDrag
+        view.onEnd = onEnd
+        return view
+    }
+
+    final class DividerView: NSView {
+        var direction: KoreSplitDirection = .horizontal
+        var ratio: Double = 0.5
+        var label = "Divider"
+        var center: CGPoint = .zero
+        var onDrag: (CGPoint) -> Void = { _ in }
+        var onEnd: () -> Void = {}
+        /// The pointer and the divider's centre when the drag began: the
+        /// divider moves while it is dragged, so offsets count from here.
+        private var start: (pointer: NSPoint, center: CGPoint)?
+
+        private var cursor: NSCursor { direction == .horizontal ? .resizeLeftRight : .resizeUpDown }
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: cursor) }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: bounds, options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self))
+        }
+
+        override func cursorUpdate(with event: NSEvent) { cursor.set() }
+
+        override func mouseDown(with event: NSEvent) { start = (event.locationInWindow, center) }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start else { return }
+            let now = event.locationInWindow
+            // Window coordinates grow upward; the layout's grow downward.
+            onDrag(CGPoint(x: start.center.x + now.x - start.pointer.x, y: start.center.y + start.pointer.y - now.y))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard start != nil else { return }
+            start = nil
+            onEnd()
+        }
+
+        // MARK: Accessibility (Rex: AXSplitter)
+
+        override func isAccessibilityElement() -> Bool { true }
+        override func accessibilityRole() -> NSAccessibility.Role? { .splitter }
+        override func accessibilityLabel() -> String? { label }
+        override func accessibilityValue() -> Any? { NSNumber(value: (ratio * 1000).rounded() / 1000) }
+        override func accessibilityOrientation() -> NSAccessibilityOrientation {
+            direction == .horizontal ? .vertical : .horizontal
+        }
+    }
+}
+
+/// Shows a split at another ratio while its divider is dragged: the
+/// split's subtree gets fresh rects, as the server will compute them.
+enum WindowRatio {
+    static func apply(_ ratio: Double, toSplit splitID: String, in window: KoreWindowView) -> KoreWindowView {
+        var window = window
+        for index in window.layers.indices {
+            if let layout = window.layers[index].layout {
+                window.layers[index].layout = apply(ratio, toSplit: splitID, in: layout, rect: layout.rect)
+            }
+        }
+        return window
+    }
+
+    private static func apply(_ ratio: Double, toSplit splitID: String, in node: KoreViewLayoutNode,
+                              rect: KoreRect, found: Bool = false) -> KoreViewLayoutNode {
+        var node = node
+        node.rect = rect
+        guard var split = node.split else { return node }
+        if split.splitID == splitID { split.ratio = ratio }
+        let (before, after) = rect.split(split.direction, ratio: split.ratio)
+        split.before = apply(ratio, toSplit: splitID, in: split.before, rect: before)
+        split.after = apply(ratio, toSplit: splitID, in: split.after, rect: after)
+        node.split = split
+        return node
+    }
+}
+
+#endif

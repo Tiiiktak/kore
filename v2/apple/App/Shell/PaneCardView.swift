@@ -1,0 +1,464 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+import KoreDesign
+import KoreProtocol
+import KoreTerminalCore
+
+/// One pane: Rex's rounded card with a header (program glyph and one
+/// title string, then the Split Right, Split Down, Float, Zoom and Close
+/// buttons) over a terminal that fills the rest of the card. Rex has no
+/// quick-key row or metadata footer on macOS.
+///
+/// Measured on Rex 1.0.1 (interaction inventory, Scenario 3): a 36 pt
+/// header, the glyph 16x16 at x+11 y+9, the title 18 pt tall at x+31,
+/// buttons 22x22 on a 24 pt pitch ending 7 pt from the right edge, a 1 pt
+/// hairline that is darker on the focused card, and dimmed header content
+/// on unfocused cards.
+struct PaneCardView: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.korePaneDensity) private var density
+    @Environment(\.korePaneHeaderVisibility) private var headerVisibility
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.korePaneFill) private var fill
+    let id: String
+    @State private var hovering = false
+
+    private var isFocused: Bool { model.selectedBlock == id }
+    private var block: KorePaneInfo? { model.block(id) }
+    private var glass: Bool { fill.terminalIsClear }
+    private var radius: CGFloat { density.paneRadius }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if headerVisibility == .always {
+                PaneHeaderView(id: id, isFocused: isFocused)
+                    .frame(height: PaneHeaderMetrics.height(density))
+                    // `ignoresSafeAreaEdges: []`: the card sits in the window's
+                    // transparent title bar band, which is top safe area. A
+                    // plain `.background(_:)` extends its fill through that
+                    // band, so the terminal's fill (drawn after the header)
+                    // covered the header buttons, and SwiftUI turned real
+                    // clicks on it into window drags. AXPress skips hit
+                    // testing, which is why only real clicks failed.
+                    .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
+            }
+            terminal
+                .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
+        }
+        .overlay(alignment: .top) {
+            if headerVisibility == .onHover, hovering {
+                PaneHeaderView(id: id, isFocused: isFocused, floating: true)
+                    .frame(height: density.floatingHeaderHeight)
+                    .koreGlassSurface(.regular, in: Capsule())
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
+                    .transition(.opacity)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(PaneTheme.border(scheme, focused: isFocused), lineWidth: 1)
+        )
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(PaneTitle.headerTitle(block, fallback: id)))
+    }
+
+    @ViewBuilder private var terminal: some View {
+        Group {
+            if KoreTerminalStreamController.usesEngine {
+                TerminalMetalPaneView(id: id)
+            } else {
+                TerminalViewportView(
+                    pane: model.terminalPane(for: id),
+                    isActive: isFocused,
+                    onInput: { bytes in model.sendTerminalInput(blockID: id, bytes: bytes) },
+                    onResize: { cols, rows in model.reportTerminalSize(blockID: id, cols: cols, rows: rows) },
+                    onLoadScrollback: { model.loadScrollback(blockID: id) }
+                )
+            }
+        }
+        .padding(.horizontal, density.terminalPaddingH)
+        .padding(.vertical, density.terminalPaddingV)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .simultaneousGesture(TapGesture().onEnded { model.select(block: id) })
+    }
+}
+
+/// Header geometry. Comfortable is Rex's measured 36 pt row; Compact keeps
+/// KoreDesign's compact height.
+enum PaneHeaderMetrics {
+    static func height(_ density: KorePaneDensity) -> CGFloat { density == .comfortable ? 36 : density.paneHeaderHeight }
+    /// Content sits 1 pt above the row's middle (Rex: glyph y+9, buttons y+6 in 36 pt).
+    static let contentLift: CGFloat = 2
+    static let glyphLeading: CGFloat = 11
+    static let titleGap: CGFloat = 4
+    static let buttonTrailing: CGFloat = 7
+    static let buttonSize: CGFloat = 22
+    static let buttonSpacing: CGFloat = 2
+    static let handleHeight: CGFloat = 26
+}
+
+/// The header row: the move handle (glyph and title), a gap that drags the
+/// window, and the buttons.
+struct PaneHeaderView: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    let id: String
+    let isFocused: Bool
+    var floating = false
+
+    var body: some View {
+        // Rex keeps the buttons pinned to the trailing edge and draws them
+        // over the title when a pane is narrow, so Close and Zoom stay
+        // clickable at any width. In one HStack they were pushed past the
+        // card's edge, where they were clipped but still in the AX tree.
+        HStack(spacing: 0) {
+            PaneMoveHandle(id: id)
+                .layoutPriority(1)
+            PaneHeaderDragArea(blockID: id)
+                .frame(minWidth: 8, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.leading, PaneHeaderMetrics.glyphLeading - 5)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .overlay(alignment: .trailing) {
+            PaneHeaderButtons(id: id)
+                .fixedSize()
+                .padding(.trailing, PaneHeaderMetrics.buttonTrailing)
+        }
+        .padding(.bottom, floating ? 0 : PaneHeaderMetrics.contentLift)
+        // Rex dims the unfocused cards' title and buttons.
+        .opacity(isFocused ? 1 : 0.5)
+        .clipped()
+        .contentShape(Rectangle())
+        .contextMenu { PaneHeaderMenu(id: id) }
+    }
+}
+
+/// Rex's Move handle: hovering turns the glyph into the 4-arrow move icon
+/// and puts a grey capsule behind glyph and title; the tooltip shows the
+/// full title. Dragging moves the pane next to the pane it's dropped on
+/// (`WorkspaceModel.moveBlock`), and a double click renames the pane.
+struct PaneMoveHandle: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @Environment(\.paneMoveDrop) private var drop
+    let id: String
+    @State private var hovering = false
+    @State private var dragging = false
+
+    var body: some View {
+        let title = PaneTitle.headerTitle(model.block(id), fallback: id)
+        HStack(spacing: PaneHeaderMetrics.titleGap) {
+            Image(systemName: hovering || dragging ? "arrow.up.and.down.and.arrow.left.and.right" : PaneTitle.glyph(model.block(id)))
+                .font(.system(size: hovering || dragging ? 11 : 13, weight: .regular))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(height: 18)
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, 7)
+        .frame(height: PaneHeaderMetrics.handleHeight)
+        .background(Capsule().fill(Color.primary.opacity(hovering || dragging ? 0.07 : 0)))
+        .contentShape(Capsule())
+        .onHover { hovering = $0 }
+        .paneTooltip(title)
+        // The handle sits in the title bar's band, where SwiftUI's hosting
+        // view answers `mouseDownCanMoveWindow` with `true`: a SwiftUI
+        // DragGesture here moved the window, not the pane. Rex backs its
+        // title capsule with an AppKit view that answers `false`
+        // (`PaneHeaderTitleCapsuleView`), and so does Kore.
+        .overlay {
+            GeometryReader { proxy in
+                PaneMoveDragArea(blockID: id,
+                                 origin: proxy.frame(in: .named(PaneMoveDrop.space)).origin,
+                                 dragging: $dragging, drop: drop)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Move \(title)"))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { model.select(block: id) }
+        .accessibilityAction(named: Text("Rename Pane")) { PaneCommand.rename.perform(on: id, in: model) }
+    }
+}
+
+/// The Move handle's mouse handling. A drag of 4 pt or more moves the
+/// pane next to the pane it's dropped on, a click selects it, a double
+/// click renames it, and a right click opens the header menu.
+struct PaneMoveDragArea: NSViewRepresentable {
+    let blockID: String
+    /// The handle's origin in `PaneMoveDrop.space`.
+    let origin: CGPoint
+    @Binding var dragging: Bool
+    let drop: PaneMoveDrop
+
+    func makeNSView(context: Context) -> HandleView { update(HandleView()) }
+    func updateNSView(_ view: HandleView, context: Context) { _ = update(view) }
+
+    private func update(_ view: HandleView) -> HandleView {
+        view.blockID = blockID
+        view.origin = origin
+        view.drop = drop
+        view.setDragging = { dragging = $0 }
+        return view
+    }
+
+    final class HandleView: NSView {
+        var blockID = ""
+        var origin = CGPoint.zero
+        var drop = PaneMoveDrop()
+        var setDragging: (Bool) -> Void = { _ in }
+        private var downPoint: CGPoint?
+        private var dragging = false
+
+        override var isFlipped: Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        // The title bar's drag region doesn't consult this view, so a drag
+        // that starts here still moved the window. Like Rex's
+        // `PaneTopWindowDragGuard`, turn window moving off while the
+        // pointer is over the handle, before any mouse-down arrives.
+        private var lockedWindow: NSWindow?
+        private var hoverArea: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let hoverArea { removeTrackingArea(hoverArea) }
+            let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+            addTrackingArea(area)
+            hoverArea = area
+        }
+
+        private func lock() {
+            guard lockedWindow == nil, let window, window.isMovable else { return }
+            window.isMovable = false
+            lockedWindow = window
+        }
+
+        private func unlock() {
+            lockedWindow?.isMovable = true
+            lockedWindow = nil
+        }
+
+        override func mouseEntered(with event: NSEvent) { lock() }
+        override func mouseExited(with event: NSEvent) { if downPoint == nil { unlock() } }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow !== window { unlock() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        private func spacePoint(_ event: NSEvent) -> CGPoint {
+            let local = convert(event.locationInWindow, from: nil)
+            return CGPoint(x: origin.x + local.x, y: origin.y + local.y)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            downPoint = convert(event.locationInWindow, from: nil)
+            dragging = false
+            lock()
+            guard let model = WorkspaceActions.shared.model else { return }
+            if event.clickCount == 2 {
+                PaneCommand.rename.perform(on: blockID, in: model)
+            } else {
+                model.select(block: blockID)
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start = downPoint else { return }
+            let now = convert(event.locationInWindow, from: nil)
+            if !dragging, hypot(now.x - start.x, now.y - start.y) < 4 { return }
+            if !dragging { dragging = true; setDragging(true) }
+            drop.changed(blockID, spacePoint(event))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            defer {
+                downPoint = nil
+                dragging = false
+                let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+                if !inside { unlock() }
+            }
+            guard dragging else { return }
+            setDragging(false)
+            drop.ended(blockID, spacePoint(event))
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            PaneMenus.make(PaneCommand.headerMenu, blockID: blockID, hasSelection: false)
+        }
+    }
+}
+
+/// Where a dragged Move handle can land; `WindowLayoutView` provides it.
+struct PaneMoveDrop {
+    static let space = "window"
+    var changed: (String, CGPoint) -> Void = { _, _ in }
+    var ended: (String, CGPoint) -> Void = { _, _ in }
+}
+
+extension EnvironmentValues {
+    @Entry var paneMoveDrop = PaneMoveDrop()
+}
+
+/// The header's empty stretch: drags the window (the header sits in the
+/// title bar's band) and opens the header menu on a right click.
+struct PaneHeaderDragArea: NSViewRepresentable {
+    let blockID: String
+
+    func makeNSView(context: Context) -> DragView {
+        let view = DragView()
+        view.blockID = blockID
+        return view
+    }
+
+    func updateNSView(_ view: DragView, context: Context) { view.blockID = blockID }
+
+    final class DragView: NSView {
+        var blockID = ""
+        // `false`, and the drag is started by hand in `mouseDown`. A view in
+        // the title bar's band that answers `true` makes AppKit treat the
+        // band around it as a drag region, buttons included, so real clicks
+        // on the header buttons moved the window instead of pressing them.
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func mouseDown(with event: NSEvent) {
+            if let model = WorkspaceActions.shared.model { model.select(block: blockID) }
+            if event.clickCount == 2 {
+                window?.performZoom(nil)
+            } else {
+                window?.performDrag(with: event)
+            }
+        }
+        override func menu(for event: NSEvent) -> NSMenu? {
+            PaneMenus.make(PaneCommand.headerMenu, blockID: blockID, hasSelection: false)
+        }
+    }
+}
+
+/// Rex's pane header actions, left to right: Split Right, Split Down,
+/// Float, Zoom, Close. With one pane in the tab Float, Zoom and Close are
+/// disabled; a zoomed pane shows only Restore Pane (selected) and Close.
+struct PaneHeaderButtons: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    let id: String
+
+    var body: some View {
+        let zoomed = model.effectiveZoomedBlock == id
+        HStack(spacing: PaneHeaderMetrics.buttonSpacing) {
+            if !zoomed {
+                button(.splitRight, "rectangle.split.2x1")
+                button(.splitDown, "rectangle.split.1x2")
+                button(.float, "macwindow.on.rectangle")
+                button(.zoom, "arrow.up.left.and.arrow.down.right")
+            } else {
+                button(.zoom, "arrow.down.right.and.arrow.up.left", zoomed: true)
+            }
+            button(.close, "xmark")
+        }
+    }
+
+    private func button(_ command: PaneCommand, _ symbol: String, zoomed: Bool = false) -> some View {
+        PaneHeaderButton(command: command, symbol: symbol, title: command.title(zoomed: zoomed),
+                         shortcut: command.shortcutLabel, selected: zoomed,
+                         enabled: command.isEnabled(for: id, in: model)) {
+            command.perform(on: id, in: model)
+        }
+    }
+}
+
+/// Rex's header buttons: a circle behind the glyph on hover (about 7% of
+/// the label colour, rgb 15 → 32 in Dark) and the glyph going from the
+/// secondary to the primary colour; the selected Restore button is an
+/// accent-tinted circle with an accent glyph (rgb 19,27,42 behind
+/// 59,107,203 in Dark).
+private struct PaneHeaderButton: View {
+    let command: PaneCommand
+    let symbol: String
+    let title: String
+    let shortcut: String?
+    let selected: Bool
+    let enabled: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .regular))
+                .frame(width: PaneHeaderMetrics.buttonSize, height: PaneHeaderMetrics.buttonSize)
+                .background(Circle().fill(selected ? Color.accentColor.opacity(0.16)
+                    : Color.primary.opacity(hovering && enabled ? 0.07 : 0)))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? Color.accentColor : (hovering && enabled ? Color.primary : Color.secondary))
+        .opacity(enabled ? 1 : 0.4)
+        .disabled(!enabled)
+        .onHover { hovering = $0 }
+        .paneTooltip(title, shortcut: shortcut)
+        .accessibilityLabel(Text(title))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// What a pane shows as its title, cwd and glyph.
+enum PaneTitle {
+    /// The program's title (OSC 0/2) when it set one, else the block's label.
+    static func title(_ block: KorePaneInfo?, fallback: String) -> String {
+        guard let block else { return fallback }
+        if block.isCustomLabel { return block.label }
+        if !block.title.isEmpty { return block.title }
+        return block.label.isEmpty ? fallback : block.label
+    }
+
+    /// The header's one string, as Rex shows it: "zsh ~/path", or the
+    /// custom label alone when the pane was renamed.
+    static func headerTitle(_ block: KorePaneInfo?, fallback: String) -> String {
+        if let block, block.isCustomLabel { return block.label }
+        let title = title(block, fallback: fallback)
+        guard let cwd = cwd(block), !title.contains(cwd) else { return title }
+        return "\(title) \(cwd)"
+    }
+
+    /// The cwd (OSC 7) with a home directory shortened to `~`, as Rex shows it.
+    static func cwd(_ block: KorePaneInfo?) -> String? {
+        guard var cwd = block?.cwd, !cwd.isEmpty else { return nil }
+        if let url = URL(string: cwd), url.scheme == "file" { cwd = url.path }
+        return abbreviate(cwd)
+    }
+
+    static func abbreviate(_ path: String) -> String {
+        if path == "/root" || path.hasPrefix("/root/") { return "~" + path.dropFirst(5) }
+        for prefix in ["/home/", "/Users/"] where path.hasPrefix(prefix) {
+            let rest = path.dropFirst(prefix.count)
+            guard let slash = rest.firstIndex(of: "/") else { return "~" }
+            return "~" + rest[slash...]
+        }
+        return path
+    }
+
+    /// SF Symbols stand in for Rex's program glyph set.
+    static func glyph(_ block: KorePaneInfo?) -> String {
+        // The program is the title's first word ("zsh ~", "vim notes.md").
+        let program = (block?.title.split(separator: " ").first.map(String.init) ?? "").lowercased()
+        switch program {
+        case let p where ["claude", "codex", "agy", "gemini", "opencode", "cursor", "pi"].contains(where: p.contains):
+            return "sparkles"
+        case let p where ["vim", "nvim", "nano", "emacs", "hx"].contains(p): return "pencil"
+        case let p where ["ssh", "mosh"].contains(p): return "network"
+        case let p where ["python", "python3", "node", "ruby", "irb"].contains(p): return "chevron.left.forwardslash.chevron.right"
+        case let p where ["top", "htop", "btop"].contains(p): return "gauge.with.dots.needle.33percent"
+        default: return "apple.terminal"
+        }
+    }
+}
+#endif

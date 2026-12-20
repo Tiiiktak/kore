@@ -7,6 +7,8 @@
 	objects = {
 		A1000004 /* KoreProtocol */ = {isa = PBXBuildFile; productRef = A3000001 /* KoreProtocol */; };
 		A1000005 /* KoreTerminalCore */ = {isa = PBXBuildFile; productRef = A3000010 /* KoreTerminalCore */; };
+		A1000006 /* KoreDesign */ = {isa = PBXBuildFile; productRef = A3000011 /* KoreDesign */; };
+		A1000007 /* KoreWorkbench */ = {isa = PBXBuildFile; productRef = A3000012 /* KoreWorkbench */; };
 
 /* Begin PBXFileReference section */
 		A2000001 /* KoreApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KoreApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -66,7 +68,7 @@
 				AA000001 /* App */,
 			);
 			name = KoreApp;
-			packageProductDependencies = ( A3000001 /* KoreProtocol */, A3000010 /* KoreTerminalCore */, );
+			packageProductDependencies = ( A3000001 /* KoreProtocol */, A3000010 /* KoreTerminalCore */, A3000011 /* KoreDesign */, A3000012 /* KoreWorkbench */, );
 			productName = KoreApp;
 			productReference = A2000001 /* KoreApp.app */;
 			productType = "com.apple.product-type.application";
@@ -108,7 +110,7 @@
 		A6000002 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = ( A1000004 /* KoreProtocol */, A1000005 /* KoreTerminalCore */, );
+			files = ( A1000004 /* KoreProtocol */, A1000005 /* KoreTerminalCore */, A1000006 /* KoreDesign */, A1000007 /* KoreWorkbench */, );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
@@ -142,6 +144,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				MARKETING_VERSION = 0.1.0;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Kore;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.kore.client;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -168,6 +171,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				MARKETING_VERSION = 0.1.0;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Kore;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.kore.client;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -219,6 +223,8 @@
 /* Begin XCSwiftPackageProductDependency section */
 		A3000001 /* KoreProtocol */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreProtocol; };
 		A3000010 /* KoreTerminalCore */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreTerminalCore; };
+		A3000011 /* KoreDesign */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreDesign; };
+		A3000012 /* KoreWorkbench */ = { isa = XCSwiftPackageProductDependency; package = A8000001; productName = KoreWorkbench; };
 /* End XCSwiftPackageProductDependency section */
 
 /* Begin XCLocalSwiftPackageReference section */
