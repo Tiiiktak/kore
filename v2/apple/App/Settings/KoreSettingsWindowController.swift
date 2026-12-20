@@ -7,7 +7,7 @@ import SwiftUI
 /// 9-tab category sidebar, live cross-tab search with match highlighting, Back/Forward
 /// navigation history, and KoreDesign Glass/Classic sidebar backdrop.
 @MainActor
-public final class KoreSettingsWindowController: NSWindowController {
+public final class KoreSettingsWindowController: NSWindowController, NSWindowDelegate {
     public static let shared = KoreSettingsWindowController()
 
     public let store: KoreSettingsStore
@@ -41,6 +41,11 @@ public final class KoreSettingsWindowController: NSWindowController {
         window.contentViewController = hosting
 
         super.init(window: window)
+        window.delegate = self
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        KoreSettingsModelBridge.shared.detach()
     }
 
     @available(*, unavailable)
@@ -50,6 +55,7 @@ public final class KoreSettingsWindowController: NSWindowController {
 
     /// Presents the Settings window, optionally navigating to a specific tab.
     public func show(tab: KoreSettingsTab? = nil) {
+        KoreSettingsModelBridge.shared.attachIfNeeded()
         if let tab {
             viewModel.selectTab(tab)
         }
@@ -61,6 +67,7 @@ public final class KoreSettingsWindowController: NSWindowController {
     /// Opens Settings directly to Shortcuts and begins recording a binding for `actionID`
     /// (wired from Command Palette's `⌘↩` Change Keybinding).
     public func showShortcutEditor(forAction actionID: String) {
+        KoreSettingsModelBridge.shared.attachIfNeeded()
         viewModel.selectTab(.shortcuts)
         viewModel.editingShortcutActionID = actionID
         viewModel.spotlightID = "shortcut.\(actionID)"

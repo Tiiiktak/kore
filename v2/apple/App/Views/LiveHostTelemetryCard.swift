@@ -6,7 +6,7 @@ import KoreProtocol
 // MARK: - Daemon `/api/v2/sysinfo` Models
 
 /// Single GPU telemetry row reported by `kore-daemon` (`nvidia-smi`).
-struct KoreGpuMetric: Codable, Sendable, Equatable, Identifiable {
+struct KoreTelemetryGpuMetric: Codable, Sendable, Equatable, Identifiable {
     let util: Int
     let memUsedMB: Int
     let memTotalMB: Int
@@ -36,7 +36,7 @@ struct KoreGpuMetric: Codable, Sendable, Equatable, Identifiable {
 /// Real per-node system telemetry decoded from `GET /api/v2/sysinfo`.
 /// Matches `v2/crates/kore-daemon/src/sysinfo.rs` (`NodeMetrics`) and gracefully
 /// accepts optional extended fields (`cpu_pct`, `uptime_s`, `os`, `arch`, `hostname`).
-struct KoreNodeSysinfo: Codable, Sendable, Equatable {
+struct KoreTelemetryNodeSysinfo: Codable, Sendable, Equatable {
     let load1: Double
     let load5: Double
     let load15: Double
@@ -46,7 +46,7 @@ struct KoreNodeSysinfo: Codable, Sendable, Equatable {
     let memUsedKBExplicit: UInt64?
     let diskUsedKB: UInt64
     let diskTotalKB: UInt64
-    let gpus: [KoreGpuMetric]
+    let gpus: [KoreTelemetryGpuMetric]
     let koreVersion: String?
     let cpuPctExplicit: Double?
     let uptimeSeconds: UInt64?
@@ -78,7 +78,7 @@ struct KoreNodeSysinfo: Codable, Sendable, Equatable {
         memUsedKBExplicit: UInt64? = nil,
         diskUsedKB: UInt64 = 0,
         diskTotalKB: UInt64 = 0,
-        gpus: [KoreGpuMetric] = [],
+        gpus: [KoreTelemetryGpuMetric] = [],
         koreVersion: String? = nil,
         cpuPctExplicit: Double? = nil,
         uptimeSeconds: UInt64? = nil,
@@ -115,7 +115,7 @@ struct KoreNodeSysinfo: Codable, Sendable, Equatable {
         memUsedKBExplicit = try? c.decode(UInt64.self, forKey: .memUsedKBExplicit)
         diskUsedKB = (try? c.decode(UInt64.self, forKey: .diskUsedKB)) ?? 0
         diskTotalKB = (try? c.decode(UInt64.self, forKey: .diskTotalKB)) ?? 0
-        gpus = (try? c.decode([KoreGpuMetric].self, forKey: .gpus)) ?? []
+        gpus = (try? c.decode([KoreTelemetryGpuMetric].self, forKey: .gpus)) ?? []
         koreVersion = try? c.decode(String.self, forKey: .koreVersion)
         cpuPctExplicit = try? c.decode(Double.self, forKey: .cpuPctExplicit)
         uptimeSeconds = try? c.decode(UInt64.self, forKey: .uptimeSeconds)
@@ -214,7 +214,7 @@ private struct KoreSysinfoEnvelope: Decodable {
     let ok: Bool?
     let at: UInt64?
     let selfIP: String?
-    let nodes: [String: KoreNodeSysinfo]?
+    let nodes: [String: KoreTelemetryNodeSysinfo]?
 
     enum CodingKeys: String, CodingKey {
         case ok, at, nodes
@@ -228,8 +228,8 @@ private struct KoreSysinfoEnvelope: Decodable {
 /// and clean lifecycle cancellation.
 @MainActor
 final class KoreSysinfoPoller: ObservableObject {
-    @Published private(set) var nodesByIP: [String: KoreNodeSysinfo] = [:]
-    @Published private(set) var primaryMetrics: KoreNodeSysinfo?
+    @Published private(set) var nodesByIP: [String: KoreTelemetryNodeSysinfo] = [:]
+    @Published private(set) var primaryMetrics: KoreTelemetryNodeSysinfo?
     @Published private(set) var lastUpdatedAt: Date?
     @Published private(set) var isPolling: Bool = false
     @Published private(set) var isLoading: Bool = false
@@ -284,7 +284,7 @@ final class KoreSysinfoPoller: ObservableObject {
         await fetchOnce(endpoint: endpoint)
     }
 
-    func metrics(forNodeIP ip: String?) -> KoreNodeSysinfo? {
+    func metrics(forNodeIP ip: String?) -> KoreTelemetryNodeSysinfo? {
         if let ip, !ip.isEmpty, let match = nodesByIP[ip] {
             return match
         }
@@ -296,8 +296,11 @@ final class KoreSysinfoPoller: ObservableObject {
         defer { isLoading = false }
 
         let session = endpoint.makeURLSession(configuration: .ephemeral)
+        let shouldInvalidate = endpoint.tlsPin != nil
         defer {
-            session.finishTasksAndInvalidate()
+            if shouldInvalidate {
+                session.finishTasksAndInvalidate()
+            }
         }
 
         let client = KoreHTTPClient(endpoint: endpoint, session: session)
@@ -315,7 +318,7 @@ final class KoreSysinfoPoller: ObservableObject {
                     ?? nodes.keys.first(where: { $0 == "127.0.0.1" })
                     ?? nodes.keys.sorted().first
                 primaryMetrics = primaryKey.flatMap { nodes[$0] }
-            } else if let flat = try? decoder.decode(KoreNodeSysinfo.self, from: data) {
+            } else if let flat = try? decoder.decode(KoreTelemetryNodeSysinfo.self, from: data) {
                 nodesByIP = ["local": flat]
                 primaryMetrics = flat
             }
@@ -359,7 +362,7 @@ struct LiveHostTelemetryCard: View {
     var isSelected: Bool = false
     var sessionCount: Int = 0
     var paneCount: Int = 0
-    var metrics: KoreNodeSysinfo? = nil
+    var metrics: KoreTelemetryNodeSysinfo? = nil
     var latencyMs: Int? = nil
     var isLoading: Bool = false
     var layoutMode: LayoutMode = .automatic
@@ -471,21 +474,24 @@ struct LiveHostTelemetryCard: View {
             }
 
             if let onNewTerminal {
-                KoreGlassContainer(spacing: 4) {
-                    Button(action: onNewTerminal) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(isCompact ? "终端" : "新建终端")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .padding(.horizontal, isCompact ? 9 : 11)
-                        .frame(height: 28)
+                Button(action: onNewTerminal) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(isCompact ? "终端" : "新建终端")
+                            .font(.system(size: 11.5, weight: .medium))
                     }
-                    .koreGlassButton(tint: Color(koreHex: 0xD77757), prominent: true)
-                    .disabled(!online)
-                    .accessibilityLabel("在 \(hostLabel) 新建终端")
+                    .foregroundStyle(theme.primaryText)
+                    .padding(.horizontal, isCompact ? 9 : 11)
+                    .frame(height: 27)
+                    .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                    .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .disabled(!online)
+                .opacity(online ? 1 : 0.45)
+                .accessibilityLabel("在 \(hostLabel) 新建终端")
             }
         }
     }
@@ -562,7 +568,7 @@ struct LiveHostTelemetryCard: View {
                         icon: "memorychip",
                         percent: m.memoryPercent,
                         detail: m.memTotalKB > 0
-                            ? "\(KoreNodeSysinfo.formatGigabytes(m.memUsedGB)) / \(KoreNodeSysinfo.formatGigabytes(m.memTotalGB))"
+                            ? "\(KoreTelemetryNodeSysinfo.formatGigabytes(m.memUsedGB)) / \(KoreTelemetryNodeSysinfo.formatGigabytes(m.memTotalGB))"
                             : "—",
                         tint: usageBarColor(m.memoryPercent, normal: Color(koreHex: 0x3B82F6))
                     )
@@ -571,7 +577,7 @@ struct LiveHostTelemetryCard: View {
                         icon: "internaldrive",
                         percent: m.diskPercent,
                         detail: m.diskTotalKB > 0
-                            ? "\(KoreNodeSysinfo.formatGigabytes(m.diskUsedGB)) / \(KoreNodeSysinfo.formatGigabytes(m.diskTotalGB))"
+                            ? "\(KoreTelemetryNodeSysinfo.formatGigabytes(m.diskUsedGB)) / \(KoreTelemetryNodeSysinfo.formatGigabytes(m.diskTotalGB))"
                             : "—",
                         tint: usageBarColor(m.diskPercent, normal: Color(koreHex: 0x8B5CF6))
                     )
@@ -581,7 +587,7 @@ struct LiveHostTelemetryCard: View {
                             icon: "sparkles.rectangle.stack",
                             percent: gpuAvg,
                             detail: [String(format: "%.0f%%", gpuAvg), m.gpuMemorySummary].compactMap { $0 }.joined(separator: " · "),
-                            tint: usageBarColor(gpuAvg, normal: Color(koreHex: 0xD77757))
+                            tint: usageBarColor(gpuAvg, normal: Color.accentColor)
                         )
                     }
                 }
@@ -604,7 +610,7 @@ struct LiveHostTelemetryCard: View {
                         percent: m.memoryPercent,
                         primaryValue: m.memTotalKB > 0 ? String(format: "%.0f%%", m.memoryPercent) : "—",
                         secondaryValue: m.memTotalKB > 0
-                            ? "\(KoreNodeSysinfo.formatGigabytes(m.memUsedGB)) / \(KoreNodeSysinfo.formatGigabytes(m.memTotalGB))"
+                            ? "\(KoreTelemetryNodeSysinfo.formatGigabytes(m.memUsedGB)) / \(KoreTelemetryNodeSysinfo.formatGigabytes(m.memTotalGB))"
                             : "等待采集",
                         tint: usageBarColor(m.memoryPercent, normal: Color(koreHex: 0x3B82F6))
                     )
@@ -614,7 +620,7 @@ struct LiveHostTelemetryCard: View {
                         percent: m.diskPercent,
                         primaryValue: m.diskTotalKB > 0 ? String(format: "%.0f%%", m.diskPercent) : "—",
                         secondaryValue: m.diskTotalKB > 0
-                            ? "\(KoreNodeSysinfo.formatGigabytes(m.diskUsedGB)) / \(KoreNodeSysinfo.formatGigabytes(m.diskTotalGB))"
+                            ? "\(KoreTelemetryNodeSysinfo.formatGigabytes(m.diskUsedGB)) / \(KoreTelemetryNodeSysinfo.formatGigabytes(m.diskTotalGB))"
                             : "等待采集",
                         tint: usageBarColor(m.diskPercent, normal: Color(koreHex: 0x8B5CF6))
                     )
@@ -625,7 +631,7 @@ struct LiveHostTelemetryCard: View {
                             percent: gpuAvg,
                             primaryValue: String(format: "%.0f%%", gpuAvg),
                             secondaryValue: m.gpuMemorySummary ?? "Active",
-                            tint: usageBarColor(gpuAvg, normal: Color(koreHex: 0xD77757))
+                            tint: usageBarColor(gpuAvg, normal: Color.accentColor)
                         )
                     }
                 }
@@ -817,7 +823,7 @@ struct LiveHostTelemetryCard: View {
         case "HTTPS": return Color(koreHex: 0x22C55E)
         case "SSH": return Color(koreHex: 0xA855F7)
         case "MOSH": return Color(koreHex: 0xF59E0B)
-        case "RELAY": return Color(koreHex: 0xD77757)
+        case "RELAY": return Color.accentColor
         case "UNIX": return Color(koreHex: 0x06B6D4)
         default: return Color(koreHex: 0x3B82F6)
         }

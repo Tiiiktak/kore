@@ -14,6 +14,7 @@ struct OverviewDashboardView: View {
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.shellTitlebarReserve) private var titlebarReserve
 
     enum StatusFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -134,7 +135,7 @@ struct OverviewDashboardView: View {
             let sCount = isActive ? model.sessions.count : (pooled?.sessions.count ?? 0)
             let pCount = isActive ? model.allPaneIDs.count : (pooled?.views.values.flatMap { $0.windows.flatMap(\.blockIDs) }.count ?? 0)
             return HostSummary(
-                id: profile.hostID ?? profile.id,
+                id: profile.id,
                 profileID: profile.id,
                 label: profile.label,
                 transport: transportBadge(for: profile.primaryEndpoint ?? ""),
@@ -214,7 +215,7 @@ struct OverviewDashboardView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.top, shell.sidebarVisible ? 16 : 48)
+            .padding(.top, titlebarReserve > 0 ? 48 : 16)
             .padding(.bottom, 24)
             .frame(maxWidth: 1280, alignment: .leading)
             .frame(maxWidth: .infinity)

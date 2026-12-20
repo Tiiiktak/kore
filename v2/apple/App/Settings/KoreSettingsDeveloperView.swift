@@ -9,6 +9,7 @@ import KoreTerminalCore
 
 struct KoreSettingsDeveloperView: View {
     @ObservedObject private var actions = WorkspaceActions.shared
+    @ObservedObject private var modelBridge = KoreSettingsModelBridge.shared
     let highlightQuery: String
     let spotlightID: String?
 

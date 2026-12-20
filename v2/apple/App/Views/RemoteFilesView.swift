@@ -363,6 +363,8 @@ struct RemoteFilesView: View {
     @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #elseif os(macOS)
+    @Environment(\.shellTitlebarReserve) private var titlebarReserve
     #endif
 
     var nodeIP: String = ""
@@ -372,7 +374,7 @@ struct RemoteFilesView: View {
     var onClose: (() -> Void)? = nil
 
     @State private var client: KoreRemoteFSClient?
-    @State private var clientBaseURL: URL?
+    @State private var clientKey: String?
 
     @State private var roots: [KoreRemoteFSRoot] = []
     @State private var currentPath: String = "~"
@@ -392,6 +394,7 @@ struct RemoteFilesView: View {
     @State private var loadingFile = false
     @State private var previewError: String?
     @State private var imageData: Data?
+    @State private var previewImage: Image?
     @State private var imageZoom: CGFloat = 1.0
     @State private var isEditing = false
     @State private var draftContent = ""
@@ -472,9 +475,14 @@ struct RemoteFilesView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
+                #if os(macOS)
+                let topPad: CGFloat = titlebarReserve > 0 ? 40 : 10
+                #else
+                let topPad: CGFloat = 10
+                #endif
                 topGlassToolbar
                     .padding(.horizontal, 12)
-                    .padding(.top, 10)
+                    .padding(.top, topPad)
                     .padding(.bottom, 8)
 
                 if let uploadStatus {
@@ -524,10 +532,26 @@ struct RemoteFilesView: View {
             currentPath = initialPath.isEmpty ? "~" : initialPath
             bootstrapClientAndLoad()
         }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
+            toastTask?.cancel()
+            toastTask = nil
+        }
         .onChange(of: model.connected) { _, connected in
             if connected {
                 bootstrapClientAndLoad()
             }
+        }
+        .onChange(of: model.activeHostID) { _, _ in
+            client = nil
+            clientKey = nil
+            selectedPath = nil
+            preview = nil
+            imageData = nil
+            previewImage = nil
+            currentPath = initialPath.isEmpty ? "~" : initialPath
+            bootstrapClientAndLoad()
         }
         .onChange(of: searchQuery) { _, newValue in
             scheduleRemoteSearch(newValue)
@@ -610,250 +634,248 @@ struct RemoteFilesView: View {
 
     private var topGlassToolbar: some View {
         VStack(spacing: 8) {
-            KoreGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    if isCompactLayout && compactShowingPreview {
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                compactShowingPreview = false
+            HStack(spacing: 8) {
+                if isCompactLayout && compactShowingPreview {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            compactShowingPreview = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("文件列表")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(theme.primaryText)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    // Up directory button
+                    Button {
+                        Task { await loadDirectory(parentPath) }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .help("返回上级目录")
+
+                    // Roots menu if multiple roots available
+                    if !roots.isEmpty {
+                        Menu {
+                            ForEach(roots) { root in
+                                Button {
+                                    Task { await loadDirectory(root.path) }
+                                } label: {
+                                    Label(root.label, systemImage: root.label == "~" ? "house" : "folder")
+                                }
                             }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text("文件列表")
-                                    .font(.system(size: 12.5, weight: .medium))
+                                Image(systemName: "folder.badge.gearshape")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                if !isCompactLayout {
+                                    Text("根目录")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
                             }
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
+                            .foregroundStyle(theme.primaryText)
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .menuStyle(.borderlessButton)
+                    }
+                }
+
+                // Calm Inset Interactive Breadcrumb Bar
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        if !breadcrumbs.contains(where: { $0.name == "~" }) {
+                            Button {
+                                Task { await loadDirectory("/") }
+                            } label: {
+                                Text("/")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(theme.secondaryText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
+                            if idx > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(theme.tertiaryText)
+                            }
+                            let isLast = idx == breadcrumbs.count - 1
+                            Button {
+                                Task { await loadDirectory(crumb.path) }
+                            } label: {
+                                Text(crumb.name)
+                                    .font(.system(size: 12, weight: isLast ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(isLast ? theme.primaryText : theme.secondaryText)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        isLast ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12) : Color.clear,
+                                        in: Capsule()
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .frame(height: 30)
+                .frame(maxWidth: .infinity)
+                .background(ShellColors.fieldSurface(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+                )
+
+                if !isCompactLayout {
+                    searchCapsule
+                        .frame(width: 200)
+                }
+
+                // Calm Finder-style Action Cluster
+                HStack(spacing: 5) {
+                    Button {
+                        showHidden.toggle()
+                        Task { await loadDirectory(currentPath, hidden: showHidden) }
+                    } label: {
+                        Image(systemName: showHidden ? "eye.fill" : "eye.slash")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 28, height: 28)
+                            .background(
+                                Circle().fill(showHidden ? Color.accentColor.opacity(0.16) : ShellColors.chromeControl(colorScheme))
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(showHidden ? Color.accentColor : theme.secondaryText)
+                    .help(showHidden ? "隐藏点文件" : "显示隐藏文件")
+
+                    Button {
+                        Task { await loadDirectory(currentPath) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .rotationEffect(.degrees(loadingDir ? 360 : 0))
+                            .animation(
+                                loadingDir ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default,
+                                value: loadingDir
+                            )
+                            .frame(width: 28, height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .help("刷新目录")
+
+                    Button {
+                        newFolderName = ""
+                        showMkdirPopover = true
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .help("新建文件夹")
+                    .popover(isPresented: $showMkdirPopover, arrowEdge: .bottom) {
+                        mkdirPopoverContent
+                    }
+
+                    Button {
+                        triggerUploadPicker()
+                    } label: {
+                        Image(systemName: "arrow.up.doc")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .help("上传文件到当前目录")
+
+                    if let onOpenTerminalAtPath {
+                        Button {
+                            onOpenTerminalAtPath(currentPath)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "terminal.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                if !isCompactLayout {
+                                    Text("在此打开终端")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                            }
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, isCompactLayout ? 10 : 12)
+                            .frame(height: 28)
+                            .background(Color.accentColor, in: Capsule())
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Capsule())
-                    } else {
-                        // Up directory button
-                        Button {
-                            Task { await loadDirectory(parentPath) }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 32, height: 32)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Circle())
-                        .help("返回上级目录")
-
-                        // Roots menu if multiple roots available
-                        if !roots.isEmpty {
-                            Menu {
-                                ForEach(roots) { root in
-                                    Button {
-                                        Task { await loadDirectory(root.path) }
-                                    } label: {
-                                        Label(root.label, systemImage: root.label == "~" ? "house" : "folder")
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "folder.badge.gearshape")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                    if !isCompactLayout {
-                                        Text("根目录")
-                                            .font(.system(size: 12, weight: .medium))
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(height: 32)
-                                .contentShape(Capsule())
-                            }
-                            .menuStyle(.borderlessButton)
-                            .foregroundStyle(theme.primaryText)
-                            .koreGlassSurface(.interactive(), in: Capsule())
-                        }
+                        .help("在 \(currentPath) 打开新终端")
                     }
 
-                    // Interactive Breadcrumb Pills Capsule
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 3) {
-                            if !breadcrumbs.contains(where: { $0.name == "~" }) {
-                                Button {
-                                    Task { await loadDirectory("/") }
-                                } label: {
-                                    Text("/")
-                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(theme.secondaryText)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 4)
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            ForEach(Array(breadcrumbs.enumerated()), id: \.offset) { idx, crumb in
-                                if idx > 0 {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(theme.tertiaryText)
-                                }
-                                let isLast = idx == breadcrumbs.count - 1
-                                Button {
-                                    Task { await loadDirectory(crumb.path) }
-                                } label: {
-                                    Text(crumb.name)
-                                        .font(.system(size: 12, weight: isLast ? .semibold : .regular, design: .monospaced))
-                                        .foregroundStyle(isLast ? theme.primaryText : theme.secondaryText)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 4)
-                                        .background(
-                                            isLast ? theme.accent.opacity(0.14) : Color.clear,
-                                            in: Capsule()
-                                        )
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                    }
-                    .frame(height: 32)
-                    .frame(maxWidth: .infinity)
-                    .koreGlassSurface(.regular, in: Capsule())
-
-                    if !isCompactLayout {
-                        // Search Capsule inline on wide screens
-                        searchCapsule
-                            .frame(width: 200)
-                    }
-
-                    // Action Pills
-                    HStack(spacing: 6) {
-                        Button {
-                            showHidden.toggle()
-                            Task { await loadDirectory(currentPath, hidden: showHidden) }
-                        } label: {
-                            Image(systemName: showHidden ? "eye.fill" : "eye.slash")
-                                .font(.system(size: 12, weight: .medium))
-                                .frame(width: 32, height: 32)
+                    if let onClose {
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .frame(width: 28, height: 28)
+                                .background(ShellColors.chromeControl(colorScheme), in: Circle())
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(showHidden ? theme.accent : theme.secondaryText)
-                        .koreGlassSurface(
-                            showHidden ? .tinted(theme.accent.opacity(0.18), interactive: true) : .interactive(),
-                            in: Circle()
-                        )
-                        .help(showHidden ? "隐藏点文件" : "显示隐藏文件")
-
-                        Button {
-                            Task { await loadDirectory(currentPath) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 12, weight: .semibold))
-                                .rotationEffect(.degrees(loadingDir ? 360 : 0))
-                                .animation(
-                                    loadingDir ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default,
-                                    value: loadingDir
-                                )
-                                .frame(width: 32, height: 32)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Circle())
-                        .help("刷新目录")
-
-                        Button {
-                            newFolderName = ""
-                            showMkdirPopover = true
-                        } label: {
-                            Image(systemName: "folder.badge.plus")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 32, height: 32)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Circle())
-                        .help("新建文件夹")
-                        .popover(isPresented: $showMkdirPopover, arrowEdge: .bottom) {
-                            mkdirPopoverContent
-                        }
-
-                        Button {
-                            triggerUploadPicker()
-                        } label: {
-                            Image(systemName: "arrow.up.doc")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 32, height: 32)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Circle())
-                        .help("上传文件到当前目录")
-
-                        if let onOpenTerminalAtPath {
-                            Button {
-                                onOpenTerminalAtPath(currentPath)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "terminal.fill")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                    if !isCompactLayout {
-                                        Text("在此打开终端")
-                                            .font(.system(size: 12, weight: .semibold))
-                                    }
-                                }
-                                .padding(.horizontal, isCompactLayout ? 10 : 12)
-                                .frame(height: 32)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.white)
-                            .koreGlassSurface(.tinted(theme.accent.opacity(0.88), interactive: true), in: Capsule())
-                            .help("在 \(currentPath) 打开新终端")
-                        }
-
-                        if let onClose {
-                            Button(action: onClose) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .frame(width: 32, height: 32)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.secondaryText)
-                            .koreGlassSurface(.interactive(), in: Circle())
-                            .help("关闭文件浏览器")
-                        }
+                        .foregroundStyle(theme.secondaryText)
+                        .help("关闭文件浏览器")
                     }
                 }
             }
 
             if isCompactLayout && !compactShowingPreview {
-                KoreGlassContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        searchCapsule
-                        if let onOpenTerminalAtPath {
-                            Button {
-                                onOpenTerminalAtPath(currentPath)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "terminal.fill")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text("在此打开终端")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(height: 32)
-                                .contentShape(Capsule())
+                HStack(spacing: 8) {
+                    searchCapsule
+                    if let onOpenTerminalAtPath {
+                        Button {
+                            onOpenTerminalAtPath(currentPath)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "terminal.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("在此打开终端")
+                                    .font(.system(size: 11.5, weight: .semibold))
                             }
-                            .buttonStyle(.plain)
                             .foregroundStyle(Color.white)
-                            .koreGlassSurface(.tinted(theme.accent.opacity(0.88), interactive: true), in: Capsule())
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(Color.accentColor, in: Capsule())
+                            .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -885,8 +907,12 @@ struct RemoteFilesView: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 32)
-        .koreGlassSurface(.regular, in: Capsule())
+        .frame(height: 30)
+        .background(ShellColors.fieldSurface(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+        )
     }
 
     private var mkdirPopoverContent: some View {
@@ -1367,128 +1393,127 @@ struct RemoteFilesView: View {
 
             Spacer(minLength: 4)
 
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    // Markdown preview toggle
-                    if file.isMarkdown && !isEditing {
+            HStack(spacing: 6) {
+                // Markdown preview toggle
+                if file.isMarkdown && !isEditing {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            markdownRendered.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: markdownRendered ? "chevron.left.forwardslash.chevron.right" : "doc.richtext")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(markdownRendered ? "源码" : "渲染")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(theme.primaryText)
+                        .padding(.horizontal, 9)
+                        .frame(height: 26)
+                        .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Edit / Save (⌘S) controls for non-binary, non-truncated text files
+                if !file.binary && !file.isImage && !file.truncated {
+                    if isEditing {
                         Button {
-                            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                                markdownRendered.toggle()
-                            }
+                            isEditing = false
+                            draftContent = file.content
+                        } label: {
+                            Text("取消")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(theme.secondaryText)
+                                .padding(.horizontal, 9)
+                                .frame(height: 26)
+                                .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Task { await saveEditedFile() }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: markdownRendered ? "chevron.left.forwardslash.chevron.right" : "doc.richtext")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(markdownRendered ? "源码" : "渲染")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                if savingFile {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                }
+                                Text("保存")
+                                    .font(.system(size: 11.5, weight: .semibold))
                             }
-                            .padding(.horizontal, 9)
-                            .frame(height: 27)
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(Color.accentColor, in: Capsule())
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Capsule())
-                    }
-
-                    // Edit / Save (⌘S) controls for non-binary, non-truncated text files
-                    if !file.binary && !file.isImage && !file.truncated {
-                        if isEditing {
-                            Button {
-                                isEditing = false
-                                draftContent = file.content
-                            } label: {
-                                Text("取消")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .padding(.horizontal, 9)
-                                    .frame(height: 27)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.secondaryText)
-                            .koreGlassSurface(.interactive(), in: Capsule())
-
-                            Button {
-                                Task { await saveEditedFile() }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if savingFile {
-                                        ProgressView().controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .bold))
-                                    }
-                                    Text("保存")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(height: 27)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Color.white)
-                            .koreGlassSurface(.tinted(theme.accent.opacity(0.9), interactive: true), in: Capsule())
-                            .disabled(savingFile || !isDirty)
-                            .keyboardShortcut("s", modifiers: .command)
-                        } else {
-                            Button {
-                                draftContent = file.content
-                                isEditing = true
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "pencil")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text("编辑")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .padding(.horizontal, 9)
-                                .frame(height: 27)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.primaryText)
-                            .koreGlassSurface(.interactive(), in: Capsule())
-                        }
-                    }
-
-                    // Copy Content
-                    if !file.binary && !file.isImage {
+                        .opacity((savingFile || !isDirty) ? 0.45 : 1)
+                        .disabled(savingFile || !isDirty)
+                        .keyboardShortcut("s", modifiers: .command)
+                    } else {
                         Button {
-                            Self.copyToPasteboard(isEditing ? draftContent : file.content)
-                            showToast("已复制文件内容")
+                            draftContent = file.content
+                            isEditing = true
                         } label: {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .frame(width: 27, height: 27)
-                                .contentShape(Circle())
+                            HStack(spacing: 4) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("编辑")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(theme.primaryText)
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Circle())
-                        .help("复制文件内容")
                     }
+                }
 
-                    // Download
+                // Copy Content
+                if !file.binary && !file.isImage {
                     Button {
-                        Task { await downloadAndSaveFile(path: file.path) }
+                        Self.copyToPasteboard(isEditing ? draftContent : file.content)
+                        showToast("已复制文件内容")
                     } label: {
-                        Group {
-                            if downloadingFile {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "arrow.down.circle")
-                                    .font(.system(size: 12, weight: .semibold))
-                            }
-                        }
-                        .frame(width: 27, height: 27)
-                        .contentShape(Circle())
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .frame(width: 26, height: 26)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primaryText)
-                    .koreGlassSurface(.interactive(), in: Circle())
-                    .disabled(downloadingFile)
-                    .help("下载文件")
+                    .help("复制文件内容")
                 }
+
+                // Download
+                Button {
+                    Task { await downloadAndSaveFile(path: file.path) }
+                } label: {
+                    Group {
+                        if downloadingFile {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    .frame(width: 26, height: 26)
+                    .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.primaryText)
+                .disabled(downloadingFile)
+                .help("下载文件")
             }
         }
         .padding(.horizontal, 12)
@@ -1523,12 +1548,12 @@ struct RemoteFilesView: View {
                 } label: {
                     Label("下载文件", systemImage: "arrow.down.circle.fill")
                         .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
+                        .background(Color.accentColor, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.white)
-                .koreGlassSurface(.tinted(theme.accent.opacity(0.9), interactive: true), in: Capsule())
             }
             .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1590,7 +1615,7 @@ struct RemoteFilesView: View {
             ZStack {
                 if file.isSVG, let data = imageData, let svgText = String(data: data, encoding: .utf8) {
                     RemoteSVGPreviewWebView(svgMarkup: svgText)
-                } else if let data = imageData, let swiftUIImage = Self.makePlatformImage(from: data) {
+                } else if let swiftUIImage = previewImage {
                     ScrollView([.horizontal, .vertical]) {
                         swiftUIImage
                             .resizable()
@@ -1622,54 +1647,53 @@ struct RemoteFilesView: View {
             )
 
             if !file.isSVG {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Spacer()
-                    KoreGlassContainer(spacing: 6) {
-                        HStack(spacing: 6) {
-                            Button {
-                                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
-                                    imageZoom = max(0.25, imageZoom - 0.25)
-                                }
-                            } label: {
-                                Image(systemName: "minus.magnifyingglass")
-                                    .font(.system(size: 12))
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Circle())
+                    HStack(spacing: 4) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                imageZoom = max(0.25, imageZoom - 0.25)
                             }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.primaryText)
-                            .koreGlassSurface(.interactive(), in: Circle())
-
-                            Button {
-                                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
-                                    imageZoom = 1.0
-                                }
-                            } label: {
-                                Text("\(Int(round(imageZoom * 100)))%")
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 28)
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.primaryText)
-                            .koreGlassSurface(.interactive(), in: Capsule())
-
-                            Button {
-                                withAnimation(.spring(response: 0.2, dampingFraction: 0.85)) {
-                                    imageZoom = min(6.0, imageZoom + 0.25)
-                                }
-                            } label: {
-                                Image(systemName: "plus.magnifyingglass")
-                                    .font(.system(size: 12))
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(theme.primaryText)
-                            .koreGlassSurface(.interactive(), in: Circle())
+                        } label: {
+                            Image(systemName: "minus.magnifyingglass")
+                                .font(.system(size: 12))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Circle())
                         }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.primaryText)
+
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                imageZoom = 1.0
+                            }
+                        } label: {
+                            Text("\(Int(round(imageZoom * 100)))%")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 8)
+                                .frame(height: 26)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.primaryText)
+
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                imageZoom = min(6.0, imageZoom + 0.25)
+                            }
+                        } label: {
+                            Image(systemName: "plus.magnifyingglass")
+                                .font(.system(size: 12))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.primaryText)
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                    .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
                     Spacer()
                 }
                 .padding(.vertical, 8)
@@ -1680,33 +1704,32 @@ struct RemoteFilesView: View {
     // MARK: - Actions & Networking
 
     private func resolveClient() -> KoreRemoteFSClient? {
+        let resolvedEndpoint: KoreEndpoint?
         if let endpoint = model.activeEndpoint {
-            if let client, clientBaseURL == endpoint.baseURL {
-                return client
+            resolvedEndpoint = endpoint
+        } else {
+            let trimmedAddr = model.address.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAddr.isEmpty,
+               let url = URL(string: trimmedAddr.contains("://") ? trimmedAddr : "http://\(trimmedAddr)") {
+                resolvedEndpoint = try? KoreEndpoint(
+                    baseURL: url,
+                    token: model.token,
+                    tlsPin: model.tlsPin,
+                    relayHostID: model.relayHostID
+                )
+            } else {
+                resolvedEndpoint = nil
             }
-            let created = KoreRemoteFSClient(endpoint: endpoint)
-            client = created
-            clientBaseURL = endpoint.baseURL
-            return created
         }
-        let trimmedAddr = model.address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAddr.isEmpty,
-           let url = URL(string: trimmedAddr.contains("://") ? trimmedAddr : "http://\(trimmedAddr)"),
-           let endpoint = try? KoreEndpoint(
-               baseURL: url,
-               token: model.token,
-               tlsPin: model.tlsPin,
-               relayHostID: model.relayHostID
-           ) {
-            if let client, clientBaseURL == endpoint.baseURL {
-                return client
-            }
-            let created = KoreRemoteFSClient(endpoint: endpoint)
-            client = created
-            clientBaseURL = endpoint.baseURL
-            return created
+        guard let endpoint = resolvedEndpoint else { return nil }
+        let key = "\(model.activeHostID ?? "")|\(endpoint.baseURL.absoluteString)|\(endpoint.relayHostID ?? "")|\(endpoint.tlsPin?.canonical ?? "")|\(model.token.hashValue)"
+        if let client, clientKey == key {
+            return client
         }
-        return nil
+        let created = KoreRemoteFSClient(endpoint: endpoint)
+        client = created
+        clientKey = key
+        return created
     }
 
     private func bootstrapClientAndLoad() {
@@ -1785,6 +1808,7 @@ struct RemoteFilesView: View {
         previewError = nil
         isEditing = false
         imageData = nil
+        previewImage = nil
         imageZoom = 1.0
         #if os(iOS)
         if isCompactLayout {
@@ -1793,9 +1817,14 @@ struct RemoteFilesView: View {
             }
         }
         #endif
-        defer { loadingFile = false }
+        defer {
+            if selectedPath == filePath {
+                loadingFile = false
+            }
+        }
         do {
             let loaded = try await fs.readFile(path: filePath, nodeIP: nodeIP)
+            guard selectedPath == filePath else { return }
             preview = loaded
             draftContent = loaded.content
             if loaded.isImage {
@@ -1803,10 +1832,13 @@ struct RemoteFilesView: View {
                     imageData = loaded.content.data(using: .utf8)
                 } else {
                     let raw = try await fs.readBinaryFile(path: filePath, nodeIP: nodeIP, maxBytes: 16 * 1024 * 1024)
+                    guard selectedPath == filePath else { return }
                     imageData = raw
+                    previewImage = Self.makePlatformImage(from: raw)
                 }
             }
         } catch {
+            guard selectedPath == filePath else { return }
             preview = nil
             previewError = error.localizedDescription
             showToast(error.localizedDescription, isError: true)
@@ -1900,9 +1932,11 @@ struct RemoteFilesView: View {
         defer { uploadStatus = nil }
         do {
             for (index, url) in urls.enumerated() {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let data = try Data(contentsOf: url)
+                let data = try await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    return try Data(contentsOf: url)
+                }.value
                 let filename = url.lastPathComponent
                 let remotePath = Self.joinPath(currentPath, filename)
                 uploadStatus = "正在上传 \(filename) (\(index + 1)/\(urls.count))…"
@@ -1932,7 +1966,9 @@ struct RemoteFilesView: View {
             panel.nameFieldStringValue = fileName.isEmpty ? "download" : fileName
             panel.canCreateDirectories = true
             if panel.runModal() == .OK, let destination = panel.url {
-                try data.write(to: destination, options: .atomic)
+                try await Task.detached(priority: .userInitiated) {
+                    try data.write(to: destination, options: .atomic)
+                }.value
                 showToast("已下载到 \(destination.lastPathComponent)")
             }
             #else
@@ -1992,6 +2028,12 @@ struct RemoteFilesView: View {
         ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .file)
     }
 
+    private static let isoDayFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt
+    }()
+
     private static func formatRelativeTime(_ unixSeconds: UInt64) -> String {
         guard unixSeconds > 0 else { return "" }
         let now = Date().timeIntervalSince1970
@@ -2001,9 +2043,7 @@ struct RemoteFilesView: View {
         if diff < 86400 { return "\(diff / 3600) 小时前" }
         if diff < 86400 * 30 { return "\(diff / 86400) 天前" }
         let date = Date(timeIntervalSince1970: Double(unixSeconds))
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt.string(from: date)
+        return isoDayFormatter.string(from: date)
     }
 
     private struct FileIconStyle {
@@ -2016,7 +2056,7 @@ struct RemoteFilesView: View {
         if kind == "dir" {
             return FileIconStyle(
                 symbol: "folder.fill",
-                color: Color(red: 215 / 255, green: 119 / 255, blue: 87 / 255),
+                color: Color.accentColor,
                 badge: nil
             )
         }
@@ -2217,43 +2257,64 @@ private struct RemoteMarkdownRendererView: View {
 // MARK: - Lightweight SVG Renderer via WKWebView
 
 #if canImport(WebKit)
+private enum RemoteSVGPreviewSupport {
+    static func makeSandboxedWebView() -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        return WKWebView(frame: .zero, configuration: config)
+    }
+
+    static func wrappedHTML(for svgMarkup: String) -> String {
+        """
+        <!doctype html><html><head>
+        <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>html,body{margin:0;padding:16px;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;}svg{max-width:100%;max-height:100%;}</style>
+        </head><body>\(svgMarkup)</body></html>
+        """
+    }
+
+    final class Coordinator {
+        var lastMarkup: String?
+    }
+}
+
 #if os(macOS)
 private struct RemoteSVGPreviewWebView: NSViewRepresentable {
     let svgMarkup: String
 
+    func makeCoordinator() -> RemoteSVGPreviewSupport.Coordinator { .init() }
+
     func makeNSView(context: Context) -> WKWebView {
-        let web = WKWebView()
+        let web = RemoteSVGPreviewSupport.makeSandboxedWebView()
         web.setValue(false, forKey: "drawsBackground")
         return web
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        let html = """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>html,body{margin:0;padding:16px;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;}svg{max-width:100%;max-height:100%;}</style>
-        </head><body>\(svgMarkup)</body></html>
-        """
-        webView.loadHTMLString(html, baseURL: nil)
+        guard context.coordinator.lastMarkup != svgMarkup else { return }
+        context.coordinator.lastMarkup = svgMarkup
+        webView.loadHTMLString(RemoteSVGPreviewSupport.wrappedHTML(for: svgMarkup), baseURL: nil)
     }
 }
 #elseif os(iOS)
 private struct RemoteSVGPreviewWebView: UIViewRepresentable {
     let svgMarkup: String
 
+    func makeCoordinator() -> RemoteSVGPreviewSupport.Coordinator { .init() }
+
     func makeUIView(context: Context) -> WKWebView {
-        let web = WKWebView()
+        let web = RemoteSVGPreviewSupport.makeSandboxedWebView()
         web.isOpaque = false
         web.backgroundColor = .clear
         return web
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        let html = """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>html,body{margin:0;padding:16px;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;}svg{max-width:100%;max-height:100%;}</style>
-        </head><body>\(svgMarkup)</body></html>
-        """
-        webView.loadHTMLString(html, baseURL: nil)
+        guard context.coordinator.lastMarkup != svgMarkup else { return }
+        context.coordinator.lastMarkup = svgMarkup
+        webView.loadHTMLString(RemoteSVGPreviewSupport.wrappedHTML(for: svgMarkup), baseURL: nil)
     }
 }
 #endif

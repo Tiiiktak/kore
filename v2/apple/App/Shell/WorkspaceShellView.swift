@@ -213,13 +213,13 @@ struct WorkspaceShellView: View {
             if toolbarLayout == "above" || toolbarLayout == "below" {
                 VStack(spacing: 0) {
                     if toolbarLayout == "above", effectiveSidebarVisible {
-                        HorizontalTabStrip()
+                        HorizontalTabStrip(isTop: true)
                     }
                     content
                         .padding(ShellMetrics.cardInset)
                         .environment(\.shellTitlebarReserve, (toolbarLayout == "above" && effectiveSidebarVisible) ? 0 : ShellTitlebarReserve.hiddenSidebar)
                     if toolbarLayout == "below", effectiveSidebarVisible {
-                        HorizontalTabStrip()
+                        HorizontalTabStrip(isTop: false)
                     }
                 }
             } else {
@@ -228,7 +228,7 @@ struct WorkspaceShellView: View {
                         ShellSidebar()
                             .environment(\.koreInsideGlassSurface, true)
                             .frame(width: shell.sidebarWidth)
-                            .overlay(alignment: .trailing) { SidebarResizeHandle(width: $shell.sidebarWidth) }
+                            .overlay(alignment: .trailing) { SidebarResizeHandle(width: $shell.sidebarWidth, isRightDocked: false) }
                             .transition(.move(edge: .leading))
                     }
                     content
@@ -240,7 +240,7 @@ struct WorkspaceShellView: View {
                         ShellSidebar()
                             .environment(\.koreInsideGlassSurface, true)
                             .frame(width: shell.sidebarWidth)
-                            .overlay(alignment: .leading) { SidebarResizeHandle(width: $shell.sidebarWidth) }
+                            .overlay(alignment: .leading) { SidebarResizeHandle(width: $shell.sidebarWidth, isRightDocked: true) }
                             .transition(.move(edge: .trailing))
                     }
                 }
@@ -265,7 +265,7 @@ struct WorkspaceShellView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
             }
         }
-        .background(WindowBackdrop().ignoresSafeArea())
+        .background(WindowBackdrop(toolbarLayout: toolbarLayout, sidebarShown: effectiveSidebarVisible).ignoresSafeArea())
         .ignoresSafeArea(.container, edges: .top)
         .animation(KoreAnimationStyle.snappy.animation(reduceMotion: reduceMotion), value: effectiveSidebarVisible)
         .background(WorkspaceWindowChrome { window in
@@ -492,9 +492,10 @@ extension EnvironmentValues {
     }
 }
 
-/// Drag the sidebar's trailing edge to resize it (`SidebarResizeHandle`).
+/// Drag the sidebar's inner edge to resize it (`SidebarResizeHandle`).
 private struct SidebarResizeHandle: View {
     @Binding var width: CGFloat
+    var isRightDocked: Bool = false
     @State private var start: CGFloat?
     @State private var hovering = false
 
@@ -507,11 +508,18 @@ private struct SidebarResizeHandle: View {
                 hovering = inside
                 if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
             }
+            .onDisappear {
+                if hovering {
+                    NSCursor.pop()
+                    hovering = false
+                }
+            }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     let base = start ?? width
                     if start == nil { start = width }
-                    width = min(max(base + value.translation.width, ShellMetrics.sidebarMinWidth), ShellMetrics.sidebarMaxWidth)
+                    let delta = isRightDocked ? -value.translation.width : value.translation.width
+                    width = min(max(base + delta, ShellMetrics.sidebarMinWidth), ShellMetrics.sidebarMaxWidth)
                 }
                 .onEnded { _ in start = nil })
             .onTapGesture(count: 2) {
@@ -520,7 +528,7 @@ private struct SidebarResizeHandle: View {
                 }
             }
             .help("拖拽调整宽度 · 双击还原")
-            .offset(x: 3)
+            .offset(x: isRightDocked ? -3 : 3)
     }
 }
 
@@ -671,22 +679,31 @@ struct UndoCloseFloatingBanner: View {
     }
 }
 
-/// Horizontal tab strip shown at the top of the window when
-/// `interface.toolbar.layout == "above"`.
+/// Horizontal tab strip shown at the top or bottom of the window when
+/// `interface.toolbar.layout == "above"` or `"below"`.
 private struct HorizontalTabStrip: View {
     @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
     @Environment(\.koreAppearanceStyle) private var style
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let isTop: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            Color.clear.frame(width: 120, height: 1)
+            if isTop {
+                Color.clear.frame(width: 82, height: 1)
+            } else {
+                Color.clear.frame(width: 8, height: 1)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     ForEach(model.tabOrder, id: \.self) { tab in
-                        let selected = model.selectedTab == tab
+                        let selected = model.selectedTab == tab && shell.mainView == .workspace
                         let title = model.window(tab).map { SidebarText.tabTitle($0, in: model) } ?? tab.windowID
-                        Button { model.select(tab: tab) } label: {
+                        Button {
+                            model.select(tab: tab)
+                            shell.mainView = .workspace
+                        } label: {
                             HStack(spacing: 5) {
                                 Text(title)
                                     .font(.system(size: 12, weight: selected ? .semibold : .regular))
@@ -703,11 +720,25 @@ private struct HorizontalTabStrip: View {
                     }
                 }
             }
-            Button { WorkspaceActions.shared.perform("client.tab.new") } label: {
+            Button {
+                shell.newTerminalDefaultCwd = nil
+                shell.showNewTerminalPopover.toggle()
+            } label: {
                 Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(!model.connected)
+            .help("新建终端 / 启动 Agent")
+            .popover(isPresented: $shell.showNewTerminalPopover, arrowEdge: isTop ? .bottom : .top) {
+                NewTerminalPopoverView(defaultCwd: shell.newTerminalDefaultCwd) {
+                    shell.showNewTerminalPopover = false
+                }
+                .environment(\.koreInsideGlassSurface, true)
+                .environmentObject(model)
+                .environmentObject(shell)
+            }
             .padding(.trailing, 12)
         }
         .frame(height: SidebarMetrics.topRowHeight)

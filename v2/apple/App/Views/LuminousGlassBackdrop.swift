@@ -42,7 +42,7 @@ struct LuminousGlassBackdrop: View {
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .modifier(SafeAreaExtensionModifier(enabled: ignoresSafeArea))
+        .ignoresSafeArea(ignoresSafeArea ? .all : [])
     }
 
     // MARK: - Classic / Reduce Transparency Canvas
@@ -132,18 +132,6 @@ struct LuminousGlassBackdrop: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
-        }
-    }
-}
-
-private struct SafeAreaExtensionModifier: ViewModifier {
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.ignoresSafeArea()
-        } else {
-            content
         }
     }
 }

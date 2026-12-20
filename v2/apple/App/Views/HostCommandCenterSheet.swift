@@ -471,7 +471,7 @@ private enum CommandCenterUtilities {
         case "HTTPS": return Color(koreHex: 0x22C55E)
         case "SSH": return Color(koreHex: 0xA855F7)
         case "MOSH": return Color(koreHex: 0xF59E0B)
-        case "RELAY": return Color(koreHex: 0xD77757)
+        case "RELAY": return Color.orange
         case "UNIX": return Color(koreHex: 0x06B6D4)
         default: return Color(koreHex: 0x3B82F6)
         }
@@ -531,12 +531,10 @@ struct HostCommandCenterSheet: View {
 
     // Tab 2 — Pairing & Devices & Relay
     @State private var pairTTL: Int = 300
-    @State private var pairCustomName: String = ""
     @State private var pairSession: CommandCenterPairSession? = nil
     @State private var pairQRImage: CGImage? = nil
     @State private var generatingPair: Bool = false
     @State private var copiedPairURI: Bool = false
-    @State private var nowEpoch: UInt64 = UInt64(Date().timeIntervalSince1970)
     @State private var pairedDevices: [CommandCenterPairedDevice] = []
     @State private var loadingDevices: Bool = false
     @State private var revokingTokenID: String? = nil
@@ -561,8 +559,6 @@ struct HostCommandCenterSheet: View {
     @State private var newChannelType: String = "webhook"
     @State private var newChannelURL: String = ""
     @State private var newChannelToken: String = ""
-
-    private let countdownTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     init(initialTab: HostCommandCenterTab = .hosts, onClose: (() -> Void)? = nil) {
         self._selectedTab = State(initialValue: initialTab)
@@ -639,17 +635,11 @@ struct HostCommandCenterSheet: View {
         #if os(macOS)
         .frame(minWidth: 660, idealWidth: 740, maxWidth: 860, minHeight: 540, idealHeight: 620, maxHeight: 780)
         #endif
-        .onAppear {
-            refreshHostsList()
-            Task { await loadTabData(for: selectedTab) }
-        }
-        .onChange(of: selectedTab) { _, next in
-            Task { await loadTabData(for: next) }
-        }
-        .onReceive(countdownTimer) { now in
-            if pairSession != nil {
-                nowEpoch = UInt64(now.timeIntervalSince1970)
+        .task(id: selectedTab) {
+            if selectedTab == .hosts {
+                refreshHostsList()
             }
+            await loadTabData(for: selectedTab)
         }
         .alert(
             "删除主机「\(hostPendingDelete?.label ?? "")」？",
@@ -674,10 +664,10 @@ struct HostCommandCenterSheet: View {
         HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(koreHex: 0xD77757, opacity: colorScheme == .dark ? 0.22 : 0.14))
+                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.13))
                 Image(systemName: "network")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color(koreHex: 0xD77757))
+                    .foregroundStyle(Color.accentColor)
             }
             .frame(width: 34, height: 34)
 
@@ -730,40 +720,41 @@ struct HostCommandCenterSheet: View {
 
     private var tabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    ForEach(HostCommandCenterTab.allCases) { tab in
-                        let isSelected = selectedTab == tab
-                        Button {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                selectedTab = tab
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: tab.systemImage)
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(isCompactLayout ? tab.shortTitle : tab.title)
-                                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, isCompactLayout ? 11 : 13)
-                            .frame(height: 32)
-                            .contentShape(Capsule())
+            HStack(spacing: 4) {
+                ForEach(HostCommandCenterTab.allCases) { tab in
+                    let isSelected = selectedTab == tab
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            selectedTab = tab
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(isSelected ? theme.primaryText : theme.secondaryText)
-                        .koreGlassSurface(
-                            isSelected
-                                ? .tinted(Color(koreHex: 0xD77757, opacity: 0.24), interactive: true)
-                                : .interactive(clear: true),
-                            in: Capsule()
-                        )
-                        .koreGlassID("host-cc-tab-\(tab.rawValue)", in: tabNamespace)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(isSelected ? Color.accentColor : theme.secondaryText)
+                            Text(isCompactLayout ? tab.shortTitle : tab.title)
+                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? theme.primaryText : theme.secondaryText)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, isCompactLayout ? 11 : 13)
+                        .frame(height: 30)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.14))
+                                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.5))
+                                    .matchedGeometryEffect(id: "host-cc-active-tab", in: tabNamespace)
+                            }
+                        }
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.vertical, 3)
-                .padding(.horizontal, 2)
             }
+            .padding(3)
+            .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
+            .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
             .padding(.horizontal, isCompactLayout ? 14 : 20)
         }
         .padding(.bottom, 6)
@@ -846,7 +837,7 @@ struct HostCommandCenterSheet: View {
                             .padding(.horizontal, 11)
                             .frame(height: 28)
                         }
-                        .koreGlassButton(tint: Color(koreHex: 0xD77757), prominent: true)
+                        .koreGlassButton(prominent: true)
                     }
                 }
             }
@@ -954,7 +945,7 @@ struct HostCommandCenterSheet: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .frame(height: 30)
-                    .background(Color(koreHex: 0xD77757), in: Capsule())
+                    .background(Color.accentColor, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(savingHost || formAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1094,7 +1085,7 @@ struct HostCommandCenterSheet: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 10)
                                 .frame(height: 26)
-                                .background(Color(koreHex: 0xD77757), in: Capsule())
+                                .background(Color.accentColor, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(isConnecting)
@@ -1267,19 +1258,13 @@ struct HostCommandCenterSheet: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .frame(height: 32)
-                            .background(Color(koreHex: 0xD77757), in: Capsule())
+                            .background(Color.accentColor, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(generatingPair)
                     }
 
                     if let session = pairSession {
-                        let remain = session.expiresAt > nowEpoch ? Int(session.expiresAt - nowEpoch) : 0
-                        let expired = remain <= 0
-                        let countdownText = expired
-                            ? "已过期，请重新生成"
-                            : String(format: "剩余 %02d:%02d", remain / 60, remain % 60)
-
                         Divider().opacity(0.4)
 
                         let layoutContent = Group {
@@ -1300,7 +1285,7 @@ struct HostCommandCenterSheet: View {
                             }
 
                             VStack(alignment: .leading, spacing: 10) {
-                                // 6-digit verify code + live countdown
+                                // 6-digit verify code + live countdown (strictly active while session exists)
                                 HStack(spacing: 8) {
                                     HStack(spacing: 5) {
                                         Image(systemName: "checkmark.shield.fill")
@@ -1314,16 +1299,24 @@ struct HostCommandCenterSheet: View {
                                     .padding(.vertical, 5)
                                     .background(Color(koreHex: 0x22C55E).opacity(0.14), in: Capsule())
 
-                                    Text(countdownText)
-                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                        .monospacedDigit()
-                                        .foregroundStyle(expired ? Color(koreHex: 0xEF4444) : theme.secondaryText)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            (expired ? Color.red.opacity(0.14) : fieldBackground),
-                                            in: Capsule()
-                                        )
+                                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                                        let nowSec = UInt64(max(0, context.date.timeIntervalSince1970))
+                                        let remain = session.expiresAt > nowSec ? Int(session.expiresAt - nowSec) : 0
+                                        let expired = remain <= 0
+                                        let countdownText = expired
+                                            ? "已过期，请重新生成"
+                                            : String(format: "剩余 %02d:%02d", remain / 60, remain % 60)
+                                        Text(countdownText)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .monospacedDigit()
+                                            .foregroundStyle(expired ? Color(koreHex: 0xEF4444) : theme.secondaryText)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                (expired ? Color.red.opacity(0.14) : fieldBackground),
+                                                in: Capsule()
+                                            )
+                                    }
                                 }
 
                                 // Copyable kore://pair?... URI box
@@ -1540,7 +1533,7 @@ struct HostCommandCenterSheet: View {
                             .padding(.horizontal, 12)
                             .frame(height: 28)
                             .background(
-                                remoteStatus.running == true ? fieldBackground : Color(koreHex: 0xD77757),
+                                remoteStatus.running == true ? fieldBackground : Color.accentColor,
                                 in: Capsule()
                             )
                         }
@@ -1710,7 +1703,7 @@ struct HostCommandCenterSheet: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 14)
             .frame(height: 32)
-            .background(Color(koreHex: 0xD77757), in: Capsule())
+            .background(Color.accentColor, in: Capsule())
         }
         .buttonStyle(.plain)
         .disabled(creatingTunnel || tunnelTargetPort.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -1747,7 +1740,7 @@ struct HostCommandCenterSheet: View {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
 
-                        HStack(spacing: 8) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], alignment: .leading, spacing: 8) {
                             triggerStateToggle(
                                 title: "等待输入 (Waiting)",
                                 color: Color(koreHex: 0xF59E0B),
@@ -1814,7 +1807,7 @@ struct HostCommandCenterSheet: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .frame(height: 32)
-                            .background(Color(koreHex: 0xD77757), in: Capsule())
+                            .background(Color.accentColor, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(savingNotify)
@@ -1885,6 +1878,9 @@ struct HostCommandCenterSheet: View {
                                         .labelsHidden()
                                         .toggleStyle(.switch)
                                         .controlSize(.mini)
+                                        .onChange(of: channel.enabled) { _, _ in
+                                            Task { await saveNotifyConfig() }
+                                        }
 
                                     Text(channel.type.uppercased())
                                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -2087,7 +2083,7 @@ struct HostCommandCenterSheet: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16)
                     .frame(height: 32)
-                    .background(Color(koreHex: 0xD77757), in: Capsule())
+                    .background(Color.accentColor, in: Capsule())
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
@@ -2331,16 +2327,26 @@ struct HostCommandCenterSheet: View {
     }
 
     private func probeAllLatencies() async {
-        let hostsSnapshot = savedHosts
-        for profile in hostsSnapshot {
+        let targets: [(profile: KoreHostProfile, token: String?)] = savedHosts.map { profile in
             let tok: String?
             #if os(iOS)
             tok = iosHostStore.token(for: profile)
             #else
             tok = try? model.hostStore.token(forHostID: profile.id)
             #endif
-            if let rtt = await CommandCenterDaemonAPI.probeLatencyMs(for: profile, token: tok) {
-                hostLatencies[profile.id] = rtt
+            return (profile, tok)
+        }
+        await withTaskGroup(of: (String, Int?).self) { group in
+            for target in targets {
+                group.addTask {
+                    let rtt = await CommandCenterDaemonAPI.probeLatencyMs(for: target.profile, token: target.token)
+                    return (target.profile.id, rtt)
+                }
+            }
+            for await (id, rtt) in group {
+                if let rtt {
+                    hostLatencies[id] = rtt
+                }
             }
         }
     }
@@ -2365,11 +2371,7 @@ struct HostCommandCenterSheet: View {
         generatingPair = true
         defer { generatingPair = false }
 
-        var payload: [String: Any] = ["ttl_s": pairTTL]
-        let trimmedName = pairCustomName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedName.isEmpty {
-            payload["name"] = trimmedName
-        }
+        let payload: [String: Any] = ["ttl_s": pairTTL]
 
         do {
             let data = try await CommandCenterDaemonAPI.request(
@@ -2381,7 +2383,6 @@ struct HostCommandCenterSheet: View {
             let session = try JSONDecoder().decode(CommandCenterPairSession.self, from: data)
             pairSession = session
             pairQRImage = KoreQRCodeRenderer.generateCGImage(from: session.uri, scale: 10)
-            nowEpoch = UInt64(Date().timeIntervalSince1970)
             showToast("已生成单次配对二维码（\(max(1, Int(session.ttlSeconds / 60))) 分钟有效）")
         } catch {
             showToast("生成配对二维码失败：\(error.localizedDescription)", isError: true)
@@ -2466,7 +2467,16 @@ struct HostCommandCenterSheet: View {
 
     private func createTunnel() async {
         guard let endpoint = model.activeEndpoint else { return }
-        let lp = Int(tunnelListenPort.trimmingCharacters(in: .whitespaces)) ?? 0
+        let trimmedListen = tunnelListenPort.trimmingCharacters(in: .whitespaces)
+        let lp: Int
+        if trimmedListen.isEmpty {
+            lp = 0
+        } else if let parsed = Int(trimmedListen), (1...65535).contains(parsed) {
+            lp = parsed
+        } else {
+            showToast("监听端口需为 1–65535 的数字或留空自动分配", isError: true)
+            return
+        }
         guard let tp = Int(tunnelTargetPort.trimmingCharacters(in: .whitespaces)), (1...65535).contains(tp) else {
             showToast("请填写有效的目标端口 (1–65535)", isError: true)
             return

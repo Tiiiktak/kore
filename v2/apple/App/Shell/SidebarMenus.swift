@@ -134,10 +134,6 @@ enum SidebarMenus {
 /// menu's items plus Tab Buttons and Pane Buttons.
 struct CustomizeViewMenu: View {
     @ObservedObject private var settings = KoreSettingsWindowController.shared.store
-    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = true
-    @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
-    @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
-    @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
     @AppStorage(PaneButtonVisibility.splitRightKey) private var showSplitRight = true
     @AppStorage(PaneButtonVisibility.splitDownKey) private var showSplitDown = true
     @AppStorage(PaneButtonVisibility.floatKey) private var showFloat = true
@@ -176,13 +172,6 @@ struct CustomizeViewMenu: View {
                     set: { settings.setBool($0, forKey: "interface.appearance.tint") }))
             }
             Divider()
-            Menu("Tab Buttons") {
-                Toggle("Navigation", isOn: $showNavigation)
-                Divider()
-                Toggle("Activity", isOn: $showActivity)
-                Toggle("Command Palette", isOn: $showPalette)
-                Toggle("New Tab", isOn: $showNewTab)
-            }
             Menu("Pane Buttons") {
                 Toggle("Split Right", isOn: $showSplitRight)
                 Toggle("Split Down", isOn: $showSplitDown)

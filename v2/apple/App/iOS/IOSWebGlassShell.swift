@@ -774,21 +774,21 @@ struct IOSWebGlassHomeView: View {
 
     private var projectsTabBody: some View {
         VStack(spacing: 0) {
-            // Top Liquid Glass Bar: Logo + [项目 | 总览] + Refresh + New Terminal
-            KoreGlassContainer(spacing: 8) {
-                HStack(spacing: 10) {
-                    KoreLogoMark(size: 24)
+            // Top Liquid Glass Bar: Logo + compact 4-tab pill + Refresh + New Terminal (fits >=375pt iPhones)
+            KoreGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    KoreLogoMark(size: 22)
 
                     HStack(spacing: 2) {
-                        homeSegment(.projects, title: "项目", icon: "terminal", showDot: false)
-                        homeSegment(.overview, title: "总览", icon: "square.grid.2x2", showDot: needsAttention || doneSomewhere)
-                        homeSegment(.files, title: "文件", icon: "folder", showDot: false)
-                        homeSegment(.browser, title: "浏览", icon: "globe", showDot: false)
+                        homeSegment(.projects, title: "项目", showDot: false)
+                        homeSegment(.overview, title: "总览", showDot: needsAttention || doneSomewhere)
+                        homeSegment(.files, title: "文件", showDot: false)
+                        homeSegment(.browser, title: "浏览", showDot: false)
                     }
-                    .padding(3)
-                    .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
+                    .padding(2.5)
+                    .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 2)
 
                     Button {
                         Task {
@@ -798,9 +798,9 @@ struct IOSWebGlassHomeView: View {
                         }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(theme.primaryText)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 32, height: 32)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -812,15 +812,15 @@ struct IOSWebGlassHomeView: View {
                         shell.showNewTerminalSheet = true
                     } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(theme.primaryText)
-                            .frame(width: 34, height: 34)
+                            .frame(width: 32, height: 32)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .koreGlassSurface(.interactive(), in: Circle())
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
 
@@ -902,26 +902,25 @@ struct IOSWebGlassHomeView: View {
         }
     }
 
-    private func homeSegment(_ tab: IOSSceneShellState.HomeTab, title: String, icon: String, showDot: Bool) -> some View {
+    private func homeSegment(_ tab: IOSSceneShellState.HomeTab, title: String, showDot: Bool) -> some View {
         let active = shell.mobileHomeTab == tab
         return Button {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                 shell.mobileHomeTab = tab
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 3) {
                 Text(title)
-                    .font(.system(size: 13, weight: active ? .semibold : .medium))
+                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
                 if showDot {
                     Circle()
                         .fill(needsAttention ? Color.orange : Color.green)
-                        .frame(width: 6, height: 6)
+                        .frame(width: 5, height: 5)
                 }
             }
-            .padding(.horizontal, 11)
-            .frame(height: 28)
+            .padding(.horizontal, 9)
+            .frame(height: 27)
             .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
             .contentShape(Capsule())
         }
@@ -997,132 +996,132 @@ struct IOSWebGlassSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header Row: ServerProfileMenu capsule + Collapse button
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    Menu {
-                        if hostStore.hosts.isEmpty {
-                            Text("暂无已保存服务器")
-                        } else {
-                            ForEach(hostStore.hosts) { profile in
-                                Button {
-                                    Task {
-                                        IOSAppLifecycleCoordinator.shared.markUserConnecting()
-                                        await hostStore.connect(model, to: profile)
-                                    }
-                                } label: {
-                                    HStack {
-                                        Text(profile.label)
-                                        if hostStore.activeHostID == profile.id {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Divider()
-                        Button {
-                            onOpenConnect()
-                        } label: {
-                            Label("连接或配对主机…", systemImage: "plus")
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            KoreLogoMark(size: 16)
-                            Text("kore")
-                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(theme.primaryText)
-                            Text(hostStore.activeHost?.label ?? model.friendlyHostLabel(for: nil) ?? IOSBlockPresentation.hostDisplayName(model.host))
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(theme.secondaryText)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.primary.opacity(0.08), in: Capsule())
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(theme.secondaryText)
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(height: 32)
-                        .contentShape(Capsule())
-                    }
-                    .koreGlassSurface(.interactive(), in: Capsule())
-
-                    Spacer(minLength: 4)
-
-                    if let onCollapse {
-                        Button(action: onCollapse) {
-                            Image(systemName: isDrawer ? "xmark" : "sidebar.leading")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(theme.secondaryText)
-                                .frame(width: 30, height: 30)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .koreGlassSurface(.interactive(), in: Circle())
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
-            }
-
-            // Search + ⌘K + New Terminal (+)
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.tertiaryText)
-                        TextField("搜索项目或工作区…", text: $searchText)
-                            .font(.system(size: 12.5))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        if !searchText.isEmpty {
-                            Button { searchText = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(theme.tertiaryText)
-                            }
-                            .buttonStyle(.plain)
-                        } else if !isDrawer {
+            // Header Row: ServerProfileMenu + Collapse button (calm non-glass chrome)
+            HStack(spacing: 6) {
+                Menu {
+                    if hostStore.hosts.isEmpty {
+                        Text("暂无已保存服务器")
+                    } else {
+                        ForEach(hostStore.hosts) { profile in
                             Button {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                                    shell.showCommandPalette = true
+                                Task {
+                                    IOSAppLifecycleCoordinator.shared.markUserConnecting()
+                                    await hostStore.connect(model, to: profile)
                                 }
                             } label: {
-                                Text("⌘K")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(theme.secondaryText)
-                                    .padding(.horizontal, 6)
-                                    .frame(height: 19)
-                                    .background(Color.primary.opacity(0.08), in: Capsule())
+                                HStack {
+                                    Text(profile.label)
+                                    if hostStore.activeHostID == profile.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
                             }
-                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .koreGlassSurface(.regular, in: Capsule())
-
+                    Divider()
                     Button {
-                        shell.newTerminalDefaultCwd = nil
-                        shell.showNewTerminalSheet = true
+                        onOpenConnect()
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13.5, weight: .semibold))
+                        Label("连接或配对主机…", systemImage: "plus")
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        KoreLogoMark(size: 16)
+                        Text("kore")
+                            .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(theme.primaryText)
-                            .frame(width: 32, height: 32)
+                        Text(hostStore.activeHost?.label ?? model.friendlyHostLabel(for: nil) ?? IOSBlockPresentation.hostDisplayName(model.host))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ShellColors.chromeHover(colorScheme), in: Capsule())
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.tertiaryText)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 30)
+                    .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                    .contentShape(Capsule())
+                }
+
+                Spacer(minLength: 4)
+
+                if let onCollapse {
+                    Button(action: onCollapse) {
+                        Image(systemName: isDrawer ? "xmark" : "sidebar.leading")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.secondaryText)
+                            .frame(width: 28, height: 28)
+                            .background(ShellColors.chromeControl(colorScheme), in: Circle())
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .koreGlassSurface(.interactive(), in: Circle())
-                    .disabled(!model.connected)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 7)
             }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 7)
+
+            // Search + ⌘K + New Terminal (+)
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.tertiaryText)
+                    TextField("搜索项目或工作区…", text: $searchText)
+                        .font(.system(size: 12.5))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.tertiaryText)
+                        }
+                        .buttonStyle(.plain)
+                    } else if !isDrawer {
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                                shell.showCommandPalette = true
+                            }
+                        } label: {
+                            Text("⌘K")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(theme.secondaryText)
+                                .padding(.horizontal, 6)
+                                .frame(height: 18)
+                                .background(ShellColors.chromeHover(colorScheme), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 30)
+                .background(ShellColors.fieldSurface(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(ShellColors.cardBorder(colorScheme).opacity(0.7), lineWidth: 0.5)
+                )
+
+                Button {
+                    shell.newTerminalDefaultCwd = nil
+                    shell.showNewTerminalSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.primaryText)
+                        .frame(width: 30, height: 30)
+                        .background(ShellColors.chromeHover(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.connected)
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 7)
 
             // Compact Top Navigation Strip: 总览 · 文件 · 浏览器 (calm non-glass controls)
             let isOverview = isDrawer ? (shell.mobileHomeTab == .overview && shell.navigationPath.isEmpty) : (shell.mainView == .overview)
@@ -1785,37 +1784,19 @@ struct IOSOverviewDashboardView: View {
     }
 
     private var compactHeader: some View {
-        KoreGlassContainer(spacing: 8) {
-            HStack(spacing: 10) {
-                KoreLogoMark(size: 24)
+        KoreGlassContainer(spacing: 6) {
+            HStack(spacing: 6) {
+                KoreLogoMark(size: 22)
                 HStack(spacing: 2) {
-                    Button {
-                        onSwitchToProjects?()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "folder").font(.system(size: 12, weight: .semibold))
-                            Text("项目").font(.system(size: 13, weight: .medium))
-                        }
-                        .padding(.horizontal, 11)
-                        .frame(height: 28)
-                        .foregroundStyle(theme.secondaryText)
-                    }
-                    .buttonStyle(.plain)
-
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.grid.2x2").font(.system(size: 12, weight: .semibold))
-                        Text("总览").font(.system(size: 13, weight: .semibold))
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(height: 28)
-                    .foregroundStyle(theme.primaryText)
-                    .koreGlassSurface(.regular, in: Capsule())
-                    .koreGlassID("ios-ov-active", in: homeNS)
+                    compactNavPill("项目", active: false) { onSwitchToProjects?() }
+                    compactNavPill("总览", active: true) {}
+                    compactNavPill("文件", active: false) { shell.openFiles() }
+                    compactNavPill("浏览", active: false) { shell.openBrowser() }
                 }
-                .padding(3)
-                .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06), in: Capsule())
+                .padding(2.5)
+                .background(ShellColors.fieldSurface(colorScheme), in: Capsule())
 
-                Spacer()
+                Spacer(minLength: 2)
 
                 Button {
                     Task {
@@ -1825,8 +1806,8 @@ struct IOSOverviewDashboardView: View {
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
                 .koreGlassSurface(.interactive(), in: Circle())
@@ -1836,15 +1817,30 @@ struct IOSOverviewDashboardView: View {
                     shell.showNewTerminalSheet = true
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 34, height: 34)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
                 .koreGlassSurface(.interactive(), in: Circle())
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
+    }
+
+    private func compactNavPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .frame(height: 27)
+                .foregroundStyle(active ? theme.primaryText : theme.secondaryText)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .koreGlassSurface(active ? .regular : .identity, in: Capsule())
+        .koreGlassID("ios-ov-\(title)", in: homeNS)
     }
 
     private var desktopHeader: some View {

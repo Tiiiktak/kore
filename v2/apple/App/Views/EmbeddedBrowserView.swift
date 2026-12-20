@@ -46,15 +46,20 @@ final class KoreEmbeddedBrowserController: NSObject, ObservableObject {
         #endif
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init()
-
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-        #if os(macOS)
-        webView.allowsBackForwardNavigationGestures = true
-        #elseif os(iOS)
+        #if os(macOS) || os(iOS)
         webView.allowsBackForwardNavigationGestures = true
         #endif
+        attachIfNeeded()
+    }
 
+    deinit {
+        observations.forEach { $0.invalidate() }
+    }
+
+    func attachIfNeeded() {
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        guard observations.isEmpty else { return }
         observations = [
             webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
                 Task { @MainActor in
@@ -89,10 +94,6 @@ final class KoreEmbeddedBrowserController: NSObject, ObservableObject {
                 }
             }
         ]
-    }
-
-    deinit {
-        observations.forEach { $0.invalidate() }
     }
 
     func tearDown() {
@@ -235,6 +236,9 @@ struct EmbeddedBrowserView: View {
     @Environment(\.koreTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
+    #if os(macOS)
+    @Environment(\.shellTitlebarReserve) private var titlebarReserve
+    #endif
 
     var initialURL: String = ""
     var nodeIP: String = ""
@@ -278,12 +282,17 @@ struct EmbeddedBrowserView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
+            let topPad: CGFloat = titlebarReserve > 0 ? 40 : 10
+            #else
+            let topPad: CGFloat = 10
+            #endif
             VStack(spacing: 8) {
                 topGlassToolbar
                 quickPortPillsBar
             }
             .padding(.horizontal, 12)
-            .padding(.top, 10)
+            .padding(.top, topPad)
             .padding(.bottom, 8)
 
             // Thin animated loading progress bar
@@ -320,13 +329,19 @@ struct EmbeddedBrowserView: View {
         }
         .background(theme.canvasBackground)
         .onAppear {
+            controller.attachIfNeeded()
             controller.tlsPin = activeEndpoint?.tlsPin
             useDaemonProxy = isRemoteDaemon
-            Task { await refreshDaemonPorts() }
             if !initialURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 addressText = initialURL
                 navigate(to: initialURL)
             }
+        }
+        .task(id: model.activeHostID) {
+            wviewTicket = nil
+            controller.tlsPin = activeEndpoint?.tlsPin
+            useDaemonProxy = isRemoteDaemon
+            await refreshDaemonPorts()
         }
         .onDisappear {
             controller.tearDown()
@@ -343,159 +358,163 @@ struct EmbeddedBrowserView: View {
     // MARK: - Top Liquid Glass Toolbar
 
     private var topGlassToolbar: some View {
-        KoreGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                // Navigation buttons cluster
-                HStack(spacing: 4) {
-                    Button {
-                        controller.goBack()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 30, height: 30)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(controller.canGoBack ? theme.primaryText : theme.tertiaryText.opacity(0.45))
-                    .disabled(!controller.canGoBack)
-                    .koreGlassSurface(.interactive(), in: Circle())
-                    .help("后退")
-
-                    Button {
-                        controller.goForward()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 30, height: 30)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(controller.canGoForward ? theme.primaryText : theme.tertiaryText.opacity(0.45))
-                    .disabled(!controller.canGoForward)
-                    .koreGlassSurface(.interactive(), in: Circle())
-                    .help("前进")
-
-                    Button {
-                        controller.reloadOrStop()
-                    } label: {
-                        Image(systemName: controller.isLoading ? "xmark" : "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 30, height: 30)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(theme.primaryText)
-                    .koreGlassSurface(.interactive(), in: Circle())
-                    .help(controller.isLoading ? "停止加载" : "重新加载")
-                }
-
-                // Liquid Glass URL Input Capsule
-                HStack(spacing: 7) {
-                    Image(systemName: activeDisplayURL.hasPrefix("https://") ? "lock.fill" : "globe")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(activeDisplayURL.hasPrefix("https://") ? Color.green : theme.tertiaryText)
-
-                    TextField("输入地址或端口，例如 5173 或 http://127.0.0.1:3000", text: $addressText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(theme.primaryText)
-                        .focused($addressFocused)
-                        #if os(iOS)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        #endif
-                        .onSubmit {
-                            navigate(to: addressText)
-                        }
-
-                    if !addressText.isEmpty && addressFocused {
-                        Button {
-                            addressText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(theme.tertiaryText)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button {
-                        navigate(to: addressText)
-                    } label: {
-                        Text("前往")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(theme.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .frame(maxWidth: .infinity)
-                .koreGlassSurface(.regular, in: Capsule())
-
-                // Optional Daemon WView Reverse-Proxy Toggle (when connected to remote daemon)
-                if activeEndpoint != nil {
-                    Button {
-                        useDaemonProxy.toggle()
-                        if !activeDisplayURL.isEmpty {
-                            navigate(to: activeDisplayURL)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if loadingTicket {
-                                ProgressView().controlSize(.mini)
-                            } else {
-                                Image(systemName: "network")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            Text(useDaemonProxy ? "远端代理" : "直连")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(useDaemonProxy ? theme.accent : theme.secondaryText)
-                    .koreGlassSurface(
-                        useDaemonProxy ? .tinted(theme.accent.opacity(0.18), interactive: true) : .interactive(),
-                        in: Capsule()
-                    )
-                    .help("切换是否通过 Kore 守护进程 /api/v2/wview 反向代理访问远端 127.0.0.1 服务")
-                }
-
-                // Open in External Browser
+        HStack(spacing: 8) {
+            // Navigation buttons cluster
+            HStack(spacing: 4) {
                 Button {
-                    if let url = externalURL {
-                        openURL(url)
-                    }
+                    controller.goBack()
                 } label: {
-                    Image(systemName: "safari")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .frame(width: 30, height: 30)
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(ShellColors.chromeControl(colorScheme), in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(externalURL != nil ? theme.primaryText : theme.tertiaryText.opacity(0.45))
-                .disabled(externalURL == nil)
-                .koreGlassSurface(.interactive(), in: Circle())
-                .help("在外部浏览器中打开")
+                .foregroundStyle(controller.canGoBack ? theme.primaryText : theme.tertiaryText.opacity(0.45))
+                .disabled(!controller.canGoBack)
+                .help("后退")
 
-                if let onClose {
-                    Button(action: onClose) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .frame(width: 30, height: 30)
-                            .contentShape(Circle())
+                Button {
+                    controller.goForward()
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(controller.canGoForward ? theme.primaryText : theme.tertiaryText.opacity(0.45))
+                .disabled(!controller.canGoForward)
+                .help("前进")
+
+                Button {
+                    controller.reloadOrStop()
+                } label: {
+                    Image(systemName: controller.isLoading ? "xmark" : "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.primaryText)
+                .help(controller.isLoading ? "停止加载" : "重新加载")
+            }
+
+            // Calm Inset URL Bar
+            HStack(spacing: 7) {
+                Image(systemName: activeDisplayURL.hasPrefix("https://") ? "lock.fill" : "globe")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(activeDisplayURL.hasPrefix("https://") ? Color.green : theme.tertiaryText)
+
+                TextField("输入地址或端口，例如 5173 或 http://127.0.0.1:3000", text: $addressText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(theme.primaryText)
+                    .focused($addressFocused)
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    #endif
+                    .onSubmit {
+                        navigate(to: addressText)
+                    }
+
+                if !addressText.isEmpty && addressFocused {
+                    Button {
+                        addressText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.tertiaryText)
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(theme.secondaryText)
-                    .koreGlassSurface(.interactive(), in: Circle())
-                    .help("关闭内置浏览器")
                 }
+
+                Button {
+                    navigate(to: addressText)
+                } label: {
+                    Text("前往")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .frame(maxWidth: .infinity)
+            .background(ShellColors.fieldSurface(colorScheme), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+            )
+
+            // Optional Daemon WView Reverse-Proxy Toggle (when connected to remote daemon)
+            if activeEndpoint != nil {
+                Button {
+                    useDaemonProxy.toggle()
+                    if !activeDisplayURL.isEmpty {
+                        navigate(to: activeDisplayURL)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if loadingTicket {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "network")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(useDaemonProxy ? "远端代理" : "直连")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(useDaemonProxy ? Color.accentColor : theme.secondaryText)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(
+                        Capsule().fill(useDaemonProxy ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12) : ShellColors.chromeControl(colorScheme))
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(useDaemonProxy ? Color.accentColor.opacity(0.35) : ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("切换是否通过 Kore 守护进程 /api/v2/wview 反向代理访问远端 127.0.0.1 服务")
+            }
+
+            // Open in External Browser
+            Button {
+                if let url = externalURL {
+                    openURL(url)
+                }
+            } label: {
+                Image(systemName: "safari")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(externalURL != nil ? theme.primaryText : theme.tertiaryText.opacity(0.45))
+            .disabled(externalURL == nil)
+            .help("在外部浏览器中打开")
+
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .background(ShellColors.chromeControl(colorScheme), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(theme.secondaryText)
+                .help("关闭内置浏览器")
             }
         }
     }
@@ -504,38 +523,36 @@ struct EmbeddedBrowserView: View {
 
     private var quickPortPillsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            KoreGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "bolt.horizontal.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(theme.accent)
-                        Text("开发端口")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.secondaryText)
-                    }
-                    .padding(.trailing, 2)
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "bolt.horizontal.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("开发端口")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.secondaryText)
+                }
+                .padding(.trailing, 2)
 
-                    // Standard quick dev-server ports
-                    ForEach(Self.quickDevPorts, id: \.self) { port in
-                        let live = discoveredPorts.first(where: { $0.port == port })
-                        portPill(port: port, process: live?.process, isLive: live != nil)
-                    }
+                // Standard quick dev-server ports
+                ForEach(Self.quickDevPorts, id: \.self) { port in
+                    let live = discoveredPorts.first(where: { $0.port == port })
+                    portPill(port: port, process: live?.process, isLive: live != nil)
+                }
 
-                    // Extra live listening ports discovered from daemon
-                    let extraPorts = discoveredPorts.filter { !Self.quickDevPorts.contains($0.port) }.prefix(8)
-                    if !extraPorts.isEmpty {
-                        Divider()
-                            .frame(height: 14)
-                            .padding(.horizontal, 2)
+                // Extra live listening ports discovered from daemon
+                let extraPorts = discoveredPorts.filter { !Self.quickDevPorts.contains($0.port) }.prefix(8)
+                if !extraPorts.isEmpty {
+                    Divider()
+                        .frame(height: 14)
+                        .padding(.horizontal, 2)
 
-                        ForEach(Array(extraPorts)) { info in
-                            portPill(port: info.port, process: info.process, isLive: true)
-                        }
+                    ForEach(Array(extraPorts)) { info in
+                        portPill(port: info.port, process: info.process, isLive: true)
                     }
                 }
-                .padding(.vertical, 2)
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -548,7 +565,7 @@ struct EmbeddedBrowserView: View {
             HStack(spacing: 5) {
                 if isLive {
                     Circle()
-                        .fill(Color.green)
+                        .fill(isSelected ? Color.white : Color.green)
                         .frame(width: 5.5, height: 5.5)
                 }
                 Text(":\(port)")
@@ -560,18 +577,18 @@ struct EmbeddedBrowserView: View {
                         .lineLimit(1)
                 }
             }
+            .foregroundStyle(isSelected ? Color.white : theme.primaryText)
             .padding(.horizontal, 10)
             .frame(height: 25)
+            .background(
+                Capsule().fill(isSelected ? Color.accentColor : ShellColors.chromeControl(colorScheme))
+            )
+            .overlay(
+                Capsule().strokeBorder(isSelected ? Color.clear : ShellColors.cardBorder(colorScheme), lineWidth: 0.5)
+            )
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(isSelected ? Color.white : theme.primaryText)
-        .koreGlassSurface(
-            isSelected
-                ? .tinted(theme.accent.opacity(0.88), interactive: true)
-                : .interactive(),
-            in: Capsule()
-        )
     }
 
     // MARK: - Thin Animated Progress Bar
@@ -611,7 +628,12 @@ struct EmbeddedBrowserView: View {
             }
             Spacer(minLength: 8)
             Button {
-                controller.retry()
+                if useDaemonProxy, !activeDisplayURL.isEmpty {
+                    wviewTicket = nil
+                    navigate(to: activeDisplayURL)
+                } else {
+                    controller.retry()
+                }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
@@ -619,24 +641,31 @@ struct EmbeddedBrowserView: View {
                     Text("重试")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                .padding(.horizontal, 10)
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 11)
                 .frame(height: 27)
+                .background(Color.red, in: Capsule())
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Color.white)
-            .koreGlassSurface(.tinted(Color.red.opacity(0.85), interactive: true), in: Capsule())
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .koreGlassSurface(.tinted(Color.red.opacity(0.12)), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            Color.red.opacity(colorScheme == .dark ? 0.14 : 0.08),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.28), lineWidth: 0.5)
+        )
     }
 
     private var emptyBrowserState: some View {
         VStack(spacing: 14) {
             Image(systemName: "globe")
                 .font(.system(size: 38, weight: .light))
-                .foregroundStyle(theme.accent.opacity(0.75))
+                .foregroundStyle(Color.accentColor.opacity(0.75))
             Text("内置开发浏览器")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(theme.primaryText)
@@ -646,22 +675,21 @@ struct EmbeddedBrowserView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 340)
 
-            KoreGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    ForEach(Self.quickDevPorts, id: \.self) { port in
-                        Button {
-                            navigate(to: String(port))
-                        } label: {
-                            Text(":\(port)")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 12)
-                                .frame(height: 30)
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(theme.primaryText)
-                        .koreGlassSurface(.interactive(), in: Capsule())
+            HStack(spacing: 8) {
+                ForEach(Self.quickDevPorts, id: \.self) { port in
+                    Button {
+                        navigate(to: String(port))
+                    } label: {
+                        Text(":\(port)")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.primaryText)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(ShellColors.chromeControl(colorScheme), in: Capsule())
+                            .overlay(Capsule().strokeBorder(ShellColors.cardBorder(colorScheme), lineWidth: 0.5))
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }

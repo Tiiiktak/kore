@@ -503,12 +503,25 @@ struct ShellSidebar: View {
     }
 
     private var visibleSessions: [String] {
-        model.sessions.filter { !visibleTabs(in: $0).isEmpty || shell.filterText.isEmpty }
+        model.sessions.filter { !visibleTabs(in: $0).isEmpty || (shell.filterText.isEmpty && shell.selectedHostFilter == nil) }
+    }
+
+    private func tabMatchesHostFilter(_ window: KoreWindowView) -> Bool {
+        guard let filterID = shell.selectedHostFilter else { return true }
+        let focused = (window.focusedBlockID ?? window.blockIDs.first).flatMap(model.block)
+        let isLocal = focused?.hostID.map { model.isLocalDaemonHostID($0) } ?? true
+        if isLocal {
+            return model.activeHostID == filterID
+        }
+        if let blockHostID = focused?.hostID {
+            return blockHostID == filterID || model.hosts.first(where: { $0.id == filterID })?.hostID == blockHostID
+        }
+        return model.activeHostID == filterID
     }
 
     private func visibleTabs(in session: String) -> [KoreTabRef] {
         let query = shell.filterText.trimmingCharacters(in: .whitespaces)
-        let windows = model.windows(in: session)
+        let windows = model.windows(in: session).filter { tabMatchesHostFilter($0) }
         let tabs = windows.map { KoreTabRef(sessionID: session, windowID: $0.windowID) }
         guard !query.isEmpty else { return tabs }
         let label = model.sessionLabel(session)
@@ -1498,7 +1511,7 @@ private struct ActivityGroupHeader: View {
 
     var body: some View {
         let collapsed = shell.collapsedSessions.contains(key)
-        let help = collapsed ? "Expand Section" : "Collapse Section"
+        let help = collapsed ? "展开分组" : "折叠分组"
         HStack(spacing: 6) {
             Circle()
                 .fill(tint)

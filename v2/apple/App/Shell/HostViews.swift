@@ -96,39 +96,39 @@ struct HostEditorSheet: View {
         .onAppear { focus = draft.address.isEmpty ? .address : (isEditing ? .name : .token) }
         .onChange(of: draft) { _, _ in problem = nil }
         .alert(removeTitle, isPresented: $confirmRemove) {
-            Button("Cancel", role: .cancel) {}
-            Button("Remove Host", role: .destructive) {
+            Button("取消", role: .cancel) {}
+            Button("删除主机", role: .destructive) {
                 if let id = draft.editingID { model.removeHost(id) }
                 dismiss()
             }
         } message: {
-            Text("Removing a host leaves its sessions running on the remote server, and deletes its token from this Mac.")
+            Text("删除主机仅移除本机配置和钥匙串令牌，远端服务器上的会话仍会继续运行。")
         }
     }
 
     @ViewBuilder private var credentialSection: some View {
         Section {
             if draft.canUsePairingCode {
-                Picker("Sign In With", selection: $draft.credential) {
-                    Text("Token").tag(KoreHostDraft.Credential.token)
-                    Text("Pairing Code").tag(KoreHostDraft.Credential.pairingCode)
+                Picker("认证方式", selection: $draft.credential) {
+                    Text("访问令牌").tag(KoreHostDraft.Credential.token)
+                    Text("配对码").tag(KoreHostDraft.Credential.pairingCode)
                 }
                 .pickerStyle(.segmented)
             }
             if usesCode {
-                TextField("Pairing Code", text: $draft.pairingCode, prompt: Text("From `kore pair`"))
+                TextField("配对码", text: $draft.pairingCode, prompt: Text("由 `kore pair` 生成"))
                     .font(.system(size: 12, design: .monospaced))
                     .focused($focus, equals: .code)
             } else {
-                SecureField("Token", text: $draft.token,
-                            prompt: Text(draft.hasSavedToken ? "Saved in the Keychain" : "Daemon token"))
+                SecureField("访问令牌", text: $draft.token,
+                            prompt: Text(draft.hasSavedToken ? "已保存于钥匙串" : "输入守护进程 Token"))
                     .focused($focus, equals: .token)
-                    .accessibilityLabel("Token")
+                    .accessibilityLabel("访问令牌")
             }
         } footer: {
             Text(usesCode
-                 ? "The code `kore pair` prints on the server. Kore saves the token it returns in the Keychain."
-                 : (isEditing ? "Leave it empty to keep the saved token." : "Saved in the Keychain."))
+                 ? "输入服务器上 `kore pair` 打印的配对码，Kore 将自动兑换并保存令牌到钥匙串。"
+                 : (isEditing ? "留空则继续保留已保存的令牌。" : "令牌将安全保存在系统钥匙串中。"))
                 .font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
@@ -136,12 +136,12 @@ struct HostEditorSheet: View {
     private var buttons: some View {
         HStack(spacing: 8) {
             if isEditing {
-                Button("Remove Host…") { confirmRemove = true }
+                Button("删除主机…") { confirmRemove = true }
                     .disabled(working)
             }
             Spacer()
             if working { ProgressView().controlSize(.small) }
-            Button("Cancel", role: .cancel) { dismiss() }
+            Button("取消", role: .cancel) { dismiss() }
                 .keyboardShortcut(.cancelAction)
             Button(primaryTitle) { Task { await submit() } }
                 .keyboardShortcut(.defaultAction)
@@ -152,18 +152,18 @@ struct HostEditorSheet: View {
     }
 
     private var primaryTitle: String {
-        if draft.isPairingLink || usesCode { return "Pair" }
-        return isEditing ? "Save" : "Connect"
+        if draft.isPairingLink || usesCode { return "配对" }
+        return isEditing ? "保存" : "连接"
     }
 
     private var namePlaceholder: String {
         if case .success(let address) = draft.classified { return address.suggestedName }
-        return "Host name"
+        return "主机名称"
     }
 
     private var removeTitle: String {
         let name = draft.editingID.flatMap { model.host(id: $0)?.label } ?? draft.name
-        return "Remove “\(name)”?"
+        return "确定删除「\(name)」？"
     }
 
     private func submit() async {
@@ -468,8 +468,11 @@ struct ConnectEmptyState: View {
         }
         .padding(28)
         .frame(maxWidth: .infinity)
-        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .shadow(color: .black.opacity(scheme == .dark ? 0.35 : 0.12), radius: 24, y: 10)
+        .background(ShellColors.cardSurface(scheme), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(ShellColors.cardBorder(scheme), lineWidth: 0.5)
+        )
     }
 
     private var mainConnectCard: some View {

@@ -9,6 +9,7 @@ import KoreProtocol
 
 struct KoreSettingsRemoteExtraViews: View {
     @ObservedObject private var actions = WorkspaceActions.shared
+    @ObservedObject private var modelBridge = KoreSettingsModelBridge.shared
     let spotlightID: String?
 
     @State private var devices: [KorePairedDevice] = []
@@ -369,16 +370,20 @@ struct KoreSettingsRemoteExtraViews: View {
         }
     }
 
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+        let fmt = RelativeDateTimeFormatter()
+        fmt.unitsStyle = .abbreviated
+        return fmt
+    }()
+
     private func formatEpoch(_ epoch: UInt64) -> String {
         guard epoch > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(epoch))
-        let fmt = RelativeDateTimeFormatter()
-        fmt.unitsStyle = .abbreviated
-        return fmt.localizedString(for: date, relativeTo: Date())
+        return Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .binary)
     }
 
     private func uptimeDescription(startedAt: String, uptimeS: UInt64?) -> String {
@@ -395,6 +400,7 @@ struct KoreSettingsRemoteExtraViews: View {
 
 struct KoreSettingsNotificationsExtraSection: View {
     @ObservedObject private var actions = WorkspaceActions.shared
+    @ObservedObject private var modelBridge = KoreSettingsModelBridge.shared
     @State private var sendingLocal = false
     @State private var sendingWebhook = false
     @State private var toastMessage: String?
@@ -477,7 +483,11 @@ struct KoreSettingsNotificationsExtraSection: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .koreGlassSurface(.tinted(Color.accentColor.opacity(0.14)), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 0.5)
+                )
             }
         } header: {
             Text("Notification Testing")

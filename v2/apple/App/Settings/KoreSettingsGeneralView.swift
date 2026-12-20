@@ -1,24 +1,59 @@
 #if os(macOS)
 import AppKit
+import Combine
 import CoreImage.CIFilterBuiltins
 import ServiceManagement
 import SwiftUI
 import KoreDesign
 import KoreProtocol
 
+// MARK: - Live WorkspaceModel Bridge for macOS Settings Views
+
+/// Relays `WorkspaceModel.objectWillChange` into Settings views strictly while the Settings
+/// window is visible, keeping live telemetry and `.task(id: model?.connected)` reactive with
+/// zero overhead when Settings is closed.
+@MainActor
+final class KoreSettingsModelBridge: ObservableObject {
+    static let shared = KoreSettingsModelBridge()
+
+    private var cancellable: AnyCancellable?
+    private weak var observedModel: WorkspaceModel?
+
+    var model: WorkspaceModel? { WorkspaceActions.shared.model }
+
+    func attachIfNeeded() {
+        guard let current = WorkspaceActions.shared.model else {
+            detach()
+            return
+        }
+        if observedModel === current, cancellable != nil { return }
+        observedModel = current
+        cancellable = current.objectWillChange
+            .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+    }
+
+    func detach() {
+        cancellable?.cancel()
+        cancellable = nil
+        observedModel = nil
+    }
+}
+
 // MARK: - Shared Reusable Pairing QR Card (`POST /api/v2/pair` + CIQRCodeGenerator)
 
 struct KorePairingQRCard: View {
     @ObservedObject private var actions = WorkspaceActions.shared
+    @ObservedObject private var modelBridge = KoreSettingsModelBridge.shared
     @State private var mintResult: KorePairingMintResult?
     @State private var qrImage: NSImage?
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var copiedURI = false
-    @State private var remainingSeconds: Int = 0
-    @State private var countdownTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    private var model: WorkspaceModel? { actions.model }
+    private var model: WorkspaceModel? { modelBridge.model ?? actions.model }
     private var isConnected: Bool { model?.connected == true && model?.objectAPI != nil }
 
     var body: some View {
@@ -93,13 +128,16 @@ struct KorePairingQRCard: View {
                                 .foregroundStyle(Color.accentColor)
                         }
 
-                        HStack(spacing: 6) {
-                            Image(systemName: remainingSeconds > 0 ? "timer" : "clock.badge.exclamationmark")
-                                .font(.caption)
-                                .foregroundStyle(remainingSeconds > 30 ? Color.secondary : Color.orange)
-                            Text(remainingSeconds > 0 ? "Expires in \(formattedCountdown(remainingSeconds))" : "Pairing code expired — regenerate to continue")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(remainingSeconds > 0 ? Color.secondary : Color.orange)
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            let remaining = max(0, Int(mint.expiresAt) - Int(context.date.timeIntervalSince1970))
+                            HStack(spacing: 6) {
+                                Image(systemName: remaining > 0 ? "timer" : "clock.badge.exclamationmark")
+                                    .font(.caption)
+                                    .foregroundStyle(remaining > 30 ? Color.secondary : Color.orange)
+                                Text(remaining > 0 ? "Expires in \(formattedCountdown(remaining))" : "Pairing code expired — regenerate to continue")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(remaining > 30 ? Color.secondary : Color.orange)
+                            }
                         }
 
                         Text(mint.uri)
@@ -122,7 +160,6 @@ struct KorePairingQRCard: View {
                             Button("Dismiss") {
                                 mintResult = nil
                                 qrImage = nil
-                                remainingSeconds = 0
                             }
                             .controlSize(.small)
                         }
@@ -130,15 +167,15 @@ struct KorePairingQRCard: View {
                     Spacer(minLength: 0)
                 }
                 .padding(12)
-                .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
             }
         }
         .padding(.vertical, 4)
-        .onReceive(countdownTimer) { _ in
-            guard let exp = mintResult?.expiresAt else { return }
-            let now = Int(Date().timeIntervalSince1970)
-            remainingSeconds = max(0, Int(exp) - now)
-        }
+        .onAppear { modelBridge.attachIfNeeded() }
     }
 
     private func generateQR() async {
@@ -151,8 +188,6 @@ struct KorePairingQRCard: View {
             let result = try await api.createPairingSession(name: label, ttlSeconds: 300)
             mintResult = result
             qrImage = Self.makeQRImage(from: result.uri)
-            let now = Int(Date().timeIntervalSince1970)
-            remainingSeconds = max(0, Int(result.expiresAt) - now)
         } catch {
             errorMessage = WorkspaceModel.message(error)
         }
@@ -185,6 +220,7 @@ struct KorePairingQRCard: View {
 
 struct KoreSettingsGeneralView: View {
     @ObservedObject private var actions = WorkspaceActions.shared
+    @ObservedObject private var modelBridge = KoreSettingsModelBridge.shared
     let highlightQuery: String
     let spotlightID: String?
 

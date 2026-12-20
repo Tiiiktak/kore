@@ -40,25 +40,42 @@ struct WindowBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
+    var toolbarLayout: String = "left"
+    var sidebarShown: Bool? = nil
+
+    private var effectiveSideEdge: SidebarEdge {
+        let visible = sidebarShown ?? shell.sidebarVisible
+        guard visible else { return .none }
+        switch toolbarLayout {
+        case "right": return .right
+        case "above", "below": return .none
+        default: return .left
+        }
+    }
+
+    enum SidebarEdge: Equatable { case none, left, right }
+
     var body: some View {
         if style == .glass, !reduceTransparency {
             let tuning = GlassTuning(scheme, blur: advanced.backgroundBlur, transparency: advanced.windowTransparency)
             let tintColor: NSColor? = settings.bool(forKey: "interface.appearance.tint")
                 ? NSColor(PaneTheme.terminalFill(scheme, glass: true)).withAlphaComponent(advanced.tintStrength * 0.45)
                 : nil
+            let edge = effectiveSideEdge
             ZStack {
                 BatchedWindowGlassBackdrop(
-                    sidebarVisible: shell.sidebarVisible,
+                    sidebarEdge: edge,
                     sidebarWidth: shell.sidebarWidth,
                     tintColor: tintColor
                 )
                 LuminousGlassBackdrop(intensity: 0.85, ignoresSafeArea: true)
                     .opacity(tuning.canvasVeil)
-                if shell.sidebarVisible {
+                if edge != .none {
                     HStack(spacing: 0) {
+                        if edge == .right { Color.clear }
                         tuning.sidebarTone.opacity(max(0, tuning.sidebarVeil - tuning.canvasVeil * 0.45))
                             .frame(width: shell.sidebarWidth)
-                        Color.clear
+                        if edge == .left { Color.clear }
                     }
                 }
             }
@@ -111,25 +128,25 @@ struct GlassTuning {
 /// macOS 26+) batching the sidebar and canvas `NSGlassEffectView`s into a
 /// single GPU pass, with a clean `NSVisualEffectView` fallback on macOS 15.
 private struct BatchedWindowGlassBackdrop: NSViewRepresentable {
-    let sidebarVisible: Bool
+    let sidebarEdge: WindowBackdrop.SidebarEdge
     let sidebarWidth: CGFloat
     let tintColor: NSColor?
 
     func makeNSView(context: Context) -> ContainerHost {
         let host = ContainerHost()
-        host.configure(sidebarVisible: sidebarVisible, sidebarWidth: sidebarWidth, tintColor: tintColor)
+        host.configure(sidebarEdge: sidebarEdge, sidebarWidth: sidebarWidth, tintColor: tintColor)
         return host
     }
 
     func updateNSView(_ view: ContainerHost, context: Context) {
-        view.configure(sidebarVisible: sidebarVisible, sidebarWidth: sidebarWidth, tintColor: tintColor)
+        view.configure(sidebarEdge: sidebarEdge, sidebarWidth: sidebarWidth, tintColor: tintColor)
     }
 
     final class ContainerHost: NSView {
         private let glassContainer = KorePaneGlassContainerView()
         private let sidebarSurface: NSView
         private let canvasSurface: NSView
-        private var sidebarVisible = true
+        private var sidebarEdge: WindowBackdrop.SidebarEdge = .left
         private var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
 
         override init(frame frameRect: NSRect) {
@@ -164,10 +181,10 @@ private struct BatchedWindowGlassBackdrop: NSViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-        func configure(sidebarVisible: Bool, sidebarWidth: CGFloat, tintColor: NSColor?) {
-            self.sidebarVisible = sidebarVisible
+        func configure(sidebarEdge: WindowBackdrop.SidebarEdge, sidebarWidth: CGFloat, tintColor: NSColor?) {
+            self.sidebarEdge = sidebarEdge
             self.sidebarWidth = sidebarWidth
-            sidebarSurface.isHidden = !sidebarVisible
+            sidebarSurface.isHidden = (sidebarEdge == .none)
             if #available(macOS 26.0, *) {
                 (sidebarSurface as? NSGlassEffectView)?.tintColor = tintColor
                 (canvasSurface as? NSGlassEffectView)?.tintColor = tintColor
@@ -178,9 +195,19 @@ private struct BatchedWindowGlassBackdrop: NSViewRepresentable {
         override func layout() {
             super.layout()
             let rect = glassContainer.contentView.bounds
-            let splitX = sidebarVisible ? min(sidebarWidth, rect.width) : 0
-            sidebarSurface.frame = NSRect(x: 0, y: 0, width: splitX, height: rect.height)
-            canvasSurface.frame = NSRect(x: splitX, y: 0, width: max(0, rect.width - splitX), height: rect.height)
+            let w = min(sidebarWidth, rect.width)
+            switch sidebarEdge {
+            case .left:
+                sidebarSurface.frame = NSRect(x: 0, y: 0, width: w, height: rect.height)
+                canvasSurface.frame = NSRect(x: w, y: 0, width: max(0, rect.width - w), height: rect.height)
+            case .right:
+                let canvasW = max(0, rect.width - w)
+                canvasSurface.frame = NSRect(x: 0, y: 0, width: canvasW, height: rect.height)
+                sidebarSurface.frame = NSRect(x: canvasW, y: 0, width: w, height: rect.height)
+            case .none:
+                sidebarSurface.frame = .zero
+                canvasSurface.frame = rect
+            }
         }
     }
 }
