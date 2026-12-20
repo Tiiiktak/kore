@@ -102,7 +102,14 @@ export function TerminalPane({
     const resolvedBlockId = blockId || session?.entity_id || name;
     const engine = new TerminalEngine({
       nodeIp, name, blockId: resolvedBlockId, paneId, mobile, visible, focused,
-      prefs: { theme: prefs.theme, fontSize: prefs.fontSize, fontFamily: prefs.fontFamily, mobileReflow: prefs.mobileReflow },
+      prefs: {
+        theme: prefs.theme,
+        fontSize: prefs.fontSize,
+        fontFamily: prefs.fontFamily,
+        scrollback: prefs.scrollback,
+        cursorStyle: prefs.cursorStyle,
+        mobileReflow: prefs.mobileReflow,
+      },
       callbacks: {
         onOpenSearch: openSearch,
         onSelectionChange: (has) => { setHasSelection(has); if (!has) setCopiedSel(false); },
@@ -133,8 +140,15 @@ export function TerminalPane({
   }, [nodeIp, name, paneId, reloadKey, mobile]);
 
   useEffect(() => {
-    engineRef.current?.applyPrefs({ theme: prefs.theme, fontSize: prefs.fontSize, fontFamily: prefs.fontFamily, mobileReflow: prefs.mobileReflow });
-  }, [prefs.theme, prefs.fontSize, prefs.fontFamily, prefs.mobileReflow]);
+    engineRef.current?.applyPrefs({
+      theme: prefs.theme,
+      fontSize: prefs.fontSize,
+      fontFamily: prefs.fontFamily,
+      scrollback: prefs.scrollback,
+      cursorStyle: prefs.cursorStyle,
+      mobileReflow: prefs.mobileReflow,
+    });
+  }, [prefs.theme, prefs.fontSize, prefs.fontFamily, prefs.scrollback, prefs.cursorStyle, prefs.mobileReflow]);
 
   useEffect(() => { engineRef.current?.setVisible(visible); }, [visible]);
   useEffect(() => { engineRef.current?.setFocused(focused); }, [focused]);

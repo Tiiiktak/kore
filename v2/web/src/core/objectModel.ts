@@ -234,6 +234,52 @@ function removeProgramStatusIds(prev: BlockRuntimeMeta, ids: string[]): BlockRun
   return { ...prev, programStatuses: nextStatuses, activityState, primaryStatus }
 }
 
+export function normalizeBlockHost(
+  rawHost: string | undefined | null,
+  model: Pick<ObjectModelState, 'hosts' | 'serverStatus'>,
+  rosterNodes?: Array<{ node_ip: string; self?: boolean; hostname?: string }>,
+): string | undefined {
+  const q = (rawHost || '').trim()
+  if (!q) return undefined
+  const lower = q.toLowerCase()
+  if (lower === 'local' || lower === 'localhost' || lower === '127.0.0.1' || lower === '::1') {
+    return undefined
+  }
+  if (
+    (model.serverStatus?.host_id && q === model.serverStatus.host_id) ||
+    (model.serverStatus?.node_id && q === model.serverStatus.node_id)
+  ) {
+    return undefined
+  }
+  const matchedRoster = rosterNodes?.find((n) => n.node_ip === q || n.hostname === q)
+  if (matchedRoster?.self) return undefined
+
+  const matchedHost = model.hosts.find((h) => {
+    if (h.node_id && h.node_id === q) return true
+    if (h.host_id && h.host_id === q) return true
+    if (h.id && h.id === q) return true
+    if (h.label && h.label.toLowerCase() === lower) return true
+    return (h.endpoints ?? []).some((ep) => {
+      if (ep === q) return true
+      try {
+        const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(ep) ? ep : `http://${ep}`
+        const u = new URL(normalized)
+        return u.hostname === q || u.host === q
+      } catch {
+        return ep.includes(q)
+      }
+    })
+  })
+  if (matchedHost) {
+    return matchedHost.node_id || matchedHost.host_id || matchedHost.label || undefined
+  }
+
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(q) || q.includes(':')) {
+    return undefined
+  }
+  return q
+}
+
 // ---------------------------------------------------------------------------
 // Selectors
 // ---------------------------------------------------------------------------

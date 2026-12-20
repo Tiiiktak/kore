@@ -11,20 +11,50 @@ export class ApiError extends Error {
 
 let activeBaseUrl = ''
 let activeToken = ''
+let activeRelayUrl = ''
+let activeHostId = ''
 
-export function setActiveConnection(baseUrl: string, token: string): void {
+export function setActiveConnection(
+  baseUrl: string,
+  token: string,
+  relay?: { relayUrl?: string; hostId?: string },
+): void {
   activeBaseUrl = normalizeBaseUrl(baseUrl)
   activeToken = (token || '').trim()
+  activeRelayUrl = (relay?.relayUrl || '').trim().replace(/\/+$/, '')
+  activeHostId = (relay?.hostId || '').trim()
 }
 
-export function getActiveConnection(): { baseUrl: string; token: string } {
-  return { baseUrl: activeBaseUrl, token: activeToken }
+export function getActiveConnection(): {
+  baseUrl: string
+  token: string
+  relayUrl?: string
+  hostId?: string
+} {
+  return {
+    baseUrl: activeBaseUrl,
+    token: activeToken,
+    relayUrl: activeRelayUrl || undefined,
+    hostId: activeHostId || undefined,
+  }
 }
 
 export function apiUrl(path: string, withTokenQuery = false): string {
   const cleanPath = path.startsWith('/') ? path : `/${path}`
-  const base = activeBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')
-  const full = /^https?:\/\//i.test(path) ? path : `${base}${cleanPath}`
+  let full: string
+  if (/^https?:\/\//i.test(path)) {
+    full = path
+  } else if (activeRelayUrl && activeHostId) {
+    const relayHttpBase = activeRelayUrl
+      .replace(/^wss:/i, 'https:')
+      .replace(/^ws:/i, 'http:')
+      .replace(/\/ws(?:\/.*)?$/i, '')
+      .replace(/\/+$/, '')
+    full = `${relayHttpBase}/api/relay/${encodeURIComponent(activeHostId)}${cleanPath}`
+  } else {
+    const base = activeBaseUrl || (typeof window !== 'undefined' ? window.location.origin : '')
+    full = `${base}${cleanPath}`
+  }
   if (!withTokenQuery || !activeToken) return full
   const sep = full.includes('?') ? '&' : '?'
   return `${full}${sep}token=${encodeURIComponent(activeToken)}`

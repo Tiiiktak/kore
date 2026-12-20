@@ -10,9 +10,12 @@ import type {
 
 export const DEFAULT_PREFS: AppPrefs = {
   theme: 'dark',
+  density: 'comfortable',
   fontSize: 13,
   fontFamily:
     '"JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace',
+  scrollback: 10000,
+  cursorStyle: 'block',
   mobileReflow: true,
   soundEnabled: false,
   defaultNodeIp: '',
@@ -107,10 +110,54 @@ export function applyThemeToDom(theme: 'dark' | 'light'): void {
   if (typeof document === 'undefined') return
   const isLight = theme === 'light'
   document.documentElement.classList.toggle('light', isLight)
+  document.documentElement.classList.toggle('dark', !isLight)
   const meta = document.querySelector('meta[name="theme-color"]')
-  if (meta) meta.setAttribute('content', isLight ? '#F7F7F5' : '#0B0C0F')
+  if (meta) meta.setAttribute('content', isLight ? '#f3f4f6' : '#111114')
   try {
     localStorage.setItem('kore.v2.theme', theme)
+  } catch {
+    /* ignore */
+  }
+}
+
+export function applyDensityToDom(density: 'comfortable' | 'compact'): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.density = density
+  }
+  try {
+    localStorage.setItem('kore.v2.density', density)
+  } catch {
+    /* ignore */
+  }
+}
+
+export function readStoredPrefsFallback(): Partial<AppPrefs> {
+  if (typeof localStorage === 'undefined') return {}
+  const out: Partial<AppPrefs> = {}
+  try {
+    const density = localStorage.getItem('kore.v2.density')
+    if (density === 'comfortable' || density === 'compact') out.density = density
+    const scrollbackRaw = localStorage.getItem('kore.v2.scrollback')
+    if (scrollbackRaw) {
+      const n = Number(scrollbackRaw)
+      if (Number.isFinite(n) && n >= 100 && n <= 100_000) out.scrollback = Math.round(n)
+    }
+    const cursorStyle = localStorage.getItem('kore.v2.cursorStyle')
+    if (cursorStyle === 'block' || cursorStyle === 'bar' || cursorStyle === 'underline') {
+      out.cursorStyle = cursorStyle
+    }
+  } catch {
+    /* ignore */
+  }
+  return out
+}
+
+export function persistTerminalLocalPrefs(prefs: Partial<AppPrefs>): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    if (prefs.density) localStorage.setItem('kore.v2.density', prefs.density)
+    if (typeof prefs.scrollback === 'number') localStorage.setItem('kore.v2.scrollback', String(prefs.scrollback))
+    if (prefs.cursorStyle) localStorage.setItem('kore.v2.cursorStyle', prefs.cursorStyle)
   } catch {
     /* ignore */
   }

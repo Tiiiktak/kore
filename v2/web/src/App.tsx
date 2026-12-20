@@ -27,6 +27,8 @@ interface UiPromptState {
   title: string
   message: string
   kind: 'info' | 'confirm' | 'input'
+  placeholder?: string
+  defaultValue?: string
 }
 
 function useIsMobile(): boolean {
@@ -66,13 +68,14 @@ function WorkbenchApp() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [shareSession, setShareSession] = useState<SessionBlock | null>(null)
   const [uiPrompt, setUiPrompt] = useState<UiPromptState | null>(null)
+  const [uiPromptValue, setUiPromptValue] = useState('')
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
 
   useEffect(() => {
     void appStore.bootstrap()
   }, [])
 
-  // Sync Antigravity Onyx .dark class + theme-color + mobile shell lock on <html>
+  // Sync Antigravity Onyx .dark class + density + theme-color + mobile shell lock on <html>
   useEffect(() => {
     const isDark = state.prefs.theme !== 'light'
     document.documentElement.classList.toggle('dark', isDark)
@@ -80,6 +83,10 @@ function WorkbenchApp() {
     const meta = document.querySelector('meta[name="theme-color"]')
     if (meta) meta.setAttribute('content', isDark ? '#111114' : '#f3f4f6')
   }, [state.prefs.theme])
+
+  useEffect(() => {
+    document.documentElement.dataset.density = state.prefs.density || 'comfortable'
+  }, [state.prefs.density])
 
   useEffect(() => {
     document.documentElement.classList.toggle('kore-mobile-shell', mobile)
@@ -107,11 +114,22 @@ function WorkbenchApp() {
       const detail = (ev as CustomEvent<Record<string, unknown>>).detail
       if (!detail || typeof detail.id !== 'string') return
       const kind = detail.kind === 'confirm' || detail.kind === 'input' ? detail.kind : 'info'
+      const defaultValue =
+        typeof detail.defaultValue === 'string'
+          ? detail.defaultValue
+          : typeof detail.default_value === 'string'
+            ? detail.default_value
+            : typeof detail.value === 'string'
+              ? detail.value
+              : ''
+      setUiPromptValue(defaultValue)
       setUiPrompt({
         id: detail.id,
         title: typeof detail.title === 'string' && detail.title ? detail.title : 'Kore 提示',
         message: typeof detail.message === 'string' ? detail.message : '',
         kind,
+        placeholder: typeof detail.placeholder === 'string' ? detail.placeholder : undefined,
+        defaultValue,
       })
     }
     const onPromptEnded = (ev: Event) => {
@@ -281,15 +299,40 @@ function WorkbenchApp() {
         onClose={() => setSettingsOpen(false)}
         installPrompt={installPrompt}
         onInstallPwa={() => void handleInstallPwa()}
+        onOpenPair={() => {
+          setSettingsOpen(false)
+          setPairOpen(true)
+        }}
       />
       <ShareModal session={shareSession} onClose={() => setShareSession(null)} />
 
       {uiPrompt && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
-          onMouseDown={(e) => e.target === e.currentTarget && setUiPrompt(null)}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              void koreRpc.clientReply(uiPrompt.id, { ok: false }).catch(() => undefined)
+              setUiPrompt(null)
+            }
+          }}
         >
-          <div className="border-border bg-popover text-popover-foreground w-full max-w-sm space-y-3 rounded-2xl border p-5 shadow-2xl">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              const payload =
+                uiPrompt.kind === 'input' ? { ok: true, value: uiPromptValue } : { ok: true }
+              void koreRpc.clientReply(uiPrompt.id, payload).catch(() => undefined)
+              setUiPrompt(null)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                void koreRpc.clientReply(uiPrompt.id, { ok: false }).catch(() => undefined)
+                setUiPrompt(null)
+              }
+            }}
+            className="border-border bg-popover text-popover-foreground w-full max-w-sm space-y-3 rounded-2xl border p-5 shadow-2xl"
+          >
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <ExternalLink className="size-4 shrink-0 text-[var(--claude)]" />
@@ -297,9 +340,12 @@ function WorkbenchApp() {
               </div>
               <button
                 type="button"
-                onClick={() => setUiPrompt(null)}
+                onClick={() => {
+                  void koreRpc.clientReply(uiPrompt.id, { ok: false }).catch(() => undefined)
+                  setUiPrompt(null)
+                }}
                 aria-label="关闭"
-                className="text-muted-foreground hover:text-foreground rounded p-1 transition-colors"
+                className="text-muted-foreground hover:text-foreground rounded p-1 transition-colors cursor-pointer"
               >
                 <X className="size-4" />
               </button>
@@ -309,31 +355,39 @@ function WorkbenchApp() {
                 {uiPrompt.message}
               </p>
             )}
+            {uiPrompt.kind === 'input' && (
+              <input
+                type="text"
+                autoFocus
+                value={uiPromptValue}
+                onChange={(e) => setUiPromptValue(e.target.value)}
+                placeholder={uiPrompt.placeholder || '请输入内容…'}
+                aria-label={uiPrompt.title}
+                className="border-border bg-background text-foreground placeholder:text-muted-foreground/65 focus:border-foreground/30 h-9 w-full rounded-lg border px-3 text-xs outline-none transition-colors"
+              />
+            )}
             <div className="flex justify-end gap-2 pt-1">
-              {uiPrompt.kind === 'confirm' && (
+              {(uiPrompt.kind === 'confirm' || uiPrompt.kind === 'input') && (
                 <button
                   type="button"
                   onClick={() => {
                     void koreRpc.clientReply(uiPrompt.id, { ok: false }).catch(() => undefined)
                     setUiPrompt(null)
                   }}
-                  className="border-border hover:bg-accent h-8 rounded-lg border px-3 text-xs transition-colors"
+                  className="border-border hover:bg-accent h-8 rounded-lg border px-3 text-xs transition-colors cursor-pointer"
                 >
                   取消
                 </button>
               )}
               <button
-                type="button"
-                onClick={() => {
-                  void koreRpc.clientReply(uiPrompt.id, { ok: true }).catch(() => undefined)
-                  setUiPrompt(null)
-                }}
-                className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 rounded-lg px-3.5 text-xs font-medium transition-colors"
+                type="submit"
+                autoFocus={uiPrompt.kind !== 'input'}
+                className="bg-primary text-primary-foreground hover:bg-primary/90 h-8 rounded-lg px-3.5 text-xs font-medium transition-colors cursor-pointer"
               >
                 确定
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

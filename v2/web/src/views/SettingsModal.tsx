@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Cloud, Keyboard, Palette, Terminal, X } from 'lucide-react'
+import { Cloud, Keyboard, Palette, Server, Terminal, X } from 'lucide-react'
 import { useAppStore } from '@/core/store'
 import { cn } from '@/core/utils'
 import { SettingsTabContent, type SettingsTabId } from '@/views/SettingsTabs'
@@ -8,7 +8,8 @@ import type { BeforeInstallPromptEvent } from '@/views/viewUtils'
 const TABS: Array<{ id: SettingsTabId; label: string; icon: typeof Palette }> = [
   { id: 'appearance', label: '外观', icon: Palette },
   { id: 'terminal', label: '终端', icon: Terminal },
-  { id: 'sync', label: '同步与缓存', icon: Cloud },
+  { id: 'hosts', label: '主机', icon: Server },
+  { id: 'sync', label: '同步与状态', icon: Cloud },
   { id: 'shortcuts', label: '快捷键', icon: Keyboard },
 ]
 
@@ -31,11 +32,13 @@ export function SettingsModal({
   onClose,
   installPrompt,
   onInstallPwa,
+  onOpenPair,
 }: {
   open: boolean
   onClose: () => void
   installPrompt: BeforeInstallPromptEvent | null
   onInstallPwa: () => void
+  onOpenPair?: () => void
 }) {
   const { roster } = useAppStore()
   const mobile = useMobileQuery()
@@ -112,7 +115,12 @@ export function SettingsModal({
           </div>
           {compactCategoryBar}
           <div className="scrollbar-sleek flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto px-5 py-4 pb-6">
-            <SettingsTabContent tab={tab} installPrompt={installPrompt} onInstallPwa={onInstallPwa} />
+            <SettingsTabContent
+              tab={tab}
+              installPrompt={installPrompt}
+              onInstallPwa={onInstallPwa}
+              onOpenPair={onOpenPair}
+            />
           </div>
         </div>
       </div>
@@ -178,7 +186,12 @@ export function SettingsModal({
           </div>
           {compactCategoryBar}
           <div className="scrollbar-sleek min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-5 pb-6">
-            <SettingsTabContent tab={tab} installPrompt={installPrompt} onInstallPwa={onInstallPwa} />
+            <SettingsTabContent
+              tab={tab}
+              installPrompt={installPrompt}
+              onInstallPwa={onInstallPwa}
+              onOpenPair={onOpenPair}
+            />
           </div>
         </div>
       </div>

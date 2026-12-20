@@ -85,6 +85,50 @@ export function resolveTermTheme(mode: 'dark' | 'light'): ITheme {
   return mode === 'light' ? LIGHT_THEME : DARK_THEME;
 }
 
+export type TermCursorStyle = 'block' | 'bar' | 'underline';
+
+export interface TermRenderPrefs {
+  theme: 'dark' | 'light';
+  fontSize: number;
+  fontFamily: string;
+  scrollback?: number;
+  cursorStyle?: TermCursorStyle;
+  mobileReflow: boolean;
+}
+
+export function normalizeScrollback(raw?: number | string | null): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return 10000;
+  return Math.max(100, Math.min(100_000, Math.round(n)));
+}
+
+export function normalizeCursorStyle(raw?: string | null): TermCursorStyle {
+  if (raw === 'bar' || raw === 'underline' || raw === 'block') return raw;
+  return 'block';
+}
+
+export function applyTerminalPrefsToOptions(
+  options: {
+    theme?: ITheme;
+    fontSize?: number;
+    fontFamily?: string;
+    scrollback?: number;
+    cursorStyle?: TermCursorStyle;
+  },
+  prefs: TermRenderPrefs,
+): { layoutChanged: boolean } {
+  const scrollback = normalizeScrollback(prefs.scrollback);
+  const cursorStyle = normalizeCursorStyle(prefs.cursorStyle);
+  const layoutChanged =
+    options.fontSize !== prefs.fontSize || options.fontFamily !== prefs.fontFamily;
+  options.theme = resolveTermTheme(prefs.theme);
+  options.fontSize = prefs.fontSize;
+  options.fontFamily = prefs.fontFamily;
+  options.scrollback = scrollback;
+  options.cursorStyle = cursorStyle;
+  return { layoutChanged };
+}
+
 /** Sync `--term-bg`, `--term-fg`, `--term-cursor`, and tone attributes on `:root`. */
 export function syncTermCssVars(mode: 'dark' | 'light'): void {
   if (typeof document === 'undefined') return;

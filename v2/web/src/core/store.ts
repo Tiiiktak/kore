@@ -11,11 +11,12 @@ import {
   getActiveWindowView,
   getFloatingLayers,
   markBlockRead,
+  normalizeBlockHost,
   recordFocusPlace,
   updateSplitRatioInLayout,
   type ObjectModelState,
 } from './objectModel'
-import { parsePairingUri, type PairingParseResult } from './pairing'
+import { claimPairingCode, parsePairingUri, type PairingParseResult } from './pairing'
 import type { LayerState, Rect, SplitDirection } from './protocol'
 import { koreRpc, shellLayoutSpec } from './rpc'
 import type {
@@ -34,13 +35,16 @@ import type {
 } from './types'
 import {
   DEFAULT_PREFS,
+  applyDensityToDom,
   applyThemeToDom,
   basenamePath,
   clamp,
   normalizeBaseUrl,
   normalizePath,
+  persistTerminalLocalPrefs,
   projectKey,
   projectServerLayoutTree,
+  readStoredPrefsFallback,
   uid,
 } from './utils'
 import {
@@ -337,8 +341,13 @@ export const appStore = {
       idb.getProfiles(),
       idb.getKV<string>(KV_ACTIVE_PROFILE),
     ])
-    const prefs: AppPrefs = { ...DEFAULT_PREFS, ...(savedApp?.prefs ?? {}) }
+    const storedFallback = readStoredPrefsFallback()
+    const prefs: AppPrefs = { ...DEFAULT_PREFS, ...storedFallback, ...(savedApp?.prefs ?? {}) }
+    if (storedFallback.density && !savedApp?.prefs?.density) prefs.density = storedFallback.density
+    if (storedFallback.scrollback && !savedApp?.prefs?.scrollback) prefs.scrollback = storedFallback.scrollback
+    if (storedFallback.cursorStyle && !savedApp?.prefs?.cursorStyle) prefs.cursorStyle = storedFallback.cursorStyle
     applyThemeToDom(prefs.theme)
+    applyDensityToDom(prefs.density)
     patch({
       profiles,
       prefs,
@@ -359,7 +368,11 @@ export const appStore = {
     }
     const activeProf = profiles.find((p) => p.id === savedActiveId) ?? profiles[0] ?? null
     if (activeProf) {
-      const ok = await appStore.connectProfile(activeProf.baseUrl, activeProf.token, activeProf.name)
+      const ok = await appStore.connectProfile(activeProf.baseUrl, activeProf.token, activeProf.name, {
+        relayUrl: activeProf.relayUrl,
+        hostId: activeProf.hostId,
+        tlsFingerprint: activeProf.tlsFingerprint,
+      })
       patch({ ready: true, authenticated: ok })
       return
     }
@@ -378,23 +391,65 @@ export const appStore = {
     patch({ ready: true, authenticated: false })
   },
 
-  async connectProfile(baseUrl: string, token: string, name?: string): Promise<boolean> {
+  async connectProfile(
+    baseUrl: string,
+    token: string,
+    name?: string,
+    opts?: {
+      relayUrl?: string
+      hostId?: string
+      tlsFingerprint?: string
+      profileId?: string
+    },
+  ): Promise<boolean> {
     const cleanBase = normalizeBaseUrl(baseUrl)
     const cleanToken = (token || '').trim()
-    setActiveConnection(cleanBase, cleanToken)
+    const cleanRelay = (opts?.relayUrl || '').trim().replace(/\/+$/, '') || undefined
+    const cleanHostId = (opts?.hostId || '').trim() || undefined
+    const isRelay = Boolean(cleanRelay && cleanHostId)
+
+    setActiveConnection(cleanBase, cleanToken, isRelay ? { relayUrl: cleanRelay, hostId: cleanHostId } : undefined)
     patch({ authError: null })
-    try {
-      await apiGet<RosterData>('/api/v2/roster')
-    } catch (err) {
-      patch({ authenticated: false, authError: err instanceof Error ? err.message : 'Connection failed' })
-      return false
+
+    if (isRelay) {
+      // Relay-backed hosts tunnel WS directly via `<relayWsBase>/ws/client/<host_id>?token=...`
+      // and bootstrap over v2.1 WS `hello -> welcome -> session.bootstrap` without requiring `/api/v2/roster`.
+      koreWs.configure(cleanBase, cleanToken, { relayUrl: cleanRelay, hostId: cleanHostId })
+      try {
+        await koreWs.waitUntilReady(8_000)
+      } catch (err) {
+        koreWs.disconnect()
+        patch({
+          authenticated: false,
+          authError: err instanceof Error ? err.message : 'Relay 连接失败，请检查 Relay 地址、Host ID 与 Token',
+        })
+        return false
+      }
+    } else {
+      try {
+        await apiGet<RosterData>('/api/v2/roster')
+      } catch (err) {
+        patch({ authenticated: false, authError: err instanceof Error ? err.message : 'Connection failed' })
+        return false
+      }
     }
-    const existing = state.profiles.find((p) => normalizeBaseUrl(p.baseUrl) === cleanBase)
+
+    const existing =
+      (opts?.profileId ? state.profiles.find((p) => p.id === opts.profileId) : undefined) ??
+      state.profiles.find(
+        (p) =>
+          normalizeBaseUrl(p.baseUrl) === cleanBase &&
+          (p.relayUrl || '') === (cleanRelay || '') &&
+          (p.hostId || '') === (cleanHostId || ''),
+      )
     const profile: ServerProfile = {
       id: existing?.id ?? uid('srv'),
-      name: deriveProfileName(cleanBase, name || existing?.name),
+      name: deriveProfileName(cleanBase, name || existing?.name || cleanHostId),
       baseUrl: cleanBase,
       token: cleanToken,
+      relayUrl: cleanRelay ?? existing?.relayUrl,
+      hostId: cleanHostId ?? existing?.hostId,
+      tlsFingerprint: opts?.tlsFingerprint ?? existing?.tlsFingerprint,
       lastUsedAt: Date.now(),
     }
     await idb.saveProfile(profile)
@@ -407,23 +462,60 @@ export const appStore = {
       profiles: await idb.getProfiles(),
       activeProfileId: profile.id,
     })
-    koreWs.configure(cleanBase, cleanToken)
+    if (!isRelay) {
+      koreWs.configure(cleanBase, cleanToken)
+    } else if (koreWs.isWelcomeReady()) {
+      void runV21Bootstrap(syncCb)
+    }
     if (sysinfoTimer !== null) clearInterval(sysinfoTimer)
     sysinfoTimer = setInterval(() => {
       if (state.authenticated && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
         appStore.refreshSysinfo().catch(() => undefined)
       }
     }, SYSINFO_POLL_MS)
-    await pullInitialData()
+    if (isRelay) {
+      void pullInitialData().catch(() => undefined)
+    } else {
+      await pullInitialData()
+    }
     return true
   },
 
   async connectPairingUri(rawUri: string): Promise<{ ok: boolean; error?: string; parsed?: PairingParseResult }> {
     const parsed = parsePairingUri(rawUri)
     if (!parsed.ok) return { ok: false, error: parsed.error, parsed }
-    const token = parsed.token || parsed.code || ''
-    const ok = await appStore.connectProfile(parsed.baseUrl, token, parsed.label)
+
+    if (parsed.code && !parsed.token) {
+      const claimed = await claimPairingCode(parsed, { clientName: 'Kore Web' })
+      if (!claimed.ok) {
+        patch({ authError: claimed.error })
+        return { ok: false, error: claimed.error, parsed }
+      }
+      const ok = await appStore.connectProfile(
+        claimed.baseUrl,
+        claimed.token,
+        parsed.label || claimed.label,
+        {
+          relayUrl: parsed.relayUrl,
+          hostId: parsed.hostId || claimed.hostId,
+          tlsFingerprint: claimed.tlsFingerprint || parsed.fingerprint,
+        },
+      )
+      return ok ? { ok: true, parsed } : { ok: false, error: state.authError || '配对连接失败', parsed }
+    }
+
+    const token = parsed.token || ''
+    const ok = await appStore.connectProfile(parsed.baseUrl, token, parsed.label, {
+      relayUrl: parsed.relayUrl,
+      hostId: parsed.hostId,
+      tlsFingerprint: parsed.fingerprint,
+    })
     return ok ? { ok: true, parsed } : { ok: false, error: state.authError || '配对连接失败', parsed }
+  },
+
+  async saveProfileOnly(profile: ServerProfile): Promise<void> {
+    await idb.saveProfile(profile)
+    patch({ profiles: await idb.getProfiles() })
   },
 
   async switchProfile(id: string): Promise<boolean> {
@@ -431,7 +523,23 @@ export const appStore = {
     if (!target) return false
     koreWs.disconnect()
     patch({ roster: null, sysinfo: {}, activities: [], v21Ready: false, model: createEmptyObjectModel() })
-    return appStore.connectProfile(target.baseUrl, target.token, target.name)
+    return appStore.connectProfile(target.baseUrl, target.token, target.name, {
+      relayUrl: target.relayUrl,
+      hostId: target.hostId,
+      tlsFingerprint: target.tlsFingerprint,
+      profileId: target.id,
+    })
+  },
+
+  async syncNow(): Promise<void> {
+    const tasks: Array<Promise<unknown>> = [
+      appStore.refreshRoster().catch(() => undefined),
+      appStore.refreshSysinfo().catch(() => undefined),
+    ]
+    if (koreWs.isWelcomeReady()) {
+      tasks.push(runV21Bootstrap(syncCb))
+    }
+    await Promise.all(tasks)
   },
 
   async removeProfile(id: string): Promise<void> {
@@ -457,11 +565,29 @@ export const appStore = {
   // Native v2.1 Object Model Actions
   // -------------------------------------------------------------------------
 
-  async createSession(opts?: { label?: string; cwd?: string; host?: string }): Promise<boolean> {
+  async createSession(opts?: {
+    label?: string
+    cwd?: string
+    host?: string
+    provider?: string
+    command?: string[]
+  }): Promise<boolean> {
+    const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     try {
       const res = await koreRpc.sessionCreate({
         label: opts?.label,
-        initial_windows: [{ layout: shellLayoutSpec({ cwd: opts?.cwd, host: opts?.host }) }],
+        initial_windows: [
+          {
+            window_label: opts?.label,
+            layout: shellLayoutSpec({
+              label: opts?.label,
+              cwd: opts?.cwd,
+              host: normalizedHost,
+              provider: opts?.provider,
+              command: opts?.command,
+            }),
+          },
+        ],
       })
       const attached = await koreRpc.sessionAttach(res.session_id)
       const next = applySessionView({ ...state.model, activeSessionId: res.session_id }, attached.view)
@@ -503,14 +629,36 @@ export const appStore = {
     }
   },
 
-  async createWindow(opts?: { sessionId?: string; label?: string; cwd?: string; host?: string }): Promise<boolean> {
+  async createWindow(opts?: {
+    sessionId?: string
+    label?: string
+    cwd?: string
+    host?: string
+    provider?: string
+    command?: string[]
+  }): Promise<boolean> {
+    const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     const sid = opts?.sessionId ?? getActiveSessionView(state.model)?.session_id ?? state.model.sessions[0]?.session_id
-    if (!sid) return appStore.createSession({ label: opts?.label, cwd: opts?.cwd, host: opts?.host })
+    if (!sid) {
+      return appStore.createSession({
+        label: opts?.label,
+        cwd: opts?.cwd,
+        host: normalizedHost,
+        provider: opts?.provider,
+        command: opts?.command,
+      })
+    }
     try {
       await koreRpc.windowCreate({
         session_id: sid,
         window_label: opts?.label,
-        layout: shellLayoutSpec({ cwd: opts?.cwd, host: opts?.host }),
+        layout: shellLayoutSpec({
+          label: opts?.label,
+          cwd: opts?.cwd,
+          host: normalizedHost,
+          provider: opts?.provider,
+          command: opts?.command,
+        }),
         focus: true,
       })
       scheduleSessionViewFetch(sid, syncCb)
@@ -559,8 +707,13 @@ export const appStore = {
     anchorBlockId?: string,
     opts?: { cwd?: string; host?: string; provider?: string; command?: string[]; label?: string },
   ): Promise<boolean> {
+    const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     try {
-      return await v21SplitBlock(state.model, { direction, anchorBlockId, ...opts }, syncCb)
+      return await v21SplitBlock(
+        state.model,
+        { direction, anchorBlockId, ...opts, host: normalizedHost },
+        syncCb,
+      )
     } catch {
       return false
     }
@@ -847,21 +1000,34 @@ export const appStore = {
     split?: 'right' | 'down'
     asNewWorkspace?: boolean
   }): Promise<boolean> {
-    if (state.v21Ready && state.model.sessions.length > 0 && (opts?.split || !opts?.asNewWorkspace)) {
-      if (opts?.split) {
+    const effectiveCwd = opts?.cwd || state.prefs.defaultCwd || undefined
+    const normalizedHost = normalizeBlockHost(opts?.node_ip, state.model, state.roster?.nodes)
+    if (state.v21Ready) {
+      if (opts?.split && state.model.sessions.length > 0) {
         const ok = await appStore.splitPane(opts.split === 'down' ? 'vertical' : 'horizontal', undefined, {
-          cwd: opts.cwd || state.prefs.defaultCwd || undefined,
-          host: opts.node_ip || undefined,
+          cwd: effectiveCwd,
+          host: normalizedHost,
           provider: opts.provider,
           command: opts.command,
           label: opts.name,
         })
         if (ok) return true
+      } else if (opts?.asNewWorkspace || state.model.sessions.length === 0) {
+        const ok = await appStore.createSession({
+          label: opts?.name,
+          cwd: effectiveCwd,
+          host: normalizedHost,
+          provider: opts?.provider,
+          command: opts?.command,
+        })
+        if (ok) return true
       } else {
         const ok = await appStore.createWindow({
           label: opts?.name,
-          cwd: opts?.cwd || state.prefs.defaultCwd || undefined,
-          host: opts?.node_ip || undefined,
+          cwd: effectiveCwd,
+          host: normalizedHost,
+          provider: opts?.provider,
+          command: opts?.command,
         })
         if (ok) return true
       }
@@ -1011,6 +1177,8 @@ export const appStore = {
   setPrefs(p: Partial<AppPrefs>): void {
     const prefs: AppPrefs = { ...state.prefs, ...p }
     if (p.theme) applyThemeToDom(prefs.theme)
+    if (p.density) applyDensityToDom(prefs.density)
+    persistTerminalLocalPrefs(p)
     patch({ prefs })
     persistLocalState()
   },

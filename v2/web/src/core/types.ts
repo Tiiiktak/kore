@@ -150,13 +150,22 @@ export interface ServerProfile {
   name: string
   baseUrl: string
   token: string
+  relayUrl?: string
+  hostId?: string
+  tlsFingerprint?: string
   lastUsedAt: number
 }
 
+export type DensityMode = 'comfortable' | 'compact'
+export type CursorStyle = 'block' | 'bar' | 'underline'
+
 export interface AppPrefs {
   theme: 'dark' | 'light'
+  density: DensityMode
   fontSize: number
   fontFamily: string
+  scrollback: number
+  cursorStyle: CursorStyle
   mobileReflow: boolean
   soundEnabled: boolean
   defaultNodeIp: string

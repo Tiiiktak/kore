@@ -4,7 +4,7 @@ import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
-import type { AppPrefs, TermCacheEntry } from '@/core/types';
+import type { TermCacheEntry } from '@/core/types';
 import { idb } from '@/core/idb';
 import {
   FTYPE_TERM_DATA, FTYPE_TERM_EVENT, FTYPE_TERM_RESIZE, FTYPE_TERM_RESUME_ACK,
@@ -15,7 +15,9 @@ import { koreWs } from '@/core/ws';
 import { ScrollbackPager } from './scrollback';
 import {
   DARK_THEME, LIGHT_THEME, SEARCH_DECORATIONS, applyCtrlModifier,
-  captureViewportPlain, decodeOsc52Text, type StickyModifiers, type TermEventPayload,
+  applyTerminalPrefsToOptions, captureViewportPlain, decodeOsc52Text,
+  normalizeCursorStyle, normalizeScrollback,
+  type StickyModifiers, type TermEventPayload, type TermRenderPrefs,
 } from './theme';
 
 export type { StickyModifiers, TermEventPayload };
@@ -38,7 +40,7 @@ export interface EngineOptions {
   mobile: boolean;
   visible: boolean;
   focused: boolean;
-  prefs: Pick<AppPrefs, 'theme' | 'fontSize' | 'fontFamily' | 'mobileReflow'>;
+  prefs: TermRenderPrefs;
   callbacks?: EngineCallbacks;
 }
 
@@ -105,7 +107,8 @@ export class TerminalEngine {
     this.term = new Terminal({
       allowProposedApi: true,
       cursorBlink: true,
-      scrollback: 5000,
+      cursorStyle: normalizeCursorStyle(opts.prefs.cursorStyle),
+      scrollback: normalizeScrollback(opts.prefs.scrollback),
       fontSize: opts.prefs.fontSize,
       fontFamily: opts.prefs.fontFamily,
       theme: opts.prefs.theme === 'light' ? LIGHT_THEME : DARK_THEME,
@@ -181,17 +184,24 @@ export class TerminalEngine {
     this.term.dispose();
   }
 
-  applyPrefs(prefs: Pick<AppPrefs, 'theme' | 'fontSize' | 'fontFamily' | 'mobileReflow'>): void {
+  applyPrefs(prefs: TermRenderPrefs): void {
     if (this.disposed) return;
-    const layoutChanged =
-      this.term.options.fontSize !== prefs.fontSize ||
-      this.term.options.fontFamily !== prefs.fontFamily ||
-      this.mobileReflow !== prefs.mobileReflow;
+    const reflowChanged = this.mobileReflow !== prefs.mobileReflow;
     this.mobileReflow = prefs.mobileReflow;
-    this.term.options.theme = prefs.theme === 'light' ? LIGHT_THEME : DARK_THEME;
-    this.term.options.fontSize = prefs.fontSize;
-    this.term.options.fontFamily = prefs.fontFamily;
-    if (layoutChanged) this.scheduleFit(this.focused ? 'take' : 'request');
+    const { layoutChanged } = applyTerminalPrefsToOptions(this.term.options, prefs);
+    if (layoutChanged || reflowChanged) this.scheduleFit(this.focused ? 'take' : 'request');
+  }
+
+  clearTerminalLocal(): void {
+    if (this.disposed) return;
+    this.term.clear();
+  }
+
+  resetTerminalLocal(): void {
+    if (this.disposed) return;
+    this.term.reset();
+    this.lastSeq = 0;
+    this.pendingSeqReset = true;
   }
 
   setFocused(focused: boolean): void {

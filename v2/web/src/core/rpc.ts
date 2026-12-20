@@ -2,7 +2,7 @@
 // Every method & request payload strictly conforms to M3 `kore-daemon/src/api/rpc.rs`
 // and `kore-proto/src/object_model.rs` (`#[serde(deny_unknown_fields)]`).
 
-import type { SnapshotScope } from './eventStream'
+import type { SnapshotScope } from './eventStream.ts'
 import {
   TERMINAL_SHELL_FLAVOR,
   type BlockListing,
@@ -22,8 +22,8 @@ import {
   type Side,
   type SplitDirection,
   type UndoCloseResponse,
-} from './protocol'
-import { koreWs } from './ws'
+} from './protocol.ts'
+import { koreWs } from './ws.ts'
 
 function compact<T extends Record<string, unknown>>(obj: T): Partial<T> {
   const out: Record<string, unknown> = {}

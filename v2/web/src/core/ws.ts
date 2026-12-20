@@ -130,6 +130,27 @@ export function buildControlHello(opts: {
   return hello
 }
 
+export function resolveWsUrl(
+  baseUrl: string,
+  token: string,
+  relay?: { relayUrl?: string; hostId?: string },
+): string {
+  const qs = token.trim() ? `?token=${encodeURIComponent(token.trim())}` : ''
+  const relayUrl = (relay?.relayUrl || '').trim()
+  const hostId = (relay?.hostId || '').trim()
+  if (relayUrl && hostId) {
+    const withScheme = /^(?:wss?|https?):\/\//i.test(relayUrl) ? relayUrl : `wss://${relayUrl}`
+    const wsBase = withScheme
+      .replace(/^https:/i, 'wss:')
+      .replace(/^http:/i, 'ws:')
+      .replace(/\/ws(?:\/.*)?$/i, '')
+      .replace(/\/+$/, '')
+    return `${wsBase}/ws/client/${encodeURIComponent(hostId)}${qs}`
+  }
+  const wsBase = normalizeBaseUrl(baseUrl).replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')
+  return `${wsBase}/ws${qs}`
+}
+
 export class KoreWsClient {
   private ws: WebSocket | null = null
   private wsUrl = ''
@@ -177,10 +198,12 @@ export class KoreWsClient {
     })
   }
 
-  private buildWsUrl(baseUrl: string, token: string): string {
-    const wsBase = normalizeBaseUrl(baseUrl).replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:')
-    const qs = token.trim() ? `?token=${encodeURIComponent(token.trim())}` : ''
-    return `${wsBase}/ws${qs}`
+  private buildWsUrl(
+    baseUrl: string,
+    token: string,
+    relay?: { relayUrl?: string; hostId?: string },
+  ): string {
+    return resolveWsUrl(baseUrl, token, relay)
   }
 
   private setStatus(next: WsConnState): void {
@@ -238,8 +261,8 @@ export class KoreWsClient {
     }
   }
 
-  configure(baseUrl: string, token: string): void {
-    const nextUrl = this.buildWsUrl(baseUrl, token)
+  configure(baseUrl: string, token: string, relay?: { relayUrl?: string; hostId?: string }): void {
+    const nextUrl = this.buildWsUrl(baseUrl, token, relay)
     this.intentionalClose = false
     if (
       nextUrl === this.wsUrl &&
