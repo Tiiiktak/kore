@@ -10,7 +10,10 @@ final class ShellState: ObservableObject {
     @Published var sidebarWidth: CGFloat = ShellMetrics.sidebarWidth
     @Published var showsActivity = false
     @Published var paletteVisible = false
-    @Published var showConnection = false
+    /// Add Remote Host or Edit Host, with its form.
+    @Published var hostSheet: HostSheetRequest?
+    /// A host waiting for "Remove Host" confirmation.
+    @Published var hostToRemove: KoreHostProfile?
     @Published var collapsedSessions: Set<String> = []
     /// The footer's Filter field (Rex turns the footer into it from Filter
     /// Hosts) and the hosts popover's choice.
@@ -81,7 +84,18 @@ struct WorkspaceShellView: View {
         .environmentObject(shell)
         .environment(\.koreTheme, scheme == .dark ? .koreDark : .merinoLight)
         .modifier(ShellSettingsEnvironment(settings: settings, fontSizeOffset: shell.fontSizeOffset))
-        .sheet(isPresented: $shell.showConnection) { ConnectionView() }
+        .sheet(item: $shell.hostSheet) { request in
+            HostEditorSheet(draft: request.draft)
+                .environmentObject(model)
+                .environmentObject(shell)
+        }
+        .background {
+            // A second presenter: the trust prompt can follow the host sheet.
+            Color.clear.sheet(item: $model.trustPrompt) { prompt in
+                TrustPromptSheet(prompt: prompt).environmentObject(model)
+            }
+        }
+        .modifier(RemoveHostAlert(shell: shell))
         .overlay(alignment: .top) { banners }
         .overlay(alignment: .bottom) { SequenceHintView() }
         .frame(minWidth: 520, minHeight: 360)
@@ -89,15 +103,7 @@ struct WorkspaceShellView: View {
 
     @ViewBuilder private var content: some View {
         if !model.connected {
-            emptyCard {
-                ContentUnavailableView {
-                    Label("Connect to Kore", systemImage: "server.rack")
-                } description: {
-                    Text("Enter a Kore v2 server address to see its sessions.")
-                } actions: {
-                    Button("Connect…") { shell.showConnection = true }.koreGlassButton(prominent: true)
-                }
-            }
+            emptyCard { ConnectEmptyState() }
         } else if let window = model.selectedWindow {
             // The selected session's active window: its tiled layer and its
             // floating layers, as `session.view` describes them.

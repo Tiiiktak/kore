@@ -335,7 +335,7 @@ final class WorkspaceActions: ObservableObject {
         case "client.font.reset":
             shell?.fontSizeOffset = 0
         case "client.host.connect":
-            shell?.showConnection = true
+            shell?.addHost()
         case "client.host.disconnect":
             model.disconnect()
         case "client.scroll.top":

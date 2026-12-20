@@ -21,7 +21,13 @@ struct ShellSidebar: View {
                 .frame(height: SidebarMetrics.topRowHeight)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if model.connected { content } else { disconnectedRow }
+                    if SidebarText.showsHostHeaders(model) {
+                        hostList
+                    } else if model.connected {
+                        content
+                    } else {
+                        disconnectedRow
+                    }
                 }
                 .padding(.bottom, 12)
             }
@@ -47,19 +53,28 @@ struct ShellSidebar: View {
     private var disconnectedRow: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("No Server").font(.system(size: 12, weight: .semibold)).foregroundStyle(theme.secondaryText)
-            Button("Connect…") { shell.showConnection = true }
+            Button("Add Remote Host…") { shell.addHost() }
                 .koreGlassButton()
         }
         .padding(.horizontal, 16)
         .padding(.top, 11)
     }
 
-    @ViewBuilder private var content: some View {
-        // Rex shows no host header for a single host; Kore connects to one
-        // server at a time, so the header only appears with more.
-        if SidebarText.hostCount(model) > 1 {
-            HostHeaderRow(host: model.host)
+    /// Rex's host headers: every saved host, the connected one's sessions
+    /// under it. A connection that isn't a saved host (launch flags) comes
+    /// first, under the server's own name.
+    @ViewBuilder private var hostList: some View {
+        if model.connected, model.activeHostID == nil {
+            UnsavedHostHeaderRow(host: model.host)
+            content
         }
+        ForEach(model.hosts) { profile in
+            HostHeaderRow(profile: profile)
+            if model.connected, model.activeHostID == profile.id { content }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
         if shell.showsActivity {
             ActivityList()
         } else {
@@ -151,7 +166,13 @@ enum SidebarText {
         return "\(tabTitle(window, in: model)) - \(model.sessionLabel(session))"
     }
 
-    static func hostCount(_ model: WorkspaceModel) -> Int { model.host == nil ? 0 : 1 }
+    /// Rex shows no host header for a single host: the headers appear once
+    /// a second host is saved, or a saved host isn't the connected one.
+    static func showsHostHeaders(_ model: WorkspaceModel) -> Bool {
+        KoreHostDirectory.showsHostHeaders(savedCount: model.hosts.count,
+                                           activeIsSaved: model.activeHostID != nil,
+                                           connected: model.connected)
+    }
 }
 
 // MARK: Top row
@@ -363,14 +384,29 @@ private struct SidebarFooter: View {
 /// Rex's hosts popover: All Hosts ✓ / Online Hosts, then This Mac.
 private struct HostsFilterPopover: View {
     @EnvironmentObject private var shell: ShellState
+    @EnvironmentObject private var model: WorkspaceModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             row("All Hosts", checked: shell.hostScope == .all) { shell.hostScope = .all }
             row("Online Hosts", checked: shell.hostScope == .online) { shell.hostScope = .online }
             Divider().padding(.vertical, 4)
-            // Rex lists the local Mac as a host; Kore has no local host yet.
-            row("This Mac", checked: true, enabled: false) {}
+            // Rex lists This Mac and the remote hosts; Kore lists the saved
+            // hosts, a click switches to one.
+            if model.hosts.isEmpty {
+                row("No Remote Hosts", checked: false, enabled: false) {}
+            }
+            ForEach(KoreHostDirectory.ordered(model.hosts, active: model.activeHostID)) { profile in
+                row(profile.label, checked: model.activeHostID == profile.id) {
+                    shell.hostsPopover = false
+                    if model.activeHostID != profile.id { Task { await model.connect(toHost: profile.id) } }
+                }
+            }
+            Divider().padding(.vertical, 4)
+            row("Add Remote Host…", checked: false) {
+                shell.hostsPopover = false
+                shell.addHost()
+            }
         }
         .padding(6)
         .frame(width: 170)
@@ -395,7 +431,8 @@ private struct HostsFilterPopover: View {
 
 // MARK: Rows
 
-private struct HostHeaderRow: View {
+/// The header of a connection that isn't a saved host.
+private struct UnsavedHostHeaderRow: View {
     @Environment(\.koreTheme) private var theme
     let host: KoreHost?
 
