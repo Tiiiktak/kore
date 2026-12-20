@@ -6,6 +6,7 @@
 //! pagination, and zero-copy multi-host remote bridging.
 
 pub mod dedup;
+pub mod input_queue;
 pub mod outbox;
 pub mod pump;
 pub mod remote_bridge;

@@ -35,6 +35,7 @@ use crate::state_store::WorkbenchStore;
 use crate::sysinfo::detect_self_ip;
 use crate::tunnels::TunnelManager;
 use crate::ws::dedup::InputDedupCache;
+use crate::ws::input_queue::KeyedInputQueues;
 use crate::ws::outbox::{PriorityOutbox, WsFrame};
 use crate::ws::session::run_ws_session;
 use crate::ws::BroadcastEvent;
@@ -225,6 +226,9 @@ pub struct DaemonState {
     pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
     /// Bounded `(client_id, block_id)` input sequence deduplication cache for `TERM_INPUT`.
     pub input_dedup: Arc<Mutex<InputDedupCache>>,
+    /// Daemon-scoped `(client_id, block_id)` FIFO input queues preserving order across
+    /// reconnects and same-connection resubscribes (F1/F2/F3).
+    pub input_queues: KeyedInputQueues,
 }
 
 impl DaemonState {
@@ -318,6 +322,7 @@ impl DaemonState {
             layout_tree,
             recent_starts: Arc::new(Mutex::new(HashMap::new())),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
+            input_queues: KeyedInputQueues::new(),
         };
         let has_peers = !state.cluster.list_peers().is_empty();
         if let Some(tree) = reconcile_layout_tree(&state.pty, &state.layout_tree, has_peers) {
@@ -353,6 +358,7 @@ impl DaemonState {
     }
 
     pub fn layout_remove_leaf(&self, block_id: &str) {
+        self.input_queues.purge_block(block_id);
         self.input_dedup
             .lock()
             .unwrap_or_else(|e| e.into_inner())

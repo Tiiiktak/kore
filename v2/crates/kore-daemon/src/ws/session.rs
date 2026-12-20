@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::api::cluster::build_cluster_roster_json;
 use crate::server::DaemonState;
 use crate::ws::dedup::sanitize_client_id;
+use crate::ws::input_queue::AckTarget;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox, WsFrame};
 use crate::ws::pump::{emit_attach_payload, spawn_broadcast_pusher, spawn_local_pump};
 use crate::ws::remote_bridge::RemoteBridge;
@@ -48,7 +49,11 @@ struct SubEntry {
 impl SubEntry {
     async fn shutdown(&mut self) {
         match &mut self.backend {
-            SubBackend::Local { task, .. } => task.abort(),
+            SubBackend::Local { task, .. } => {
+                // Only abort the output pump; the daemon-scoped `(client_id, block_id)`
+                // input queue keeps draining reserved items in strict FIFO order (F1/F2).
+                task.abort();
+            }
             SubBackend::Remote(bridge) => bridge.shutdown().await,
         }
     }
@@ -472,11 +477,15 @@ impl SessionCtx {
         }
     }
 
-    /// Execute `TERM_INPUT` locally with `(client_id, block_id, client_seq)` deduplication.
+    /// Execute `TERM_INPUT` locally with `(client_id, block_id, client_seq)` deduplication
+    /// and true shim-accepted backpressure (FIFO per subscription, never blocking other
+    /// multiplexed panes on the same WebSocket).
     ///
     /// - `client_seq == 0`: unsequenced, always written (never stored in dedup cache).
-    /// - Duplicate `client_seq > 0`: skips PTY write, still replies Tier-0 ACK (`ok: true, deduped: true`).
-    /// - Failed PTY write: NOT recorded in dedup cache so caller retry succeeds once recovered.
+    /// - Already committed `client_seq > 0`: replies Tier-0 ACK (`ok: true, deduped: true`).
+    /// - Currently in-flight `client_seq > 0`: replies Tier-0 ACK (`ok: false, deduped: false, error: "in_flight"`)
+    ///   per PROTOCOL_V2 §2.1.1 so the client retains and retries it rather than discarding un-written input.
+    /// - Failed or over-budget PTY write: rolled back in dedup cache so caller retry succeeds.
     fn write_local_input(
         &self,
         sub_key: &str,
@@ -485,60 +494,18 @@ impl SessionCtx {
         client_seq: u64,
         bytes: Bytes,
     ) {
-        if bytes.is_empty() {
-            self.outbox.send_json(
-                OutboxTier::Critical,
-                &json!({
-                    "t": "term_input_ack",
-                    "id": sub_key,
-                    "sub_id": sub_id,
-                    "client_seq": client_seq,
-                    "ok": true,
-                    "deduped": false,
-                }),
-            );
-            return;
-        }
-        let reserved = self
-            .st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .try_reserve(&self.bound_client_id, block_id, client_seq);
-        if !reserved {
-            self.outbox.send_json(
-                OutboxTier::Critical,
-                &json!({
-                    "t": "term_input_ack",
-                    "id": sub_key,
-                    "sub_id": sub_id,
-                    "client_seq": client_seq,
-                    "ok": true,
-                    "deduped": true,
-                }),
-            );
-            return;
-        }
-        let res = self.st.pty.write_input(block_id, bytes);
-        if res.is_err() {
-            self.st
-                .input_dedup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rollback(&self.bound_client_id, block_id, client_seq);
-        }
-        let mut ack = json!({
-            "t": "term_input_ack",
-            "id": sub_key,
-            "sub_id": sub_id,
-            "client_seq": client_seq,
-            "ok": res.is_ok(),
-            "deduped": false,
-        });
-        if let Err(e) = res {
-            ack["error"] = json!(e.to_string());
-        }
-        self.outbox.send_json(OutboxTier::Critical, &ack);
+        self.st.input_queues.submit(
+            &self.st,
+            &self.bound_client_id,
+            block_id,
+            AckTarget {
+                sub_key: sub_key.to_string(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
+            client_seq,
+            bytes,
+        );
     }
 
     fn handle_binary(&mut self, raw: &[u8]) {
@@ -861,8 +828,31 @@ impl SessionCtx {
             &self.st, id.clone(), sub_id, block_id.clone(), attach.rx,
             Arc::clone(&paused), Arc::clone(&last_sent_seq), self.outbox.clone(),
         );
+        // Re-bind the daemon-scoped `(client_id, block_id)` input queue's ACK sink
+        // to this new subscription so any in-flight writes from a prior sub/reconnect
+        // deliver their `term_input_ack` here (F1/F2).
+        self.st.input_queues.bind_ack_target(
+            &self.bound_client_id,
+            &block_id,
+            AckTarget {
+                sub_key: id.clone(),
+                sub_id,
+                outbox: self.outbox.clone(),
+            },
+        );
         self.num_to_id.insert(sub_id, id.clone());
-        self.subs_by_id.insert(id, SubEntry { sub_id, backend: SubBackend::Local { block_id, paused, last_sent_seq, task } });
+        self.subs_by_id.insert(
+            id,
+            SubEntry {
+                sub_id,
+                backend: SubBackend::Local {
+                    block_id,
+                    paused,
+                    last_sent_seq,
+                    task,
+                },
+            },
+        );
     }
 
     fn handle_resume(&mut self, id: &str, explicit_since: u64) {
@@ -874,7 +864,7 @@ impl SessionCtx {
                     self.outbox.send_json(OutboxTier::Critical, &json!({ "t": "err", "id": id, "error": err }));
                 }
             }
-            SubBackend::Local { block_id, paused, last_sent_seq, task } => {
+            SubBackend::Local { block_id, paused, last_sent_seq, task, .. } => {
                 task.abort();
                 paused.store(false, Ordering::Relaxed);
                 let overflowed = self.outbox.needs_resync(sub_id);
@@ -911,7 +901,13 @@ impl SessionCtx {
         if let Some(entry) = self.subs_by_id.get(&id) {
             match &entry.backend {
                 SubBackend::Local { block_id, .. } => {
-                    self.write_local_input(&id, entry.sub_id, block_id, client_seq, Bytes::from(raw_bytes));
+                    self.write_local_input(
+                        &id,
+                        entry.sub_id,
+                        block_id,
+                        client_seq,
+                        Bytes::from(raw_bytes),
+                    );
                 }
                 SubBackend::Remote(b) => {
                     if let Err(err) = b.forward_text(raw_txt) {
