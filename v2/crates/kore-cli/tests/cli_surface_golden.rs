@@ -230,7 +230,7 @@ fn golden_p1_10_p1_11_p1_12_p1_14_p2_22_offline_surface() {
         (&["--version"], "Error: unknown flag: --version"),
         (&["ls", "--no-such-flag"], "Error: unknown flag: --no-such-flag"),
         (&["capture", "--ansi"], "Error: unknown flag: --ansi"),
-        (&["resize", "-s", "x"], "Error: unknown shorthand flag: 's' in -s"),
+        (&["resize", "-Z", "x"], "Error: unknown shorthand flag: 'Z' in -Z"),
         (&["nosuchcmd"], r#"Error: unknown command "nosuchcmd" for "kore""#),
         (&["ls", "extra"], r#"Error: unknown command "extra" for "kore ls""#),
         (&["wait"], "Error: accepts 1 arg(s), received 0"),

@@ -3,8 +3,11 @@
 mod client;
 mod cobra_err;
 mod commands;
+mod cp_cmd;
 mod exit;
+#[allow(dead_code)]
 mod forward_cmds;
+mod forward_v21;
 mod hooks;
 mod hosts;
 mod hosts_cmds;
@@ -15,6 +18,8 @@ mod send_key;
 mod skill;
 mod ssh_tunnel;
 mod tls_client;
+mod v21_cmds;
+mod v21_rpc;
 mod ws;
 
 use std::io::IsTerminal;
@@ -197,73 +202,41 @@ enum Command {
         #[arg(long, default_value = "0.0.0.0:8199")]
         bind: SocketAddr,
     },
-    /// Create a new persistent terminal block
-    New {
-        /// Optional label for the new block (max 128 characters)
-        #[arg(value_name = "LABEL")]
-        label: Option<String>,
-        /// [Kore-only] Label alias for the new block
-        #[arg(short, long)]
-        name: Option<String>,
-        /// Starting working directory for the terminal
-        #[arg(short = 'd', long)]
-        cwd: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Extra environment variable(s) (`KEY=VAL`, repeatable)
-        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
-        env: Vec<String>,
-        /// [Kore-only] Mark the block as ephemeral for automatic cleanup
-        #[arg(long)]
-        ephemeral: bool,
-        /// Output creation result as JSON
+    /// Manage sessions (`new`, `ls`, `inspect`, `rename`, `move`, `focus`, `kill`)
+    Session {
+        #[command(subcommand)]
+        action: Option<v21_cmds::SessionAction>,
+    },
+    /// Manage windows/tabs (`new`, `ls`, `inspect`, `focus`, `move`, `rename`, `close`)
+    Window {
+        #[command(subcommand)]
+        action: Option<v21_cmds::WindowAction>,
+    },
+    /// Manage terminal and floating blocks (`ls`, `inspect`, `rename`, `close`, `float`, `unfloat`, `detach`, `attach`, `call`, ...)
+    Block {
+        #[command(subcommand)]
+        action: Option<v21_cmds::BlockAction>,
+    },
+    /// Manage connected clients (`ls`, `inspect`, `actions`)
+    Client {
+        #[command(subcommand)]
+        action: Option<v21_cmds::ClientAction>,
+    },
+    /// List available server/block actions (or client actions with -C/--client)
+    Actions {
+        /// Output actions as JSON
         #[arg(long)]
         json: bool,
-        /// Command and arguments to run instead of the default shell
-        #[arg(last = true)]
-        command: Vec<String>,
     },
-    /// List terminal blocks on the target host
+    /// Dispatch a block/client/server action or script (`ACTION | SCRIPT | -e CODE`)
+    Do(v21_cmds::DoArgs),
+    /// Create a new session with an initial terminal window (alias of `session new`)
+    New(v21_cmds::SessionNewArgs),
+    /// List sessions on the server (alias of `session ls`)
     #[command(alias = "list")]
-    Ls {
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Output list as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Spawn a block running a command (--wait streams output and returns child exit code)
-    Run {
-        /// Starting working directory for the command
-        #[arg(short = 'd', long)]
-        cwd: Option<String>,
-        /// [Kore-only] Optional name for the spawned block
-        #[arg(short, long)]
-        name: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Extra environment variable(s) (`KEY=VAL`, repeatable)
-        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
-        env: Vec<String>,
-        /// Wait until the command exits and return its exit status
-        #[arg(short, long)]
-        wait: bool,
-        /// [Kore-only] Keep the terminal block after `run --wait` finishes
-        #[arg(long)]
-        keep: bool,
-        /// [Kore-only] Mark the block as ephemeral for automatic cleanup
-        #[arg(long)]
-        ephemeral: bool,
-        /// Output result as JSON
-        #[arg(long)]
-        json: bool,
-        /// Command and arguments to execute
-        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
-        command: Vec<String>,
-    },
+    Ls(v21_cmds::SessionLsArgs),
+    /// Run a command in a new window or split (`--wait` exits with child status)
+    Run(v21_cmds::RunArgs),
     /// [Kore-only] Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)
     Attach {
         /// Target block ID or label
@@ -278,64 +251,13 @@ enum Command {
         #[arg(long)]
         transport: Option<String>,
     },
-    /// Send text input to a terminal block (reads stdin if text is omitted)
-    Send {
-        /// Target block ID or label
-        target: String,
-        /// Literal text to send (reads stdin if omitted)
-        text: Option<String>,
-        /// [Kore-only] Append a carriage return after the text
-        #[arg(long, alias = "submit")]
-        enter: bool,
-        /// [Kore-only] Send raw bytes without text encoding
-        #[arg(long)]
-        raw: bool,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-    },
-    /// Send Rex key events (`ctrl+c`, `shift+left`, `[KeyQ]`, `enter`, etc.) to a terminal block
+    /// Send text input to a terminal block (exact text, reads stdin if omitted)
+    Send(v21_cmds::SendArgs),
+    /// Send named Rex keys (e.g. `ctrl+c`, `shift+left`, `enter`, `ctrl+[KeyQ]`)
     #[command(name = "send-key")]
-    SendKey {
-        /// Target block ID or label (when passed, all positional arguments are keys)
-        #[arg(short = 'b', long = "block", value_name = "BLOCK")]
-        block: Option<String>,
-        /// Key action to send (`press`, `release`, or `repeat`; default press + release)
-        #[arg(long = "action", value_name = "ACTION")]
-        action: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Target (unless -b is given) followed by one or more key specifications
-        #[arg(required = true, value_name = "KEY")]
-        args: Vec<String>,
-    },
-    /// Capture terminal screen and full scrollback output
-    Capture {
-        /// Select target block ID or label (defaults to positional target or $KORE_BLOCK)
-        #[arg(short = 'b', long = "block", value_name = "BLOCK")]
-        block: Option<String>,
-        /// Output format: `text`, `html`, or `vt`
-        #[arg(long = "format", default_value = "text", value_name = "FORMAT")]
-        format: String,
-        /// Remove trailing blank lines and trailing whitespace
-        #[arg(long)]
-        trim: bool,
-        /// Join soft-wrapped lines
-        #[arg(long)]
-        unwrap: bool,
-        /// [Kore-only] Limit output to the trailing N lines (default: full scrollback)
-        #[arg(short = 'n', long)]
-        lines: Option<usize>,
-        /// [Kore-only] Capture only the visible active viewport
-        #[arg(long)]
-        screen: bool,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Target block ID or label (optional when -b or $KORE_BLOCK is set)
-        target: Option<String>,
-    },
+    SendKey(v21_cmds::SendKeyArgs),
+    /// Capture screen and scrollback output from a terminal block
+    Capture(v21_cmds::CaptureArgs),
     /// [Kore-only] Wake a dormant block restored from VtStore checkpoint
     Wake {
         /// Target block ID or label
@@ -344,56 +266,37 @@ enum Command {
         #[arg(long)]
         node: Option<String>,
     },
-    /// Terminate one or more sessions/blocks (resolves all before destroying any)
+    /// Destroy one or more sessions (alias of `session kill`)
     Kill {
-        /// Target session/block IDs or labels
+        /// Target session IDs or labels
         #[arg(required = true, value_name = "SESSION")]
-        targets: Vec<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
+        sessions: Vec<String>,
     },
-    /// Split a layout pane
-    Split(layout_cmds::SplitArgs),
-    /// Focus a block or window by ID, label, or direction
-    Focus(layout_cmds::FocusArgs),
-    /// Toggle zoom on a block (defaults to focused block)
-    Zoom(layout_cmds::ZoomArgs),
-    /// Move a block next to another block in the split tree
-    Move(layout_cmds::MoveArgs),
-    /// Swap two blocks in-place inside the split tree
-    Swap(layout_cmds::SwapArgs),
-    /// Resize a split border
-    Resize(layout_cmds::ResizeArgs),
+    /// Split a pane in the layout tree
+    Split(v21_cmds::V21SplitArgs),
+    /// Focus a block, window, or direction (`left|right|up|down|next|prev`)
+    Focus(v21_cmds::V21FocusArgs),
+    /// Toggle or set zoom on a block (`--on` / `--off`)
+    Zoom(v21_cmds::V21ZoomArgs),
+    /// Move a block beside an anchor block (`[BLOCK] DIRECTION ANCHOR`)
+    Move(v21_cmds::V21MoveArgs),
+    /// Swap two blocks in place
+    Swap(v21_cmds::V21SwapArgs),
+    /// Resize a split border containing a block
+    Resize(v21_cmds::V21ResizeArgs),
     /// [Kore-only] Print the authoritative split layout tree (--json for raw JSON)
     Layout {
         /// Output layout tree as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Copy files between local machine and a remote host (`:path` or `LABEL:path`)
-    Cp {
-        /// Copy directories and everything in them
-        #[arg(short = 'r', long = "recursive")]
-        recursive: bool,
-        /// Show transfer progress on stderr
-        #[arg(long)]
-        progress: bool,
-        /// Keep the temporary fs block in SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// One or more SOURCE paths followed by DEST
-        #[arg(required = true, value_name = "PATH")]
-        paths: Vec<String>,
-    },
-    /// Forward ports and sockets between this machine and the server
+    /// Copy files or directories between local and remote (`[-r] SOURCE... DEST`)
+    Cp(cp_cmd::CpArgs),
+    /// Forward ports and sockets between this machine and the server (`new -L/-R`, `ls`, `close`, `open`, `share`)
     #[command(alias = "fwd")]
     Forward {
         #[command(subcommand)]
-        action: Option<ForwardAction>,
+        action: Option<forward_v21::ForwardAction>,
     },
     /// Open one or more URLs or local files on the connected client app
     Open {
@@ -401,27 +304,11 @@ enum Command {
         #[arg(required = true, value_name = "URL|FILE")]
         targets: Vec<String>,
     },
-    /// Stream live server events until interrupted
-    Events {
-        /// Output one JSON event object per line
-        #[arg(long)]
-        json: bool,
-    },
-    /// Wait for a block, window, or session to exit and return its exit code
-    Wait {
-        /// Target block, window, or session ID or label
-        target: String,
-        /// Maximum duration to wait (e.g. 30s, 5m)
-        #[arg(long = "for", alias = "wait-timeout", value_name = "DURATION")]
-        wait_for: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Output final status as one-line JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect and call the Kore server API
+    /// Stream live v2.1 control events (`-s`, `--all`, `--json`) until Ctrl-C
+    Events(v21_cmds::EventsArgs),
+    /// Wait for a terminal block, window, or session to exit/close
+    Wait(v21_cmds::WaitArgs),
+    /// Inspect and call the Kore server API (`api call`, `api list`, `api describe`, or `api raw`)
     Api {
         #[command(subcommand)]
         action: ApiAction,
@@ -491,7 +378,7 @@ enum Command {
 enum ApiAction {
     /// Call a server API method with optional JSON arguments (`JSON`, `@FILE`, or `-`)
     Call {
-        /// Scope the call to session SESSION
+        /// Scope the call to session SESSION (injects `session_id` if omitted)
         #[arg(short = 's', long = "session", value_name = "SESSION")]
         session: Option<String>,
         /// API method name (e.g. `server.version`)
@@ -526,134 +413,6 @@ enum ApiAction {
         /// Optional JSON request body
         #[arg(short = 'd', long)]
         data: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum ForwardAction {
-    /// List active port and socket forwards
-    #[command(alias = "list")]
-    Ls {
-        /// Use session SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-        /// List forwards in every session
-        #[arg(short = 'A', long = "all")]
-        all: bool,
-        /// Output forwards as JSON
-        #[arg(long)]
-        json: bool,
-        /// Print IDs only, one per line
-        #[arg(short = 'q', long = "quiet")]
-        quiet: bool,
-        /// Show short IDs (--short=false shows full IDs) (default true)
-        #[arg(
-            long,
-            default_value_t = true,
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true",
-            action = ArgAction::Set
-        )]
-        short: bool,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-    },
-    /// Forward TCP ports or Unix sockets (`-L` / `-R`) in the foreground
-    New {
-        /// Local forward spec `[bind_address:]port:host:hostport` or socket (repeatable)
-        #[arg(short = 'L', long = "local", value_name = "SPEC")]
-        local: Vec<String>,
-        /// Remote forward spec `[bind_address:]port:host:hostport` or socket (repeatable)
-        #[arg(short = 'R', long = "remote", value_name = "SPEC")]
-        remote: Vec<String>,
-        /// Keep tunnel blocks in session SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-    },
-    /// Forward a server port or URL locally and open it in a browser
-    Open {
-        /// Listen address on this machine (default 127.0.0.1)
-        #[arg(short = 'b', long = "bind", default_value = "127.0.0.1", value_name = "ADDRESS")]
-        bind: String,
-        /// Listen port on this machine (default: free port)
-        #[arg(short = 'p', long = "port", value_name = "PORT")]
-        port: Option<u16>,
-        /// Keep the forward block in SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-        /// Print the rewritten URL without opening a browser
-        #[arg(long = "url-only")]
-        url_only: bool,
-        /// Target URL, `[host:]port`, or terminal block
-        target: String,
-    },
-    /// Share a local port or URL onto the server
-    Share {
-        /// Listen address on the server (default 127.0.0.1)
-        #[arg(short = 'b', long = "bind", default_value = "127.0.0.1", value_name = "ADDRESS")]
-        bind: String,
-        /// Listen port on the server (default: free port)
-        #[arg(short = 'p', long = "port", value_name = "PORT")]
-        port: Option<u16>,
-        /// Keep the forward block in SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-        /// Target URL or `[host:]port`
-        target: String,
-    },
-    /// Forward the local SSH agent into terminals of a session
-    #[command(name = "ssh-agent")]
-    SshAgent {
-        /// Path to an SSH agent socket (default: $SSH_AUTH_SOCK)
-        #[arg(long = "agent", value_name = "PATH")]
-        agent: Option<String>,
-        /// Forward the agent into terminals of SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-    },
-    /// Close one or more forwards
-    Close {
-        /// Use session SESSION
-        #[arg(short = 's', long = "session", value_name = "SESSION")]
-        session: Option<String>,
-        /// Close every orphaned forward in the session
-        #[arg(long)]
-        orphaned: bool,
-        /// Close every forward in the session
-        #[arg(long)]
-        all: bool,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Forward IDs to close
-        #[arg(value_name = "FORWARD")]
-        forwards: Vec<String>,
-    },
-    /// [Kore-only] Create a daemon-side TCP tunnel (`127.0.0.1:<listen_port>` -> `<target_host:port>`)
-    Add {
-        /// Local port to bind on the daemon
-        listen_port: u16,
-        /// Target `<host:port>` to forward traffic to
-        target: String,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
-        /// Output tunnel JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// [Kore-only] Remove an active daemon-side TCP tunnel by ID
-    Rm {
-        /// Tunnel ID to remove
-        id: String,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
 }
 
@@ -1423,31 +1182,71 @@ async fn run_main(cli: Cli) -> Result<()> {
             eprintln!("kore-relay v{APP_VERSION} listening on http://{bind}");
             serve_relay(bind, relay_tok).await
         }
-        Command::New { label, name, cwd, node, env, ephemeral, json, command } => {
-            let effective_name = name.or(label);
-            if let Some(ref lbl) = effective_name {
-                if lbl.trim().chars().count() > 128 {
-                    return Err(CliExitError::usage("label must be at most 128 characters").into());
-                }
-                if lbl.chars().any(char::is_control) {
-                    return Err(CliExitError::usage("label must not contain control characters").into());
-                }
+        Command::Session { action } => match action {
+            None => print_help_and_ok(&["session"]),
+            Some(act) => {
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                v21_cmds::dispatch_session(&v21, act).await
             }
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_new(&c, effective_name, cwd, node.as_deref(), &env, ephemeral, command, json).await
-        }
-        Command::Ls { node, json } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_ls(&c, node.as_deref(), json).await
-        }
-        Command::Run { cwd, name, node, env, wait, keep, ephemeral, json, command } => {
-            if let Some(ref lbl) = name {
-                if lbl.trim().chars().count() > 128 {
-                    return Err(CliExitError::usage("label must be at most 128 characters").into());
-                }
+        },
+        Command::Window { action } => match action {
+            None => print_help_and_ok(&["window"]),
+            Some(act) => {
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                v21_cmds::dispatch_window(&v21, act).await
             }
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            let outcome = commands::cmd_run(&c, name, cwd, node.as_deref(), &env, wait, keep, ephemeral, command, json).await?;
+        },
+        Command::Block { action } => match action {
+            None => print_help_and_ok(&["block"]),
+            Some(act) => {
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                if let Some(outcome) = v21_cmds::dispatch_block(&v21, act).await? {
+                    if outcome.exit_code != 0 {
+                        eprintln!("{} {}", format_error_prefix(), outcome.error_message());
+                        std::process::exit(outcome.exit_code);
+                    }
+                }
+                Ok(())
+            }
+        },
+        Command::Client { action } => match action {
+            None => print_help_and_ok(&["client"]),
+            Some(act) => {
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                v21_cmds::dispatch_client(&v21, act).await
+            }
+        },
+        Command::Actions { json } => {
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_actions(&v21, json).await
+        }
+        Command::Do(args) => {
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_do(&v21, args).await
+        }
+        Command::New(args) => {
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_session_new(&v21, args).await
+        }
+        Command::Ls(args) => {
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_session_ls(&v21, args).await
+        }
+        Command::Run(args) => {
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let outcome = v21_cmds::cmd_run(&v21, args).await?;
             if outcome.exit_code != 0 {
                 eprintln!("{} {}", format_error_prefix(), outcome.error_message());
                 std::process::exit(outcome.exit_code);
@@ -1501,183 +1300,128 @@ async fn run_main(cli: Cli) -> Result<()> {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             ws::attach(&c, &target, node.as_deref(), relay_host.as_deref()).await
         }
-        Command::Send { target, text, enter, raw, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_send(&c, &target, text, enter, raw, node.as_deref(), false).await
+        Command::Send(args) => {
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_send(&v21, args).await
         }
-        Command::SendKey { block, action, node, args } => {
-            let parsed_action = match action.as_deref() {
-                Some(raw) => Some(send_key::KeyAction::parse(raw)?),
-                None => None,
-            };
-            let (target, keys): (String, Vec<String>) = if let Some(b) = block {
-                (b, args)
-            } else if args.len() >= 2 {
-                (args[0].clone(), args[1..].to_vec())
-            } else if let Some(env_blk) = crate::hosts::effective_kore_block(srv.is_some()) {
-                (env_blk, args)
-            } else {
-                return Err(CliExitError::usage(
-                    "requires at least 1 key and a target (pass -b BLOCK or set $KORE_BLOCK)",
-                )
-                .into());
-            };
-            // Validate keys BEFORE connecting to the server (Rex parity: exit 2).
-            let _ = send_key::encode_keys(&keys, parsed_action)?;
-            exit::validate_target(&target)?;
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_send_key(&c, &target, &keys, parsed_action, node.as_deref(), false).await
+        Command::SendKey(args) => {
+            let _ = send_key::encode_keys(&args.keys, None)?;
+            if let Some(ref b) = args.block {
+                exit::validate_target(b)?;
+            }
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_send_key(&v21, args).await
         }
-        Command::Capture { block, format, trim, unwrap, lines, screen, node, target } => {
-            // Validate --format BEFORE connecting to the server (Rex parity: exit 2).
-            let norm_fmt = commands::validate_capture_format(&format)?;
-            let effective_target = block
-                .or(target)
-                .or_else(|| crate::hosts::effective_kore_block(srv.is_some()))
-                .ok_or_else(|| {
-                    CliExitError::usage(
-                        "block target is required (pass -b BLOCK or set $KORE_BLOCK)",
-                    )
-                })?;
-            exit::validate_target(&effective_target)?;
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_capture(&c, &effective_target, norm_fmt, trim, unwrap, lines, screen, node.as_deref(), false).await
+        Command::Capture(args) => {
+            if let Some(ref b) = args.block {
+                exit::validate_target(b)?;
+            }
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_capture(&v21, args).await
         }
         Command::Wake { target, node } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
             commands::cmd_wake(&c, &target, node.as_deref(), false).await
         }
-        Command::Kill { targets, node } => {
-            for t in &targets {
-                exit::validate_target(t)?;
-            }
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_kill(&c, &targets, node.as_deref()).await
+        Command::Kill { sessions } => {
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_session_kill(&v21, &sessions).await
         }
         Command::Split(args) => {
-            let json_out = args.json;
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            layout_cmds::cmd_split(&c, args, json_out).await
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let outcome = v21_cmds::cmd_split(&v21, args).await?;
+            if outcome.exit_code != 0 {
+                eprintln!("{} {}", format_error_prefix(), outcome.error_message());
+                std::process::exit(outcome.exit_code);
+            }
+            Ok(())
         }
         Command::Focus(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            layout_cmds::cmd_focus(&c, args, false).await
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_focus(&v21, args).await
         }
         Command::Zoom(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            layout_cmds::cmd_zoom(&c, args, false).await
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_zoom(&v21, args).await
         }
         Command::Move(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            layout_cmds::cmd_move(&c, args, false).await
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_move(&v21, args).await
         }
         Command::Swap(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            layout_cmds::cmd_swap(&c, args, false).await
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_swap(&v21, args).await
         }
         Command::Resize(args) => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            layout_cmds::cmd_resize(&c, args, false).await
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_resize(&v21, args).await
         }
         Command::Layout { json } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             layout_cmds::cmd_layout(&c, json).await
         }
-        Command::Cp { recursive, progress, session, node, paths } => {
+        Command::Cp(args) => {
             let cfg = HostsConfig::load_default();
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            net_cmds::cmd_cp(
-                &c,
-                &paths,
-                recursive,
-                progress,
-                session.as_deref(),
-                node.as_deref(),
-                &cfg,
-                tok,
-                req_timeout,
-                autostart,
-            )
-            .await
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            cp_cmd::cmd_cp(&v21, &cfg, args).await
         }
         Command::Forward { action } => match action {
             None => print_help_and_ok(&["forward"]),
-            Some(ForwardAction::Ls { session, all, json, quiet, short, node }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                forward_cmds::cmd_forward_ls(&c, session.as_deref(), all, quiet, short, node.as_deref(), json).await
-            }
-            Some(ForwardAction::New { local, remote, session, node }) => {
-                // Validate specs BEFORE connecting so malformed specs exit 2 immediately.
-                if local.is_empty() && remote.is_empty() {
-                    return Err(CliExitError::usage("give at least one -L or -R forward spec").into());
+            Some(act) => {
+                if let forward_v21::ForwardAction::New {
+                    ref local,
+                    ref remote,
+                    ..
+                } = act
+                {
+                    if local.is_empty() && remote.is_empty() {
+                        return Err(
+                            CliExitError::usage("give at least one -L or -R forward spec").into()
+                        );
+                    }
+                    for raw in local.iter().chain(remote.iter()) {
+                        let _ = forward_cmds::parse_forward_spec(raw)?;
+                    }
                 }
-                for raw in local.iter().chain(remote.iter()) {
-                    let _ = forward_cmds::parse_forward_spec(raw)?;
-                }
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                forward_cmds::cmd_forward_new(&c, &local, &remote, session.as_deref(), node.as_deref()).await
-            }
-            Some(ForwardAction::Open { bind, port, session, url_only, target }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                forward_cmds::cmd_forward_open(&c, &target, &bind, port, session.as_deref(), url_only).await
-            }
-            Some(ForwardAction::Share { bind, port, session, target }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                forward_cmds::cmd_forward_share(&c, &target, &bind, port, session.as_deref()).await
-            }
-            Some(ForwardAction::SshAgent { agent, session }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                forward_cmds::cmd_forward_ssh_agent(&c, agent.as_deref(), session.as_deref()).await
-            }
-            Some(ForwardAction::Close { session, orphaned, all, node, forwards }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                forward_cmds::cmd_forward_close(&c, &forwards, session.as_deref(), orphaned, all, node.as_deref()).await
-            }
-            Some(ForwardAction::Add { listen_port, target, node, json }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                forward_cmds::cmd_forward_add(&c, listen_port, &target, node.as_deref(), json).await
-            }
-            Some(ForwardAction::Rm { id, node }) => {
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-                forward_cmds::cmd_forward_rm(&c, &id, node.as_deref(), false).await
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                forward_v21::dispatch_forward(&v21, act).await
             }
         },
         Command::Open { targets } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
             net_cmds::cmd_open(&c, &targets, verbose).await
         }
-        Command::Events { json } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            ws::stream_events(&c, json).await
+        Command::Events(args) => {
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            v21_cmds::cmd_events(&v21, args).await
         }
-        Command::Wait { target, wait_for, node, json } => {
-            let wait_dur = match wait_for {
-                Some(raw) => Some(exit::parse_duration_for_flag("--for", &raw)?),
-                None => None,
-            };
-            exit::validate_target(&target)?;
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            let outcome = ws::wait_block(&c, &target, node.as_deref(), wait_dur, false)
-                .await
-                .map_err(|e| exit::rewrite_target_error(e, &target, "block, window, or session", true))?;
-            if json {
-                if outcome.exit_code == 0 {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "exit_code": 0,
-                        }))?
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "exit_code": outcome.json_exit_code(),
-                            "error": outcome.error_message(),
-                        }))?
-                    );
-                }
+        Command::Wait(args) => {
+            if let Some(ref raw) = args.wait_for {
+                let _ = exit::parse_duration_for_flag("--for", raw)?;
             }
+            exit::validate_target(&args.target)?;
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let outcome = v21_cmds::cmd_wait(&v21, args).await?;
             if outcome.exit_code != 0 {
                 eprintln!("{} {}", format_error_prefix(), outcome.error_message());
                 std::process::exit(outcome.exit_code);
@@ -1685,10 +1429,35 @@ async fn run_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Api { action } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let v21 = v21_rpc::V21Client::new(c.clone(), resolved.explicit_server);
             match action {
-                ApiAction::Call { session, method, args } => {
-                    net_cmds::cmd_api_call(&c, &method, args.as_deref(), session.as_deref()).await
+                ApiAction::Call { method, args, session } => {
+                    let mut body: serde_json::Value = match args.as_deref() {
+                        Some(raw) if !raw.trim().is_empty() => v21_rpc::read_json_arg(raw)?,
+                        _ => serde_json::json!({}),
+                    };
+                    if let Some(sq) = session.as_deref() {
+                        let st = v21.resolve_session(Some(sq)).await?;
+                        if let Some(sid) = st.session_id {
+                            if let Some(obj) = body.as_object_mut() {
+                                if let Some(existing) = obj.get("session_id").and_then(|v| v.as_str()) {
+                                    if existing != sid.as_str() {
+                                        return Err(CliExitError::usage(format!(
+                                            "session_id {existing:?} does not match -s {sq:?} ({sid})"
+                                        ))
+                                        .into());
+                                    }
+                                } else {
+                                    obj.insert("session_id".into(), serde_json::json!(sid));
+                                }
+                            }
+                        }
+                    }
+                    let resp = v21
+                        .call_raw(&method, Some(&body), kore_proto::object_model::CliCommand::Api)
+                        .await?;
+                    v21_rpc::print_json_tty_aware(&resp)
                 }
                 ApiAction::List { quiet, json } => net_cmds::cmd_api_list(&c, quiet, json).await,
                 ApiAction::Describe { method, json } => {
@@ -1926,7 +1695,7 @@ mod tests {
 
         let c2 = Cli::try_parse_from(["kore", "new", "my-session"]).expect("new positional label");
         match c2.cmd {
-            Command::New { label, .. } => assert_eq!(label.as_deref(), Some("my-session")),
+            Command::New(args) => assert_eq!(args.label.as_deref(), Some("my-session")),
             _ => panic!("expected Command::New"),
         }
     }
@@ -1935,9 +1704,10 @@ mod tests {
     fn no_global_json_flag_and_cobra_error_wording_golden() {
         // Root must NOT accept global `--json` (matching Rex).
         assert!(Cli::try_parse_from(["kore", "--json", "ls"]).is_err());
-        assert!(Cli::try_parse_from(["kore", "send", "blk", "hi", "--json"]).is_err());
-        assert!(Cli::try_parse_from(["kore", "kill", "blk", "--json"]).is_err());
-        assert!(Cli::try_parse_from(["kore", "capture", "blk", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["kore", "send", "-b", "blk", "hi", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["kore", "kill", "sess", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["kore", "capture", "-b", "blk", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["kore", "capture", "--ansi"]).is_err());
         assert!(Cli::try_parse_from(["kore", "forward", "open", "8080", "--json"]).is_err());
         assert!(Cli::try_parse_from(["kore", "forward", "share", "8080", "--json"]).is_err());
 
@@ -1949,9 +1719,14 @@ mod tests {
         assert!(Cli::try_parse_from(["kore", "split", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "hosts", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "hosts", "check", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["kore", "forward", "ls", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "skill", "setup", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["kore", "skill", "remove", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "session", "ls", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "window", "ls", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "block", "ls", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "client", "ls", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "actions", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["kore", "forward", "ls", "--json"]).is_ok());
 
         // Usage helper preserves full binary + subcommand name and uses `[flags]`.
         let (path, usage) = invoked_command_usage(&["kore".into(), "ls".into()]);
@@ -1962,7 +1737,7 @@ mod tests {
         assert_eq!(parse_err_cobra(&["kore", "--version"]), "unknown flag: --version");
         assert_eq!(parse_err_cobra(&["kore", "ls", "--no-such-flag"]), "unknown flag: --no-such-flag");
         assert_eq!(parse_err_cobra(&["kore", "capture", "--ansi"]), "unknown flag: --ansi");
-        assert_eq!(parse_err_cobra(&["kore", "resize", "-s", "x"]), "unknown shorthand flag: 's' in -s");
+        assert_eq!(parse_err_cobra(&["kore", "resize", "-Z", "x"]), "unknown shorthand flag: 'Z' in -Z");
         assert_eq!(parse_err_cobra(&["kore", "nosuchcmd"]), r#"unknown command "nosuchcmd" for "kore""#);
         assert_eq!(parse_err_cobra(&["kore", "ls", "extra"]), r#"unknown command "extra" for "kore ls""#);
         assert_eq!(parse_err_cobra(&["kore", "wait"]), "accepts 1 arg(s), received 0");

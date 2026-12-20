@@ -1,0 +1,4349 @@
+//! Kore v2.1 Agent-Facing CLI commands (`session`, `window`, `block`, `client`,
+//! `actions`, `do`, and top-level `new`, `ls`, `run`, `split`, `focus`, `zoom`,
+//! `move`, `swap`, `resize`, `kill`, `send`, `send-key`, `capture`, `wait`, `events`).
+
+use std::io::{self, Read, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use clap::{ArgAction, Args, Subcommand, ValueEnum};
+use kore_proto::object_model::{
+    short_id, AnyId, BlockCloseRequest, BlockCreatorListResponse, BlockEventRequest, BlockId,
+    BlockListing, BlockMethodRequest, BlockRequest, BlockSpec, BoundsInput, CliCommand,
+    ClientInspectRequest, ClientInspectResponse, ClientKind, ClientListRequest,
+    ClientPerformRequest, ClientPerformResponse, CloseWindowRequest, DescribeBlockResponse, Empty,
+    Event, EventScope, FloatBlockRequest, FocusDirection, FocusDirectionRequest,
+    FocusWindowRequest, InitialWindowSpec, InputEvent, LayerKind, LayerResponse, LayoutSpec,
+    ListBlocksResponse, ListClientsResponse, MoveBlockRequest, MoveBlockResponse,
+    MoveWindowRequest, NewBlockRequest, NewBlockResponse, NewSplitRequest, NewSplitResponse,
+    NewWindowRequest, NewWindowResponse, Placement, ResizePaneRequest, SessionAttachResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SessionEvent, SessionId,
+    SessionListResponse, SessionMoveRequest, SessionRequest, SessionSetLabelRequest, SessionView,
+    SetBlockLabelRequest, SetWindowLabelRequest, Side, SplitDirection, SwapBlocksRequest,
+    TransferWindowRequest, ViewLayoutNode, WindowId, WrapRequest, ZoomBlockRequest,
+    TERMINAL_SHELL_FLAVOR,
+};
+use serde_json::{json, Map, Value};
+
+use crate::exit::CliExitError;
+use crate::v21_rpc::{
+    format_age_rfc3339, format_id, format_table, is_not_supported_error, print_json_pretty,
+    print_json_tty_aware, read_json_arg, validate_cli_label, validate_cli_target, V21Client,
+};
+use crate::ws::WaitResult;
+
+// ---------------------------------------------------------------------------
+// Shared CLI Argument Types
+// ---------------------------------------------------------------------------
+
+#[derive(Args, Debug, Clone)]
+pub struct SessionNewArgs {
+    /// Optional session label (max 128 characters)
+    #[arg(value_name = "LABEL")]
+    pub label: Option<String>,
+    /// Legacy alias for session label
+    #[arg(short = 'n', long = "name", hide = true)]
+    pub name: Option<String>,
+    /// Start the initial terminal in directory DIR
+    #[arg(short = 'c', short_alias = 'd', long = "cwd")]
+    pub cwd: Option<String>,
+    /// Keep the terminal open after its command exits
+    #[arg(long = "keep-open")]
+    pub keep_open: bool,
+    /// Run COMMAND through SHELL's login environment ("none" runs directly)
+    #[arg(long = "shell")]
+    pub shell: Option<String>,
+    /// Also read the shell's interactive startup files
+    #[arg(long = "interactive")]
+    pub interactive: bool,
+    /// Set NAME=VALUE or copy NAME from the caller's environment (repeatable)
+    #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+    pub env: Vec<String>,
+    /// Label the first window
+    #[arg(long = "window", value_name = "LABEL")]
+    pub window: Option<String>,
+    /// [Kore-only] Target cluster node IP or host label
+    #[arg(long = "node", alias = "host")]
+    pub node: Option<String>,
+    /// [Kore-only] Ephemeral flag (kept for compat)
+    #[arg(long, hide = true)]
+    pub ephemeral: bool,
+    /// Output the created session as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Optional command and arguments to run instead of the default shell
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SessionLsArgs {
+    /// Output sessions as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Print full session IDs only, one per line
+    #[arg(short = 'q', long = "quiet")]
+    pub quiet: bool,
+    /// Show short IDs (--short=false shows full IDs)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub short: bool,
+    /// [Kore-only] Target node IP
+    #[arg(long, hide = true)]
+    pub node: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SessionAction {
+    /// Create a new session with one initial terminal window
+    New(SessionNewArgs),
+    /// List sessions on the server
+    #[command(alias = "list")]
+    Ls(SessionLsArgs),
+    /// Show a session, its attached clients, and its windows
+    Inspect {
+        /// Target session (defaults to caller/sole session)
+        session: Option<String>,
+        /// Output session information as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a session (`[SESSION] LABEL`; empty LABEL restores default)
+    Rename {
+        /// `[SESSION] LABEL` (1 arg renames default session; 2 args rename SESSION)
+        #[arg(required = true, num_args = 1..=2)]
+        args: Vec<String>,
+    },
+    /// Move a session in server order
+    Move {
+        /// Target session (defaults to caller/sole session)
+        session: Option<String>,
+        /// Move immediately before session S
+        #[arg(long)]
+        before: Option<String>,
+        /// Move immediately after session S
+        #[arg(long)]
+        after: Option<String>,
+        /// Move to one-based position N
+        #[arg(long)]
+        index: Option<i64>,
+    },
+    /// Focus a session (activates its active/first window)
+    Focus {
+        /// Target session (defaults to caller/sole session)
+        session: Option<String>,
+    },
+    /// Destroy one or more sessions (atomic resolution)
+    #[command(alias = "close")]
+    Kill {
+        /// Sessions to destroy
+        #[arg(required = true)]
+        sessions: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WindowAction {
+    /// Create a new window in a session
+    New {
+        /// Optional window label
+        #[arg(value_name = "LABEL")]
+        label: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Start terminal in directory DIR
+        #[arg(short = 'c', short_alias = 'd', long = "cwd")]
+        cwd: Option<String>,
+        /// Keep terminal open after command exits
+        #[arg(long = "keep-open")]
+        keep_open: bool,
+        /// Run COMMAND through SHELL's login environment ("none" runs directly)
+        #[arg(long = "shell")]
+        shell: Option<String>,
+        /// Also read shell's interactive startup files
+        #[arg(long = "interactive")]
+        interactive: bool,
+        /// Set NAME=VALUE or copy NAME from caller shell
+        #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+        env: Vec<String>,
+        /// Make the new window active (--focus=false preserves focus)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        focus: bool,
+        /// [Kore-only] Target node or host
+        #[arg(long = "node", alias = "host")]
+        node: Option<String>,
+        /// Output created window as JSON
+        #[arg(long)]
+        json: bool,
+        /// Optional command to run in the window's terminal
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// List windows in a session (or across all sessions with -A)
+    #[command(alias = "list")]
+    Ls {
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// List windows in every session
+        #[arg(short = 'A', long = "all")]
+        all: bool,
+        /// Output windows as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print full window IDs only, one per line
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        /// Show short IDs (--short=false shows full IDs)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        short: bool,
+    },
+    /// Show details of a window and its blocks
+    Inspect {
+        /// Target window (defaults to caller/active window)
+        window: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Output window information as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Focus a window by target, or step with `next` / `prev`
+    Focus {
+        /// Window target, `next`, or `prev`
+        target: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Wrap `next` and `prev` at the ends
+        #[arg(long)]
+        wrap: bool,
+    },
+    /// Move a window within its session or transfer it to another session (`--to`)
+    Move {
+        /// Target window (defaults to caller/active window)
+        window: Option<String>,
+        /// Move immediately before window W
+        #[arg(long)]
+        before: Option<String>,
+        /// Move immediately after window W
+        #[arg(long)]
+        after: Option<String>,
+        /// Move to one-based position N
+        #[arg(long)]
+        index: Option<i64>,
+        /// Transfer window to SESSION, keeping its blocks running
+        #[arg(long = "to")]
+        to_session: Option<String>,
+        /// With --to, make the window active in its destination session
+        #[arg(long)]
+        focus: bool,
+        /// Use source session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+    },
+    /// Rename a window (`[WINDOW] LABEL`)
+    Rename {
+        /// `[WINDOW] LABEL` (1 arg renames default window; 2 args rename WINDOW)
+        #[arg(required = true, num_args = 1..=2)]
+        args: Vec<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+    },
+    /// Close one or more windows
+    Close {
+        /// Windows to close
+        #[arg(required = true)]
+        windows: Vec<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BlockAction {
+    /// Create a new detached block of the given flavor
+    New {
+        /// Block flavor (e.g. `kore.terminal.shell` or `com.superlogical.terminal.shell`)
+        flavor: String,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Optional block label
+        #[arg(long)]
+        label: Option<String>,
+        /// Optional working directory
+        #[arg(short = 'c', short_alias = 'd', long = "cwd")]
+        cwd: Option<String>,
+        /// [Kore-only] Target node or host
+        #[arg(long = "node", alias = "host")]
+        node: Option<String>,
+        /// Output created block as JSON
+        #[arg(long)]
+        json: bool,
+        /// Optional command
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// List blocks in a session or window
+    #[command(alias = "list")]
+    Ls {
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Filter to window WINDOW (excludes detached blocks)
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// List blocks in every session
+        #[arg(short = 'A', long = "all")]
+        all: bool,
+        /// Output blocks as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print full block IDs only, one per line
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        /// Show short IDs (--short=false shows full IDs)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        short: bool,
+    },
+    /// Show details of a block, including its methods and events
+    Inspect {
+        /// Target block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Output block information as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Focus a block
+    Focus {
+        /// Target block
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+    },
+    /// List available block creators and flavors
+    Types {
+        /// Output block types as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a block (`[BLOCK] LABEL`)
+    Rename {
+        /// `[BLOCK] LABEL`
+        #[arg(required = true, num_args = 1..=2)]
+        args: Vec<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+    },
+    /// Close one or more blocks
+    Close {
+        /// Blocks to close
+        #[arg(required = true)]
+        blocks: Vec<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+    },
+    /// Move a tiled block into a floating layer
+    Float {
+        /// Target block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Floating bounds as `x,y,w,h` fractions in [0, 1] (default `0.15,0.15,0.7,0.7`)
+        #[arg(long)]
+        bounds: Option<String>,
+        #[arg(long)]
+        x: Option<f64>,
+        #[arg(long)]
+        y: Option<f64>,
+        #[arg(long = "width", alias = "w-frac")]
+        width: Option<f64>,
+        #[arg(long = "height", alias = "h-frac")]
+        height: Option<f64>,
+        /// Output layer result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tile a floating block back into the tiled layer
+    Unfloat {
+        /// Target floating block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Tiled anchor block to place beside (defaults to first tiled block in window)
+        #[arg(long)]
+        anchor: Option<String>,
+        /// Placement side relative to anchor: right, left, above, below
+        #[arg(long = "split", alias = "dir", default_value = "right")]
+        split: String,
+        /// Split percentage 1..=99 (default 50)
+        #[arg(long, default_value_t = 50)]
+        ratio: i32,
+        /// Output move result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detach a placed block from its window while keeping it running
+    Detach {
+        /// Target block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+    },
+    /// Attach a detached block back into a window beside an anchor block
+    Attach {
+        /// Detached block to attach
+        block: String,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Target window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Anchor block to place beside (defaults to focused block of target window)
+        #[arg(long)]
+        anchor: Option<String>,
+        /// Placement direction: right, left, above, below (default right)
+        #[arg(long = "split", alias = "dir", default_value = "right")]
+        split: String,
+        /// Split percentage 1..=99 (default 50)
+        #[arg(long, default_value_t = 50)]
+        ratio: i32,
+        /// Output move result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Call a method on a block (`kore block call METHOD [ARGS]`)
+    Call {
+        /// Block method short name (e.g. `process`, `format`, `write`, `size`)
+        method: String,
+        /// Optional JSON object inline, `@file`, or `-` for stdin
+        args: Option<String>,
+        /// Select block BLOCK
+        #[arg(short = 'b', long = "block")]
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+    },
+    /// Send text input to a block (alias of `kore send`)
+    Send(SendArgs),
+    /// Send named keys to a block (alias of `kore send-key`)
+    #[command(name = "send-key")]
+    SendKey(SendKeyArgs),
+    /// Capture terminal output from a block (alias of `kore capture`)
+    Capture(CaptureArgs),
+    /// Toggle zoom on a block (alias of `kore zoom`)
+    Zoom(V21ZoomArgs),
+    /// Move a block beside an anchor (alias of `kore move`)
+    Move(V21MoveArgs),
+    /// Swap two blocks in place (alias of `kore swap`)
+    Swap(V21SwapArgs),
+    /// Stream a block's raw data ref (not yet implemented; exits 1)
+    Stream {
+        /// Target block
+        block: String,
+        /// Optional data ref name (e.g. `terminal`)
+        data_ref: Option<String>,
+    },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+    /// Place new block in DIRECTION (`right`, `left`, `above`, `below`) instead of a new window
+    #[arg(long = "split", alias = "dir")]
+    pub split: Option<String>,
+    /// Give the new block PCT percent of the split (1..=99, default 50)
+    #[arg(long, default_value_t = 50)]
+    pub ratio: i32,
+    /// Use BLOCK as the split anchor (defaults to focused block)
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Start terminal in directory DIR
+    #[arg(short = 'c', short_alias = 'd', long = "cwd")]
+    pub cwd: Option<String>,
+    /// Keep terminal open after command exits
+    #[arg(long = "keep-open", alias = "keep")]
+    pub keep_open: bool,
+    /// Run COMMAND through SHELL's login environment ("none" runs directly)
+    #[arg(long = "shell")]
+    pub shell: Option<String>,
+    /// Also read shell's interactive startup files
+    #[arg(long = "interactive")]
+    pub interactive: bool,
+    /// Set NAME=VALUE or copy NAME from caller shell (repeatable)
+    #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+    pub env: Vec<String>,
+    /// Set new block label
+    #[arg(long = "label", short = 'n', alias = "name")]
+    pub label: Option<String>,
+    /// Focus the new block (--focus=false leaves focus unchanged)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub focus: bool,
+    /// [Kore-only] Target node or host
+    #[arg(long = "node", alias = "host")]
+    pub node: Option<String>,
+    /// Output the creation result as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Write creation result first, then wait and exit with the child's exit code
+    #[arg(long)]
+    pub wait: bool,
+    /// Command and arguments to run
+    #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct V21SplitArgs {
+    /// Split direction: `right`, `left`, `above`, `below` (default `right`)
+    #[arg(long = "split", alias = "dir", default_value = "right")]
+    pub split: String,
+    /// Give the new block PCT percent of the split (1..=99, default 50)
+    #[arg(long, default_value_t = 50)]
+    pub ratio: i32,
+    /// Use BLOCK as the split anchor (defaults to focused block)
+    #[arg(short = 'b', long = "block", alias = "target")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Start terminal in directory DIR
+    #[arg(short = 'c', short_alias = 'd', long = "cwd")]
+    pub cwd: Option<String>,
+    /// Keep terminal open after command exits
+    #[arg(long = "keep-open")]
+    pub keep_open: bool,
+    /// Run COMMAND through SHELL's login environment ("none" runs directly)
+    #[arg(long = "shell")]
+    pub shell: Option<String>,
+    /// Also read shell's interactive startup files
+    #[arg(long = "interactive")]
+    pub interactive: bool,
+    /// Set NAME=VALUE or copy NAME from caller shell (repeatable)
+    #[arg(short = 'e', long = "env", value_name = "NAME[=VALUE]")]
+    pub env: Vec<String>,
+    /// Set new block label
+    #[arg(long = "label", short = 'n', alias = "name")]
+    pub label: Option<String>,
+    /// Focus the new block (--focus=false leaves focus unchanged)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub focus: bool,
+    /// [Kore-only] Target node or host
+    #[arg(long = "node", alias = "host")]
+    pub node: Option<String>,
+    /// Output the split result as JSON
+    #[arg(long)]
+    pub json: bool,
+    /// Write split result first, then wait and exit with the child's exit code
+    #[arg(long)]
+    pub wait: bool,
+    /// Optional command and arguments to run in the new pane
+    #[arg(last = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct V21FocusArgs {
+    /// Block/window target or direction (`left|right|up|down|next|prev`)
+    pub target: String,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Wrap directional or `next`/`prev` movement at edges
+    #[arg(long)]
+    pub wrap: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct V21ZoomArgs {
+    /// Optional positional block target
+    pub target: Option<String>,
+    /// Select block BLOCK
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Enable zoom
+    #[arg(long)]
+    pub on: bool,
+    /// Disable zoom
+    #[arg(long)]
+    pub off: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct V21MoveArgs {
+    /// `[BLOCK] DIRECTION ANCHOR` (2 args move default block; 3 args move BLOCK)
+    #[arg(required = true, num_args = 2..=3)]
+    pub args: Vec<String>,
+    /// Give the moved block PCT percent of the resulting split (1..=99, default 50)
+    #[arg(long, default_value_t = 50)]
+    pub ratio: i32,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct V21SwapArgs {
+    /// First block
+    pub block: String,
+    /// Second block
+    pub other: String,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct V21ResizeArgs {
+    /// Optional block whose split border to resize (defaults to caller/focused block)
+    pub target: Option<String>,
+    /// Select block BLOCK
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Direction of split axis to adjust (`left|right|up|down|horizontal|vertical`)
+    #[arg(long)]
+    pub dir: Option<String>,
+    /// Relative ratio adjustment (e.g. `0.05` or `-0.05`)
+    #[arg(long, allow_hyphen_values = true)]
+    pub delta: Option<f64>,
+    /// Explicit split percentage between 1 and 99
+    #[arg(long)]
+    pub ratio: Option<i32>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SendArgs {
+    /// Text to send (exact, no newline added; reads stdin if omitted)
+    pub text: Option<String>,
+    /// Select block BLOCK
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// [Kore-only] Append carriage return (`\r`) after text
+    #[arg(long, alias = "submit")]
+    pub enter: bool,
+    /// [Kore-only] Target node IP
+    #[arg(long, hide = true)]
+    pub node: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum KeyAction {
+    Press,
+    Release,
+    Repeat,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SendKeyArgs {
+    /// Rex key names (e.g. `ctrl+c`, `shift+left`, `enter`, `ctrl+[KeyQ]`)
+    #[arg(required = true)]
+    pub keys: Vec<String>,
+    /// Select block BLOCK
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Send a single action (`press`, `release`, `repeat`) instead of press+release
+    #[arg(long, value_enum)]
+    pub action: Option<KeyAction>,
+    /// [Kore-only] Target node IP
+    #[arg(long, hide = true)]
+    pub node: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CaptureFormat {
+    Text,
+    Html,
+    Vt,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct CaptureArgs {
+    /// Select block BLOCK
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Output format: `text`, `html`, or `vt`
+    #[arg(long, value_enum, default_value_t = CaptureFormat::Text)]
+    pub format: CaptureFormat,
+    /// Remove trailing spaces and trailing blank lines
+    #[arg(long)]
+    pub trim: bool,
+    /// Join soft-wrapped lines
+    #[arg(long)]
+    pub unwrap: bool,
+    /// [Kore-only] Target node IP
+    #[arg(long, hide = true)]
+    pub node: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct WaitArgs {
+    /// Target block, window, or session
+    pub target: String,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Use window WINDOW
+    #[arg(short = 'w', long = "window")]
+    pub window: Option<String>,
+    /// Maximum duration to wait (e.g. `30s`, `500ms`)
+    #[arg(long = "for", alias = "wait-timeout")]
+    pub wait_for: Option<String>,
+    /// Output terminating payload as one line of JSON
+    #[arg(long)]
+    pub json: bool,
+    /// [Kore-only] Target node IP
+    #[arg(long, hide = true)]
+    pub node: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct EventsArgs {
+    /// Follow one session (including its block events)
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Follow every server event (`event_scope: all`)
+    #[arg(long)]
+    pub all: bool,
+    /// Output events as compact newline-delimited JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClientAction {
+    /// List connected clients (hides CLI clients in human mode unless --all)
+    #[command(alias = "list")]
+    Ls {
+        /// Filter to clients attached to SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Include CLI clients in human/quiet output
+        #[arg(long)]
+        all: bool,
+        /// Output full server reply as JSON
+        #[arg(long)]
+        json: bool,
+        /// Print full client IDs only, one per line
+        #[arg(short = 'q', long = "quiet")]
+        quiet: bool,
+        /// Show short IDs (--short=false shows full IDs)
+        #[arg(
+            long,
+            default_value_t = true,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true",
+            action = ArgAction::Set
+        )]
+        short: bool,
+    },
+    /// Show details of a client and the actions it offers
+    Inspect {
+        /// Client target (defaults to -C / KORE_CLIENT / sole app client)
+        client: Option<String>,
+        /// Output client details as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List actions offered by a client
+    Actions {
+        /// Client target (defaults to -C / KORE_CLIENT / sole app client)
+        client: Option<String>,
+        /// Output actions as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DoOrigin {
+    Key,
+    Palette,
+    Api,
+    Cli,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DoArgs {
+    /// Action name, script path, or `-` for stdin (omit when using -e/--eval), followed by optional KEY=VALUE args
+    pub positional: Vec<String>,
+    /// Pass arguments as JSON inline, `@FILE`, or `-` for stdin
+    #[arg(long = "args")]
+    pub args_json: Option<String>,
+    /// Use session SESSION
+    #[arg(short = 's', long = "session")]
+    pub session: Option<String>,
+    /// Apply the action to BLOCK
+    #[arg(short = 'b', long = "block")]
+    pub block: Option<String>,
+    /// Report action origin (`key`, `palette`, `api`, `cli`)
+    #[arg(long, value_enum, default_value_t = DoOrigin::Cli)]
+    pub origin: DoOrigin,
+    /// Evaluate inline script code
+    #[arg(short = 'e', long = "eval")]
+    pub eval: Option<String>,
+    /// Run a named action defined by the script
+    #[arg(short = 'a', long = "action")]
+    pub action: Option<String>,
+    /// Listen for events from every session
+    #[arg(long)]
+    pub all: bool,
+    /// Stop listening for events after DURATION
+    #[arg(long = "for")]
+    pub wait_for: Option<String>,
+    /// Exit at the first failing handler
+    #[arg(long = "fail-fast")]
+    pub fail_fast: bool,
+    /// Print the result as indented JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Terminal Spawn & Direction Helpers
+// ---------------------------------------------------------------------------
+
+fn parse_rex_env(entries: &[String]) -> Result<Map<String, Value>> {
+    let mut map = Map::new();
+    for raw in entries {
+        if let Some((k, v)) = raw.split_once('=') {
+            if k.is_empty() || k.contains('\0') {
+                return Err(CliExitError::usage(format!(
+                    "invalid --env key in '{raw}'; key must be non-empty"
+                ))
+                .into());
+            }
+            map.insert(k.to_string(), json!(v));
+        } else {
+            let k = raw.trim();
+            if k.is_empty() || k.contains('\0') {
+                return Err(CliExitError::usage(format!(
+                    "invalid --env name '{raw}'"
+                ))
+                .into());
+            }
+            if let Ok(val) = std::env::var(k) {
+                map.insert(k.to_string(), json!(val));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn build_terminal_options(
+    cwd: Option<&str>,
+    keep_open: bool,
+    shell: Option<&str>,
+    interactive: bool,
+    env: &[String],
+    command: &[String],
+) -> Result<Option<Value>> {
+    let env_map = parse_rex_env(env)?;
+    let mut opts = Map::new();
+    if let Some(d) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        opts.insert("cwd".into(), json!(d));
+    }
+    if keep_open {
+        opts.insert("exit".into(), json!("keep_open"));
+    }
+    if !env_map.is_empty() {
+        opts.insert("env".into(), Value::Object(env_map));
+    }
+    if !command.is_empty() {
+        let effective_cmd = match shell.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("none") | None => command.to_vec(),
+            Some(sh) => {
+                let mut joined = String::new();
+                for (i, arg) in command.iter().enumerate() {
+                    if i > 0 {
+                        joined.push(' ');
+                    }
+                    joined.push_str(&shell_quote(arg));
+                }
+                let mut v = vec![sh.to_string(), "-l".to_string()];
+                if interactive {
+                    v.push("-i".to_string());
+                }
+                v.push("-c".to_string());
+                v.push(joined);
+                v
+            }
+        };
+        opts.insert("command".into(), json!(effective_cmd));
+    }
+    if opts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(opts)))
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Map Rex split/move direction (`left|right|above|below`, plus compat `up|down`)
+/// and percentage `1..=99` to `(SplitDirection, Side, before_ratio)`.
+pub fn parse_split_dir_and_ratio(dir_raw: &str, pct: i32) -> Result<(SplitDirection, Side, f64)> {
+    if !(1..=99).contains(&pct) {
+        return Err(CliExitError::usage("ratio must be between 1 and 99").into());
+    }
+    let (dir, side) = match dir_raw.trim().to_ascii_lowercase().as_str() {
+        "left" => (SplitDirection::Horizontal, Side::Before),
+        "right" => (SplitDirection::Horizontal, Side::After),
+        "above" | "up" => (SplitDirection::Vertical, Side::Before),
+        "below" | "down" => (SplitDirection::Vertical, Side::After),
+        other => {
+            return Err(CliExitError::usage(format!(
+                "invalid direction {other:?}; expected right, left, above, or below"
+            ))
+            .into());
+        }
+    };
+    let ratio = match side {
+        Side::Before => pct as f64 / 100.0,
+        Side::After => (100 - pct) as f64 / 100.0,
+    };
+    Ok((dir, side, ratio))
+}
+
+fn new_idempotency_key() -> String {
+    format!("cli-{}", uuid::Uuid::new_v4().simple())
+}
+
+// ---------------------------------------------------------------------------
+// Session Commands (`new`, `ls`, `kill`, `session *`)
+// ---------------------------------------------------------------------------
+
+pub async fn cmd_session_new(v21: &V21Client, args: SessionNewArgs) -> Result<()> {
+    let label = args.name.or(args.label);
+    if let Some(ref l) = label {
+        validate_cli_label(l)?;
+    }
+    if let Some(ref wl) = args.window {
+        validate_cli_label(wl)?;
+    }
+    let options = build_terminal_options(
+        args.cwd.as_deref(),
+        args.keep_open,
+        args.shell.as_deref(),
+        args.interactive,
+        &args.env,
+        &args.command,
+    )?;
+    let req = SessionCreateRequest {
+        idempotency_key: Some(new_idempotency_key()),
+        label,
+        initial_windows: vec![InitialWindowSpec {
+            window_label: args.window,
+            layout: LayoutSpec::Block(BlockSpec {
+                flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+                label: None,
+                options,
+                host: args.node,
+            }),
+        }],
+    };
+    let resp: SessionCreateResponse = v21.call("session.create", &req).await?;
+    if args.json {
+        print_json_pretty(&serde_json::to_value(&resp)?)?;
+    } else {
+        println!("{}", resp.session_id);
+    }
+    Ok(())
+}
+
+pub async fn cmd_session_ls(v21: &V21Client, args: SessionLsArgs) -> Result<()> {
+    let resp: SessionListResponse = v21.call("session.list", &Empty {}).await?;
+    if args.json {
+        print_json_pretty(&serde_json::to_value(&resp)?)?;
+        return Ok(());
+    }
+    if args.quiet {
+        for s in &resp.sessions {
+            println!("{}", s.session_id);
+        }
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = resp
+        .sessions
+        .iter()
+        .map(|s| vec![s.label.clone(), format_id(s.session_id.as_str(), args.short)])
+        .collect();
+    print!("{}", format_table(&["LABEL", "ID"], &rows));
+    Ok(())
+}
+
+pub async fn cmd_session_inspect(
+    v21: &V21Client,
+    session: Option<&str>,
+    json_out: bool,
+) -> Result<()> {
+    let target = v21.resolve_session(session).await?;
+    let sid = target
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let view: SessionView = v21
+        .call("session.view", &SessionRequest { session_id: sid.clone() })
+        .await?;
+    let clients: ListClientsResponse = v21
+        .call(
+            "session.list_clients",
+            &SessionRequest { session_id: sid },
+        )
+        .await?;
+
+    if json_out {
+        let mut obj = serde_json::to_value(&view)?;
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("clients".into(), serde_json::to_value(&clients.clients)?);
+        }
+        print_json_pretty(&obj)?;
+        return Ok(());
+    }
+
+    println!("session: {}", view.session_id);
+    println!("label: {}", view.label);
+    println!(
+        "active-window: {}",
+        view.active_window_id
+            .as_ref()
+            .map(|id| id.as_str())
+            .unwrap_or("-")
+    );
+    println!("windows: {}", view.windows.len());
+    println!("clients:");
+    for c in &clients.clients {
+        let disp = format!("{} over {}", c.principal.display, c.principal.transport);
+        let age = format_age_rfc3339(&c.connected_at);
+        println!("  {disp}  {age}  {}", c.client_id);
+    }
+    println!();
+    let rows: Vec<Vec<String>> = view
+        .windows
+        .iter()
+        .map(|w| {
+            let active = view.active_window_id.as_ref() == Some(&w.window_id);
+            let blocks: usize = w.layers.iter().map(|l| l.blocks.len()).sum();
+            vec![
+                w.window_id.0.clone(),
+                w.label.clone(),
+                active.to_string(),
+                w.focused_block_id
+                    .as_ref()
+                    .map(|id| id.0.clone())
+                    .unwrap_or_else(|| "-".into()),
+                blocks.to_string(),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        format_table(&["WINDOW", "LABEL", "ACTIVE", "FOCUSED BLOCK", "BLOCKS"], &rows)
+    );
+    Ok(())
+}
+
+pub async fn cmd_session_rename(v21: &V21Client, args: &[String]) -> Result<()> {
+    let (session_q, label) = match args {
+        [lbl] => (None, lbl.as_str()),
+        [sess, lbl] => (Some(sess.as_str()), lbl.as_str()),
+        _ => return Err(CliExitError::usage("expected [SESSION] LABEL").into()),
+    };
+    validate_cli_label(label)?;
+    let target = v21.resolve_session(session_q).await?;
+    let sid = target
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let req = SessionSetLabelRequest {
+        session_id: sid,
+        label: Some(label.to_string()),
+    };
+    let _: Value = v21.call("session.set_label", &req).await?;
+    Ok(())
+}
+
+pub async fn cmd_session_move(
+    v21: &V21Client,
+    session: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+    index: Option<i64>,
+) -> Result<()> {
+    let spec_count = usize::from(before.is_some())
+        + usize::from(after.is_some())
+        + usize::from(index.is_some());
+    if spec_count != 1 {
+        return Err(
+            CliExitError::usage("exactly one of --before, --after, or --index is required").into(),
+        );
+    }
+    if let Some(n) = index {
+        if n < 1 {
+            return Err(CliExitError::usage("--index must be a positive integer").into());
+        }
+    }
+    let target = v21.resolve_session(session).await?;
+    let sid = target
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+
+    let before_session_id: Option<SessionId> = if let Some(b) = before {
+        let bt = v21.resolve_session(Some(b)).await?;
+        bt.session_id
+    } else {
+        let list: SessionListResponse = v21.call("session.list", &Empty {}).await?;
+        if let Some(a) = after {
+            let at = v21.resolve_session(Some(a)).await?;
+            let aid = at
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let pos = list.sessions.iter().position(|s| s.session_id == aid);
+            pos.and_then(|i| list.sessions.get(i + 1).map(|s| s.session_id.clone()))
+        } else if let Some(idx) = index {
+            let remaining: Vec<&SessionId> = list
+                .sessions
+                .iter()
+                .map(|s| &s.session_id)
+                .filter(|id| *id != &sid)
+                .collect();
+            let zero_idx = (idx - 1) as usize;
+            remaining.get(zero_idx).map(|id| (*id).clone())
+        } else {
+            None
+        }
+    };
+
+    if before_session_id.as_ref() == Some(&sid) {
+        return Ok(());
+    }
+    let _: Value = v21
+        .call(
+            "session.move",
+            &SessionMoveRequest {
+                session_id: sid,
+                before_session_id,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn cmd_session_focus(v21: &V21Client, session: Option<&str>) -> Result<()> {
+    let target = v21.resolve_session(session).await?;
+    let sid = target
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let view: SessionView = v21
+        .call("session.view", &SessionRequest { session_id: sid.clone() })
+        .await?;
+    let wid = view
+        .active_window_id
+        .or_else(|| view.windows.first().map(|w| w.window_id.clone()))
+        .ok_or_else(|| CliExitError::runtime("session has no windows to focus"))?;
+    let _: Value = v21
+        .call(
+            "session.focus_window",
+            &FocusWindowRequest {
+                session_id: sid,
+                window_id: wid,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn cmd_session_kill(v21: &V21Client, sessions: &[String]) -> Result<()> {
+    // Atomic resolution: resolve every session before destroying any.
+    let resolved = v21.resolve_sessions(sessions).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    for t in resolved {
+        if let Some(sid) = t.session_id {
+            if seen.insert(sid.0.clone()) {
+                let _: Value = v21
+                    .call(
+                        "session.destroy",
+                        &SessionDestroyRequest {
+                            session_id: sid,
+                            undoable: None,
+                        },
+                    )
+                    .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn dispatch_session(v21: &V21Client, action: SessionAction) -> Result<()> {
+    match action {
+        SessionAction::New(args) => cmd_session_new(v21, args).await,
+        SessionAction::Ls(args) => cmd_session_ls(v21, args).await,
+        SessionAction::Inspect { session, json } => {
+            cmd_session_inspect(v21, session.as_deref(), json).await
+        }
+        SessionAction::Rename { args } => cmd_session_rename(v21, &args).await,
+        SessionAction::Move {
+            session,
+            before,
+            after,
+            index,
+        } => {
+            cmd_session_move(
+                v21,
+                session.as_deref(),
+                before.as_deref(),
+                after.as_deref(),
+                index,
+            )
+            .await
+        }
+        SessionAction::Focus { session } => cmd_session_focus(v21, session.as_deref()).await,
+        SessionAction::Kill { sessions } => cmd_session_kill(v21, &sessions).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window Commands (`window *`)
+// ---------------------------------------------------------------------------
+
+pub async fn dispatch_window(v21: &V21Client, action: WindowAction) -> Result<()> {
+    match action {
+        WindowAction::New {
+            label,
+            session,
+            cwd,
+            keep_open,
+            shell,
+            interactive,
+            env,
+            focus,
+            node,
+            json,
+            command,
+        } => {
+            if let Some(ref l) = label {
+                validate_cli_label(l)?;
+            }
+            let st = v21.resolve_session(session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let options = build_terminal_options(
+                cwd.as_deref(),
+                keep_open,
+                shell.as_deref(),
+                interactive,
+                &env,
+                &command,
+            )?;
+            let req = NewWindowRequest {
+                session_id: sid,
+                focus: Some(focus),
+                idempotency_key: Some(new_idempotency_key()),
+                layout: Some(LayoutSpec::Block(BlockSpec {
+                    flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+                    label: None,
+                    options,
+                    host: node,
+                })),
+                window_label: label,
+            };
+            let resp: NewWindowResponse = v21.call("session.new_window", &req).await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            } else {
+                println!("{}", resp.window_id);
+            }
+            Ok(())
+        }
+        WindowAction::Ls {
+            session,
+            all,
+            json,
+            quiet,
+            short,
+        } => {
+            if all {
+                let list: SessionListResponse = v21.call("session.list", &Empty {}).await?;
+                let mut views = Vec::with_capacity(list.sessions.len());
+                for s in &list.sessions {
+                    let v: SessionView = v21
+                        .call(
+                            "session.view",
+                            &SessionRequest {
+                                session_id: s.session_id.clone(),
+                            },
+                        )
+                        .await?;
+                    views.push(v);
+                }
+                if json {
+                    print_json_pretty(&json!({ "sessions": views }))?;
+                    return Ok(());
+                }
+                if quiet {
+                    for v in &views {
+                        for w in &v.windows {
+                            println!("{}", w.window_id);
+                        }
+                    }
+                    return Ok(());
+                }
+                let mut rows = Vec::new();
+                for v in &views {
+                    for (idx, w) in v.windows.iter().enumerate() {
+                        let active = if v.active_window_id.as_ref() == Some(&w.window_id) {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        let blocks: usize = w.layers.iter().map(|l| l.blocks.len()).sum();
+                        rows.push(vec![
+                            v.label.clone(),
+                            (idx + 1).to_string(),
+                            w.label.clone(),
+                            format_id(w.window_id.as_str(), short),
+                            blocks.to_string(),
+                            active.into(),
+                        ]);
+                    }
+                }
+                print!(
+                    "{}",
+                    format_table(&["SESSION", "#", "LABEL", "ID", "BLOCKS", "ACTIVE"], &rows)
+                );
+                return Ok(());
+            }
+
+            let st = v21.resolve_session(session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let view: SessionView = v21
+                .call("session.view", &SessionRequest { session_id: sid })
+                .await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&view)?)?;
+                return Ok(());
+            }
+            if quiet {
+                for w in &view.windows {
+                    println!("{}", w.window_id);
+                }
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = view
+                .windows
+                .iter()
+                .enumerate()
+                .map(|(idx, w)| {
+                    let active = if view.active_window_id.as_ref() == Some(&w.window_id) {
+                        "*"
+                    } else {
+                        ""
+                    };
+                    let blocks: usize = w.layers.iter().map(|l| l.blocks.len()).sum();
+                    vec![
+                        (idx + 1).to_string(),
+                        w.label.clone(),
+                        format_id(w.window_id.as_str(), short),
+                        blocks.to_string(),
+                        active.into(),
+                    ]
+                })
+                .collect();
+            print!("{}", format_table(&["#", "LABEL", "ID", "BLOCKS", "ACTIVE"], &rows));
+            Ok(())
+        }
+        WindowAction::Inspect {
+            window,
+            session,
+            json,
+        } => {
+            let wt = v21
+                .resolve_window(session.as_deref(), window.as_deref())
+                .await?;
+            let sid = wt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let wid = wt
+                .window_id
+                .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+            let view: SessionView = v21
+                .call(
+                    "session.view",
+                    &SessionRequest {
+                        session_id: sid.clone(),
+                    },
+                )
+                .await?;
+            let win = view
+                .windows
+                .iter()
+                .find(|w| w.window_id == wid)
+                .ok_or_else(|| CliExitError::not_found(format!("window target \"{wid}\" not found")))?;
+
+            if json {
+                let mut obj = serde_json::to_value(win)?;
+                if let Some(m) = obj.as_object_mut() {
+                    let mut ordered = Map::new();
+                    ordered.insert("session_id".into(), json!(sid));
+                    for (k, v) in m.iter() {
+                        ordered.insert(k.clone(), v.clone());
+                    }
+                    obj = Value::Object(ordered);
+                }
+                print_json_pretty(&obj)?;
+                return Ok(());
+            }
+
+            let active = view.active_window_id.as_ref() == Some(&win.window_id);
+            let all_blocks: Vec<&kore_proto::object_model::BlockView> =
+                win.layers.iter().flat_map(|l| l.blocks.iter()).collect();
+            println!("window: {}", win.window_id);
+            println!("session: {}", view.session_id);
+            println!("label: {}", win.label);
+            println!("active: {active}");
+            println!(
+                "focused-block: {}",
+                win.focused_block_id
+                    .as_ref()
+                    .map(|id| id.as_str())
+                    .unwrap_or("-")
+            );
+            println!(
+                "zoomed-block: {}",
+                win.zoomed_block_id
+                    .as_ref()
+                    .map(|id| id.as_str())
+                    .unwrap_or("-")
+            );
+            println!("blocks: {}", all_blocks.len());
+            println!();
+            let rows: Vec<Vec<String>> = all_blocks
+                .iter()
+                .map(|b| {
+                    let focused = win.focused_block_id.as_ref() == Some(&b.block_id);
+                    vec![
+                        b.block_id.0.clone(),
+                        b.label.clone(),
+                        b.flavor.clone(),
+                        focused.to_string(),
+                    ]
+                })
+                .collect();
+            print!("{}", format_table(&["BLOCK", "LABEL", "FLAVOR", "FOCUSED"], &rows));
+            Ok(())
+        }
+        WindowAction::Focus {
+            target,
+            session,
+            wrap,
+        } => {
+            if let Some(t) = target.as_deref() {
+                let lower = t.to_ascii_lowercase();
+                if lower == "next" || lower == "prev" || lower == "previous" {
+                    let st = v21.resolve_session(session.as_deref()).await?;
+                    let sid = st
+                        .session_id
+                        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+                    let method = if lower == "next" {
+                        "session.focus_next_window"
+                    } else {
+                        "session.focus_previous_window"
+                    };
+                    let _: Value = v21
+                        .call(
+                            method,
+                            &WrapRequest {
+                                session_id: sid,
+                                wrap: if wrap { Some(true) } else { None },
+                            },
+                        )
+                        .await?;
+                    return Ok(());
+                }
+            }
+            let wt = v21
+                .resolve_window(session.as_deref(), target.as_deref())
+                .await?;
+            let sid = wt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let wid = wt
+                .window_id
+                .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+            let _: Value = v21
+                .call(
+                    "session.focus_window",
+                    &FocusWindowRequest {
+                        session_id: sid,
+                        window_id: wid,
+                    },
+                )
+                .await?;
+            Ok(())
+        }
+        WindowAction::Move {
+            window,
+            before,
+            after,
+            index,
+            to_session,
+            focus,
+            session,
+        } => {
+            let spec_count = usize::from(before.is_some())
+                + usize::from(after.is_some())
+                + usize::from(index.is_some());
+            if let Some(n) = index {
+                if n < 1 {
+                    return Err(CliExitError::usage("--index must be a positive integer").into());
+                }
+            }
+            if to_session.is_none() && spec_count != 1 {
+                return Err(CliExitError::usage(
+                    "exactly one of --before, --after, or --index is required (or pass --to SESSION)",
+                )
+                .into());
+            }
+            if to_session.is_some() && spec_count > 1 {
+                return Err(CliExitError::usage(
+                    "at most one of --before, --after, or --index may be used with --to",
+                )
+                .into());
+            }
+
+            let wt = v21
+                .resolve_window(session.as_deref(), window.as_deref())
+                .await?;
+            let src_sid = wt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let wid = wt
+                .window_id
+                .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+
+            if let Some(dest_q) = to_session.as_deref() {
+                let dest_st = v21.resolve_session(Some(dest_q)).await?;
+                let dest_sid = dest_st
+                    .session_id
+                    .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+                let before_wid = resolve_window_placement(
+                    v21,
+                    &dest_sid,
+                    None,
+                    before.as_deref(),
+                    after.as_deref(),
+                    index,
+                )
+                .await?;
+                let _: Value = v21
+                    .call(
+                        "session.transfer_window",
+                        &TransferWindowRequest {
+                            session_id: src_sid,
+                            window_id: wid,
+                            to_session_id: dest_sid,
+                            before_window_id: before_wid,
+                            focus: if focus { Some(true) } else { None },
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+
+            let before_wid = resolve_window_placement(
+                v21,
+                &src_sid,
+                Some(&wid),
+                before.as_deref(),
+                after.as_deref(),
+                index,
+            )
+            .await?;
+            if before_wid.as_ref() == Some(&wid) {
+                return Ok(());
+            }
+            let _: Value = v21
+                .call(
+                    "session.move_window",
+                    &MoveWindowRequest {
+                        session_id: src_sid,
+                        window_id: wid,
+                        before_window_id: before_wid,
+                    },
+                )
+                .await?;
+            Ok(())
+        }
+        WindowAction::Rename { args, session } => {
+            let (win_q, label) = match args.as_slice() {
+                [lbl] => (None, lbl.as_str()),
+                [w, lbl] => (Some(w.as_str()), lbl.as_str()),
+                _ => return Err(CliExitError::usage("expected [WINDOW] LABEL").into()),
+            };
+            validate_cli_label(label)?;
+            let wt = v21.resolve_window(session.as_deref(), win_q).await?;
+            let sid = wt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let wid = wt
+                .window_id
+                .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+            let _: Value = v21
+                .call(
+                    "session.set_window_label",
+                    &SetWindowLabelRequest {
+                        session_id: sid,
+                        window_id: wid,
+                        label: Some(label.to_string()),
+                    },
+                )
+                .await?;
+            Ok(())
+        }
+        WindowAction::Close { windows, session } => {
+            let resolved = v21.resolve_windows(session.as_deref(), &windows).await?;
+            let mut seen = std::collections::BTreeSet::new();
+            for t in resolved {
+                if let (Some(sid), Some(wid)) = (t.session_id, t.window_id) {
+                    if seen.insert(wid.0.clone()) {
+                        let _: Value = v21
+                            .call(
+                                "session.close_window",
+                                &CloseWindowRequest {
+                                    session_id: sid,
+                                    window_id: Some(wid),
+                                    undoable: None,
+                                },
+                            )
+                            .await?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn resolve_window_placement(
+    v21: &V21Client,
+    dest_sid: &SessionId,
+    moving_wid: Option<&WindowId>,
+    before: Option<&str>,
+    after: Option<&str>,
+    index: Option<i64>,
+) -> Result<Option<WindowId>> {
+    if let Some(b) = before {
+        let bt = v21.resolve_window(Some(dest_sid.as_str()), Some(b)).await?;
+        return Ok(bt.window_id);
+    }
+    if after.is_none() && index.is_none() {
+        return Ok(None);
+    }
+    let view: SessionView = v21
+        .call(
+            "session.view",
+            &SessionRequest {
+                session_id: dest_sid.clone(),
+            },
+        )
+        .await?;
+    if let Some(a) = after {
+        let at = v21.resolve_window(Some(dest_sid.as_str()), Some(a)).await?;
+        let aid = at
+            .window_id
+            .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+        let pos = view.windows.iter().position(|w| w.window_id == aid);
+        return Ok(pos.and_then(|i| view.windows.get(i + 1).map(|w| w.window_id.clone())));
+    }
+    if let Some(idx) = index {
+        let remaining: Vec<&WindowId> = view
+            .windows
+            .iter()
+            .map(|w| &w.window_id)
+            .filter(|id| moving_wid.is_none_or(|m| *id != m))
+            .collect();
+        let zero_idx = (idx - 1) as usize;
+        return Ok(remaining.get(zero_idx).map(|id| (*id).clone()));
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Block Commands (`block *`)
+// ---------------------------------------------------------------------------
+
+pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Option<WaitResult>> {
+    match action {
+        BlockAction::New {
+            flavor,
+            session,
+            label,
+            cwd,
+            node,
+            json,
+            command,
+        } => {
+            if let Some(ref l) = label {
+                validate_cli_label(l)?;
+            }
+            let st = v21.resolve_session(session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let options = build_terminal_options(
+                cwd.as_deref(),
+                false,
+                None,
+                false,
+                &[],
+                &command,
+            )?;
+            let req = NewBlockRequest {
+                session_id: sid,
+                flavor,
+                idempotency_key: Some(new_idempotency_key()),
+                label,
+                options,
+                host: node,
+            };
+            let resp: NewBlockResponse = v21.call("session.new_block", &req).await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            } else {
+                println!("{}", resp.block_id);
+            }
+            Ok(None)
+        }
+        BlockAction::Ls {
+            session,
+            window,
+            all,
+            json,
+            quiet,
+            short,
+        } => {
+            if all {
+                let list: SessionListResponse = v21.call("session.list", &Empty {}).await?;
+                let mut all_blocks: Vec<BlockListing> = Vec::new();
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                for s in &list.sessions {
+                    let view: SessionView = v21
+                        .call(
+                            "session.view",
+                            &SessionRequest {
+                                session_id: s.session_id.clone(),
+                            },
+                        )
+                        .await?;
+                    let bl: ListBlocksResponse = v21
+                        .call(
+                            "session.list_blocks",
+                            &SessionRequest {
+                                session_id: s.session_id.clone(),
+                            },
+                        )
+                        .await?;
+                    for b in bl.blocks {
+                        let win_pos = window_ordinal_label(&view, b.window_id.as_ref());
+                        let placement = match b.placement {
+                            Placement::Placed => "placed",
+                            Placement::Detached => "detached",
+                        };
+                        let owner = b
+                            .owner
+                            .as_ref()
+                            .map(|c| format_id(c.as_str(), short))
+                            .unwrap_or_else(|| "-".into());
+                        rows.push(vec![
+                            s.label.clone(),
+                            win_pos,
+                            format_id(b.block_id.as_str(), short),
+                            b.flavor.clone(),
+                            b.label.clone(),
+                            placement.into(),
+                            owner,
+                        ]);
+                        all_blocks.push(b);
+                    }
+                }
+                if json {
+                    print_json_pretty(&json!({ "blocks": all_blocks }))?;
+                    return Ok(None);
+                }
+                if quiet {
+                    for b in &all_blocks {
+                        println!("{}", b.block_id);
+                    }
+                    return Ok(None);
+                }
+                print!(
+                    "{}",
+                    format_table(
+                        &["SESSION", "WINDOW", "ID", "FLAVOR", "LABEL", "PLACEMENT", "OWNER"],
+                        &rows
+                    )
+                );
+                return Ok(None);
+            }
+
+            let (sid, filter_wid) = if let Some(wq) = window.as_deref() {
+                let wt = v21.resolve_window(session.as_deref(), Some(wq)).await?;
+                let sid = wt
+                    .session_id
+                    .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+                (sid, wt.window_id)
+            } else {
+                let st = v21.resolve_session(session.as_deref()).await?;
+                let sid = st
+                    .session_id
+                    .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+                (sid, None)
+            };
+
+            let view: SessionView = v21
+                .call(
+                    "session.view",
+                    &SessionRequest {
+                        session_id: sid.clone(),
+                    },
+                )
+                .await?;
+            let mut bl: ListBlocksResponse = v21
+                .call("session.list_blocks", &SessionRequest { session_id: sid })
+                .await?;
+            if let Some(ref fwid) = filter_wid {
+                bl.blocks.retain(|b| b.window_id.as_ref() == Some(fwid));
+            }
+            if json {
+                print_json_pretty(&serde_json::to_value(&bl)?)?;
+                return Ok(None);
+            }
+            if quiet {
+                for b in &bl.blocks {
+                    println!("{}", b.block_id);
+                }
+                return Ok(None);
+            }
+            let rows: Vec<Vec<String>> = bl
+                .blocks
+                .iter()
+                .map(|b| {
+                    let win_pos = window_ordinal_label(&view, b.window_id.as_ref());
+                    let placement = match b.placement {
+                        Placement::Placed => "placed",
+                        Placement::Detached => "detached",
+                    };
+                    let owner = b
+                        .owner
+                        .as_ref()
+                        .map(|c| format_id(c.as_str(), short))
+                        .unwrap_or_else(|| "-".into());
+                    vec![
+                        win_pos,
+                        format_id(b.block_id.as_str(), short),
+                        b.flavor.clone(),
+                        b.label.clone(),
+                        placement.into(),
+                        owner,
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                format_table(&["WINDOW", "ID", "FLAVOR", "LABEL", "PLACEMENT", "OWNER"], &rows)
+            );
+            Ok(None)
+        }
+        BlockAction::Inspect {
+            block,
+            session,
+            window,
+            json,
+        } => {
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let desc: DescribeBlockResponse = v21
+                .call(
+                    "session.describe_block",
+                    &BlockRequest {
+                        session_id: sid.clone(),
+                        block_id: bid,
+                    },
+                )
+                .await?;
+
+            if json {
+                let mut out = Map::new();
+                out.insert("session_id".into(), json!(sid));
+                out.insert("block".into(), serde_json::to_value(&desc.block)?);
+                if let Some(api) = desc.api {
+                    out.insert("api".into(), serde_json::to_value(&api)?);
+                }
+                print_json_pretty(&Value::Object(out))?;
+                return Ok(None);
+            }
+
+            let b = &desc.block;
+            let placement = match b.placement {
+                Placement::Placed => "placed",
+                Placement::Detached => "detached",
+            };
+            let method_count = desc.api.as_ref().map(|a| a.methods.len()).unwrap_or(0);
+            let event_count = desc.api.as_ref().map(|a| a.events.len()).unwrap_or(0);
+            println!("block: {}", b.block_id);
+            println!("session: {sid}");
+            println!("label: {}", b.label);
+            println!("creator: {}", b.creator_name);
+            println!("flavor: {}", b.flavor);
+            println!("host: {}", b.host_id.0);
+            println!("placement: {placement}");
+            println!(
+                "owner: {}",
+                b.owner.as_ref().map(|c| c.as_str()).unwrap_or("-")
+            );
+            println!(
+                "window: {}",
+                b.window_id.as_ref().map(|w| w.as_str()).unwrap_or("-")
+            );
+            println!("methods: {method_count}");
+            println!("events: {event_count}");
+            if let Some(ref api) = desc.api {
+                if !api.methods.is_empty() {
+                    println!();
+                    let mut rows = Vec::new();
+                    for (mname, mspec) in &api.methods {
+                        rows.push(vec![
+                            mname.clone(),
+                            mspec.description.clone().unwrap_or_default(),
+                        ]);
+                        for act in &mspec.actions {
+                            rows.push(vec![
+                                format!("  action {}", act.name),
+                                act.title.clone(),
+                            ]);
+                        }
+                    }
+                    print!("{}", format_table(&["METHOD", "DESCRIPTION"], &rows));
+                }
+                if !api.events.is_empty() {
+                    println!();
+                    let rows: Vec<Vec<String>> =
+                        api.events.keys().map(|e| vec![e.clone()]).collect();
+                    print!("{}", format_table(&["EVENT"], &rows));
+                }
+            }
+            Ok(None)
+        }
+        BlockAction::Focus {
+            block,
+            session,
+            window,
+        } => {
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let _: Value = v21
+                .call(
+                    "session.focus_block",
+                    &BlockRequest {
+                        session_id: sid,
+                        block_id: bid,
+                    },
+                )
+                .await?;
+            Ok(None)
+        }
+        BlockAction::Types { json } => {
+            let resp: BlockCreatorListResponse = v21.call("block_creator.list", &Empty {}).await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+                return Ok(None);
+            }
+            let mut rows = Vec::new();
+            for c in &resp.creators {
+                for f in &c.flavors {
+                    rows.push(vec![
+                        c.name.clone(),
+                        f.flavor.clone(),
+                        f.title.clone(),
+                        f.description.clone(),
+                    ]);
+                }
+            }
+            print!(
+                "{}",
+                format_table(&["CREATOR", "FLAVOR", "TITLE", "DESCRIPTION"], &rows)
+            );
+            Ok(None)
+        }
+        BlockAction::Rename {
+            args,
+            session,
+            window,
+        } => {
+            let (blk_q, label) = match args.as_slice() {
+                [lbl] => (None, lbl.as_str()),
+                [b, lbl] => (Some(b.as_str()), lbl.as_str()),
+                _ => return Err(CliExitError::usage("expected [BLOCK] LABEL").into()),
+            };
+            validate_cli_label(label)?;
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), blk_q)
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let _: Value = v21
+                .call(
+                    "session.set_block_label",
+                    &SetBlockLabelRequest {
+                        session_id: sid,
+                        block_id: bid,
+                        label: Some(label.to_string()),
+                    },
+                )
+                .await?;
+            Ok(None)
+        }
+        BlockAction::Close {
+            blocks,
+            session,
+            window,
+        } => {
+            let resolved = v21
+                .resolve_blocks(session.as_deref(), window.as_deref(), &blocks)
+                .await?;
+            let mut seen = std::collections::BTreeSet::new();
+            for t in resolved {
+                if let (Some(sid), Some(bid)) = (t.session_id, t.block_id) {
+                    if seen.insert(bid.0.clone()) {
+                        let _: Value = v21
+                            .call(
+                                "block.close",
+                                &BlockCloseRequest {
+                                    session_id: sid,
+                                    block_id: Some(bid),
+                                    window_id: None,
+                                    keep_last: None,
+                                    undoable: None,
+                                },
+                            )
+                            .await?;
+                    }
+                }
+            }
+            Ok(None)
+        }
+        BlockAction::Float {
+            block,
+            session,
+            window,
+            bounds,
+            x,
+            y,
+            width,
+            height,
+            json,
+        } => {
+            let rect = parse_float_bounds(bounds.as_deref(), x, y, width, height)?;
+            let bi = BoundsInput::Array(rect);
+            bi.validate()
+                .map_err(|msg| CliExitError::usage(format!("invalid floating bounds: {msg}")))?;
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let resp: LayerResponse = v21
+                .call(
+                    "session.float_block",
+                    &FloatBlockRequest {
+                        session_id: sid,
+                        block_id: bid,
+                        bounds: bi,
+                    },
+                )
+                .await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            } else {
+                println!("{}", resp.layer_id);
+            }
+            Ok(None)
+        }
+        BlockAction::Unfloat {
+            block,
+            session,
+            window,
+            anchor,
+            split,
+            ratio,
+            json,
+        } => {
+            let (direction, side, ratio_f) = parse_split_dir_and_ratio(&split, ratio)?;
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+            let anchor_id = if let Some(aq) = anchor.as_deref() {
+                let at = v21
+                    .resolve_block(Some(sid.as_str()), window.as_deref(), Some(aq))
+                    .await?;
+                at.block_id
+                    .ok_or_else(|| CliExitError::not_found("anchor block not found"))?
+            } else {
+                let view: SessionView = v21
+                    .call(
+                        "session.view",
+                        &SessionRequest {
+                            session_id: sid.clone(),
+                        },
+                    )
+                    .await?;
+                let win = bt
+                    .window_id
+                    .as_ref()
+                    .and_then(|wid| view.windows.iter().find(|w| &w.window_id == wid))
+                    .or_else(|| {
+                        view.windows.iter().find(|w| {
+                            w.layers
+                                .iter()
+                                .any(|l| l.blocks.iter().any(|b| b.block_id == bid))
+                        })
+                    })
+                    .ok_or_else(|| CliExitError::not_found("block is not placed in any window"))?;
+                win.layers
+                    .iter()
+                    .filter(|l| l.kind == LayerKind::Tiled)
+                    .flat_map(|l| l.blocks.iter())
+                    .find(|b| b.block_id != bid)
+                    .map(|b| b.block_id.clone())
+                    .ok_or_else(|| {
+                        CliExitError::runtime(
+                            "no tiled anchor block available in window to unfloat beside; specify --anchor",
+                        )
+                    })?
+            };
+
+            let resp: MoveBlockResponse = v21
+                .call(
+                    "session.move_block",
+                    &MoveBlockRequest {
+                        session_id: sid,
+                        block_id: bid,
+                        anchor_block_id: anchor_id,
+                        direction: Some(direction),
+                        ratio: Some(ratio_f),
+                        side: Some(side),
+                    },
+                )
+                .await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            }
+            Ok(None)
+        }
+        BlockAction::Detach {
+            block,
+            session,
+            window,
+        } => {
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let _: Value = v21
+                .call(
+                    "session.detach_block",
+                    &BlockRequest {
+                        session_id: sid,
+                        block_id: bid,
+                    },
+                )
+                .await?;
+            Ok(None)
+        }
+        BlockAction::Attach {
+            block,
+            session,
+            window,
+            anchor,
+            split,
+            ratio,
+            json,
+        } => {
+            let (direction, side, ratio_f) = parse_split_dir_and_ratio(&split, ratio)?;
+            // Detached blocks are excluded by `-w`, so resolve block at session scope first.
+            let bt = v21
+                .resolve_block(session.as_deref(), None, Some(&block))
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+            let anchor_id = if let Some(aq) = anchor.as_deref() {
+                let at = v21
+                    .resolve_block(Some(sid.as_str()), window.as_deref(), Some(aq))
+                    .await?;
+                at.block_id
+                    .ok_or_else(|| CliExitError::not_found("anchor block not found"))?
+            } else {
+                let wt = v21
+                    .resolve_window(Some(sid.as_str()), window.as_deref())
+                    .await?;
+                let wid = wt
+                    .window_id
+                    .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+                let view: SessionView = v21
+                    .call(
+                        "session.view",
+                        &SessionRequest {
+                            session_id: sid.clone(),
+                        },
+                    )
+                    .await?;
+                let win = view
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == wid)
+                    .ok_or_else(|| CliExitError::not_found("window target not found"))?;
+                win.focused_block_id
+                    .clone()
+                    .filter(|id| id != &bid)
+                    .or_else(|| {
+                        win.layers
+                            .iter()
+                            .flat_map(|l| l.blocks.iter())
+                            .find(|b| b.block_id != bid)
+                            .map(|b| b.block_id.clone())
+                    })
+                    .ok_or_else(|| {
+                        CliExitError::runtime("no anchor block in target window to attach beside")
+                    })?
+            };
+
+            let resp: MoveBlockResponse = v21
+                .call(
+                    "session.move_block",
+                    &MoveBlockRequest {
+                        session_id: sid,
+                        block_id: bid,
+                        anchor_block_id: anchor_id,
+                        direction: Some(direction),
+                        ratio: Some(ratio_f),
+                        side: Some(side),
+                    },
+                )
+                .await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            }
+            Ok(None)
+        }
+        BlockAction::Call {
+            method,
+            args,
+            block,
+            session,
+            window,
+        } => {
+            // Rex validates JSON argument BEFORE contacting the server (exit 2).
+            let parsed_args = match args.as_deref() {
+                Some(raw) => Some(read_json_arg(raw)?),
+                None => None,
+            };
+            let bt = v21
+                .resolve_block(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+            // Validate method against `session.describe_block` api.methods (Rex exact exit 1 message).
+            let desc: DescribeBlockResponse = v21
+                .call(
+                    "session.describe_block",
+                    &BlockRequest {
+                        session_id: sid.clone(),
+                        block_id: bid.clone(),
+                    },
+                )
+                .await?;
+            if let Some(ref api) = desc.api {
+                if !api.methods.contains_key(&method) {
+                    let available: Vec<&str> = api.methods.keys().map(String::as_str).collect();
+                    return Err(CliExitError::runtime(format!(
+                        "block {} has no method {:?}; methods: {}",
+                        short_id(bid.as_str()),
+                        method,
+                        available.join(", ")
+                    ))
+                    .into());
+                }
+            }
+
+            let req = BlockMethodRequest {
+                session_id: sid,
+                block_id: bid,
+                method,
+                args: parsed_args,
+                client_seq: None,
+            };
+            let payload = serde_json::to_value(&req)?;
+            let resp = v21
+                .call_raw("block.method", Some(&payload), CliCommand::BlockCall)
+                .await?;
+            print_json_tty_aware(&resp)?;
+            Ok(None)
+        }
+        BlockAction::Send(args) => {
+            cmd_send(v21, args).await?;
+            Ok(None)
+        }
+        BlockAction::SendKey(args) => {
+            cmd_send_key(v21, args).await?;
+            Ok(None)
+        }
+        BlockAction::Capture(args) => {
+            cmd_capture(v21, args).await?;
+            Ok(None)
+        }
+        BlockAction::Zoom(args) => {
+            cmd_zoom(v21, args).await?;
+            Ok(None)
+        }
+        BlockAction::Move(args) => {
+            cmd_move(v21, args).await?;
+            Ok(None)
+        }
+        BlockAction::Swap(args) => {
+            cmd_swap(v21, args).await?;
+            Ok(None)
+        }
+        BlockAction::Stream { .. } => Err(CliExitError::runtime(
+            "command \"kore block stream\" is not implemented",
+        )
+        .into()),
+    }
+}
+
+fn parse_float_bounds(
+    bounds: Option<&str>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Result<[f64; 4]> {
+    if let Some(raw) = bounds {
+        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+        if parts.len() != 4 {
+            return Err(CliExitError::usage(
+                "--bounds must be four comma-separated numbers `x,y,w,h`",
+            )
+            .into());
+        }
+        let mut arr = [0.0f64; 4];
+        for (i, p) in parts.iter().enumerate() {
+            arr[i] = p.parse::<f64>().map_err(|_| {
+                CliExitError::usage(format!("invalid float {p:?} in --bounds"))
+            })?;
+        }
+        return Ok(arr);
+    }
+    Ok([
+        x.unwrap_or(0.15),
+        y.unwrap_or(0.15),
+        width.unwrap_or(0.70),
+        height.unwrap_or(0.70),
+    ])
+}
+
+fn window_ordinal_label(view: &SessionView, wid: Option<&WindowId>) -> String {
+    let Some(wid) = wid else {
+        return "-".into();
+    };
+    view.windows
+        .iter()
+        .position(|w| &w.window_id == wid)
+        .map(|i| (i + 1).to_string())
+        .unwrap_or_else(|| "-".into())
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Pane & Layout Controls (`run`, `split`, `focus`, `zoom`, `move`, `swap`, `resize`)
+// ---------------------------------------------------------------------------
+
+pub async fn cmd_run(v21: &V21Client, args: RunArgs) -> Result<WaitResult> {
+    if let Some(ref lbl) = args.label {
+        validate_cli_label(lbl)?;
+    }
+    let split_params = match args.split.as_deref() {
+        Some(dir_raw) => Some(parse_split_dir_and_ratio(dir_raw, args.ratio)?),
+        None => None,
+    };
+    let options = build_terminal_options(
+        args.cwd.as_deref(),
+        args.keep_open,
+        args.shell.as_deref(),
+        args.interactive,
+        &args.env,
+        &args.command,
+    )?;
+
+    let block_spec = BlockSpec {
+        flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+        label: args.label,
+        options,
+        host: args.node.clone(),
+    };
+
+    let created_block_id = if let Some((direction, side, ratio)) = split_params {
+        let anchor = v21
+            .resolve_block(
+                args.session.as_deref(),
+                args.window.as_deref(),
+                args.block.as_deref(),
+            )
+            .await?;
+        let sid = anchor
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        let aid = anchor
+            .block_id
+            .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+        let req = NewSplitRequest {
+            session_id: sid,
+            anchor_id: Some(AnyId(aid.0)),
+            direction,
+            side,
+            layout: LayoutSpec::Block(block_spec),
+            ratio: Some(ratio),
+            focus: Some(args.focus),
+            idempotency_key: Some(new_idempotency_key()),
+            window_id: None,
+        };
+        let resp: NewSplitResponse = v21.call("session.new_split", &req).await?;
+        let bid = resp
+            .block_ids
+            .first()
+            .map(|b| b.0.clone())
+            .unwrap_or_default();
+        if args.json {
+            print_json_pretty(&serde_json::to_value(&resp)?)?;
+        } else {
+            println!("{bid}");
+        }
+        let _ = io::stdout().flush();
+        bid
+    } else {
+        let st = v21.resolve_session(args.session.as_deref()).await?;
+        let sid = st
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        let req = NewWindowRequest {
+            session_id: sid,
+            focus: Some(args.focus),
+            idempotency_key: Some(new_idempotency_key()),
+            layout: Some(LayoutSpec::Block(block_spec)),
+            window_label: None,
+        };
+        let resp: NewWindowResponse = v21.call("session.new_window", &req).await?;
+        let bid = resp
+            .block_ids
+            .first()
+            .map(|b| b.0.clone())
+            .unwrap_or_default();
+        if args.json {
+            print_json_pretty(&serde_json::to_value(&resp)?)?;
+        } else {
+            println!("{bid}");
+        }
+        let _ = io::stdout().flush();
+        bid
+    };
+
+    if !args.wait {
+        return Ok(WaitResult::from_raw(Some(0)));
+    }
+    crate::ws::wait_block(
+        v21.raw_client(),
+        &created_block_id,
+        args.node.as_deref(),
+        None,
+        false,
+    )
+    .await
+}
+
+pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult> {
+    if let Some(ref lbl) = args.label {
+        validate_cli_label(lbl)?;
+    }
+    let (direction, side, ratio) = parse_split_dir_and_ratio(&args.split, args.ratio)?;
+    let options = build_terminal_options(
+        args.cwd.as_deref(),
+        args.keep_open,
+        args.shell.as_deref(),
+        args.interactive,
+        &args.env,
+        &args.command,
+    )?;
+
+    let anchor = v21
+        .resolve_block(
+            args.session.as_deref(),
+            args.window.as_deref(),
+            args.block.as_deref(),
+        )
+        .await?;
+    let sid = anchor
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let aid = anchor
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+    let req = NewSplitRequest {
+        session_id: sid,
+        anchor_id: Some(AnyId(aid.0)),
+        direction,
+        side,
+        layout: LayoutSpec::Block(BlockSpec {
+            flavor: TERMINAL_SHELL_FLAVOR.to_string(),
+            label: args.label,
+            options,
+            host: args.node.clone(),
+        }),
+        ratio: Some(ratio),
+        focus: Some(args.focus),
+        idempotency_key: Some(new_idempotency_key()),
+        window_id: None,
+    };
+    let resp: NewSplitResponse = v21.call("session.new_split", &req).await?;
+    let bid = resp
+        .block_ids
+        .first()
+        .map(|b| b.0.clone())
+        .unwrap_or_default();
+    if args.json {
+        print_json_pretty(&serde_json::to_value(&resp)?)?;
+    } else {
+        println!("{bid}");
+    }
+    let _ = io::stdout().flush();
+
+    if !args.wait {
+        return Ok(WaitResult::from_raw(Some(0)));
+    }
+    crate::ws::wait_block(
+        v21.raw_client(),
+        &bid,
+        args.node.as_deref(),
+        None,
+        false,
+    )
+    .await
+}
+
+pub async fn cmd_focus(v21: &V21Client, args: V21FocusArgs) -> Result<()> {
+    validate_cli_target(&args.target)?;
+    let lower = args.target.trim().to_ascii_lowercase();
+    let wrap = if args.wrap { Some(true) } else { None };
+    match lower.as_str() {
+        "left" | "right" | "up" | "down" => {
+            let st = v21.resolve_session(args.session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let direction = match lower.as_str() {
+                "left" => FocusDirection::Left,
+                "right" => FocusDirection::Right,
+                "up" => FocusDirection::Up,
+                _ => FocusDirection::Down,
+            };
+            let _: Value = v21
+                .call(
+                    "session.focus_direction",
+                    &FocusDirectionRequest {
+                        session_id: sid,
+                        direction,
+                        wrap,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+        "next" | "prev" | "previous" => {
+            let st = v21.resolve_session(args.session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let method = if lower == "next" {
+                "session.focus_next_pane"
+            } else {
+                "session.focus_previous_pane"
+            };
+            let _: Value = v21
+                .call(
+                    method,
+                    &WrapRequest {
+                        session_id: sid,
+                        wrap,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let resolved = v21
+        .resolve_focus_target(
+            args.session.as_deref(),
+            args.window.as_deref(),
+            &args.target,
+        )
+        .await?;
+    let sid = resolved
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    if let Some(bid) = resolved.block_id {
+        let _: Value = v21
+            .call(
+                "session.focus_block",
+                &BlockRequest {
+                    session_id: sid,
+                    block_id: bid,
+                },
+            )
+            .await?;
+    } else if let Some(wid) = resolved.window_id {
+        let _: Value = v21
+            .call(
+                "session.focus_window",
+                &FocusWindowRequest {
+                    session_id: sid,
+                    window_id: wid,
+                },
+            )
+            .await?;
+    } else {
+        return Err(CliExitError::not_found("block or window target not found").into());
+    }
+    Ok(())
+}
+
+pub async fn cmd_zoom(v21: &V21Client, args: V21ZoomArgs) -> Result<()> {
+    if args.on && args.off {
+        return Err(CliExitError::usage("cannot specify both --on and --off").into());
+    }
+    if args.target.is_some() && args.block.is_some() {
+        return Err(CliExitError::usage("specify block either positionally or with -b/--block").into());
+    }
+    let query = args.block.as_deref().or(args.target.as_deref());
+    let bt = v21
+        .resolve_block(args.session.as_deref(), args.window.as_deref(), query)
+        .await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let zoom = if args.on {
+        Some(true)
+    } else if args.off {
+        Some(false)
+    } else {
+        None
+    };
+    let _: Value = v21
+        .call(
+            "session.zoom_block",
+            &ZoomBlockRequest {
+                session_id: sid,
+                block_id: Some(bid),
+                window_id: None,
+                zoom,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn cmd_move(v21: &V21Client, args: V21MoveArgs) -> Result<()> {
+    let (block_q, dir_raw, anchor_q) = match args.args.as_slice() {
+        [dir, anchor] => (None, dir.as_str(), anchor.as_str()),
+        [blk, dir, anchor] => (Some(blk.as_str()), dir.as_str(), anchor.as_str()),
+        _ => return Err(CliExitError::usage("expected [BLOCK] DIRECTION ANCHOR").into()),
+    };
+    let (direction, side, ratio) = parse_split_dir_and_ratio(dir_raw, args.ratio)?;
+    let queries = vec![
+        block_q.unwrap_or("").to_string(),
+        anchor_q.to_string(),
+    ];
+    let resolved = v21
+        .resolve_blocks(args.session.as_deref(), args.window.as_deref(), &queries)
+        .await?;
+    let src = &resolved[0];
+    let dst = &resolved[1];
+    let sid = src
+        .session_id
+        .clone()
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = src
+        .block_id
+        .clone()
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let aid = dst
+        .block_id
+        .clone()
+        .ok_or_else(|| CliExitError::not_found("anchor block target not found"))?;
+    let _: Value = v21
+        .call(
+            "session.move_block",
+            &MoveBlockRequest {
+                session_id: sid,
+                block_id: bid,
+                anchor_block_id: aid,
+                direction: Some(direction),
+                ratio: Some(ratio),
+                side: Some(side),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn cmd_swap(v21: &V21Client, args: V21SwapArgs) -> Result<()> {
+    let queries = vec![args.block, args.other];
+    let resolved = v21
+        .resolve_blocks(args.session.as_deref(), args.window.as_deref(), &queries)
+        .await?;
+    let a = &resolved[0];
+    let b = &resolved[1];
+    let sid = a
+        .session_id
+        .clone()
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid_a = a
+        .block_id
+        .clone()
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let bid_b = b
+        .block_id
+        .clone()
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let _: Value = v21
+        .call(
+            "session.swap_blocks",
+            &SwapBlocksRequest {
+                session_id: sid,
+                block_id: bid_a,
+                other_block_id: bid_b,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn cmd_resize(v21: &V21Client, args: V21ResizeArgs) -> Result<()> {
+    if args.target.is_some() && args.block.is_some() {
+        return Err(
+            CliExitError::usage("specify block either positionally or with -b/--block").into(),
+        );
+    }
+    if let Some(pct) = args.ratio {
+        if !(1..=99).contains(&pct) {
+            return Err(CliExitError::usage("ratio must be between 1 and 99").into());
+        }
+    }
+    if let Some(d) = args.delta {
+        if !d.is_finite() {
+            return Err(CliExitError::usage("delta must be a finite number").into());
+        }
+    }
+    let want_axis: Option<(SplitDirection, bool)> = match args.dir.as_deref() {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "right" | "horizontal" | "h" => Some((SplitDirection::Horizontal, false)),
+            "left" => Some((SplitDirection::Horizontal, true)),
+            "down" | "below" | "vertical" | "v" => Some((SplitDirection::Vertical, false)),
+            "up" | "above" => Some((SplitDirection::Vertical, true)),
+            other => {
+                return Err(CliExitError::usage(format!(
+                    "invalid direction {other:?}; expected left, right, up, down, horizontal, or vertical"
+                ))
+                .into());
+            }
+        },
+        None => None,
+    };
+
+    let query = args.block.as_deref().or(args.target.as_deref());
+    let bt = v21
+        .resolve_block(args.session.as_deref(), args.window.as_deref(), query)
+        .await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let view: SessionView = v21
+        .call(
+            "session.view",
+            &SessionRequest {
+                session_id: sid.clone(),
+            },
+        )
+        .await?;
+
+    let split_info = find_enclosing_split(&view, &bid, want_axis.map(|(d, _)| d))
+        .ok_or_else(|| CliExitError::runtime("block is not inside a matching split to resize"))?;
+
+    let new_ratio = if let Some(pct) = args.ratio {
+        pct as f64 / 100.0
+    } else {
+        let raw_delta = args.delta.unwrap_or(0.05);
+        let signed = if want_axis.is_some_and(|(_, neg)| neg) {
+            -raw_delta
+        } else {
+            raw_delta
+        };
+        (split_info.current_ratio + signed).clamp(0.05, 0.95)
+    };
+
+    let _: Value = v21
+        .call(
+            "session.resize_pane",
+            &ResizePaneRequest {
+                session_id: sid,
+                direction: split_info.direction,
+                before_block_id: split_info.before_block_id,
+                after_block_id: split_info.after_block_id,
+                ratio: new_ratio,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+struct SplitMatch {
+    direction: SplitDirection,
+    before_block_id: BlockId,
+    after_block_id: BlockId,
+    current_ratio: f64,
+}
+
+fn first_leaf_block(node: &ViewLayoutNode) -> Option<BlockId> {
+    if let Some(ref bid) = node.block_id {
+        return Some(bid.clone());
+    }
+    if let Some(ref sp) = node.split {
+        return first_leaf_block(&sp.before).or_else(|| first_leaf_block(&sp.after));
+    }
+    None
+}
+
+fn walk_split_for_block(
+    node: &ViewLayoutNode,
+    target: &BlockId,
+    want_dir: Option<SplitDirection>,
+) -> Option<(bool, Option<SplitMatch>)> {
+    if let Some(ref bid) = node.block_id {
+        return Some((bid == target, None));
+    }
+    let sp = node.split.as_ref()?;
+    let (in_before, m_before) = walk_split_for_block(&sp.before, target, want_dir).unwrap_or((false, None));
+    let (in_after, m_after) = walk_split_for_block(&sp.after, target, want_dir).unwrap_or((false, None));
+    if !in_before && !in_after {
+        return Some((false, None));
+    }
+    if let Some(inner) = m_before.or(m_after) {
+        return Some((true, Some(inner)));
+    }
+    if want_dir.is_none_or(|d| d == sp.direction) {
+        if let (Some(b), Some(a)) = (first_leaf_block(&sp.before), first_leaf_block(&sp.after)) {
+            return Some((
+                true,
+                Some(SplitMatch {
+                    direction: sp.direction,
+                    before_block_id: b,
+                    after_block_id: a,
+                    current_ratio: sp.ratio,
+                }),
+            ));
+        }
+    }
+    Some((true, None))
+}
+
+fn find_enclosing_split(
+    view: &SessionView,
+    target: &BlockId,
+    want_dir: Option<SplitDirection>,
+) -> Option<SplitMatch> {
+    for w in &view.windows {
+        for l in &w.layers {
+            if let Some(ref layout) = l.layout {
+                if let Some((true, Some(m))) = walk_split_for_block(layout, target, want_dir) {
+                    return Some(m);
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Terminal I/O Commands (`send`, `send-key`, `capture`)
+// ---------------------------------------------------------------------------
+
+pub async fn cmd_send(v21: &V21Client, args: SendArgs) -> Result<()> {
+    let mut text = match args.text {
+        Some(t) => t,
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("read stdin for kore send")?;
+            buf
+        }
+    };
+    if args.enter {
+        text.push('\r');
+    }
+
+    let bt = v21
+        .resolve_block(
+            args.session.as_deref(),
+            args.window.as_deref(),
+            args.block.as_deref(),
+        )
+        .await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+    let req = BlockEventRequest {
+        session_id: sid,
+        block_id: bid,
+        event: InputEvent::paste(text),
+        client_seq: None,
+    };
+    let _: Value = v21.call("block.event", &req).await?;
+    Ok(())
+}
+
+/// Parsed Rex key binding ready for structured `block.event` delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRexKey {
+    pub canonical_key: String,
+    pub mods: Vec<&'static str>,
+    pub vt_bytes: Vec<u8>,
+}
+
+/// Parse full Rex key binding syntax (`ctrl+c`, `shift+left`, `enter`, `ctrl+[KeyQ]`,
+/// `[Slash]`, `G` -> `'g'`, `shift+g` -> `'G'`, plus legacy `C-c` / `M-x` shorthands).
+/// Unknown key names return exit 2 with exact Rex error text.
+pub fn parse_rex_key(raw: &str) -> Result<ParsedRexKey> {
+    if raw.is_empty() {
+        return Err(CliExitError::usage("invalid key \"\": unknown key \"\"").into());
+    }
+
+    // Legacy tmux shorthand compatibility (`C-c`, `M-x`, `S-Tab`)
+    if let Some(rest) = raw
+        .strip_prefix("C-")
+        .or_else(|| raw.strip_prefix("c-"))
+        .or_else(|| raw.strip_prefix("Ctrl-"))
+        .or_else(|| raw.strip_prefix("ctrl-"))
+    {
+        if !rest.is_empty() {
+            return parse_rex_key(&format!("ctrl+{rest}"));
+        }
+    }
+    if let Some(rest) = raw
+        .strip_prefix("M-")
+        .or_else(|| raw.strip_prefix("m-"))
+        .or_else(|| raw.strip_prefix("Alt-"))
+        .or_else(|| raw.strip_prefix("alt-"))
+    {
+        if !rest.is_empty() {
+            return parse_rex_key(&format!("alt+{rest}"));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("S-").or_else(|| raw.strip_prefix("s-")) {
+        if !rest.is_empty() {
+            return parse_rex_key(&format!("shift+{rest}"));
+        }
+    }
+
+    // Split `mod+mod+key`, keeping a trailing literal `+` intact (e.g. `ctrl++` or `+`).
+    let (mod_parts, key_part): (Vec<&str>, &str) = if raw == "+" {
+        (Vec::new(), "+")
+    } else if let Some(prefix) = raw.strip_suffix("++") {
+        (prefix.split('+').filter(|s| !s.is_empty()).collect(), "+")
+    } else {
+        let mut parts: Vec<&str> = raw.split('+').collect();
+        let key = parts.pop().unwrap_or("");
+        (parts, key)
+    };
+
+    if key_part.is_empty() {
+        return Err(CliExitError::usage(format!(
+            "invalid key {raw:?}: unknown key {raw:?}"
+        ))
+        .into());
+    }
+
+    let mut has_ctrl = false;
+    let mut has_shift = false;
+    let mut has_alt = false;
+    let mut has_super = false;
+    for m in &mod_parts {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => has_ctrl = true,
+            "shift" => has_shift = true,
+            "alt" | "opt" | "option" | "meta" => has_alt = true,
+            "super" | "cmd" | "command" => has_super = true,
+            other => {
+                return Err(CliExitError::usage(format!(
+                    "invalid key {raw:?}: unknown modifier {other:?}"
+                ))
+                .into());
+            }
+        }
+    }
+
+    let mut mods = Vec::new();
+    if has_ctrl {
+        mods.push("ctrl");
+    }
+    if has_shift {
+        mods.push("shift");
+    }
+    if has_alt {
+        mods.push("alt");
+    }
+    if has_super {
+        mods.push("super");
+    }
+
+    // Resolve bracketed physical key codes (`[KeyQ]`, `[Slash]`, `[Digit1]`, `[ArrowLeft]`, ...)
+    let normalized_key: String = if let Some(inner) =
+        key_part.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    {
+        physical_key_to_logical(inner).ok_or_else(|| {
+            CliExitError::usage(format!("invalid key {raw:?}: unknown key {key_part:?}"))
+        })?
+    } else {
+        key_part.to_string()
+    };
+
+    let (canonical, base_bytes) = encode_logical_key(
+        &normalized_key,
+        has_ctrl,
+        has_shift,
+        has_alt,
+        has_super,
+        raw,
+    )?;
+
+    Ok(ParsedRexKey {
+        canonical_key: canonical,
+        mods,
+        vt_bytes: base_bytes,
+    })
+}
+
+fn physical_key_to_logical(code: &str) -> Option<String> {
+    if let Some(ch) = code.strip_prefix("Key") {
+        if ch.len() == 1 && ch.as_bytes()[0].is_ascii_alphabetic() {
+            return Some(ch.to_ascii_lowercase());
+        }
+    }
+    if let Some(d) = code.strip_prefix("Digit") {
+        if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() {
+            return Some(d.to_string());
+        }
+    }
+    let mapped = match code {
+        "Slash" => "/",
+        "Backslash" => "\\",
+        "BracketLeft" => "[",
+        "BracketRight" => "]",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Backquote" => "`",
+        "Comma" => ",",
+        "Period" => ".",
+        "Minus" => "-",
+        "Equal" => "=",
+        "Space" => "space",
+        "Enter" => "enter",
+        "Tab" => "tab",
+        "Escape" => "escape",
+        "Backspace" => "backspace",
+        "ArrowUp" => "up",
+        "ArrowDown" => "down",
+        "ArrowLeft" => "left",
+        "ArrowRight" => "right",
+        "Home" => "home",
+        "End" => "end",
+        "PageUp" => "pageup",
+        "PageDown" => "pagedown",
+        "Insert" => "insert",
+        "Delete" => "delete",
+        "F1" => "f1",
+        "F2" => "f2",
+        "F3" => "f3",
+        "F4" => "f4",
+        "F5" => "f5",
+        "F6" => "f6",
+        "F7" => "f7",
+        "F8" => "f8",
+        "F9" => "f9",
+        "F10" => "f10",
+        "F11" => "f11",
+        "F12" => "f12",
+        _ => return None,
+    };
+    Some(mapped.to_string())
+}
+
+fn xterm_mod_param(shift: bool, alt: bool, ctrl: bool, sup: bool) -> u8 {
+    let mut p = 1u8;
+    if shift {
+        p += 1;
+    }
+    if alt {
+        p += 2;
+    }
+    if ctrl {
+        p += 4;
+    }
+    if sup {
+        p += 8;
+    }
+    p
+}
+
+fn encode_csi_key(final_char: char, shift: bool, alt: bool, ctrl: bool, sup: bool) -> Vec<u8> {
+    let p = xterm_mod_param(shift, alt, ctrl, sup);
+    if p == 1 {
+        format!("\x1b[{final_char}").into_bytes()
+    } else {
+        format!("\x1b[1;{p}{final_char}").into_bytes()
+    }
+}
+
+fn encode_tilde_key(num: u8, shift: bool, alt: bool, ctrl: bool, sup: bool) -> Vec<u8> {
+    let p = xterm_mod_param(shift, alt, ctrl, sup);
+    if p == 1 {
+        format!("\x1b[{num}~").into_bytes()
+    } else {
+        format!("\x1b[{num};{p}~").into_bytes()
+    }
+}
+
+fn encode_ss3_or_csi_f1_4(final_char: char, shift: bool, alt: bool, ctrl: bool, sup: bool) -> Vec<u8> {
+    let p = xterm_mod_param(shift, alt, ctrl, sup);
+    if p == 1 {
+        format!("\x1bO{final_char}").into_bytes()
+    } else {
+        format!("\x1b[1;{p}{final_char}").into_bytes()
+    }
+}
+
+fn encode_logical_key(
+    key: &str,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    sup: bool,
+    raw: &str,
+) -> Result<(String, Vec<u8>)> {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "enter" | "return" | "cr" => {
+            let mut b = b"\r".to_vec();
+            if alt {
+                b.insert(0, 0x1b);
+            }
+            return Ok(("Enter".into(), b));
+        }
+        "tab" => {
+            let b = if shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() };
+            return Ok(("Tab".into(), b));
+        }
+        "btab" => return Ok(("Tab".into(), b"\x1b[Z".to_vec())),
+        "esc" | "escape" => return Ok(("Escape".into(), b"\x1b".to_vec())),
+        "backspace" | "bspace" | "bs" => {
+            let mut b = if ctrl { vec![0x08] } else { vec![0x7f] };
+            if alt {
+                b.insert(0, 0x1b);
+            }
+            return Ok(("Backspace".into(), b));
+        }
+        "space" => {
+            let mut b = if ctrl { vec![0x00] } else { b" ".to_vec() };
+            if alt {
+                b.insert(0, 0x1b);
+            }
+            return Ok((" ".into(), b));
+        }
+        "up" | "arrowup" => return Ok(("ArrowUp".into(), encode_csi_key('A', shift, alt, ctrl, sup))),
+        "down" | "arrowdown" => return Ok(("ArrowDown".into(), encode_csi_key('B', shift, alt, ctrl, sup))),
+        "right" | "arrowright" => return Ok(("ArrowRight".into(), encode_csi_key('C', shift, alt, ctrl, sup))),
+        "left" | "arrowleft" => return Ok(("ArrowLeft".into(), encode_csi_key('D', shift, alt, ctrl, sup))),
+        "home" => return Ok(("Home".into(), encode_csi_key('H', shift, alt, ctrl, sup))),
+        "end" => return Ok(("End".into(), encode_csi_key('F', shift, alt, ctrl, sup))),
+        "pageup" | "pgup" | "ppage" => return Ok(("PageUp".into(), encode_tilde_key(5, shift, alt, ctrl, sup))),
+        "pagedown" | "pgdn" | "npage" => return Ok(("PageDown".into(), encode_tilde_key(6, shift, alt, ctrl, sup))),
+        "insert" | "ins" | "ic" => return Ok(("Insert".into(), encode_tilde_key(2, shift, alt, ctrl, sup))),
+        "delete" | "del" | "dc" => return Ok(("Delete".into(), encode_tilde_key(3, shift, alt, ctrl, sup))),
+        "f1" => return Ok(("F1".into(), encode_ss3_or_csi_f1_4('P', shift, alt, ctrl, sup))),
+        "f2" => return Ok(("F2".into(), encode_ss3_or_csi_f1_4('Q', shift, alt, ctrl, sup))),
+        "f3" => return Ok(("F3".into(), encode_ss3_or_csi_f1_4('R', shift, alt, ctrl, sup))),
+        "f4" => return Ok(("F4".into(), encode_ss3_or_csi_f1_4('S', shift, alt, ctrl, sup))),
+        "f5" => return Ok(("F5".into(), encode_tilde_key(15, shift, alt, ctrl, sup))),
+        "f6" => return Ok(("F6".into(), encode_tilde_key(17, shift, alt, ctrl, sup))),
+        "f7" => return Ok(("F7".into(), encode_tilde_key(18, shift, alt, ctrl, sup))),
+        "f8" => return Ok(("F8".into(), encode_tilde_key(19, shift, alt, ctrl, sup))),
+        "f9" => return Ok(("F9".into(), encode_tilde_key(20, shift, alt, ctrl, sup))),
+        "f10" => return Ok(("F10".into(), encode_tilde_key(21, shift, alt, ctrl, sup))),
+        "f11" => return Ok(("F11".into(), encode_tilde_key(23, shift, alt, ctrl, sup))),
+        "f12" => return Ok(("F12".into(), encode_tilde_key(24, shift, alt, ctrl, sup))),
+        _ => {}
+    }
+
+    // Single character keys: Rex treats letter key names case-insensitively
+    // (`G` -> `'g'`, `shift+g` -> `'G'`).
+    if key.chars().count() == 1 {
+        let mut ch = key.chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            ch = if shift {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+        }
+        let mut out = if ctrl {
+            let b = ch.to_ascii_lowercase() as u8;
+            match b {
+                b'a'..=b'z' => vec![b - b'a' + 1],
+                b'@' | b' ' => vec![0x00],
+                b'[' => vec![0x1b],
+                b'\\' => vec![0x1c],
+                b']' => vec![0x1d],
+                b'^' => vec![0x1e],
+                b'_' => vec![0x1f],
+                b'?' => vec![0x7f],
+                _ => {
+                    return Err(CliExitError::usage(format!(
+                        "invalid key {raw:?}: unsupported ctrl key {key:?}"
+                    ))
+                    .into());
+                }
+            }
+        } else {
+            let mut buf = [0u8; 4];
+            ch.encode_utf8(&mut buf).as_bytes().to_vec()
+        };
+        if alt {
+            out.insert(0, 0x1b);
+        }
+        return Ok((ch.to_string(), out));
+    }
+
+    Err(CliExitError::usage(format!("invalid key {raw:?}: unknown key {raw:?}")).into())
+}
+
+pub async fn cmd_send_key(v21: &V21Client, args: SendKeyArgs) -> Result<()> {
+    // Validate ALL keys client-side before contacting the server (exit 2 on unknown key).
+    let mut parsed = Vec::with_capacity(args.keys.len());
+    for k in &args.keys {
+        parsed.push(parse_rex_key(k)?);
+    }
+
+    let bt = v21
+        .resolve_block(
+            args.session.as_deref(),
+            args.window.as_deref(),
+            args.block.as_deref(),
+        )
+        .await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+    let actions: Vec<&'static str> = match args.action {
+        Some(KeyAction::Press) => vec!["press"],
+        Some(KeyAction::Release) => vec!["release"],
+        Some(KeyAction::Repeat) => vec!["repeat"],
+        None => vec!["press", "release"],
+    };
+
+    for pk in parsed {
+        let data_str = String::from_utf8_lossy(&pk.vt_bytes).to_string();
+        for &act in &actions {
+            // Release events carry empty `data` so the PTY receives the keystroke once.
+            let data = if act == "release" { "" } else { data_str.as_str() };
+            let req = BlockEventRequest {
+                session_id: sid.clone(),
+                block_id: bid.clone(),
+                event: InputEvent {
+                    kind: "key".into(),
+                    payload: Some(json!({
+                        "key": pk.canonical_key,
+                        "mods": pk.mods,
+                        "action": act,
+                        "data": data,
+                    })),
+                },
+                client_seq: None,
+            };
+            let _: Value = v21.call("block.event", &req).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn cmd_capture(v21: &V21Client, args: CaptureArgs) -> Result<()> {
+    let bt = v21
+        .resolve_block(
+            args.session.as_deref(),
+            args.window.as_deref(),
+            args.block.as_deref(),
+        )
+        .await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+
+    let fmt_str = match args.format {
+        CaptureFormat::Text => "text",
+        CaptureFormat::Html => "html",
+        CaptureFormat::Vt => "vt",
+    };
+
+    // Try v2.1 `block.method` (`format`) first (forwards-compatible with M4);
+    // fall back to live `/api/v2/blocks/capture` when M3 answers `not_supported`.
+    let method_req = BlockMethodRequest {
+        session_id: sid,
+        block_id: bid.clone(),
+        method: "format".into(),
+        args: Some(json!({
+            "format": fmt_str,
+            "trim": args.trim,
+            "unwrap": args.unwrap,
+        })),
+        client_seq: None,
+    };
+    let raw_text = match v21
+        .call_raw(
+            "block.method",
+            Some(&serde_json::to_value(&method_req)?),
+            CliCommand::BlockCall,
+        )
+        .await
+    {
+        Ok(val) => val["content"].as_str().unwrap_or("").to_string(),
+        Err(err) if is_not_supported_error(&err) => {
+            let fmt_str = match args.format {
+                CaptureFormat::Vt => "vt",
+                CaptureFormat::Html => "html",
+                CaptureFormat::Text => "text",
+            };
+            let resp = v21
+                .raw_client()
+                .capture(
+                    bid.as_str(),
+                    args.node.as_deref(),
+                    fmt_str,
+                    args.trim,
+                    args.unwrap,
+                    Some(10_000),
+                    false,
+                )
+                .await?;
+            let mut txt = resp["text"]
+                .as_str()
+                .or_else(|| resp["output"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if args.unwrap {
+                txt = txt.replace("\r\n", "\n");
+            }
+            if args.trim {
+                let mut lines: Vec<&str> = txt.lines().map(str::trim_end).collect();
+                while lines.last().is_some_and(|l| l.is_empty()) {
+                    lines.pop();
+                }
+                txt = lines.join("\n");
+            }
+            if args.format == CaptureFormat::Html {
+                let escaped = txt
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                txt = format!("<pre>{escaped}</pre>");
+            }
+            txt
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Rex invariant: capture output ALWAYS ends with a newline.
+    if raw_text.ends_with('\n') {
+        print!("{raw_text}");
+    } else {
+        println!("{raw_text}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Wait & Events (`wait`, `events`)
+// ---------------------------------------------------------------------------
+
+pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
+    let wait_dur = match args.wait_for.as_deref() {
+        Some(raw) => Some(crate::exit::parse_duration(raw)?),
+        None => None,
+    };
+    let resolved = v21
+        .resolve_wait_target(
+            args.session.as_deref(),
+            args.window.as_deref(),
+            &args.target,
+        )
+        .await?;
+
+    if let Some(bid) = resolved.block_id {
+        let outcome = crate::ws::wait_block(
+            v21.raw_client(),
+            bid.as_str(),
+            args.node.as_deref(),
+            wait_dur,
+            false,
+        )
+        .await?;
+        if args.json {
+            if outcome.exit_code == 0 {
+                println!("{}", serde_json::to_string(&json!({ "exit_code": 0 }))?);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({
+                        "exit_code": outcome.json_exit_code(),
+                        "error": outcome.error_message(),
+                    }))?
+                );
+            }
+        }
+        return Ok(outcome);
+    }
+
+    // Waiting for a window or session to close/be destroyed via WS `kore.control.v2`.
+    let sid = resolved
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("target not found"))?;
+    let wid = resolved.window_id;
+    let mut conn = v21.ws_connect().await?;
+    let _attach: SessionAttachResponse = conn
+        .request(
+            "session.attach",
+            &SessionRequest {
+                session_id: sid.clone(),
+            },
+        )
+        .await?;
+
+    let deadline = wait_dur.map(|d| tokio::time::Instant::now() + d);
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let timeout_fut = async {
+            if let Some(dl) = deadline {
+                tokio::time::sleep_until(dl).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(CliExitError::runtime(format!("interrupted while waiting for '{}'", args.target)).into());
+            }
+            _ = timeout_fut => {
+                return Err(CliExitError::runtime(format!(
+                    "wait timed out after {:?}: context deadline exceeded",
+                    wait_dur.unwrap_or_default()
+                )).into());
+            }
+            _ = poll.tick() => {
+                match v21.call::<SessionRequest, SessionView>("session.view", &SessionRequest { session_id: sid.clone() }).await {
+                    Ok(view) => {
+                        if let Some(ref target_wid) = wid {
+                            if !view.windows.iter().any(|w| &w.window_id == target_wid) {
+                                if args.json {
+                                    println!("{}", serde_json::to_string(&json!({ "window_id": target_wid }))?);
+                                }
+                                return Ok(WaitResult::from_raw(Some(0)));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if args.json {
+                            println!("{}", serde_json::to_string(&json!({ "session_id": sid }))?);
+                        }
+                        return Ok(WaitResult::from_raw(Some(0)));
+                    }
+                }
+            }
+            ev = conn.next_event() => {
+                let ev = ev?;
+                match ev.payload {
+                    Event::SessionDestroyed(ref r) if r.session_id == sid => {
+                        if args.json {
+                            println!("{}", serde_json::to_string(&json!({ "session_id": r.session_id }))?);
+                        }
+                        return Ok(WaitResult::from_raw(Some(0)));
+                    }
+                    Event::SessionEvent(ref env) if env.session_id == sid => {
+                        if let SessionEvent::WindowClosed(ref wr) = env.event {
+                            if wid.as_ref() == Some(&wr.window_id) {
+                                if args.json {
+                                    println!("{}", serde_json::to_string(&json!({ "window_id": wr.window_id }))?);
+                                }
+                                return Ok(WaitResult::from_raw(Some(0)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+pub async fn cmd_events(v21: &V21Client, args: EventsArgs) -> Result<()> {
+    let mut conn = v21.ws_connect().await?;
+    if let Some(sq) = args.session.as_deref() {
+        let st = v21.resolve_session(Some(sq)).await?;
+        let sid = st
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        let _: Value = conn
+            .request("session.attach", &SessionRequest { session_id: sid })
+            .await?;
+    } else {
+        let scope = if args.all {
+            EventScope::All
+        } else {
+            EventScope::Session
+        };
+        let _: Value = conn
+            .request(
+                "session.attach_all",
+                &kore_proto::object_model::AttachAllRequest { event_scope: scope },
+            )
+            .await?;
+    }
+
+    let mut stdout = io::stdout();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(CliExitError::interrupted("interrupted").into());
+            }
+            ev = conn.next_event() => {
+                let ev = ev?;
+                if args.json {
+                    writeln!(stdout, "{}", serde_json::to_string(&ev.payload)?)?;
+                } else {
+                    writeln!(stdout, "{}", format_v21_event_human(&ev.payload))?;
+                }
+                stdout.flush()?;
+            }
+        }
+    }
+}
+
+fn current_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn format_v21_event_human(ev: &Event) -> String {
+    let ts = current_hms();
+    let v = serde_json::to_value(ev).unwrap_or(Value::Null);
+    if v["type"] == "session_event" {
+        let sid = v["payload"]["session_id"].as_str().unwrap_or("");
+        let inner = &v["payload"]["event"];
+        let name = inner["type"].as_str().unwrap_or("event");
+        let subj = inner["payload"]["block_id"]
+            .as_str()
+            .or_else(|| inner["payload"]["window_id"].as_str())
+            .unwrap_or(sid);
+        return format!(
+            "{ts}  {name:<26}  …{}  session …{}",
+            short_id(subj),
+            short_id(sid)
+        );
+    }
+    let name = v["type"].as_str().unwrap_or("event");
+    let subj = v["payload"]["session_id"]
+        .as_str()
+        .or_else(|| v["payload"]["session"]["session_id"].as_str())
+        .or_else(|| v["payload"]["client_id"].as_str())
+        .or_else(|| v["payload"]["client"]["client_id"].as_str())
+        .unwrap_or("");
+    if subj.is_empty() {
+        format!("{ts}  {name}")
+    } else {
+        format!("{ts}  {name:<26}  …{}", short_id(subj))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client, Actions & Do (`client *`, `actions`, `do`)
+// ---------------------------------------------------------------------------
+
+pub async fn dispatch_client(v21: &V21Client, action: ClientAction) -> Result<()> {
+    match action {
+        ClientAction::Ls {
+            session,
+            all,
+            json,
+            quiet,
+            short,
+        } => {
+            let sid = match session.as_deref() {
+                Some(sq) => {
+                    let st = v21.resolve_session(Some(sq)).await?;
+                    st.session_id
+                }
+                None => None,
+            };
+            let resp: ListClientsResponse = v21
+                .call(
+                    "client.list",
+                    &ClientListRequest {
+                        kinds: Vec::new(),
+                        session_id: sid,
+                    },
+                )
+                .await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+                return Ok(());
+            }
+            let filtered: Vec<_> = resp
+                .clients
+                .iter()
+                .filter(|c| {
+                    all || c.info.as_ref().and_then(|i| i.kind) != Some(ClientKind::Cli)
+                })
+                .collect();
+            if quiet {
+                for c in filtered {
+                    println!("{}", c.client_id);
+                }
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = filtered
+                .iter()
+                .map(|c| {
+                    let info = c.info.as_ref();
+                    let label = info
+                        .and_then(|i| i.label.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("-")
+                        .to_string();
+                    let prog = match (
+                        info.and_then(|i| i.name.as_deref()),
+                        info.and_then(|i| i.version.as_deref()),
+                    ) {
+                        (Some(n), Some(v)) => format!("{n} {v}"),
+                        (Some(n), None) => n.to_string(),
+                        _ => "-".to_string(),
+                    };
+                    let kind = info
+                        .and_then(|i| i.kind)
+                        .map(|k| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "other".into()))
+                        .unwrap_or_else(|| "-".into());
+                    let principal = format!("{} over {}", c.principal.display, c.principal.transport);
+                    let age = format_age_rfc3339(&c.connected_at);
+                    vec![
+                        label,
+                        prog,
+                        kind,
+                        principal,
+                        age,
+                        format_id(c.client_id.as_str(), short),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                format_table(&["LABEL", "CLIENT", "KIND", "PRINCIPAL", "AGE", "ID"], &rows)
+            );
+            Ok(())
+        }
+        ClientAction::Inspect { client, json } => {
+            let ct = v21.resolve_client(client.as_deref()).await?;
+            let cid = ct
+                .client_id
+                .ok_or_else(|| CliExitError::not_found("client target not found"))?;
+            let resp: ClientInspectResponse = v21
+                .call("client.inspect", &ClientInspectRequest { client_id: cid })
+                .await?;
+            if json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+                return Ok(());
+            }
+            let c = &resp.client;
+            let info = c.info.as_ref();
+            let label = info
+                .and_then(|i| i.label.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let prog = match (
+                info.and_then(|i| i.name.as_deref()),
+                info.and_then(|i| i.version.as_deref()),
+            ) {
+                (Some(n), Some(v)) => format!("{n} {v}"),
+                (Some(n), None) => n.to_string(),
+                _ => "-".to_string(),
+            };
+            let kind = info
+                .and_then(|i| i.kind)
+                .and_then(|k| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(String::from)))
+                .unwrap_or_else(|| "-".into());
+            let platform = info
+                .and_then(|i| i.platform)
+                .and_then(|p| serde_json::to_value(p).ok().and_then(|v| v.as_str().map(String::from)))
+                .unwrap_or_else(|| "-".into());
+            let state = c
+                .connection_state
+                .and_then(|s| serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)))
+                .unwrap_or_else(|| "connected".into());
+            let sessions = if c.session_ids.is_empty() {
+                "-".to_string()
+            } else {
+                c.session_ids
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!("label:      {label}");
+            println!("client:     {prog}");
+            println!("kind:       {kind}");
+            println!("platform:   {platform}");
+            println!("principal:  {} over {}", c.principal.display, c.principal.transport);
+            println!("connected:  {}", format_age_rfc3339(&c.connected_at));
+            println!("state:      {state}");
+            println!("sessions:   {sessions}");
+            println!("id:         {}", c.client_id);
+            if !resp.actions.is_empty() {
+                println!();
+                print_actions_table(&serde_json::to_value(&resp.actions)?);
+            }
+            Ok(())
+        }
+        ClientAction::Actions { client, json } => {
+            let ct = v21.resolve_client(client.as_deref()).await?;
+            let cid = ct
+                .client_id
+                .ok_or_else(|| CliExitError::not_found("client target not found"))?;
+            let resp: ClientInspectResponse = v21
+                .call("client.inspect", &ClientInspectRequest { client_id: cid })
+                .await?;
+            let actions_val = serde_json::to_value(&resp.actions)?;
+            if json {
+                print_json_pretty(&json!({ "actions": actions_val }))?;
+            } else {
+                print_actions_table(&actions_val);
+            }
+            Ok(())
+        }
+    }
+}
+
+pub async fn cmd_actions(v21: &V21Client, json_out: bool) -> Result<()> {
+    // If `-C` or `KORE_CLIENT` is set, inspect that client's actions.
+    if v21.target_context().client_id.is_some() {
+        let ct = v21.resolve_client(None).await?;
+        let cid = ct
+            .client_id
+            .ok_or_else(|| CliExitError::not_found("client target not found"))?;
+        let resp: ClientInspectResponse = v21
+            .call("client.inspect", &ClientInspectRequest { client_id: cid })
+            .await?;
+        let actions_val = serde_json::to_value(&resp.actions)?;
+        if json_out {
+            print_json_pretty(&json!({ "actions": actions_val }))?;
+        } else {
+            print_actions_table(&actions_val);
+        }
+        return Ok(());
+    }
+
+    // Otherwise list server/block actions from `block_creator.list`.
+    let creators: BlockCreatorListResponse = v21.call("block_creator.list", &Empty {}).await?;
+    let mut actions: Vec<Value> = Vec::new();
+    for creator in &creators.creators {
+        for (mname, mspec) in &creator.api.methods {
+            let mut obj = Map::new();
+            obj.insert("name".into(), json!(format!("{}.{mname}", creator.name)));
+            obj.insert("kind".into(), json!("block"));
+            if let Some(ref desc) = mspec.description {
+                obj.insert("description".into(), json!(desc));
+            }
+            if let Some(first_act) = mspec.actions.first() {
+                if !first_act.title.is_empty() {
+                    obj.insert("title".into(), json!(first_act.title));
+                }
+                if let Some(ref cat) = first_act.category {
+                    obj.insert("category".into(), json!(cat));
+                }
+            }
+            if let Some(ref schema) = mspec.input_schema {
+                obj.insert("args".into(), schema.clone());
+            }
+            actions.push(Value::Object(obj));
+        }
+    }
+    actions.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+
+    let actions_val = Value::Array(actions);
+    if json_out {
+        print_json_pretty(&json!({ "actions": actions_val }))?;
+    } else {
+        print_actions_table(&actions_val);
+    }
+    Ok(())
+}
+
+fn format_schema_args(schema: Option<&Value>) -> String {
+    let Some(s) = schema.and_then(Value::as_object) else {
+        return String::new();
+    };
+    let Some(props) = s.get("properties").and_then(Value::as_object) else {
+        if s.get("type").and_then(Value::as_str) == Some("object") {
+            return "object".into();
+        }
+        return String::new();
+    };
+    let req: std::collections::BTreeSet<&str> = s
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut keys: Vec<&String> = props.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .map(|k| {
+            if req.contains(k.as_str()) {
+                k.clone()
+            } else {
+                format!("{k}?")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn print_actions_table(actions: &Value) {
+    let arr = actions.as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = arr
+        .iter()
+        .map(|a| {
+            vec![
+                a["name"].as_str().unwrap_or("").to_string(),
+                a["title"].as_str().unwrap_or("").to_string(),
+                format_schema_args(a.get("args")),
+            ]
+        })
+        .collect();
+    print!("{}", format_table(&["NAME", "TITLE", "ARGS"], &rows));
+}
+
+fn infer_kv_value(raw: &str) -> Value {
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "null" => Value::Null,
+        _ => {
+            if let Ok(i) = raw.parse::<i64>() {
+                Value::Number(i.into())
+            } else if let Ok(f) = raw.parse::<f64>() {
+                serde_json::Number::from_f64(f)
+                    .map(Value::Number)
+                    .unwrap_or_else(|| Value::String(raw.to_string()))
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+    }
+}
+
+fn parse_do_kv_args(base: Option<Value>, kvs: &[String]) -> Result<Option<Value>> {
+    let mut map = match base {
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(CliExitError::usage("--args must be a JSON object").into()),
+        None => Map::new(),
+    };
+    for pair in kvs {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(CliExitError::usage(format!(
+                "invalid argument {pair:?}; expected KEY=VALUE"
+            ))
+            .into());
+        };
+        if k.is_empty() {
+            return Err(CliExitError::usage(format!("empty key in {pair:?}")).into());
+        }
+        map.insert(k.to_string(), infer_kv_value(v));
+    }
+    if map.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(map)))
+    }
+}
+
+pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
+    let base_args = match args.args_json.as_deref() {
+        Some(raw) => Some(read_json_arg(raw)?),
+        None => None,
+    };
+    if let Some(ref wf) = args.wait_for {
+        let _ = crate::exit::parse_duration(wf)?;
+    }
+
+    // Eval mode (`-e CODE`)
+    if let Some(code) = args.eval {
+        let _merged = parse_do_kv_args(base_args, &args.positional)?;
+        let payload = json!({ "code": code, "action": args.action });
+        let _ = v21
+            .call_raw("client.action", Some(&payload), CliCommand::Api)
+            .await?;
+        return Ok(());
+    }
+
+    if args.positional.is_empty() {
+        return Err(
+            CliExitError::usage("expected ACTION, SCRIPT, or -e/--eval CODE").into(),
+        );
+    }
+    let target_name = &args.positional[0];
+    let merged_args = parse_do_kv_args(base_args, &args.positional[1..])?;
+    let origin_str = match args.origin {
+        DoOrigin::Key => "key",
+        DoOrigin::Palette => "palette",
+        DoOrigin::Api => "api",
+        DoOrigin::Cli => "cli",
+    };
+
+    // Script from stdin (`-`) or existing local file path -> delegate to `client.action`
+    if target_name == "-" || std::path::Path::new(target_name).is_file() {
+        let script = if target_name == "-" {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("read script from stdin")?;
+            buf
+        } else {
+            std::fs::read_to_string(target_name)
+                .map_err(|e| CliExitError::runtime(format!("read script {target_name}: {e}")))?
+        };
+        let payload = json!({
+            "script": script,
+            "action": args.action,
+            "args": merged_args,
+            "origin": origin_str,
+        });
+        let resp = v21
+            .call_raw("client.action", Some(&payload), CliCommand::Api)
+            .await?;
+        if args.json {
+            print_json_pretty(&resp)?;
+        } else {
+            println!("{}", serde_json::to_string(&resp)?);
+        }
+        return Ok(());
+    }
+
+    // Block creator action (`kore.terminal.<m>` or `com.superlogical.terminal.<m>`)
+    let canon = kore_proto::object_model::canonical_terminal_name(target_name);
+    if let Some((creator, method)) = canon.rsplit_once('.') {
+        if kore_proto::object_model::is_terminal_creator(creator) {
+            let bt = v21
+                .resolve_block(args.session.as_deref(), None, args.block.as_deref())
+                .await?;
+            let sid = bt
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let req = BlockMethodRequest {
+                session_id: sid,
+                block_id: bid,
+                method: method.to_string(),
+                args: merged_args,
+                client_seq: None,
+            };
+            let resp = v21
+                .call_raw(
+                    "block.method",
+                    Some(&serde_json::to_value(&req)?),
+                    CliCommand::BlockCall,
+                )
+                .await?;
+            if args.json {
+                print_json_pretty(&resp)?;
+            } else {
+                println!("{}", serde_json::to_string(&resp)?);
+            }
+            return Ok(());
+        }
+    }
+
+    // Dotted client action (`pane.split`, `session.select`, ...) -> `client.perform`
+    if target_name.contains('.') {
+        let ct = v21.resolve_client(None).await?;
+        let cid = ct
+            .client_id
+            .ok_or_else(|| CliExitError::not_found("client target not found"))?;
+        let (sid, bid) = if args.block.is_some() {
+            let bt = v21
+                .resolve_block(args.session.as_deref(), None, args.block.as_deref())
+                .await?;
+            (bt.session_id, bt.block_id)
+        } else if args.session.is_some() {
+            let st = v21.resolve_session(args.session.as_deref()).await?;
+            (st.session_id, None)
+        } else {
+            (None, None)
+        };
+        let resp: ClientPerformResponse = v21
+            .call(
+                "client.perform",
+                &ClientPerformRequest {
+                    client_id: cid,
+                    action: target_name.clone(),
+                    args: merged_args,
+                    origin: Some(origin_str.into()),
+                    session_id: sid,
+                    block_id: bid,
+                    timeout_ms: None,
+                },
+            )
+            .await?;
+        match resp.result {
+            Some(val) => {
+                if args.json {
+                    print_json_pretty(&val)?;
+                } else {
+                    println!("{}", serde_json::to_string(&val)?);
+                }
+            }
+            None => {
+                if args.json {
+                    println!("null");
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Named server/config action -> `client.action`
+    let payload = json!({
+        "action": target_name,
+        "args": merged_args,
+        "origin": origin_str,
+    });
+    let resp = v21
+        .call_raw("client.action", Some(&payload), CliCommand::Api)
+        .await?;
+    if args.json {
+        print_json_pretty(&resp)?;
+    } else {
+        println!("{}", serde_json::to_string(&resp)?);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exit::{classify_error, EXIT_USAGE};
+
+    #[test]
+    fn rex_key_parser_covers_modifiers_physical_keys_and_errors() {
+        let k1 = parse_rex_key("ctrl+c").unwrap();
+        assert_eq!(k1.vt_bytes, vec![0x03]);
+        assert_eq!(k1.mods, vec!["ctrl"]);
+
+        let k2 = parse_rex_key("shift+left").unwrap();
+        assert_eq!(k2.vt_bytes, b"\x1b[1;2D");
+        assert_eq!(k2.mods, vec!["shift"]);
+
+        let k3 = parse_rex_key("ctrl+[KeyQ]").unwrap();
+        assert_eq!(k3.vt_bytes, vec![0x11]);
+        assert_eq!(k3.canonical_key, "q");
+
+        let k4 = parse_rex_key("[Slash]").unwrap();
+        assert_eq!(k4.vt_bytes, b"/");
+
+        // Rex rule: bare uppercase letter `G` types lowercase `g`; `shift+g` types `G`.
+        assert_eq!(parse_rex_key("G").unwrap().vt_bytes, b"g");
+        assert_eq!(parse_rex_key("shift+g").unwrap().vt_bytes, b"G");
+
+        // Legacy shorthands still work.
+        assert_eq!(parse_rex_key("C-c").unwrap().vt_bytes, vec![0x03]);
+        assert_eq!(parse_rex_key("M-x").unwrap().vt_bytes, b"\x1bx");
+        assert_eq!(parse_rex_key("S-Tab").unwrap().vt_bytes, b"\x1b[Z");
+        assert_eq!(parse_rex_key("enter").unwrap().vt_bytes, b"\r");
+
+        // Unknown key -> exit 2 with Rex message.
+        let err = parse_rex_key("NotARealKeyXYZ").unwrap_err();
+        assert_eq!(classify_error(&err), EXIT_USAGE);
+        assert!(err.to_string().contains("unknown key"));
+    }
+
+    #[test]
+    fn split_direction_and_ratio_mapping_matches_rex() {
+        let (d, s, r) = parse_split_dir_and_ratio("right", 30).unwrap();
+        assert_eq!((d, s), (SplitDirection::Horizontal, Side::After));
+        assert!((r - 0.70).abs() < 1e-9);
+
+        let (d2, s2, r2) = parse_split_dir_and_ratio("left", 30).unwrap();
+        assert_eq!((d2, s2), (SplitDirection::Horizontal, Side::Before));
+        assert!((r2 - 0.30).abs() < 1e-9);
+
+        let (d3, s3, r3) = parse_split_dir_and_ratio("above", 40).unwrap();
+        assert_eq!((d3, s3), (SplitDirection::Vertical, Side::Before));
+        assert!((r3 - 0.40).abs() < 1e-9);
+
+        let (d4, s4, r4) = parse_split_dir_and_ratio("below", 40).unwrap();
+        assert_eq!((d4, s4), (SplitDirection::Vertical, Side::After));
+        assert!((r4 - 0.60).abs() < 1e-9);
+
+        let bad = parse_split_dir_and_ratio("right", 0).unwrap_err();
+        assert_eq!(classify_error(&bad), EXIT_USAGE);
+        assert_eq!(bad.to_string(), "ratio must be between 1 and 99");
+    }
+
+    #[test]
+    fn float_bounds_parsing_validates_range() {
+        let b = parse_float_bounds(Some("0.1, 0.2, 0.5, 0.6"), None, None, None, None).unwrap();
+        assert_eq!(b, [0.1, 0.2, 0.5, 0.6]);
+        let bad = parse_float_bounds(Some("0.1,0.2"), None, None, None, None).unwrap_err();
+        assert_eq!(classify_error(&bad), EXIT_USAGE);
+    }
+}

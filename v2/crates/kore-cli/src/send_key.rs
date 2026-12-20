@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use crate::exit::{go_quote, CliExitError};
 
 /// Rex `--action` values for `send-key`.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     Press,
@@ -17,6 +18,7 @@ pub enum KeyAction {
     Repeat,
 }
 
+#[allow(dead_code)]
 impl KeyAction {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
