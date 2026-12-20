@@ -181,10 +181,13 @@ final class WorkspaceActions: ObservableObject {
         let pane = connected && model?.selectedBlock != nil
         switch action {
         case "pane.split", "pane.close", "pane.zoom", "pane.focus", "pane.focus_next", "pane.focus_previous",
-             "pane.move", "pane.send_key", "pane.select_all", "pane.copy", "pane.paste",
+             "pane.send_key", "pane.select_all", "pane.copy", "pane.paste",
              "client.scroll.top", "client.scroll.bottom", "client.scroll.page_up", "client.scroll.page_down",
              "client.scroll.lines":
             return pane
+        case "pane.move":
+            // Rex disables Move Pane while the tab has one pane.
+            return pane && (model?.selectedWindowPaneCount ?? 0) >= 2
         case "pane.float":
             return pane && (model?.selectedWindowPaneCount ?? 0) >= 2
                 && model?.selectedBlock.flatMap { model?.block($0)?.layerKind } == .tiled
