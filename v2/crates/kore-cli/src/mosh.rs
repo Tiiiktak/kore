@@ -11,8 +11,14 @@ use kore_proto::endpoint::MoshEndpoint;
 
 use crate::exit::CliExitError;
 
-/// Locate `mosh` executable in `PATH`.
+/// Locate `mosh` executable via `KORE_MOSH_BIN` or `PATH`.
 pub fn find_mosh_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("KORE_MOSH_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join("mosh");
@@ -92,9 +98,22 @@ pub fn run_mosh_attach(spec: &MoshEndpoint, block_target: Option<&str>) -> Resul
             "mosh binary not found in PATH; install mosh (e.g. `brew install mosh` or `apt install mosh`) to use mosh:// transport",
         )
     })?;
+    run_mosh_attach_with_bin(&mosh_bin, spec, block_target)
+}
+
+/// Attach using an explicit `mosh` binary path (used by E2E tests).
+pub fn run_mosh_attach_with_bin(
+    mosh_bin: &std::path::Path,
+    spec: &MoshEndpoint,
+    block_target: Option<&str>,
+) -> Result<()> {
     let args = build_mosh_args(spec, block_target, "kore")?;
-    let status = Command::new(&mosh_bin).args(&args).status().map_err(|e| {
-        CliExitError::unreachable(format!("execute {} for {}: {e}", mosh_bin.display(), spec.target_spec()))
+    let status = Command::new(mosh_bin).args(&args).status().map_err(|e| {
+        CliExitError::unreachable(format!(
+            "execute {} for {}: {e}",
+            mosh_bin.display(),
+            spec.target_spec()
+        ))
     })?;
     if !status.success() {
         let code = status.code().unwrap_or(1);
@@ -148,5 +167,65 @@ mod tests {
             panic!("expected mosh");
         };
         assert!(build_mosh_args(&spec, Some("bad\nblock"), "kore").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_mosh_e2e_verifies_argv_udp_port_ssh_flags_and_exit_mapping() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kore-mosh-e2e-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arg_log = dir.join("mosh_args.txt");
+        let mock_ok = dir.join("mock_mosh_ok");
+        let mock_255 = dir.join("mock_mosh_255");
+
+        std::fs::write(
+            &mock_ok,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                arg_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(&mock_255, "#!/bin/sh\nexit 255\n").unwrap();
+        std::fs::set_permissions(&mock_255, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let KoreEndpointSpec::Mosh(spec) = KoreEndpointSpec::parse(
+            "mosh://alice@192.0.2.30:2222?udp_port=60000:60010&identity=%2Fkeys%2Fid_ed25519",
+        )
+        .unwrap() else {
+            panic!("expected mosh");
+        };
+
+        run_mosh_attach_with_bin(&mock_ok, &spec, Some("work-pane")).unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&arg_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "--ssh=ssh -p 2222 -i '/keys/id_ed25519'",
+                "-p",
+                "60000:60010",
+                "--",
+                "alice@192.0.2.30",
+                "kore",
+                "attach",
+                "work-pane",
+            ]
+        );
+
+        let err = run_mosh_attach_with_bin(&mock_255, &spec, Some("work-pane")).unwrap_err();
+        assert_eq!(crate::exit::classify_error(&err), crate::exit::EXIT_UNREACHABLE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

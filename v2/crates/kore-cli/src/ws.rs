@@ -150,6 +150,96 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
     Ok((WsSink::Tcp(sink), WsStream::Tcp(strm)))
 }
 
+/// Connect to a one-time `/ws/data?ticket=...` data stream over local UDS or TCP/TLS
+/// (supporting `rex.data.bytes.v1` subprotocol negotiation and TLS certificate pinning).
+pub async fn connect_data_ws(
+    client: &KoreClient,
+    ticket: &str,
+    subprotocol: Option<&str>,
+) -> Result<(WsSink, WsStream)> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+
+    let enc_ticket = pct_encode(ticket);
+    if let Some(sock_path) = client.uds_path() {
+        let url = format!("ws://localhost/ws/data?ticket={enc_ticket}");
+        let mut req = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| crate::exit::CliExitError::runtime(format!("build data WS request: {e}")))?;
+        if let Some(proto) = subprotocol.filter(|s| !s.is_empty()) {
+            if let Ok(val) = HeaderValue::from_str(proto) {
+                req.headers_mut()
+                    .insert(HeaderName::from_static("sec-websocket-protocol"), val);
+            }
+        }
+        let (ws, _) = tokio::time::timeout(client.timeout, async {
+            let stream = UnixStream::connect(sock_path).await.map_err(|e| {
+                anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                    "connect UDS {sock_path}: {e}"
+                )))
+            })?;
+            #[cfg(unix)]
+            {
+                let expected_uid = unsafe { libc::geteuid() };
+                let cred = stream.peer_cred().map_err(|e| {
+                    anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                        "verify UDS peer credentials for {sock_path}: {e}"
+                    )))
+                })?;
+                if cred.uid() != expected_uid {
+                    return Err(crate::exit::CliExitError::unreachable(format!(
+                        "refusing UDS {sock_path}: server uid {} does not match euid {expected_uid}",
+                        cred.uid()
+                    ))
+                    .into());
+                }
+            }
+            client_async(req, stream).await.map_err(|e| {
+                anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
+                    "data WS handshake over UDS {sock_path}: {e}"
+                )))
+            })
+        })
+        .await
+        .map_err(|_| {
+            crate::exit::CliExitError::unreachable(format!("data WS connect timed out ({sock_path})"))
+        })??;
+        let (sink, strm) = ws.split();
+        return Ok((WsSink::Uds(sink), WsStream::Uds(strm)));
+    }
+
+    let ws_base = client
+        .base_url
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let url = format!("{ws_base}/ws/data?ticket={enc_ticket}");
+    let mut req = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| crate::exit::CliExitError::runtime(format!("build data WS request: {e}")))?;
+    if let Some(proto) = subprotocol.filter(|s| !s.is_empty()) {
+        if let Ok(val) = HeaderValue::from_str(proto) {
+            req.headers_mut()
+                .insert(HeaderName::from_static("sec-websocket-protocol"), val);
+        }
+    }
+    let ws_connector = crate::tls_client::build_ws_connector(client.tls_pin)?;
+    let (ws, _) = tokio::time::timeout(
+        client.timeout,
+        connect_async_tls_with_config(req, None, false, ws_connector),
+    )
+    .await
+    .map_err(|_| {
+        crate::exit::CliExitError::unreachable(format!("data WS connect timed out ({ws_base})"))
+    })?
+    .map_err(|e| {
+        crate::exit::CliExitError::unreachable(format!("connect data WS {ws_base}: {e}"))
+    })?;
+    let (sink, strm) = ws.split();
+    Ok((WsSink::Tcp(sink), WsStream::Tcp(strm)))
+}
+
 /// Complete the mandatory v2.1 `/ws` `hello` -> `welcome` handshake for CLI clients.
 async fn cli_ws_handshake(sink: &mut WsSink, stream: &mut WsStream) -> Result<Value> {
     sink.send_json(&json!({
@@ -508,165 +598,130 @@ impl WaitResult {
     }
 }
 
-/// Wait until `target` block exits via WS v2 `TERM_EVENT child_exited` (with 1s REST poll fallback).
-/// When `stream_output` is true (`kore run --wait`), streams live terminal output to stdout.
-pub async fn wait_block(
-    client: &KoreClient,
-    target: &str,
-    node_ip: Option<&str>,
+/// Wait until `block_id` in `session_id` exits on an already-attached v2.1 `WsControlConn`
+/// (zero-race wait for `kore run --wait`, `kore split --wait`, and `kore wait`).
+pub async fn wait_block_on_conn(
+    conn: &mut crate::v21_rpc::WsControlConn,
+    v21: &crate::v21_rpc::V21Client,
+    session_id: &kore_proto::object_model::SessionId,
+    block_id: &kore_proto::object_model::BlockId,
     timeout: Option<Duration>,
-    stream_output: bool,
 ) -> Result<WaitResult> {
-    // Resolve target through the daemon's authoritative `resolve_block_id_checked`
-    // (handles labels, ID suffixes, ambiguity -> exit 3, and missing -> exit 3).
-    crate::exit::validate_target(target)?;
-    let initial = client.get_block(target, node_ip).await?;
-    let blk = &initial["block"];
-    let canonical_id = blk["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(target)
-        .to_string();
-    if blk["status"].as_str() == Some("exited") {
-        let code = blk["exit_code"].as_i64().map(|c| c as i32);
-        if stream_output {
-            if let Ok(cap) = client.capture(&canonical_id, node_ip, "text", true, false, Some(500), false).await {
-                let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
-                if !txt.is_empty() {
-                    let mut stdout = io::stdout();
-                    let _ = write!(stdout, "{txt}");
-                    if !txt.ends_with('\n') {
-                        let _ = writeln!(stdout);
-                    }
-                    let _ = stdout.flush();
-                }
-            }
-        }
-        return Ok(WaitResult::from_raw(code));
-    }
+    use kore_proto::object_model::{BlockMethodRequest, Event, SessionEvent};
 
-    let eff_node = client.effective_node(node_ip).unwrap_or("");
-    let ws_pair = connect_ws(client, None).await.ok();
-    let mut stream = if let Some((mut sink, mut strm)) = ws_pair {
-        if cli_ws_handshake(&mut sink, &mut strm).await.is_ok() {
-            let _ = sink
-                .send_json(&json!({
-                    "t": "sub",
-                    "id": canonical_id,
-                    "sub_id": 1u16,
-                    "node_ip": eff_node,
-                    "name": canonical_id,
-                    "since_seq": 0u64,
-                    "want_scrollback": false,
-                }))
-                .await;
-            Some((sink, strm))
-        } else {
-            None
-        }
-    } else {
-        None
+    // First check if the block already exited (or already closed while queued events exist).
+    let proc_req = BlockMethodRequest {
+        session_id: session_id.clone(),
+        block_id: block_id.clone(),
+        method: "process".into(),
+        args: None,
+        client_seq: None,
     };
+    if let Ok(val) = v21
+        .call_raw(
+            "block.method",
+            Some(&serde_json::to_value(&proc_req)?),
+            kore_proto::object_model::CliCommand::BlockCall,
+        )
+        .await
+    {
+        if let Some(code) = val
+            .get("last_exit")
+            .and_then(|le| le.get("exit_code"))
+            .and_then(Value::as_i64)
+        {
+            return Ok(WaitResult::from_raw(Some(code as i32)));
+        }
+    }
 
     let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
     let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let mut stdout = io::stdout();
-    let mut saw_output = false;
-
     loop {
-        let mut close_ws = false;
-        {
-            let timeout_fut = async {
-                if let Some(dl) = deadline {
-                    tokio::time::sleep_until(dl).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
+        let timeout_fut = async {
+            if let Some(dl) = deadline {
+                tokio::time::sleep_until(dl).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
 
-            let ws_next = async {
-                if let Some((_, ref mut strm)) = stream {
-                    strm.next().await
-                } else {
-                    std::future::pending().await
-                }
-            };
-
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    return Err(crate::exit::CliExitError::runtime(format!("interrupted while waiting for '{target}'")).into());
-                }
-                _ = timeout_fut => {
-                    return Err(crate::exit::CliExitError::runtime(format!(
-                        "wait timed out after {:?}: context deadline exceeded",
-                        timeout.unwrap_or_default()
-                    ))
-                    .into());
-                }
-                _ = poll_tick.tick() => {
-                    match poll_block_state(client, &canonical_id, node_ip).await? {
-                        PollBlockState::Running => {}
-                        PollBlockState::Missing => {
-                            return Err(crate::exit::CliExitError::runtime(format!(
-                                "block '{canonical_id}' closed before exit status was observed"
-                            ))
-                            .into());
-                        }
-                        PollBlockState::Exited(raw_code) => {
-                            let res = WaitResult::from_raw(raw_code);
-                            if stream_output && !saw_output {
-                                if let Ok(cap) = client.capture(&canonical_id, node_ip, "text", true, false, Some(500), false).await {
-                                    let txt = cap["text"].as_str().or_else(|| cap["output"].as_str()).unwrap_or("");
-                                    if !txt.is_empty() {
-                                        let _ = write!(stdout, "{txt}");
-                                        if !txt.ends_with('\n') {
-                                            let _ = writeln!(stdout);
-                                        }
-                                        let _ = stdout.flush();
-                                    }
-                                }
-                            }
-                            return Ok(res);
-                        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(crate::exit::CliExitError::interrupted(
+                    format!("interrupted while waiting for '{}'", block_id)
+                ).into());
+            }
+            _ = timeout_fut => {
+                return Err(crate::exit::CliExitError::runtime(format!(
+                    "wait timed out after {:?}: context deadline exceeded",
+                    timeout.unwrap_or_default()
+                ))
+                .into());
+            }
+            _ = poll_tick.tick() => {
+                match poll_block_state_v21(v21, session_id, block_id).await {
+                    PollBlockState::Running => {}
+                    PollBlockState::Exited(raw_code) => {
+                        return Ok(WaitResult::from_raw(raw_code));
                     }
-                }
-                msg = ws_next => {
-                    match msg {
-                        Some(Ok(WsMsg::Binary(raw))) => {
-                            if let Ok(frame) = BinaryFrame::decode(&raw) {
-                                match frame.ftype {
-                                    FrameType::TermData if stream_output => {
-                                        let _ = stdout.write_all(&frame.payload);
-                                        let _ = stdout.flush();
-                                        saw_output = true;
-                                    }
-                                    FrameType::TermEvent => {
-                                        if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload) {
-                                            let kind = v["type"].as_str().or_else(|| v["event"].as_str()).unwrap_or("");
-                                            if kind == "child_exited" || kind == "exited" {
-                                                let raw_code = v["exit_code"].as_i64().map(|c| c as i32);
-                                                return Ok(WaitResult::from_raw(raw_code));
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {
-                            close_ws = true;
-                        }
-                        _ => {}
+                    PollBlockState::Missing => {
+                        return Ok(WaitResult::from_raw(None));
                     }
                 }
             }
-        }
-        if close_ws {
-            stream = None; // fall back cleanly to 1s REST polling
+            ev = conn.next_event() => {
+                let ev = ev?;
+                match ev.payload {
+                    Event::SessionEvent(ref env) if &env.session_id == session_id => {
+                        match env.event {
+                            SessionEvent::BlockEvent(ref be)
+                                if &be.block_id == block_id
+                                    && (be.name == "child_exited" || be.name == "block_exited") =>
+                            {
+                                let raw_code = be
+                                    .payload
+                                    .get("exit_code")
+                                    .and_then(Value::as_i64)
+                                    .map(|c| c as i32);
+                                return Ok(WaitResult::from_raw(raw_code));
+                            }
+                            SessionEvent::BlockClosed(ref br) if &br.block_id == block_id => {
+                                return Ok(WaitResult::from_raw(None));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Event::SessionDestroyed(ref sd) if &sd.session_id == session_id => {
+                        return Ok(WaitResult::from_raw(None));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
+}
+
+/// Wait until a v2.1 terminal block exits using the v2.1 control WS event stream
+/// (`session.attach` + `BlockEvent("child_exited")` / `BlockClosed`) with v2.1 RPC poll fallback.
+pub async fn wait_block_v21(
+    v21: &crate::v21_rpc::V21Client,
+    session_id: &kore_proto::object_model::SessionId,
+    block_id: &kore_proto::object_model::BlockId,
+    timeout: Option<Duration>,
+) -> Result<WaitResult> {
+    use kore_proto::object_model::{SessionAttachResponse, SessionRequest};
+    let mut conn = v21.ws_connect().await?;
+    let _attach: SessionAttachResponse = conn
+        .request(
+            "session.attach",
+            &SessionRequest {
+                session_id: session_id.clone(),
+            },
+        )
+        .await?;
+    wait_block_on_conn(&mut conn, v21, session_id, block_id, timeout).await
 }
 
 enum PollBlockState {
@@ -675,23 +730,58 @@ enum PollBlockState {
     Missing,
 }
 
-async fn poll_block_state(client: &KoreClient, target: &str, node_ip: Option<&str>) -> Result<PollBlockState> {
-    let v = client.list_blocks(node_ip).await?;
-    let Some(arr) = v["blocks"].as_array() else {
-        return Ok(PollBlockState::Missing);
+async fn poll_block_state_v21(
+    v21: &crate::v21_rpc::V21Client,
+    session_id: &kore_proto::object_model::SessionId,
+    block_id: &kore_proto::object_model::BlockId,
+) -> PollBlockState {
+    use kore_proto::object_model::{BlockMethodRequest, BlockRequest};
+    let proc_req = BlockMethodRequest {
+        session_id: session_id.clone(),
+        block_id: block_id.clone(),
+        method: "process".into(),
+        args: None,
+        client_seq: None,
     };
-    let found = arr.iter().find(|b| {
-        b["id"].as_str() == Some(target) || b["name"].as_str() == Some(target)
-    });
-    match found {
-        Some(b) => {
-            if b["status"].as_str() == Some("exited") {
-                Ok(PollBlockState::Exited(b["exit_code"].as_i64().map(|c| c as i32)))
+    match v21
+        .call_raw(
+            "block.method",
+            Some(&serde_json::to_value(&proc_req).unwrap_or_default()),
+            kore_proto::object_model::CliCommand::BlockCall,
+        )
+        .await
+    {
+        Ok(val) => {
+            if let Some(code) = val
+                .get("last_exit")
+                .and_then(|le| le.get("exit_code"))
+                .and_then(Value::as_i64)
+            {
+                PollBlockState::Exited(Some(code as i32))
             } else {
-                Ok(PollBlockState::Running)
+                PollBlockState::Running
             }
         }
-        None => Ok(PollBlockState::Missing),
+        Err(_) => {
+            // Confirm via `session.describe_block` whether the block still exists (e.g. non-terminal block).
+            let desc_req = BlockRequest {
+                session_id: session_id.clone(),
+                block_id: block_id.clone(),
+            };
+            if v21
+                .call_raw(
+                    "session.describe_block",
+                    Some(&serde_json::to_value(&desc_req).unwrap_or_default()),
+                    kore_proto::object_model::CliCommand::Api,
+                )
+                .await
+                .is_ok()
+            {
+                PollBlockState::Running
+            } else {
+                PollBlockState::Missing
+            }
+        }
     }
 }
 

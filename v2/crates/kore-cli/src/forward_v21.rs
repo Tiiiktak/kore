@@ -2,15 +2,28 @@
 
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::{ArgAction, Subcommand};
+use kore_proto::object_model::{
+    BlockCloseRequest, BlockId, BlockMethodRequest, CliCommand, Empty, ListBlocksResponse,
+    NewBlockRequest, NewBlockResponse, SessionId, SessionListResponse, SessionRequest,
+};
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message as WsMsg;
 
+use crate::client::KoreClient;
 use crate::exit::CliExitError;
 use crate::v21_rpc::{format_id, format_table, print_json_pretty, validate_cli_target, V21Client};
+use crate::ws::{connect_data_ws, WsSink, WsStream};
+
+const TUNNEL_CREATOR: &str = "com.superlogical.tunnel";
+const TUNNEL_DIAL_FLAVOR: &str = "com.superlogical.tunnel.dial";
+const TUNNEL_LISTEN_FLAVOR: &str = "com.superlogical.tunnel.listen";
 
 #[derive(Subcommand, Debug)]
 pub enum ForwardAction {
@@ -30,7 +43,7 @@ pub enum ForwardAction {
         node: Option<String>,
     },
     /// List active port forwards
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls {
         /// Filter to forwards in session SESSION
         #[arg(short = 's', long = "session")]
@@ -464,12 +477,264 @@ pub async fn dispatch_forward(v21: &V21Client, action: ForwardAction) -> Result<
     }
 }
 
+fn expand_local_socket_path(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliExitError::usage("socket path must not be empty").into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .map_err(|_| CliExitError::runtime("cannot expand ~/: HOME is not set"))?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn format_endpoint_display(ep: &ForwardEndpoint) -> String {
+    match ep {
+        ForwardEndpoint::Tcp { host, port } => format!("{host}:{port}"),
+        ForwardEndpoint::Unix(p) => p.clone(),
+    }
+}
+
+async fn bridge_stream_to_data_ws<R, W>(
+    mut rd: R,
+    mut wr: W,
+    mut ws_sink: WsSink,
+    mut ws_stream: WsStream,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut reader_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if ws_sink.send(WsMsg::Binary(buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_sink.send(WsMsg::Close(None)).await;
+    });
+
+    loop {
+        tokio::select! {
+            _ = &mut reader_task => break,
+            next = ws_stream.next() => {
+                match next {
+                    Some(Ok(WsMsg::Binary(bin))) => {
+                        if wr.write_all(&bin).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = wr.shutdown().await;
+    reader_task.abort();
+}
+
+async fn mint_data_ticket(
+    raw_client: &KoreClient,
+    sid: &SessionId,
+    bid: &BlockId,
+    data_ref_id: &str,
+) -> Result<String> {
+    let mut ctrl = crate::v21_rpc::WsControlConn::connect(raw_client).await?;
+    let _: Value = ctrl
+        .request(
+            "session.attach",
+            &SessionRequest {
+                session_id: sid.clone(),
+            },
+        )
+        .await?;
+    let resp: Value = ctrl
+        .request(
+            "data.connect",
+            &json!({
+                "session_id": sid,
+                "block_id": bid,
+                "data_ref_id": data_ref_id,
+                "subprotocol": "rex.data.bytes.v1",
+            }),
+        )
+        .await?;
+    resp["ticket"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| CliExitError::runtime("data.connect did not return a ticket").into())
+}
+
+fn spawn_local_tcp_tunnel_proxy(
+    listener: TcpListener,
+    raw_client: KoreClient,
+    sid: SessionId,
+    bid: BlockId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let client = raw_client.clone();
+            let sid = sid.clone();
+            let bid = bid.clone();
+            tokio::spawn(async move {
+                let Ok(ticket) = mint_data_ticket(&client, &sid, &bid, "tunnel:dial").await else {
+                    return;
+                };
+                let Ok((ws_sink, ws_stream)) =
+                    connect_data_ws(&client, &ticket, Some("rex.data.bytes.v1")).await
+                else {
+                    return;
+                };
+                let (rd, wr) = stream.into_split();
+                bridge_stream_to_data_ws(rd, wr, ws_sink, ws_stream).await;
+            });
+        }
+    })
+}
+
+#[cfg(unix)]
+fn bind_local_unix_socket(raw_path: &str) -> Result<(tokio::net::UnixListener, PathBuf)> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let resolved = expand_local_socket_path(raw_path)?;
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CliExitError::runtime(format!("create {}: {e}", parent.display())))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+        if meta.file_type().is_socket() {
+            if std::os::unix::net::UnixStream::connect(&resolved).is_ok() {
+                return Err(CliExitError::runtime(format!(
+                    "socket {} is already in use",
+                    resolved.display()
+                ))
+                .into());
+            }
+            let _ = std::fs::remove_file(&resolved);
+        } else {
+            return Err(CliExitError::runtime(format!(
+                "path {} already exists and is not a socket",
+                resolved.display()
+            ))
+            .into());
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(&resolved).map_err(|e| {
+        CliExitError::runtime(format!("bind local unix socket {}: {e}", resolved.display()))
+    })?;
+    let _ = std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o600));
+    Ok((listener, resolved))
+}
+
+#[cfg(unix)]
+fn spawn_local_unix_tunnel_proxy(
+    listener: tokio::net::UnixListener,
+    raw_client: KoreClient,
+    sid: SessionId,
+    bid: BlockId,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let client = raw_client.clone();
+            let sid = sid.clone();
+            let bid = bid.clone();
+            tokio::spawn(async move {
+                let Ok(ticket) = mint_data_ticket(&client, &sid, &bid, "tunnel:dial").await else {
+                    return;
+                };
+                let Ok((ws_sink, ws_stream)) =
+                    connect_data_ws(&client, &ticket, Some("rex.data.bytes.v1")).await
+                else {
+                    return;
+                };
+                let (rd, wr) = stream.into_split();
+                bridge_stream_to_data_ws(rd, wr, ws_sink, ws_stream).await;
+            });
+        }
+    })
+}
+
+fn spawn_remote_accept_loop(
+    raw_client: KoreClient,
+    sid: SessionId,
+    bid: BlockId,
+    connect: ForwardEndpoint,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok(ticket) = mint_data_ticket(&raw_client, &sid, &bid, "tunnel:accept").await
+            else {
+                break;
+            };
+            let Ok((ws_sink, mut ws_stream)) =
+                connect_data_ws(&raw_client, &ticket, Some("rex.data.bytes.v1")).await
+            else {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            };
+            let accepted = match ws_stream.next().await {
+                Some(Ok(WsMsg::Text(txt))) => serde_json::from_str::<Value>(&txt)
+                    .ok()
+                    .and_then(|v| v["accepted"].as_bool())
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !accepted {
+                // Listener closed or server terminated the tunnel block.
+                break;
+            }
+            let target = connect.clone();
+            tokio::spawn(async move {
+                match target {
+                    ForwardEndpoint::Tcp { host, port } => {
+                        if let Ok(stream) = TcpStream::connect((host.as_str(), port)).await {
+                            let (rd, wr) = stream.into_split();
+                            bridge_stream_to_data_ws(rd, wr, ws_sink, ws_stream).await;
+                        } else {
+                            let mut s = ws_sink;
+                            let _ = s.send(WsMsg::Close(None)).await;
+                        }
+                    }
+                    ForwardEndpoint::Unix(raw_path) => {
+                        #[cfg(unix)]
+                        {
+                            if let Ok(path) = expand_local_socket_path(&raw_path) {
+                                if let Ok(stream) = tokio::net::UnixStream::connect(&path).await {
+                                    let (rd, wr) = stream.into_split();
+                                    bridge_stream_to_data_ws(rd, wr, ws_sink, ws_stream).await;
+                                    return;
+                                }
+                            }
+                            let mut s = ws_sink;
+                            let _ = s.send(WsMsg::Close(None)).await;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = raw_path;
+                            let mut s = ws_sink;
+                            let _ = s.send(WsMsg::Close(None)).await;
+                        }
+                    }
+                }
+            });
+        }
+    })
+}
+
 async fn cmd_forward_new(
     v21: &V21Client,
     local_specs: &[String],
     remote_specs: &[String],
     session: Option<&str>,
-    node: Option<&str>,
+    _node: Option<&str>,
 ) -> Result<()> {
     if local_specs.is_empty() && remote_specs.is_empty() {
         return Err(CliExitError::usage("specify at least one -L or -R forward").into());
@@ -486,76 +751,143 @@ async fn cmd_forward_new(
     }
 
     // Validate session exists (Rex exit 3 when session does not exist).
-    let _sess = v21.resolve_session(session).await?;
+    let sess = v21.resolve_session(session).await?;
+    let sid = sess
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
 
-    let mut created_ids: Vec<String> = Vec::new();
-    let mut proxy_handles = Vec::new();
+    let mut created_blocks: Vec<BlockId> = Vec::new();
+    let mut proxy_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut cleanup_local_sockets: Vec<PathBuf> = Vec::new();
 
     for (_, spec) in &parsed_local {
-        match (&spec.listen, &spec.connect) {
-            (
-                ForwardEndpoint::Tcp { host: lh, port: lp },
-                ForwardEndpoint::Tcp { host: ch, port: cp },
-            ) => {
-                // Register tunnel in daemon if listening on 127.0.0.1 and port != 0,
-                // or bind locally and proxy directly.
-                if *lp > 0 && (lh == "127.0.0.1" || lh == "localhost") {
-                    let resp = v21
-                        .raw_client()
-                        .tunnels_add(*lp, ch, *cp, node)
-                        .await?;
-                    if let Some(id) = resp["tunnel"]["id"]
-                        .as_str()
-                        .or_else(|| resp["id"].as_str())
-                    {
-                        created_ids.push(id.to_string());
-                    }
-                } else {
-                    let bind_addr = format!("{lh}:{lp}");
-                    let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
-                        CliExitError::runtime(format!("bind local forward {bind_addr}: {e}"))
-                    })?;
-                    let target = format!("{ch}:{cp}");
-                    proxy_handles.push(spawn_tcp_proxy(listener, target));
-                }
+        let mut opts = json!({
+            "direction": "local",
+            "connect": format_endpoint_display(&spec.connect),
+        });
+        match &spec.connect {
+            ForwardEndpoint::Tcp { host, port } => {
+                opts["connect_host"] = json!(host);
+                opts["connect_port"] = json!(port);
             }
-            _ => {
-                return Err(CliExitError::runtime(
-                    "Unix socket forwarding requires v2.1 M4 tunnel data streams",
-                )
-                .into());
+            ForwardEndpoint::Unix(path) => {
+                opts["connect_unix"] = json!(path);
+            }
+        }
+
+        // Bind locally first so bind failures fail cleanly before creating server blocks.
+        match &spec.listen {
+            ForwardEndpoint::Tcp { host, port } => {
+                let bind_addr = format!("{host}:{port}");
+                let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
+                    CliExitError::runtime(format!("bind local forward {bind_addr}: {e}"))
+                })?;
+                let actual_listen = listener.local_addr()?.to_string();
+                opts["listen"] = json!(actual_listen);
+                let resp: NewBlockResponse = v21
+                    .call(
+                        "session.new_block",
+                        &NewBlockRequest {
+                            session_id: sid.clone(),
+                            flavor: TUNNEL_DIAL_FLAVOR.to_string(),
+                            label: Some(format!("L:{actual_listen}")),
+                            options: Some(opts),
+                            host: None,
+                            idempotency_key: None,
+                        },
+                    )
+                    .await?;
+                let bid = resp.block_id;
+                proxy_handles.push(spawn_local_tcp_tunnel_proxy(
+                    listener,
+                    v21.raw_client().clone(),
+                    sid.clone(),
+                    bid.clone(),
+                ));
+                created_blocks.push(bid);
+            }
+            ForwardEndpoint::Unix(raw_path) => {
+                #[cfg(not(unix))]
+                {
+                    let _ = raw_path;
+                    return Err(CliExitError::runtime(
+                        "Unix sockets are not supported on this platform",
+                    )
+                    .into());
+                }
+                #[cfg(unix)]
+                {
+                    let (listener, resolved_sock) = bind_local_unix_socket(raw_path)?;
+                    let listen_disp = resolved_sock.display().to_string();
+                    opts["listen"] = json!(listen_disp);
+                    let resp: NewBlockResponse = v21
+                        .call(
+                            "session.new_block",
+                            &NewBlockRequest {
+                                session_id: sid.clone(),
+                                flavor: TUNNEL_DIAL_FLAVOR.to_string(),
+                                label: Some(format!("L:{listen_disp}")),
+                                options: Some(opts),
+                                host: None,
+                                idempotency_key: None,
+                            },
+                        )
+                        .await?;
+                    let bid = resp.block_id;
+                    cleanup_local_sockets.push(resolved_sock);
+                    proxy_handles.push(spawn_local_unix_tunnel_proxy(
+                        listener,
+                        v21.raw_client().clone(),
+                        sid.clone(),
+                        bid.clone(),
+                    ));
+                    created_blocks.push(bid);
+                }
             }
         }
     }
 
     for (_, spec) in &parsed_remote {
-        match (&spec.listen, &spec.connect) {
-            (
-                ForwardEndpoint::Tcp { port: lp, .. },
-                ForwardEndpoint::Tcp { host: ch, port: cp },
-            ) => {
-                let effective_lp = if *lp == 0 { pick_free_port()? } else { *lp };
-                let resp = v21
-                    .raw_client()
-                    .tunnels_add(effective_lp, ch, *cp, node)
-                    .await?;
-                if let Some(id) = resp["tunnel"]["id"]
-                    .as_str()
-                    .or_else(|| resp["id"].as_str())
-                {
-                    created_ids.push(id.to_string());
-                }
+        let mut opts = json!({
+            "direction": "remote",
+            "connect": format_endpoint_display(&spec.connect),
+        });
+        match &spec.listen {
+            ForwardEndpoint::Tcp { host, port } => {
+                opts["listen_host"] = json!(host);
+                opts["listen_port"] = json!(port);
+                opts["listen"] = json!(format!("{host}:{port}"));
             }
-            _ => {
-                return Err(CliExitError::runtime(
-                    "Unix socket forwarding requires v2.1 M4 tunnel data streams",
-                )
-                .into());
+            ForwardEndpoint::Unix(path) => {
+                opts["listen_unix"] = json!(path);
+                opts["listen"] = json!(path);
             }
         }
+        let label = format!("R:{}", format_endpoint_display(&spec.listen));
+        let resp: NewBlockResponse = v21
+            .call(
+                "session.new_block",
+                &NewBlockRequest {
+                    session_id: sid.clone(),
+                    flavor: TUNNEL_LISTEN_FLAVOR.to_string(),
+                    label: Some(label),
+                    options: Some(opts),
+                    host: None,
+                    idempotency_key: None,
+                },
+            )
+            .await?;
+        let bid = resp.block_id;
+        proxy_handles.push(spawn_remote_accept_loop(
+            v21.raw_client().clone(),
+            sid.clone(),
+            bid.clone(),
+            spec.connect.clone(),
+        ));
+        created_blocks.push(bid);
     }
 
-    // Run in foreground until Ctrl-C/SIGTERM or until all daemon tunnels are closed via `forward close`.
+    // Run in foreground until Ctrl-C/SIGTERM or until all tunnel blocks are closed via `forward close`.
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sigterm =
@@ -572,14 +904,33 @@ async fn cmd_forward_new(
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = term_fut => break,
-            _ = poll.tick(), if !created_ids.is_empty() => {
-                if let Ok(resp) = v21.raw_client().tunnels_list(node).await {
-                    let live: std::collections::HashSet<&str> = resp["tunnels"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|t| t["id"].as_str()).collect())
-                        .unwrap_or_default();
-                    if created_ids.iter().all(|id| !live.contains(id.as_str())) {
-                        break;
+            _ = poll.tick(), if !created_blocks.is_empty() => {
+                match v21
+                    .call::<SessionRequest, ListBlocksResponse>(
+                        "session.list_blocks",
+                        &SessionRequest { session_id: sid.clone() },
+                    )
+                    .await
+                {
+                    Ok(list) => {
+                        let live: std::collections::HashSet<&str> = list
+                            .blocks
+                            .iter()
+                            .map(|b| b.block_id.as_str())
+                            .collect();
+                        if created_blocks.iter().all(|id| !live.contains(id.as_str())) {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // Session destroyed while forwarding -> Rex exit 3
+                        for h in proxy_handles {
+                            h.abort();
+                        }
+                        for sock in cleanup_local_sockets {
+                            let _ = std::fs::remove_file(sock);
+                        }
+                        return Err(CliExitError::not_found("session was destroyed").into());
                     }
                 }
             }
@@ -589,53 +940,158 @@ async fn cmd_forward_new(
     for h in proxy_handles {
         h.abort();
     }
-    for id in &created_ids {
-        let _ = v21.raw_client().tunnels_rm(id, node).await;
+    for sock in cleanup_local_sockets {
+        let _ = std::fs::remove_file(sock);
+    }
+    for bid in &created_blocks {
+        let _ = v21
+            .call::<BlockCloseRequest, Value>(
+                "block.close",
+                &BlockCloseRequest {
+                    session_id: sid.clone(),
+                    block_id: Some(bid.clone()),
+                    window_id: None,
+                    keep_last: None,
+                    undoable: Some(false),
+                },
+            )
+            .await;
     }
     Ok(())
+}
+
+async fn collect_tunnel_forwards(
+    v21: &V21Client,
+    session: Option<&str>,
+    all_sessions: bool,
+    node: Option<&str>,
+) -> Result<Vec<(String, String, String, String, String, String, u64, bool)>> {
+    // Returns tuples: (session_id, block_id, state, direction, listen, connect, conns, is_legacy)
+    let mut out = Vec::new();
+    let sids: Vec<SessionId> = if let Some(sq) = session {
+        let st = v21.resolve_session(Some(sq)).await?;
+        st.session_id.into_iter().collect()
+    } else if all_sessions {
+        v21.call::<Empty, SessionListResponse>("session.list", &Empty {})
+            .await
+            .map(|r| r.sessions.into_iter().map(|s| s.session_id).collect())
+            .unwrap_or_default()
+    } else {
+        v21.call::<Empty, SessionListResponse>("session.list", &Empty {})
+            .await
+            .map(|r| r.sessions.into_iter().map(|s| s.session_id).collect())
+            .unwrap_or_default()
+    };
+
+    for sid in sids {
+        if let Ok(list) = v21
+            .call::<SessionRequest, ListBlocksResponse>(
+                "session.list_blocks",
+                &SessionRequest {
+                    session_id: sid.clone(),
+                },
+            )
+            .await
+        {
+            for b in list.blocks {
+                if b.creator_name != TUNNEL_CREATOR {
+                    continue;
+                }
+                let info = v21
+                    .call_raw(
+                        "block.method",
+                        Some(&serde_json::to_value(&BlockMethodRequest {
+                            session_id: sid.clone(),
+                            block_id: b.block_id.clone(),
+                            method: "info".into(),
+                            args: None,
+                            client_seq: None,
+                        })?),
+                        CliCommand::BlockCall,
+                    )
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let direction = info["direction"]
+                    .as_str()
+                    .unwrap_or(if b.flavor == TUNNEL_LISTEN_FLAVOR {
+                        "remote"
+                    } else {
+                        "local"
+                    })
+                    .to_string();
+                let listen = info["listen"].as_str().unwrap_or("-").to_string();
+                let connect = info["connect"].as_str().unwrap_or("-").to_string();
+                let conns = info["connections"].as_u64().unwrap_or(0);
+                let active = info["active"].as_bool().unwrap_or(true);
+                let state = if active { "active" } else { "orphaned" }.to_string();
+                out.push((
+                    sid.0.clone(),
+                    b.block_id.0,
+                    state,
+                    direction,
+                    listen,
+                    connect,
+                    conns,
+                    false,
+                ));
+            }
+        }
+    }
+
+    // Also include legacy daemon TCP tunnels (if any were created via `forward add` / `share`).
+    if let Ok(resp) = v21.raw_client().tunnels_list(node).await {
+        if let Some(tunnels) = resp["tunnels"].as_array() {
+            for t in tunnels {
+                let id = t["id"].as_str().unwrap_or("").to_string();
+                let lp = t["listen_port"].as_u64().unwrap_or(0);
+                let th = t["target_host"].as_str().unwrap_or("127.0.0.1");
+                let tp = t["target_port"].as_u64().unwrap_or(0);
+                let active = t["active"].as_bool().unwrap_or(true);
+                let state = if active { "active" } else { "orphaned" }.to_string();
+                let conns = t["connections"].as_u64().unwrap_or(0);
+                out.push((
+                    String::new(),
+                    id,
+                    state,
+                    "local".into(),
+                    format!("127.0.0.1:{lp}"),
+                    format!("{th}:{tp}"),
+                    conns,
+                    true,
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn cmd_forward_ls(
     v21: &V21Client,
     session: Option<&str>,
-    _all: bool,
+    all: bool,
     json_out: bool,
     quiet: bool,
     short: bool,
     node: Option<&str>,
 ) -> Result<()> {
-    let resolved_sid = if let Some(sq) = session {
-        let st = v21.resolve_session(Some(sq)).await?;
-        st.session_id.map(|s| s.0)
-    } else {
-        None
-    };
+    let entries = collect_tunnel_forwards(v21, session, all, node).await?;
 
-    let resp = v21.raw_client().tunnels_list(node).await?;
-    let tunnels = resp["tunnels"].as_array().cloned().unwrap_or_default();
+    let mut forwards_json: Vec<Value> = Vec::with_capacity(entries.len());
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(entries.len());
+    let mut ids: Vec<String> = Vec::with_capacity(entries.len());
 
-    let mut forwards_json: Vec<Value> = Vec::with_capacity(tunnels.len());
-    let mut rows: Vec<Vec<String>> = Vec::with_capacity(tunnels.len());
-    let mut ids: Vec<String> = Vec::with_capacity(tunnels.len());
-
-    for t in &tunnels {
-        let id = t["id"].as_str().unwrap_or("").to_string();
-        let lp = t["listen_port"].as_u64().unwrap_or(0);
-        let th = t["target_host"].as_str().unwrap_or("127.0.0.1");
-        let tp = t["target_port"].as_u64().unwrap_or(0);
-        let active = t["active"].as_bool().unwrap_or(true);
-        let state = if active { "active" } else { "orphaned" };
-        let listen = format!("127.0.0.1:{lp}");
-        let connect = format!("{th}:{tp}");
-        let conns = t["connections"].as_u64().unwrap_or(0);
-        let sess_id = resolved_sid.clone().unwrap_or_default();
-
+    for (sess_id, id, state, direction, listen, connect, conns, _is_legacy) in entries {
+        let dir_label = if direction == "remote" {
+            "server -> client"
+        } else {
+            "client -> server"
+        };
         ids.push(id.clone());
         forwards_json.push(json!({
             "session_id": sess_id,
             "block_id": id,
             "state": state,
-            "direction": "local",
+            "direction": direction,
             "client": "",
             "client_label": "-",
             "listen": listen,
@@ -643,9 +1099,9 @@ async fn cmd_forward_ls(
             "connections": conns,
         }));
         rows.push(vec![
-            state.into(),
+            state,
             format_id(&id, short),
-            "client -> server".into(),
+            dir_label.into(),
             "-".into(),
             listen,
             connect,
@@ -689,37 +1145,30 @@ async fn cmd_forward_close(
     for f in forwards {
         validate_cli_target(f)?;
     }
-    if let Some(sq) = session {
-        let _ = v21.resolve_session(Some(sq)).await?;
-    }
+    let entries = collect_tunnel_forwards(v21, session, session.is_none(), node).await?;
 
-    let resp = v21.raw_client().tunnels_list(node).await?;
-    let tunnels = resp["tunnels"].as_array().cloned().unwrap_or_default();
-
-    let mut to_close: Vec<String> = Vec::new();
+    let mut to_close: Vec<(String, String, bool)> = Vec::new();
     if all {
-        for t in &tunnels {
-            if let Some(id) = t["id"].as_str() {
-                to_close.push(id.to_string());
-            }
+        for (sid, id, _, _, _, _, _, is_legacy) in &entries {
+            to_close.push((sid.clone(), id.clone(), *is_legacy));
         }
     } else if orphaned {
-        for t in &tunnels {
-            if !t["active"].as_bool().unwrap_or(true) {
-                if let Some(id) = t["id"].as_str() {
-                    to_close.push(id.to_string());
-                }
+        for (sid, id, state, _, _, _, _, is_legacy) in &entries {
+            if state != "active" {
+                to_close.push((sid.clone(), id.clone(), *is_legacy));
             }
         }
     } else {
         // Resolve every forward ID before closing any (Rex exit 3 on unknown forward).
         for q in forwards {
             let q_low = q.to_ascii_lowercase();
-            let matches: Vec<&str> = tunnels
-                .iter()
-                .filter_map(|t| t["id"].as_str())
-                .filter(|id| *id == q || id.to_ascii_lowercase().ends_with(&q_low))
-                .collect();
+            let matches: Vec<&(String, String, String, String, String, String, u64, bool)> =
+                entries
+                    .iter()
+                    .filter(|(_, id, _, _, _, _, _, _)| {
+                        id == q || id.to_ascii_lowercase().ends_with(&q_low)
+                    })
+                    .collect();
             match matches.as_slice() {
                 [] => {
                     return Err(CliExitError::not_found(format!(
@@ -727,7 +1176,7 @@ async fn cmd_forward_close(
                     ))
                     .into());
                 }
-                [one] => to_close.push((*one).to_string()),
+                [one] => to_close.push((one.0.clone(), one.1.clone(), one.7)),
                 _ => {
                     return Err(CliExitError::not_found(format!(
                         "block target {q:?} is ambiguous"
@@ -738,8 +1187,23 @@ async fn cmd_forward_close(
         }
     }
 
-    for id in to_close {
-        let _ = v21.raw_client().tunnels_rm(&id, node).await?;
+    for (sid, id, is_legacy) in to_close {
+        if is_legacy {
+            let _ = v21.raw_client().tunnels_rm(&id, node).await?;
+        } else {
+            let _ = v21
+                .call::<BlockCloseRequest, Value>(
+                    "block.close",
+                    &BlockCloseRequest {
+                        session_id: SessionId::new(sid),
+                        block_id: Some(BlockId::new(id)),
+                        window_id: None,
+                        keep_last: None,
+                        undoable: Some(false),
+                    },
+                )
+                .await?;
+        }
     }
     Ok(())
 }

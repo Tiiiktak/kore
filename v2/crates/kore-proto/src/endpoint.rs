@@ -364,6 +364,10 @@ pub struct SshEndpoint {
     pub remote_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 impl SshEndpoint {
@@ -393,6 +397,12 @@ impl SshEndpoint {
         }
         if let Some(ref id) = self.identity {
             params.push(format!("identity={}", percent_encode(id)));
+        }
+        if self.tls {
+            params.push("tls=1".to_string());
+        }
+        if let Some(ref fp) = self.tls_fingerprint {
+            params.push(format!("fp={}", percent_encode(fp)));
         }
         if !params.is_empty() {
             out.push('?');
@@ -591,6 +601,7 @@ impl KoreEndpointSpec {
     pub fn tls_fingerprint(&self) -> Option<&str> {
         match self {
             Self::Http(h) => h.tls_fingerprint.as_deref(),
+            Self::Ssh(s) => s.tls_fingerprint.as_deref(),
             Self::Relay(r) => r.tls_fingerprint.as_deref(),
             _ => None,
         }
@@ -695,6 +706,8 @@ fn parse_ssh(rest: &str) -> Result<KoreEndpointSpec, EndpointError> {
     let mut remote_socket = path_opt;
     let mut remote_port: Option<u16> = None;
     let mut identity: Option<String> = None;
+    let mut tls = false;
+    let mut tls_fingerprint: Option<String> = None;
 
     if let Some(q) = query_opt {
         for (k, v) in parse_query_pairs(q) {
@@ -723,6 +736,22 @@ fn parse_ssh(rest: &str) -> Result<KoreEndpointSpec, EndpointError> {
                     }
                     identity = Some(v);
                 }
+                "tls" => {
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => tls = true,
+                        "0" | "false" | "no" | "off" => tls = false,
+                        _ => {
+                            return Err(EndpointError::InvalidQueryParam(
+                                "tls".into(),
+                                format!("invalid boolean '{v}'"),
+                            ));
+                        }
+                    }
+                }
+                "fp" | "tls_fingerprint" => {
+                    tls_fingerprint = Some(normalize_tls_fingerprint(&v)?);
+                    tls = true;
+                }
                 other => {
                     return Err(EndpointError::InvalidQueryParam(
                         other.to_string(),
@@ -747,6 +776,8 @@ fn parse_ssh(rest: &str) -> Result<KoreEndpointSpec, EndpointError> {
         remote_socket,
         remote_port,
         identity,
+        tls,
+        tls_fingerprint,
     }))
 }
 

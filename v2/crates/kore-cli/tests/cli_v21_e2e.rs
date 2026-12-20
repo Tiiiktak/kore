@@ -626,9 +626,11 @@ fn e2e_v21_run_wait_send_key_capture_cp_client_actions_and_forward() {
     assert_eq!(d.cmd(&["forward", "close", "nonexistent-fwd"]).status.code(), Some(3));
     assert_eq!(d.cmd(&["forward", "open", "8080", "--json"]).status.code(), Some(2));
 
-    // `do` invalid JSON args -> exit 2; `-e` deferred Lua -> exit 1
+    // `do` invalid JSON args -> exit 2; `-e` evaluates over WS v2.1 `client.action` -> exit 0
     assert_eq!(d.cmd(&["do", "--args", "{bad", "pane.split"]).status.code(), Some(2));
-    assert_eq!(d.cmd(&["do", "-e", "return 1"]).status.code(), Some(1));
+    let do_eval = d.cmd(&["do", "-e", "return 1"]);
+    assert_eq!(do_eval.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&do_eval.stdout).trim(), "1");
 }
 
 #[test]

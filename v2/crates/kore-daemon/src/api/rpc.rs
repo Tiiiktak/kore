@@ -63,6 +63,7 @@ use serde_json::{json, Value};
 use crate::api::net::default_daemon_addrs;
 use crate::api::schema::{
     all_block_creators, build_help_all, server_block_action_infos, terminal_block_api,
+    tunnel_block_creator, TUNNEL_CREATOR, TUNNEL_LISTEN_FLAVOR,
 };
 use crate::api::TokenQ;
 use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
@@ -836,10 +837,60 @@ async fn spawn_prepared_blocks(
     for (pb, target) in prepared.iter_mut().zip(targets.iter()) {
         match target {
             ResolvedTargetHost::Local => {
+                if pb.creator_name == TUNNEL_CREATOR {
+                    if pb.flavor == TUNNEL_LISTEN_FLAVOR {
+                        let listen_res = if let Some(sock) = pb
+                            .options
+                            .as_ref()
+                            .and_then(|o| o.get("listen_unix"))
+                            .and_then(Value::as_str)
+                        {
+                            st.data_tickets
+                                .start_unix_tunnel_listener(pb.block_id.as_str(), sock)
+                                .await
+                        } else {
+                            let host = pb
+                                .options
+                                .as_ref()
+                                .and_then(|o| o.get("listen_host"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("127.0.0.1");
+                            let port = pb
+                                .options
+                                .as_ref()
+                                .and_then(|o| o.get("listen_port"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as u16;
+                            st.data_tickets
+                                .start_tcp_tunnel_listener(pb.block_id.as_str(), host, port)
+                                .await
+                        };
+                        match listen_res {
+                            Ok(bound) => {
+                                let opts = pb
+                                    .options
+                                    .get_or_insert_with(|| Value::Object(serde_json::Map::new()));
+                                if let Some(obj) = opts.as_object_mut() {
+                                    obj.insert("listen".into(), json!(bound));
+                                }
+                            }
+                            Err(e) => {
+                                for bid in local_spawned {
+                                    let _ = st.pty.kill_block(bid.as_str());
+                                    st.data_tickets.close_tunnel_listener(bid.as_str());
+                                    st.model_store.set_local_pty(bid, None);
+                                }
+                                return Err(RpcError::new(ErrorCode::Internal, e));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let opts = parse_pty_opts_from_prepared(st, session_id, pb);
                 if let Err(e) = st.pty.create_block(opts).await {
                     for bid in local_spawned {
                         let _ = st.pty.kill_block(bid.as_str());
+                        st.data_tickets.close_tunnel_listener(bid.as_str());
                         st.model_store.set_local_pty(bid, None);
                     }
                     return Err(RpcError::new(
@@ -985,6 +1036,7 @@ fn cleanup_killed_ptys(st: &DaemonState, block_ids: &[BlockId]) {
             });
         }
         let _ = st.pty.kill_block(bid.as_str());
+        st.data_tickets.close_tunnel_listener(bid.as_str());
         st.model_store.set_local_pty(bid.clone(), None);
         st.input_dedup
             .lock()
@@ -1742,6 +1794,65 @@ async fn handle_block_method_rpc(
     };
     let canon = canonical_terminal_name(&req.method);
     let m_short = canon.rsplit_once('.').map_or(canon.as_ref(), |(_, m)| m);
+
+    // Handle `com.superlogical.tunnel` block methods (e.g. `info`).
+    let tunnel_blk = st.model_store.read_locked(|store| {
+        store
+            .block(&req.block_id)
+            .filter(|b| b.session_id == req.session_id && b.creator_name == TUNNEL_CREATOR)
+            .cloned()
+    });
+    if let Some(blk) = tunnel_blk {
+        let out = if m_short == "info" {
+            let opts = blk.options.unwrap_or_else(|| json!({}));
+            let mode = if blk.flavor == TUNNEL_LISTEN_FLAVOR {
+                "listen"
+            } else {
+                "dial"
+            };
+            let (listen, conns) = if let Some((l, c)) = st
+                .data_tickets
+                .tunnel_listener_info(blk.block_id.as_str())
+            {
+                (l, c)
+            } else {
+                (
+                    opts.get("listen")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    st.data_tickets.block_conn_count(blk.block_id.as_str()),
+                )
+            };
+            let connect = opts
+                .get("connect")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let direction = opts
+                .get("direction")
+                .and_then(Value::as_str)
+                .unwrap_or(if mode == "listen" { "remote" } else { "local" })
+                .to_string();
+            Ok(json!({
+                "mode": mode,
+                "direction": direction,
+                "listen": listen,
+                "connect": connect,
+                "connections": conns,
+                "active": true,
+            }))
+        } else {
+            Err(RpcError::new(
+                ErrorCode::MethodNotFound,
+                format!("unknown tunnel block method {:?}", req.method),
+            ))
+        };
+        st.model_store
+            .read_locked(|_| origin.send_ws_response(st, out.clone()));
+        return out;
+    }
+
     if auth.caller == CallerKind::Share && !SHARE_TERMINAL_METHODS.contains(&m_short) {
         let err = RpcError::new(
             ErrorCode::Refused,
@@ -4254,7 +4365,16 @@ async fn handle_client_action(
     _spec: &'static MethodSpec,
     payload: Option<&Value>,
 ) -> Result<Value, RpcError> {
-    let parse_res = (|| -> Result<(String, Option<Value>, Option<SessionId>, Option<BlockId>), RpcError> {
+    let parse_res = (|| -> Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<Value>,
+            Option<SessionId>,
+            Option<BlockId>,
+        ),
+        RpcError,
+    > {
         let Some(obj) = payload.and_then(Value::as_object) else {
             return Err(RpcError::new(
                 ErrorCode::BadRequest,
@@ -4272,8 +4392,20 @@ async fn handle_client_action(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| RpcError::new(ErrorCode::BadRequest, "client.action requires action"))?
-            .to_string();
+            .map(ToString::to_string);
+        let inline_code = obj
+            .get("code")
+            .or_else(|| obj.get("script"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if action.is_none() && inline_code.is_none() {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "client.action requires action or code/script",
+            ));
+        }
         let args = match obj.get("args") {
             None | Some(Value::Null) => None,
             Some(v @ Value::Object(_)) => Some(v.clone()),
@@ -4298,10 +4430,10 @@ async fn handle_client_action(
                 "block_id requires session_id",
             ));
         }
-        Ok((action, args, session_id, block_id))
+        Ok((action, inline_code, args, session_id, block_id))
     })();
 
-    let (action, args, session_id, block_id) = match parse_res {
+    let (action_opt, inline_code_opt, args, session_id, block_id) = match parse_res {
         Ok(v) => v,
         Err(e) => {
             st.model_store
@@ -4309,6 +4441,26 @@ async fn handle_client_action(
             return Err(e);
         }
     };
+
+    // 0. Inline script / `-e CODE` evaluation: supports `rex.call("method", {...})` /
+    //    `kore.call("method", {...})`, `rex.do("action", {...})`, or literal return values.
+    if let Some(code) = inline_code_opt {
+        let eval_res = eval_client_script(
+            st,
+            auth,
+            &code,
+            action_opt.as_deref(),
+            args.as_ref(),
+            session_id.as_ref(),
+            block_id.as_ref(),
+        )
+        .await;
+        st.model_store
+            .read_locked(|_| origin.send_ws_response(st, eval_res.clone()));
+        return eval_res;
+    }
+
+    let action = action_opt.unwrap_or_default();
 
     // 1. Dotted `<creator>.<method>` block action/method.
     if let Some((creator, short)) = action.rsplit_once('.') {
@@ -4420,6 +4572,140 @@ async fn handle_client_action(
     st.model_store
         .read_locked(|_| origin.send_ws_response(st, Err(err.clone())));
     Err(err)
+}
+
+fn parse_lua_call_expr(expr: &str) -> Option<(String, Option<Value>)> {
+    let trimmed = expr.trim().trim_start_matches("return").trim().trim_end_matches(';').trim();
+    let rest = trimmed
+        .strip_prefix("rex.call(")
+        .or_else(|| trimmed.strip_prefix("kore.call("))?;
+    let inner = rest.strip_suffix(')')?.trim();
+    let (quote_ch, after_q) = if let Some(r) = inner.strip_prefix('"') {
+        ('"', r)
+    } else if let Some(r) = inner.strip_prefix('\'') {
+        ('\'', r)
+    } else {
+        return None;
+    };
+    let end_q = after_q.find(quote_ch)?;
+    let method = after_q[..end_q].trim().to_string();
+    let tail = after_q[end_q + 1..].trim();
+    let arg_val = if let Some(after_comma) = tail.strip_prefix(',') {
+        let raw_arg = after_comma.trim();
+        if raw_arg.is_empty() || raw_arg == "nil" {
+            None
+        } else if let Ok(v) = serde_json::from_str::<Value>(raw_arg) {
+            Some(v)
+        } else if raw_arg.starts_with('{') && raw_arg.ends_with('}') {
+            // Best-effort Lua table `{ key = "val", n = 2 }` -> JSON object
+            let mut map = serde_json::Map::new();
+            let body = raw_arg[1..raw_arg.len() - 1].trim();
+            for pair in body.split(',') {
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = pair.split_once('=') {
+                    let kk = k.trim().trim_matches('"').trim_matches('\'').to_string();
+                    let vv_raw = v.trim();
+                    let vv = if (vv_raw.starts_with('"') && vv_raw.ends_with('"'))
+                        || (vv_raw.starts_with('\'') && vv_raw.ends_with('\''))
+                    {
+                        Value::String(vv_raw[1..vv_raw.len() - 1].to_string())
+                    } else if let Ok(parsed) = serde_json::from_str::<Value>(vv_raw) {
+                        parsed
+                    } else {
+                        Value::String(vv_raw.to_string())
+                    };
+                    map.insert(kk, vv);
+                }
+            }
+            Some(Value::Object(map))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((method, arg_val))
+}
+
+async fn eval_client_script(
+    st: &DaemonState,
+    auth: &AuthContext,
+    code: &str,
+    _named_action: Option<&str>,
+    args: Option<&Value>,
+    session_id: Option<&SessionId>,
+    block_id: Option<&BlockId>,
+) -> Result<Value, RpcError> {
+    let mut last_result = Value::Null;
+    let mut executed = false;
+
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("--") || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((method, mut payload)) = parse_lua_call_expr(trimmed) {
+            if let Some(sid) = session_id {
+                let obj = payload.get_or_insert_with(|| json!({}));
+                if let Some(m) = obj.as_object_mut() {
+                    m.entry("session_id".to_string()).or_insert_with(|| json!(sid));
+                    if let Some(bid) = block_id {
+                        m.entry("block_id".to_string()).or_insert_with(|| json!(bid));
+                    }
+                }
+            }
+            let res = Box::pin(dispatch_rpc(
+                st,
+                auth,
+                &RpcOrigin::Rest,
+                &method,
+                payload.as_ref(),
+            ))
+            .await?;
+            last_result = res;
+            executed = true;
+            continue;
+        }
+        if let Some(ret) = trimmed.strip_prefix("return") {
+            let expr = ret.trim().trim_end_matches(';').trim();
+            if expr == "rex.args" || expr == "kore.args" {
+                last_result = args.cloned().unwrap_or_else(|| json!({}));
+                executed = true;
+                continue;
+            }
+            if (expr.starts_with('"') && expr.ends_with('"') && expr.len() >= 2)
+                || (expr.starts_with('\'') && expr.ends_with('\'') && expr.len() >= 2)
+            {
+                last_result = Value::String(expr[1..expr.len() - 1].to_string());
+                executed = true;
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(expr) {
+                last_result = val;
+                executed = true;
+                continue;
+            }
+        }
+    }
+
+    if !executed {
+        if let Ok(val) = serde_json::from_str::<Value>(code.trim()) {
+            last_result = val;
+        } else {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "unsupported script expression; use rex.call(\"method\", {...}) / kore.call(...) or return <value>",
+            ));
+        }
+    }
+
+    Ok(json!({
+        "result": last_result,
+        "client_actions": [],
+    }))
 }
 
 async fn handle_client_key(
@@ -4877,9 +5163,7 @@ fn dispatch_readonly_or_runtime(
         "server.stop" => {
             let req: ServerStopRequest = parse_payload(payload)?;
             if req.if_idle.unwrap_or(false)
-                && (!store.sessions.is_empty()
-                    || !store.blocks.is_empty()
-                    || st.runtime.held_block_count() > 0)
+                && (!store.sessions.is_empty() || !store.blocks.is_empty())
             {
                 return Err(RpcError::new(
                     ErrorCode::Conflict,
@@ -4986,7 +5270,13 @@ fn dispatch_readonly_or_runtime(
                     format!("no block {} in session {}", req.block_id, req.session_id),
                 ));
             };
-            let api = is_terminal_creator(&b.creator_name).then(terminal_block_api);
+            let api = if is_terminal_creator(&b.creator_name) {
+                Some(terminal_block_api())
+            } else if b.creator_name == TUNNEL_CREATOR {
+                Some(tunnel_block_creator(st.identity.host_id.clone()).api)
+            } else {
+                None
+            };
             let command_history = st
                 .pty
                 .command_history(b.block_id.as_str())
@@ -5480,26 +5770,89 @@ fn dispatch_readonly_or_runtime(
                     "data_ref_id must not be empty",
                 ));
             }
-            if !store
+            let Some(blk) = store
                 .block(&req.block_id)
-                .is_some_and(|b| b.session_id == req.session_id)
-            {
+                .filter(|b| b.session_id == req.session_id)
+            else {
                 return Err(RpcError::new(
                     ErrorCode::NotFound,
                     format!("no block {} in session {}", req.block_id, req.session_id),
                 ));
-            }
+            };
             let subproto = req
                 .subprotocol
                 .or_else(|| Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()));
-            let (ticket, expires_in_ms) = st.data_tickets.mint(
+            let kind = if blk.creator_name == TUNNEL_CREATOR {
+                if blk.flavor == TUNNEL_LISTEN_FLAVOR || req.data_ref_id == "tunnel:accept" {
+                    if !st.data_tickets.has_tunnel_listener(blk.block_id.as_str()) {
+                        return Err(RpcError::new(
+                            ErrorCode::NotFound,
+                            format!("tunnel listener for block {} is not active", req.block_id),
+                        ));
+                    }
+                    DataTicketKind::TunnelAccept {
+                        session_id: req.session_id,
+                        block_id: req.block_id,
+                    }
+                } else {
+                    let opts = blk.options.as_ref();
+                    if let Some(unix_path) = opts
+                        .and_then(|o| o.get("connect_unix"))
+                        .and_then(Value::as_str)
+                    {
+                        let resolved = crate::data_stream::expand_server_socket_path(unix_path)
+                            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e))?;
+                        DataTicketKind::TunnelDialUnix {
+                            session_id: req.session_id,
+                            block_id: req.block_id,
+                            socket_path: resolved,
+                        }
+                    } else if let (Some(host), Some(port)) = (
+                        opts.and_then(|o| o.get("connect_host")).and_then(Value::as_str),
+                        opts.and_then(|o| o.get("connect_port")).and_then(Value::as_u64),
+                    ) {
+                        DataTicketKind::TunnelStream {
+                            session_id: req.session_id,
+                            block_id: req.block_id,
+                            target_host: host.to_string(),
+                            target_port: port as u16,
+                        }
+                    } else if let Some(rest) = req.data_ref_id.strip_prefix("tunnel:dial:unix:") {
+                        let resolved = crate::data_stream::expand_server_socket_path(rest)
+                            .map_err(|e| RpcError::new(ErrorCode::BadRequest, e))?;
+                        DataTicketKind::TunnelDialUnix {
+                            session_id: req.session_id,
+                            block_id: req.block_id,
+                            socket_path: resolved,
+                        }
+                    } else if let Some(rest) = req.data_ref_id.strip_prefix("tunnel:dial:tcp:") {
+                        let (h, p_str) = rest.rsplit_once(':').ok_or_else(|| {
+                            RpcError::new(ErrorCode::BadRequest, "invalid tunnel tcp target")
+                        })?;
+                        let port: u16 = p_str.parse().map_err(|_| {
+                            RpcError::new(ErrorCode::BadRequest, "invalid tunnel tcp port")
+                        })?;
+                        DataTicketKind::TunnelStream {
+                            session_id: req.session_id,
+                            block_id: req.block_id,
+                            target_host: h.to_string(),
+                            target_port: port,
+                        }
+                    } else {
+                        return Err(RpcError::new(
+                            ErrorCode::BadRequest,
+                            "tunnel dial block missing connect target",
+                        ));
+                    }
+                }
+            } else {
                 DataTicketKind::BlockBytes {
                     session_id: req.session_id,
                     block_id: req.block_id,
                     data_ref_id: req.data_ref_id,
-                },
-                subproto,
-            );
+                }
+            };
+            let (ticket, expires_in_ms) = st.data_tickets.mint(kind, subproto);
             to_json(DataConnectResponse {
                 ticket,
                 expires_in_ms,

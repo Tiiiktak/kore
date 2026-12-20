@@ -959,8 +959,8 @@ pub async fn cmd_api_call(
     Ok(())
 }
 
-fn format_api_list_human(resp: &Value) -> String {
-    let mut lines = Vec::new();
+fn format_api_list_sections(resp: &Value) -> (String, String) {
+    let mut server_lines = Vec::new();
     if let Some(methods) = resp["methods"].as_object() {
         let mut names: Vec<&String> = methods.keys().collect();
         names.sort();
@@ -971,7 +971,7 @@ fn format_api_list_human(resp: &Value) -> String {
                 .or_else(|| spec["summary"].as_str())
                 .unwrap_or("");
             if !desc.is_empty() {
-                lines.push(format!("{name:<28} {desc}"));
+                server_lines.push(format!("{name:<28} {desc}"));
             } else {
                 let surface = spec["surface"].as_str().unwrap_or("both");
                 let ordered = if spec["ordered"].as_bool().unwrap_or(false) {
@@ -979,19 +979,59 @@ fn format_api_list_human(resp: &Value) -> String {
                 } else {
                     "unordered"
                 };
-                lines.push(format!("{name:<28} ({surface}, {ordered})"));
+                server_lines.push(format!("{name:<28} ({surface}, {ordered})"));
             }
         }
     } else if let Some(methods) = resp["methods"].as_array() {
         for m in methods {
-            lines.push(format!(
+            server_lines.push(format!(
                 "{:<28} {}",
                 m["name"].as_str().unwrap_or(""),
                 m["description"].as_str().unwrap_or(""),
             ));
         }
     }
-    lines.join("\n")
+
+    let mut block_entries: Vec<(String, String)> = Vec::new();
+    if let Some(block_types) = resp["block_types"].as_object() {
+        let mut creators: Vec<&String> = block_types.keys().collect();
+        creators.sort();
+        for creator in creators {
+            let bspec = &block_types[creator];
+            let methods_map = bspec["methods"]
+                .as_object()
+                .or_else(|| bspec["api"]["methods"].as_object());
+            if let Some(ms) = methods_map {
+                let mut mnames: Vec<&String> = ms.keys().collect();
+                mnames.sort();
+                for mname in mnames {
+                    let mspec = &ms[mname];
+                    let desc = mspec["description"]
+                        .as_str()
+                        .or_else(|| mspec["summary"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    block_entries.push((format!("{creator}.{mname}"), desc));
+                }
+            }
+        }
+    }
+    let block_lines: Vec<String> = block_entries
+        .into_iter()
+        .map(|(full, desc)| format!("{full:<42} {desc}"))
+        .collect();
+
+    (server_lines.join("\n"), block_lines.join("\n"))
+}
+
+#[cfg(test)]
+fn format_api_list_human(resp: &Value) -> String {
+    let (srv, blk) = format_api_list_sections(resp);
+    if blk.is_empty() {
+        srv
+    } else {
+        format!("{srv}\n\nBlock methods:\n{blk}")
+    }
 }
 
 fn find_api_method(resp: &Value, method: &str) -> Option<Value> {
@@ -1007,7 +1047,10 @@ fn find_api_method(resp: &Value, method: &str) -> Option<Value> {
     if let Some(block_types) = resp["block_types"].as_object() {
         for (creator, bspec) in block_types {
             if let Some(rest) = method.strip_prefix(&format!("{creator}.")) {
-                if let Some(ms) = bspec["methods"].as_object() {
+                let methods_map = bspec["methods"]
+                    .as_object()
+                    .or_else(|| bspec["api"]["methods"].as_object());
+                if let Some(ms) = methods_map {
                     if let Some(spec) = ms.get(rest) {
                         let mut entry = spec.clone();
                         if let Some(obj) = entry.as_object_mut() {
@@ -1026,19 +1069,63 @@ fn find_api_method(resp: &Value, method: &str) -> Option<Value> {
 }
 
 fn api_method_names(resp: &Value) -> Vec<String> {
-    if let Some(methods) = resp["methods"].as_object() {
-        let mut names: Vec<String> = methods.keys().cloned().collect();
-        names.sort();
-        names
+    let mut names = if let Some(methods) = resp["methods"].as_object() {
+        let mut n: Vec<String> = methods.keys().cloned().collect();
+        n.sort();
+        n
     } else if let Some(methods) = resp["methods"].as_array() {
-        methods.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect()
+        methods
+            .iter()
+            .filter_map(|m| m["name"].as_str().map(String::from))
+            .collect()
     } else {
         Vec::new()
+    };
+    if let Some(block_types) = resp["block_types"].as_object() {
+        let mut creators: Vec<&String> = block_types.keys().collect();
+        creators.sort();
+        for creator in creators {
+            let bspec = &block_types[creator];
+            let methods_map = bspec["methods"]
+                .as_object()
+                .or_else(|| bspec["api"]["methods"].as_object());
+            if let Some(ms) = methods_map {
+                let mut mnames: Vec<&String> = ms.keys().collect();
+                mnames.sort();
+                for mname in mnames {
+                    names.push(format!("{creator}.{mname}"));
+                }
+            }
+        }
     }
+    names
 }
 
-pub async fn cmd_api_list(client: &KoreClient, quiet: bool, json_out: bool) -> Result<()> {
-    let resp = client.api("GET", "/api/v2/help", None).await?;
+pub async fn cmd_api_list(
+    v21: &crate::v21_rpc::V21Client,
+    session: Option<&str>,
+    quiet: bool,
+    json_out: bool,
+) -> Result<()> {
+    let resp = if let Some(sq) = session {
+        let st = v21.resolve_session(Some(sq)).await?;
+        let sid = st
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        v21.call_raw(
+            "session.help",
+            Some(&json!({ "session_id": sid })),
+            kore_proto::object_model::CliCommand::Api,
+        )
+        .await?
+    } else {
+        v21.call_raw(
+            "help.all",
+            Some(&json!({})),
+            kore_proto::object_model::CliCommand::Api,
+        )
+        .await?
+    };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         return Ok(());
@@ -1049,10 +1136,15 @@ pub async fn cmd_api_list(client: &KoreClient, quiet: bool, json_out: bool) -> R
         }
         return Ok(());
     }
-    let text = format_api_list_human(&resp);
+    let (server_text, block_text) = format_api_list_sections(&resp);
     println!("{:<28} DESCRIPTION", "METHOD");
-    if !text.is_empty() {
-        println!("{text}");
+    if !server_text.is_empty() {
+        println!("{server_text}");
+    }
+    if !block_text.is_empty() {
+        println!("\nBlock methods:");
+        println!("{:<42} DESCRIPTION", "METHOD");
+        println!("{block_text}");
     }
     Ok(())
 }

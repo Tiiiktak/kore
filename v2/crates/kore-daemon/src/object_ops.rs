@@ -117,6 +117,20 @@ pub fn validate_flavor(raw: &str) -> Result<(String, String, String), RpcError> 
             "shell".to_string(),
         ));
     }
+    if trimmed == crate::api::schema::TUNNEL_DIAL_FLAVOR || trimmed == "kore.tunnel.dial" {
+        return Ok((
+            crate::api::schema::TUNNEL_CREATOR.to_string(),
+            crate::api::schema::TUNNEL_DIAL_FLAVOR.to_string(),
+            "tunnel-dial".to_string(),
+        ));
+    }
+    if trimmed == crate::api::schema::TUNNEL_LISTEN_FLAVOR || trimmed == "kore.tunnel.listen" {
+        return Ok((
+            crate::api::schema::TUNNEL_CREATOR.to_string(),
+            crate::api::schema::TUNNEL_LISTEN_FLAVOR.to_string(),
+            "tunnel-listen".to_string(),
+        ));
+    }
     // Check if the creator part is recognized at all; unknown flavor always returns `not_found`.
     Err(RpcError::new(
         ErrorCode::NotFound,

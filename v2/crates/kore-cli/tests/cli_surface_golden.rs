@@ -620,10 +620,11 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     assert_eq!(rc, 3);
     assert_eq!(err.trim(), r#"Error: block target "zz-missing" not found"#);
 
-    // Also verify api list header & api describe not found wording
+    // Also verify api list header (server methods + Block methods:) & api describe not found wording
     let (rc, out, err) = s_out(&env.cmd().args(["api", "list"]).output().unwrap());
     assert_eq!(rc, 0, "stderr={err}");
     assert!(out.starts_with("METHOD"), "api list missing METHOD header:\n{out}");
+    assert!(out.contains("Block methods:"), "api list missing Block methods: section:\n{out}");
 
     let (rc, _, err) = s_out(&env.cmd().args(["api", "describe", "does.not.exist"]).output().unwrap());
     assert_eq!(rc, 3);
@@ -636,5 +637,362 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     assert_eq!(rc, 2);
     assert!(err.starts_with("Error: invalid JSON in argument\n"), "unexpected api call err:\n{err}");
 
+    let _ = env.cmd().args(["server", "stop"]).output();
     let _ = Path::new(&env.root);
+}
+
+#[test]
+fn golden_all_34_rex_commands_help_polish_and_six_new_commands() {
+    let env = TestEnv::new("rex34");
+
+    // 1. Verify ALL 34 Rex top-level commands (+ help, version) exist in `kore --help`.
+    let (rc, root_help, err) = s_out(&env.cmd().args(["--help"]).output().unwrap());
+    assert_eq!(rc, 0, "stderr={err}");
+    let rex_top_level = [
+        "new", "ls", "run", "split", "do", "send", "send-key", "capture", "kill", "open", "cp",
+        "forward", "focus", "zoom", "move", "swap", "resize", "session", "window", "block",
+        "client", "events", "wait", "api", "actions", "server", "config", "keymap",
+        "login-server", "hosts", "whoami", "completion", "terminfo", "skill", "help", "version",
+    ];
+    for cmd_name in rex_top_level {
+        assert!(
+            root_help
+                .lines()
+                .any(|l| l.trim_start().starts_with(cmd_name)),
+            "missing Rex top-level command {cmd_name:?} in `kore --help`:\n{root_help}"
+        );
+    }
+    assert!(root_help.contains("[alias: list]"), "expected visible list alias on ls:\n{root_help}");
+    assert!(root_help.contains("[alias: fwd]"), "expected visible fwd alias on forward:\n{root_help}");
+
+    // 2. Verify `--fp` is under `Global options:` and NOT duplicated into subcommand `Options:`.
+    let (rc, ls_help, err) = s_out(&env.cmd().args(["ls", "--help"]).output().unwrap());
+    assert_eq!(rc, 0, "stderr={err}");
+    let (opts_section, global_section) = ls_help
+        .split_once("Global options:")
+        .expect("ls help must have Global options:");
+    assert!(!opts_section.contains("--fp"), "--fp leaked into subcommand Options:\n{opts_section}");
+    assert!(global_section.contains("--fp"), "--fp missing from Global options:\n{global_section}");
+
+    // 3. `kore completion` generates scripts for bash, zsh, fish, powershell, nu.
+    for shell in ["bash", "zsh", "fish", "powershell", "nu"] {
+        let (rc, out, err) = s_out(&env.cmd().args(["completion", shell]).output().unwrap());
+        assert_eq!(rc, 0, "completion {shell} failed: stderr={err}");
+        assert!(out.contains("kore"), "completion {shell} missing kore:\n{out}");
+        assert!(out.contains("server"), "completion {shell} missing server command:\n{out}");
+    }
+
+    // 4. `kore terminfo show`, `status --json`, `setup --dry-run --json`.
+    let (rc, ti_src, err) = s_out(&env.cmd().args(["terminfo", "show"]).output().unwrap());
+    assert_eq!(rc, 0, "terminfo show failed: stderr={err}");
+    assert!(ti_src.contains("xterm-kore"));
+    assert!(ti_src.contains("xterm-ghostty"));
+    assert!(ti_src.contains("Pst="));
+
+    let (rc, ti_st, err) = s_out(&env.cmd().args(["terminfo", "status", "--json"]).output().unwrap());
+    assert_eq!(rc, 0, "terminfo status failed: stderr={err}");
+    let ti_j: serde_json::Value = serde_json::from_str(&ti_st).unwrap();
+    assert!(ti_j["term"].is_string());
+
+    let (rc, ti_dry, err) = s_out(
+        &env.cmd()
+            .args(["terminfo", "setup", "--dry-run", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "terminfo setup --dry-run failed: stderr={err}");
+    let ti_dry_j: serde_json::Value = serde_json::from_str(&ti_dry).unwrap();
+    assert_eq!(ti_dry_j["dry_run"], true);
+
+    // 5. `kore config path|set|get|show|check` round-trip.
+    let (rc, cfg_path_out, err) = s_out(&env.cmd().args(["config", "path"]).output().unwrap());
+    assert_eq!(rc, 0, "config path failed: stderr={err}");
+    assert!(cfg_path_out.trim().ends_with("kore.toml"));
+
+    let (rc, _, err) = s_out(
+        &env.cmd()
+            .args(["config", "set", "keymap.ctrl+k", "pane.split"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "config set failed: stderr={err}");
+
+    let (rc, got_val, err) = s_out(
+        &env.cmd()
+            .args(["config", "get", "keymap.ctrl+k"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "config get failed: stderr={err}");
+    assert_eq!(got_val.trim(), "pane.split");
+
+    let (rc, chk_out, err) = s_out(&env.cmd().args(["config", "check", "--json"]).output().unwrap());
+    assert_eq!(rc, 0, "config check failed: stderr={err}");
+    let chk_j: serde_json::Value = serde_json::from_str(&chk_out).unwrap();
+    assert_eq!(chk_j["ok"], true);
+    assert_eq!(chk_j["bindings"], 1);
+
+    // 6. `kore keymap --local` (bare, list, check, export toml/json).
+    let (rc, km_out, err) = s_out(&env.cmd().args(["keymap", "--local", "--json"]).output().unwrap());
+    assert_eq!(rc, 0, "keymap --local failed: stderr={err}");
+    let km_j: serde_json::Value = serde_json::from_str(&km_out).unwrap();
+    assert_eq!(km_j["bindings"][0]["action"], "pane.split");
+
+    let (rc, km_toml, err) = s_out(
+        &env.cmd()
+            .args(["keymap", "export", "--local", "--format", "toml"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "keymap export failed: stderr={err}");
+    assert!(km_toml.contains("[keymap]") && km_toml.contains("pane.split"));
+
+    // 7. `kore server apple privacy-status --json` & `kore server tailscale --json`.
+    let (rc, apple_out, err) = s_out(
+        &env.cmd()
+            .args(["server", "apple", "privacy-status", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "server apple privacy-status failed: stderr={err}");
+    let _apple_j: serde_json::Value = serde_json::from_str(&apple_out).unwrap();
+
+    let (rc, ts_out, err) = s_out(
+        &env.cmd()
+            .args(["server", "tailscale", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "server tailscale failed: stderr={err}");
+    let ts_j: serde_json::Value = serde_json::from_str(&ts_out).unwrap();
+    assert_eq!(ts_j["tailscale"]["state"], "disabled");
+
+    // 8. Live daemon: `login-server --print-socket --json`, `server status`, `server reload`,
+    //    `server pairing open/status/close`, `do -e`, `run --wait` exit code, `block stream`,
+    //    `forward new -L/-R` (TCP + Unix), and `server stop --if-idle`.
+    let (rc, ls_sock_out, err) = s_out(
+        &env.cmd()
+            .args(["login-server", "--print-socket", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "login-server --print-socket failed: stderr={err}");
+    let ls_j: serde_json::Value = serde_json::from_str(&ls_sock_out).unwrap();
+    assert!(ls_j["socket"].as_str().unwrap().ends_with("daemon.sock"));
+
+    let (rc, st_out, err) = s_out(&env.cmd().args(["server", "status", "--json"]).output().unwrap());
+    assert_eq!(rc, 0, "server status failed: stderr={err}");
+    let st_j: serde_json::Value = serde_json::from_str(&st_out).unwrap();
+    assert!(st_j["pid"].as_u64().unwrap() > 0);
+
+    let (rc, rel_out, err) = s_out(&env.cmd().args(["server", "reload", "--json"]).output().unwrap());
+    assert_eq!(rc, 0, "server reload failed: stderr={err}");
+    let rel_j: serde_json::Value = serde_json::from_str(&rel_out).unwrap();
+    assert!(rel_j["generation"].as_u64().unwrap() >= 1);
+
+    let (rc, pair_open, err) = s_out(
+        &env.cmd()
+            .args(["server", "pairing", "open", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "server pairing open failed: stderr={err}");
+    let pair_j: serde_json::Value = serde_json::from_str(&pair_open).unwrap();
+    assert_eq!(pair_j["pairing"]["state"], "on");
+    assert!(pair_j["pairing"]["open_until"].is_string());
+    assert!(pair_j["link"].as_str().unwrap().starts_with("kore://pair?"));
+
+    let (rc, pair_close, err) = s_out(
+        &env.cmd()
+            .args(["server", "pairing", "close", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "server pairing close failed: stderr={err}");
+    let pair_cj: serde_json::Value = serde_json::from_str(&pair_close).unwrap();
+    assert_eq!(pair_cj["pairing"]["state"], "off");
+    assert!(pair_cj["pairing"].get("open_until").is_none());
+
+    // `kore do -e` over WS v2.1
+    let (rc, do_out, err) = s_out(
+        &env.cmd()
+            .args(["do", "-e", r#"return rex.call("session.list")"#, "--for", "5s", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "kore do -e failed: stderr={err}");
+    let do_j: serde_json::Value = serde_json::from_str(&do_out).unwrap();
+    assert!(do_j["sessions"].is_array(), "unexpected do -e output: {do_j}");
+
+    // `kore new` + `kore run --wait` exits with exact child exit code (7) via v2.1 control events!
+    let (rc, _, err) = s_out(
+        &env.cmd()
+            .args(["new", "work", "--", "/bin/sleep", "30"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "new work failed: stderr={err}");
+
+    let (rc, run_out, _err) = s_out(
+        &env.cmd()
+            .args(["run", "-s", "work", "--wait", "--", "/bin/sh", "-c", "exit 7"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 7, "kore run --wait must return exact child exit code 7; stdout={run_out}");
+    assert!(!run_out.trim().is_empty(), "kore run --wait must print created block id");
+
+    // `kore block stream` streams real live output and exits cleanly on block exit!
+    let (rc, stream_blk_out, err) = s_out(
+        &env.cmd()
+            .args([
+                "run",
+                "-s",
+                "work",
+                "--",
+                "/bin/sh",
+                "-c",
+                "sleep 0.3; echo STREAM_TOKEN_991; sleep 0.2",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "run for stream failed: stderr={err}");
+    let stream_bid = stream_blk_out.trim().to_string();
+    let (rc, streamed, err) = s_out(
+        &env.cmd()
+            .args(["block", "stream", "-s", "work", &stream_bid])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "kore block stream failed: stderr={err}");
+    assert!(
+        streamed.contains("STREAM_TOKEN_991"),
+        "kore block stream missed live PTY output: {streamed:?}"
+    );
+
+    // `kore forward new -L` (TCP + Unix) AND `-R` (TCP) over real `/ws/data?ticket=...`!
+    {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in echo_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut s = stream;
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = s.read(&mut buf) {
+                        let _ = s.write_all(&buf[..n]);
+                    }
+                });
+            }
+        });
+
+        let fwd_local_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let fwd_remote_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let fwd_local_sock = env.root.join("fwd-local.sock");
+
+        let mut fwd_child = env
+            .cmd()
+            .args([
+                "forward",
+                "new",
+                "-s",
+                "work",
+                "-L",
+                &format!("{fwd_local_port}:127.0.0.1:{echo_port}"),
+                "-L",
+                &format!("{}:127.0.0.1:{echo_port}", fwd_local_sock.display()),
+                "-R",
+                &format!("{fwd_remote_port}:127.0.0.1:{echo_port}"),
+            ])
+            .spawn()
+            .unwrap();
+
+        // Wait up to 3s for all listeners to come up
+        let mut ready = false;
+        for _ in 0..30 {
+            if TcpStream::connect(("127.0.0.1", fwd_local_port)).is_ok()
+                && TcpStream::connect(("127.0.0.1", fwd_remote_port)).is_ok()
+                && fwd_local_sock.exists()
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(ready, "forward new listeners did not become ready in time");
+
+        // Test -L TCP echo
+        let mut c1 = TcpStream::connect(("127.0.0.1", fwd_local_port)).unwrap();
+        c1.write_all(b"ping-local-tcp").unwrap();
+        let mut b1 = [0u8; 64];
+        let n1 = c1.read(&mut b1).unwrap();
+        assert_eq!(&b1[..n1], b"ping-local-tcp");
+
+        // Test -L Unix socket -> remote TCP echo
+        #[cfg(unix)]
+        {
+            let mut c2 = std::os::unix::net::UnixStream::connect(&fwd_local_sock).unwrap();
+            c2.write_all(b"ping-local-unix").unwrap();
+            let mut b2 = [0u8; 64];
+            let n2 = c2.read(&mut b2).unwrap();
+            assert_eq!(&b2[..n2], b"ping-local-unix");
+        }
+
+        // Test -R remote TCP -> local TCP echo
+        let mut c3 = TcpStream::connect(("127.0.0.1", fwd_remote_port)).unwrap();
+        c3.write_all(b"ping-remote-tcp").unwrap();
+        let mut b3 = [0u8; 64];
+        let n3 = c3.read(&mut b3).unwrap();
+        assert_eq!(&b3[..n3], b"ping-remote-tcp");
+
+        // Verify `kore forward ls --json` lists all 3 active tunnel blocks
+        let (rc, fls_out, err) = s_out(&env.cmd().args(["forward", "ls", "--json"]).output().unwrap());
+        assert_eq!(rc, 0, "forward ls failed: stderr={err}");
+        let fls_j: serde_json::Value = serde_json::from_str(&fls_out).unwrap();
+        assert_eq!(fls_j["forwards"].as_array().unwrap().len(), 3, "fls={fls_j}");
+
+        // Close all forwards via `kore forward close --all` and verify `forward new` exits cleanly!
+        let (rc, _, err) = s_out(&env.cmd().args(["forward", "close", "--all"]).output().unwrap());
+        assert_eq!(rc, 0, "forward close --all failed: stderr={err}");
+        let mut exited = false;
+        for _ in 0..30 {
+            if fwd_child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !exited {
+            let _ = fwd_child.kill();
+            let _ = fwd_child.wait();
+        }
+        assert!(exited, "kore forward new did not exit after all forwards were closed");
+    }
+
+    // `kore server stop --if-idle` refuses while `work` session exists (exit 1)!
+    let (rc, _, err) = s_out(&env.cmd().args(["server", "stop", "--if-idle"]).output().unwrap());
+    assert_eq!(rc, 1, "server stop --if-idle should refuse while busy; stderr={err}");
+
+    // Kill all remaining sessions, then `kore server stop --if-idle` succeeds (exit 0)!
+    let (rc, ls_q, err) = s_out(&env.cmd().args(["ls", "-q"]).output().unwrap());
+    assert_eq!(rc, 0, "ls -q failed: stderr={err}");
+    let sids: Vec<String> = ls_q.lines().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
+    if !sids.is_empty() {
+        let mut kill_args = vec!["kill".to_string()];
+        kill_args.extend(sids);
+        let (rc, _, err) = s_out(&env.cmd().args(&kill_args).output().unwrap());
+        assert_eq!(rc, 0, "kill all sessions failed: stderr={err}");
+    }
+
+    let (rc, _, err) = s_out(&env.cmd().args(["server", "stop", "--if-idle"]).output().unwrap());
+    assert_eq!(rc, 0, "server stop --if-idle after killing all sessions failed: stderr={err}");
 }

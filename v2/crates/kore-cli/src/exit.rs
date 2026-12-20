@@ -107,6 +107,7 @@ pub fn validate_target(target: &str) -> anyhow::Result<()> {
 /// Rewrite a server target-resolution error (`not_found` / `ambiguous`) so its
 /// resource-kind noun matches Rex's per-command wording (e.g. `session target`,
 /// `block or window target`, `block, window, or session target`).
+#[cfg(test)]
 pub fn rewrite_target_error(
     err: anyhow::Error,
     query: &str,

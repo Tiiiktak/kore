@@ -119,7 +119,15 @@ impl KoreClient {
         if let Ok(spec) = KoreEndpointSpec::parse_or_host_port(&effective_url) {
             match spec {
                 KoreEndpointSpec::Ssh(ssh_spec) => {
-                    let guard = SshTunnelGuard::establish(&ssh_spec, timeout)?;
+                    if pin.is_none() {
+                        if let Some(ref fp) = ssh_spec.tls_fingerprint {
+                            pin = Some(TlsPin::parse(fp).map_err(|e| {
+                                crate::exit::CliExitError::usage(format!("invalid TLS fingerprint: {e}"))
+                            })?);
+                        }
+                    }
+                    let use_tls = pin.is_some() || ssh_spec.tls;
+                    let guard = SshTunnelGuard::establish(&ssh_spec, use_tls, timeout)?;
                     effective_url = guard.local_base_url.clone();
                     ssh_tunnel = Some(Arc::new(guard));
                 }

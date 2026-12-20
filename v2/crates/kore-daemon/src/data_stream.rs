@@ -4,7 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,8 @@ use kore_proto::object_model::{BlockId, SessionId};
 use kore_pty::BlockEvent;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::server::DaemonState;
 
@@ -57,6 +59,44 @@ pub enum DataTicketKind {
         target_host: String,
         target_port: u16,
     },
+    TunnelDialUnix {
+        session_id: SessionId,
+        block_id: BlockId,
+        socket_path: PathBuf,
+    },
+    TunnelAccept {
+        session_id: SessionId,
+        block_id: BlockId,
+    },
+}
+
+pub enum IncomingTunnelStream {
+    Tcp {
+        stream: tokio::net::TcpStream,
+        peer: String,
+    },
+    #[cfg(unix)]
+    Unix {
+        stream: tokio::net::UnixStream,
+        peer: String,
+    },
+}
+
+struct TunnelListenerEntry {
+    listen_display: String,
+    active_conns: Arc<AtomicU64>,
+    incoming_rx: Arc<AsyncMutex<mpsc::Receiver<IncomingTunnelStream>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+    cleanup_unix_socket: Option<PathBuf>,
+}
+
+impl Drop for TunnelListenerEntry {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        if let Some(ref sock) = self.cleanup_unix_socket {
+            let _ = std::fs::remove_file(sock);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -69,11 +109,206 @@ pub struct DataTicketRecord {
 #[derive(Clone, Default)]
 pub struct DataTicketStore {
     tickets: Arc<Mutex<HashMap<String, DataTicketRecord>>>,
+    tunnel_listeners: Arc<Mutex<HashMap<String, TunnelListenerEntry>>>,
+    tunnel_conns: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
 }
 
 impl DataTicketStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn block_conn_counter(&self, block_id: &str) -> Arc<AtomicU64> {
+        let mut g = self.tunnel_conns.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            g.entry(block_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
+    }
+
+    pub fn block_conn_count(&self, block_id: &str) -> u64 {
+        if let Some(entry) = self
+            .tunnel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(block_id)
+        {
+            return entry.active_conns.load(Ordering::Relaxed);
+        }
+        self.tunnel_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(block_id)
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub async fn start_tcp_tunnel_listener(
+        &self,
+        block_id: &str,
+        bind_host: &str,
+        port: u16,
+    ) -> Result<String, String> {
+        let host = match bind_host.trim() {
+            "" => "127.0.0.1",
+            "*" => "0.0.0.0",
+            other => other,
+        };
+        let listener = tokio::net::TcpListener::bind((host, port))
+            .await
+            .map_err(|e| format!("bind remote tunnel {host}:{port}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("inspect remote tunnel addr: {e}"))?;
+        let listen_display = local_addr.to_string();
+        let (tx, rx) = mpsc::channel::<IncomingTunnelStream>(64);
+        let active_conns = Arc::new(AtomicU64::new(0));
+        let accept_task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        if tx
+                            .send(IncomingTunnelStream::Tcp {
+                                stream,
+                                peer: peer.to_string(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+        let entry = TunnelListenerEntry {
+            listen_display: listen_display.clone(),
+            active_conns,
+            incoming_rx: Arc::new(AsyncMutex::new(rx)),
+            accept_task,
+            cleanup_unix_socket: None,
+        };
+        self.tunnel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(block_id.to_string(), entry);
+        Ok(listen_display)
+    }
+
+    pub async fn start_unix_tunnel_listener(
+        &self,
+        block_id: &str,
+        raw_path: &str,
+    ) -> Result<String, String> {
+        #[cfg(not(unix))]
+        {
+            let _ = (block_id, raw_path);
+            return Err("Unix sockets are not supported on this platform".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+            let resolved = expand_server_socket_path(raw_path)?;
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create parent dir {}: {e}", parent.display()))?;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_socket() {
+                    if std::os::unix::net::UnixStream::connect(&resolved).is_ok() {
+                        return Err(format!("socket {} is already in use", resolved.display()));
+                    }
+                    let _ = std::fs::remove_file(&resolved);
+                } else {
+                    return Err(format!(
+                        "path {} already exists and is not a socket",
+                        resolved.display()
+                    ));
+                }
+            }
+            let listener = tokio::net::UnixListener::bind(&resolved)
+                .map_err(|e| format!("bind remote unix socket {}: {e}", resolved.display()))?;
+            let _ = std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(0o600));
+            let listen_display = resolved.display().to_string();
+            let (tx, rx) = mpsc::channel::<IncomingTunnelStream>(64);
+            let active_conns = Arc::new(AtomicU64::new(0));
+            let accept_task = tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _addr)) => {
+                            if tx
+                                .send(IncomingTunnelStream::Unix {
+                                    stream,
+                                    peer: "unix".into(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            });
+            let entry = TunnelListenerEntry {
+                listen_display: listen_display.clone(),
+                active_conns,
+                incoming_rx: Arc::new(AsyncMutex::new(rx)),
+                accept_task,
+                cleanup_unix_socket: Some(resolved),
+            };
+            self.tunnel_listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(block_id.to_string(), entry);
+            Ok(listen_display)
+        }
+    }
+
+    pub fn close_tunnel_listener(&self, block_id: &str) {
+        self.tunnel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(block_id);
+        self.tunnel_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(block_id);
+    }
+
+    pub fn has_tunnel_listener(&self, block_id: &str) -> bool {
+        self.tunnel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(block_id)
+    }
+
+    pub fn tunnel_listener_info(&self, block_id: &str) -> Option<(String, u64)> {
+        self.tunnel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(block_id)
+            .map(|e| (e.listen_display.clone(), e.active_conns.load(Ordering::Relaxed)))
+    }
+
+    fn take_listener_rx(
+        &self,
+        block_id: &str,
+    ) -> Option<(
+        Arc<AsyncMutex<mpsc::Receiver<IncomingTunnelStream>>>,
+        Arc<AtomicU64>,
+    )> {
+        self.tunnel_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(block_id)
+            .map(|e| (Arc::clone(&e.incoming_rx), Arc::clone(&e.active_conns)))
     }
 
     pub fn mint(&self, kind: DataTicketKind, subprotocol: Option<String>) -> (String, u32) {
@@ -178,13 +413,45 @@ async fn handle_data_ws(st: DaemonState, record: DataTicketRecord, socket: WebSo
             handle_upload_stream(dest_path, expected_size, socket).await;
         }
         DataTicketKind::TunnelStream {
+            block_id,
             target_host,
             target_port,
             ..
         } => {
-            handle_tunnel_stream(target_host, target_port, socket).await;
+            let counter = st.data_tickets.block_conn_counter(block_id.as_str());
+            handle_tunnel_stream(target_host, target_port, counter, socket).await;
+        }
+        DataTicketKind::TunnelDialUnix {
+            block_id,
+            socket_path,
+            ..
+        } => {
+            let counter = st.data_tickets.block_conn_counter(block_id.as_str());
+            handle_tunnel_unix_dial(socket_path, counter, socket).await;
+        }
+        DataTicketKind::TunnelAccept { block_id, .. } => {
+            handle_tunnel_accept(st, block_id, socket).await;
         }
     }
+}
+
+pub fn expand_server_socket_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("socket path must not be empty".into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .map_err(|_| "cannot expand ~/ socket path: HOME is not set".to_string())?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err(format!(
+            "server socket path {trimmed:?} must be absolute or start with ~/"
+        ));
+    }
+    Ok(p.to_path_buf())
 }
 
 async fn handle_block_bytes_stream(st: DaemonState, block_id: BlockId, socket: WebSocket) {
@@ -375,7 +642,59 @@ async fn handle_upload_stream(dest_path: PathBuf, expected_size: u64, mut socket
         .await;
 }
 
-async fn handle_tunnel_stream(target_host: String, target_port: u16, socket: WebSocket) {
+async fn bridge_io_and_ws<R, W>(mut rd: R, mut wr: W, socket: WebSocket)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ws_sink, mut ws_stream) = socket.split();
+
+    let mut io_to_ws = tokio::spawn(async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if ws_sink.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_sink
+            .send(Message::Close(Some(CloseFrame {
+                code: 1000,
+                reason: Cow::Borrowed("eof"),
+            })))
+            .await;
+    });
+
+    loop {
+        tokio::select! {
+            _ = &mut io_to_ws => break,
+            msg = ws_stream.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bin))) => {
+                        if wr.write_all(&bin).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = wr.shutdown().await;
+    io_to_ws.abort();
+}
+
+async fn handle_tunnel_stream(
+    target_host: String,
+    target_port: u16,
+    counter: Arc<AtomicU64>,
+    socket: WebSocket,
+) {
     let Ok(tcp) = tokio::net::TcpStream::connect((target_host.as_str(), target_port)).await else {
         let mut s = socket;
         let _ = s
@@ -386,40 +705,104 @@ async fn handle_tunnel_stream(target_host: String, target_port: u16, socket: Web
             .await;
         return;
     };
-    let (mut tcp_rd, mut tcp_wr) = tcp.into_split();
-    let (mut ws_sink, mut ws_stream) = socket.split();
+    counter.fetch_add(1, Ordering::Relaxed);
+    let (tcp_rd, tcp_wr) = tcp.into_split();
+    bridge_io_and_ws(tcp_rd, tcp_wr, socket).await;
+    counter.fetch_sub(1, Ordering::Relaxed);
+}
 
-    let mut tcp_to_ws = tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            match tcp_rd.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if ws_sink.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
-                        break;
-                    }
-                }
+async fn handle_tunnel_unix_dial(
+    socket_path: PathBuf,
+    counter: Arc<AtomicU64>,
+    socket: WebSocket,
+) {
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, counter);
+        let mut s = socket;
+        let _ = s
+            .send(Message::Close(Some(CloseFrame {
+                code: 1011,
+                reason: Cow::Borrowed("unix sockets unsupported"),
+            })))
+            .await;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(unix) = tokio::net::UnixStream::connect(&socket_path).await else {
+            let mut s = socket;
+            let _ = s
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: Cow::Borrowed("unix connect failed"),
+                })))
+                .await;
+            return;
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let (rd, wr) = unix.into_split();
+        bridge_io_and_ws(rd, wr, socket).await;
+        counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn handle_tunnel_accept(st: DaemonState, block_id: BlockId, mut socket: WebSocket) {
+    let Some((rx_lock, counter)) = st.data_tickets.take_listener_rx(block_id.as_str()) else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: Cow::Borrowed("tunnel listener not found"),
+            })))
+            .await;
+        return;
+    };
+
+    let incoming = {
+        let mut rx = rx_lock.lock().await;
+        rx.recv().await
+    };
+
+    let Some(conn) = incoming else {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: 1000,
+                reason: Cow::Borrowed("tunnel closed"),
+            })))
+            .await;
+        return;
+    };
+
+    match conn {
+        IncomingTunnelStream::Tcp { stream, peer } => {
+            if socket
+                .send(Message::Text(
+                    json!({ "accepted": true, "peer": peer }).to_string(),
+                ))
+                .await
+                .is_err()
+            {
+                return;
             }
+            counter.fetch_add(1, Ordering::Relaxed);
+            let (rd, wr) = stream.into_split();
+            bridge_io_and_ws(rd, wr, socket).await;
+            counter.fetch_sub(1, Ordering::Relaxed);
         }
-        let _ = ws_sink.close().await;
-    });
-
-    loop {
-        tokio::select! {
-            _ = &mut tcp_to_ws => break,
-            msg = ws_stream.next() => {
-                match msg {
-                    Some(Ok(Message::Binary(bin))) => {
-                        if tcp_wr.write_all(&bin).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
-                }
+        #[cfg(unix)]
+        IncomingTunnelStream::Unix { stream, peer } => {
+            if socket
+                .send(Message::Text(
+                    json!({ "accepted": true, "peer": peer }).to_string(),
+                ))
+                .await
+                .is_err()
+            {
+                return;
             }
+            counter.fetch_add(1, Ordering::Relaxed);
+            let (rd, wr) = stream.into_split();
+            bridge_io_and_ws(rd, wr, socket).await;
+            counter.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let _ = tcp_wr.shutdown().await;
-    tcp_to_ws.abort();
 }

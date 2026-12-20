@@ -3,9 +3,9 @@
 mod client;
 mod cobra_err;
 mod commands;
+mod config_cmds;
 mod cp_cmd;
 mod exit;
-#[allow(dead_code)]
 mod forward_cmds;
 mod forward_v21;
 mod hooks;
@@ -15,6 +15,7 @@ mod layout_cmds;
 mod mosh;
 mod net_cmds;
 mod send_key;
+mod server_cmds;
 mod skill;
 mod ssh_tunnel;
 mod tls_client;
@@ -84,7 +85,13 @@ struct Cli {
     token: Option<String>,
 
     /// Expected SHA-256 TLS certificate or SPKI fingerprint pin (sha256:... or spki-sha256:...)
-    #[arg(long = "fp", alias = "tls-fingerprint", env = "KORE_TLS_FP", global = true)]
+    #[arg(
+        long = "fp",
+        alias = "tls-fingerprint",
+        env = "KORE_TLS_FP",
+        global = true,
+        help_heading = "Global options"
+    )]
     tls_fp: Option<String>,
 
     /// Start a missing local server automatically when connecting locally (default true)
@@ -251,7 +258,7 @@ enum Command {
     /// Create a new session with an initial terminal window (alias of `session new`)
     New(v21_cmds::SessionNewArgs),
     /// List sessions on the server (alias of `session ls`)
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls(v21_cmds::SessionLsArgs),
     /// Run a command in a new window or split (`--wait` exits with child status)
     Run(v21_cmds::RunArgs),
@@ -311,7 +318,7 @@ enum Command {
     /// Copy files or directories between local and remote (`[-r] SOURCE... DEST`)
     Cp(cp_cmd::CpArgs),
     /// Forward ports and sockets between this machine and the server (`new -L/-R`, `ls`, `close`, `open`, `share`)
-    #[command(alias = "fwd")]
+    #[command(visible_alias = "fwd")]
     Forward {
         #[command(subcommand)]
         action: Option<forward_v21::ForwardAction>,
@@ -348,6 +355,31 @@ enum Command {
         /// Output the pairing session as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Manage the Kore server (`run`, `start`, `stop`, `status`, `reload`, `logs`, `pairing`, `tailscale`, `apple`)
+    Server {
+        #[command(subcommand)]
+        action: Option<server_cmds::ServerAction>,
+    },
+    /// Work with Kore's config file (`path`, `show`, `check`, `reload`, `get`, `set`)
+    Config {
+        #[command(subcommand)]
+        action: Option<config_cmds::ConfigAction>,
+    },
+    /// Show, check, or export what each key does (`client.keymap` / `kore.toml`)
+    Keymap(config_cmds::KeymapArgs),
+    /// Run the multi-account login server or SSH remote server bootstrap helper
+    #[command(name = "login-server")]
+    LoginServer(server_cmds::LoginServerArgs),
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `nu`)
+    Completion {
+        #[command(subcommand)]
+        action: Option<config_cmds::CompletionAction>,
+    },
+    /// Set up and report Kore's terminal type (`xterm-kore` / `xterm-ghostty`)
+    Terminfo {
+        #[command(subcommand)]
+        action: Option<config_cmds::TerminfoAction>,
     },
     /// Manage saved hosts in ~/.config/kore/hosts.json (ignores -S and KORE_SERVER)
     Hosts {
@@ -405,8 +437,11 @@ enum ApiAction {
         args: Option<String>,
     },
     /// List available server API methods
-    #[command(alias = "ls")]
+    #[command(visible_alias = "ls")]
     List {
+        /// Scope API method catalog to session SESSION (`session.help`)
+        #[arg(short = 's', long = "session", value_name = "SESSION")]
+        session: Option<String>,
         /// Print method names only, one per line
         #[arg(short = 'q', long = "quiet")]
         quiet: bool,
@@ -1022,7 +1057,15 @@ async fn run_main(cli: Cli) -> Result<()> {
         verbose,
         cmd,
     } = cli;
-    let is_server = matches!(cmd, Command::Daemon { sub: None, .. } | Command::Relay { .. });
+    let is_server = matches!(
+        cmd,
+        Command::Daemon { sub: None, .. }
+            | Command::Relay { .. }
+            | Command::Server {
+                action: Some(server_cmds::ServerAction::Run(_)),
+            }
+            | Command::LoginServer(_)
+    );
     init_tracing(is_server, verbose, color);
     let req_timeout = exit::parse_duration_for_flag("--timeout", &timeout)?;
 
@@ -1464,7 +1507,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                         );
                     }
                     for raw in local.iter().chain(remote.iter()) {
-                        let _ = forward_cmds::parse_forward_spec(raw)?;
+                        let _ = forward_v21::parse_forward_spec(raw)?;
                     }
                 }
                 let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
@@ -1527,7 +1570,9 @@ async fn run_main(cli: Cli) -> Result<()> {
                         .await?;
                     v21_rpc::print_json_tty_aware(&resp)
                 }
-                ApiAction::List { quiet, json } => net_cmds::cmd_api_list(&c, quiet, json).await,
+                ApiAction::List { session, quiet, json } => {
+                    net_cmds::cmd_api_list(&v21, session.as_deref(), quiet, json).await
+                }
                 ApiAction::Describe { method, json } => {
                     net_cmds::cmd_api_describe(&c, &method, json).await
                 }
@@ -1536,6 +1581,169 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Server { action } => match action {
+            None => print_help_and_ok(&["server"]),
+            Some(server_cmds::ServerAction::Run(args)) => {
+                #[cfg(unix)]
+                if unsafe { libc::geteuid() } == 0 && !args.allow_root {
+                    return Err(CliExitError::usage(
+                        "refusing to run kore-daemon shells as root (uid 0); pass --allow-root or set KORE_ALLOW_ROOT=1 to opt in",
+                    )
+                    .into());
+                }
+                let effective_tls =
+                    args.tls || args.tls_cert.is_some() || args.tls_key.is_some();
+                if args.tls_cert.is_some() != args.tls_key.is_some() {
+                    return Err(CliExitError::usage(
+                        "both --tls-cert and --tls-key must be provided together",
+                    )
+                    .into());
+                }
+                let mut bind = args.bind;
+                let mut rdir = args.runtime_dir.unwrap_or_else(default_runtime_dir);
+                if let Some(ref listen) = args.listen {
+                    if let Some(sock) = listen.strip_prefix("unix://") {
+                        if let Some(parent) = Path::new(sock).parent() {
+                            rdir = parent.to_path_buf();
+                        }
+                    } else {
+                        let clean = listen
+                            .strip_prefix("https://")
+                            .or_else(|| listen.strip_prefix("http://"))
+                            .unwrap_or(listen);
+                        if let Ok(addr) = clean.parse::<SocketAddr>() {
+                            bind = Some(addr);
+                        }
+                    }
+                }
+                if let Some(ref cfg_path) = args.config {
+                    std::env::set_var("KORE_CONFIG", cfg_path);
+                }
+                if let Some(addr) = bind {
+                    if !addr.ip().is_loopback() && !effective_tls && !args.allow_plaintext {
+                        return Err(CliExitError::usage(format!(
+                            "refusing plaintext non-loopback listener {addr} without TLS; pass --tls, bind loopback, omit --bind for local UDS only, or pass --allow-plaintext (KORE_ALLOW_PLAINTEXT=1)"
+                        ))
+                        .into());
+                    }
+                }
+                kore_proto::fs_sec::ensure_private_dir(&rdir)?;
+                let lock_path = rdir.join("daemon.lock");
+                let daemon_lock = kore_proto::fs_sec::acquire_exclusive_lock(&lock_path)
+                    .map_err(|e| anyhow::anyhow!("acquire daemon lock {}: {e}", lock_path.display()))?;
+                let daemon_token = load_or_create_token(tok, &rdir)?;
+                let hn = default_hostname();
+                let hid = args.host_id.unwrap_or(hn);
+                let lbl = args.label.unwrap_or_else(|| hid.clone());
+                serve_daemon_with_lock(
+                    DaemonConfig {
+                        bind,
+                        host_id: hid,
+                        label: lbl,
+                        token: daemon_token,
+                        runtime_dir: rdir,
+                        relay_url: args.relay,
+                        relay_token: args.relay_token,
+                        relay_tls_fp: args.relay_fp.or_else(|| fp.map(ToString::to_string)),
+                        peers: args.peers,
+                        join_url: args.join,
+                        tls_enabled: effective_tls,
+                        tls_cert: args.tls_cert,
+                        tls_key: args.tls_key,
+                        tls_sans: args.tls_sans,
+                    },
+                    daemon_lock,
+                )
+                .await
+            }
+            Some(server_cmds::ServerAction::Start(args)) => {
+                server_cmds::cmd_server_start(args, req_timeout)
+            }
+            Some(server_cmds::ServerAction::Stop(args)) => {
+                // Never autostart just to stop!
+                let client_opt = make_client(srv, cli_tgt, tok, fp, None, req_timeout, false).ok();
+                let v21_opt = client_opt.map(|(c, r)| v21_rpc::V21Client::new(c, r.explicit_server));
+                server_cmds::cmd_server_stop(v21_opt.as_ref(), args).await
+            }
+            Some(server_cmds::ServerAction::Status { json }) => {
+                let (c, resolved) =
+                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, false)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                server_cmds::cmd_server_status(&v21, json).await
+            }
+            Some(server_cmds::ServerAction::Reload { json }) => {
+                let (c, resolved) =
+                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                server_cmds::cmd_server_reload(&v21, json).await
+            }
+            Some(server_cmds::ServerAction::Logs {
+                follow,
+                state_dir,
+                lines,
+                all,
+            }) => server_cmds::cmd_server_logs(state_dir, lines, all, follow).await,
+            Some(server_cmds::ServerAction::Pairing { action }) => match action {
+                None => print_help_and_ok(&["server", "pairing"]),
+                Some(act) => {
+                    let (c, resolved) =
+                        make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                    let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                    server_cmds::cmd_server_pairing(&v21, act).await
+                }
+            },
+            Some(server_cmds::ServerAction::Tailscale { action, json }) => {
+                let client_opt =
+                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, false).ok();
+                let v21_opt =
+                    client_opt.map(|(c, r)| v21_rpc::V21Client::new(c, r.explicit_server));
+                server_cmds::cmd_server_tailscale(v21_opt.as_ref(), action, json).await
+            }
+            Some(server_cmds::ServerAction::Apple { action }) => match action {
+                None => print_help_and_ok(&["server", "apple"]),
+                Some(act) => server_cmds::cmd_server_apple(act),
+            },
+        },
+        Command::Config { action } => match action {
+            None => print_help_and_ok(&["config"]),
+            Some(act) => {
+                let needs_server = matches!(act, config_cmds::ConfigAction::Reload { .. });
+                let v21_opt = if needs_server {
+                    let (c, resolved) =
+                        make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                    Some(v21_rpc::V21Client::new(c, resolved.explicit_server))
+                } else {
+                    None
+                };
+                config_cmds::dispatch_config(v21_opt.as_ref(), act).await
+            }
+        },
+        Command::Keymap(args) => {
+            let local_only = args.local
+                || matches!(
+                    args.action,
+                    Some(config_cmds::KeymapAction::List { local: true, .. })
+                        | Some(config_cmds::KeymapAction::Check { local: true, .. })
+                        | Some(config_cmds::KeymapAction::Export { local: true, .. })
+                );
+            let v21_opt = if local_only {
+                None
+            } else {
+                let (c, resolved) =
+                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+                Some(v21_rpc::V21Client::new(c, resolved.explicit_server))
+            };
+            config_cmds::dispatch_keymap(v21_opt.as_ref(), args).await
+        }
+        Command::LoginServer(args) => server_cmds::cmd_login_server(args, req_timeout).await,
+        Command::Completion { action } => match action {
+            None => print_help_and_ok(&["completion"]),
+            Some(act) => config_cmds::cmd_completion(Cli::command(), act),
+        },
+        Command::Terminfo { action } => match action {
+            None => print_help_and_ok(&["terminfo"]),
+            Some(act) => config_cmds::dispatch_terminfo(act),
+        },
         Command::Pair { name, ttl, addrs, transport, json } => {
             let ttl_s = match ttl {
                 Some(raw) => Some(exit::parse_duration(&raw)?.as_secs()),

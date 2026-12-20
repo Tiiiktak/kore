@@ -2,8 +2,10 @@
 //!
 //! Spawns system `ssh` with hardened non-interactive flags (`-N -T -o BatchMode=yes
 //! -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3`),
-//! waits until the local ephemeral forward is connectable, proxies all REST/WS traffic
-//! over it, and tears down cleanly when dropped.
+//! auto-discovers the remote user's default Kore UDS socket (`/tmp/kore-v2-$(id -u)/daemon.sock`)
+//! when neither `?socket=` nor `?port=` is specified, supports TLS TCP tunneling
+//! (`https://` + `--fp` pin), waits until the local ephemeral forward is connectable,
+//! proxies all REST/WS traffic over it, and tears down cleanly when dropped.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -19,12 +21,96 @@ use crate::exit::CliExitError;
 
 pub const DEFAULT_REMOTE_DAEMON_PORT: u16 = 8198;
 
+const REMOTE_PROBE_SCRIPT: &str =
+    r#"u=$(id -u); s="/tmp/kore-v2-$u/daemon.sock"; if [ -S "$s" ]; then printf 'unix:%s\n' "$s"; else printf 'tcp:8198\n'; fi"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalForwardBind {
     /// Local short ephemeral Unix domain socket forwarding to a remote Unix socket.
     Unix(PathBuf),
     /// Local ephemeral `127.0.0.1:<port>` TCP listener forwarding to remote `127.0.0.1:<remote_port>`.
     Tcp(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveredRemote {
+    Unix(String),
+    Tcp(u16),
+}
+
+fn default_ssh_bin() -> String {
+    std::env::var("KORE_SSH_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ssh".to_string())
+}
+
+/// Pure, deterministic OpenSSH probe argument builder for remote UDS/TCP auto-discovery.
+pub fn build_ssh_probe_args(spec: &SshEndpoint, timeout: Duration) -> Vec<String> {
+    let connect_secs = timeout.as_secs().clamp(1, 30);
+    let mut args = vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={connect_secs}"),
+    ];
+    if let Some(port) = spec.ssh_port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    if let Some(ref identity) = spec.identity {
+        args.push("-i".to_string());
+        args.push(identity.clone());
+    }
+    args.push("--".to_string());
+    args.push(spec.target_spec());
+    args.push(REMOTE_PROBE_SCRIPT.to_string());
+    args
+}
+
+/// Parse stdout returned by `REMOTE_PROBE_SCRIPT`.
+pub fn parse_remote_probe_output(stdout: &str) -> Option<DiscoveredRemote> {
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(sock) = line.strip_prefix("unix:") {
+            let s = sock.trim();
+            if s.starts_with('/') && s.len() > 1 {
+                return Some(DiscoveredRemote::Unix(s.to_string()));
+            }
+        }
+        if let Some(port_str) = line.strip_prefix("tcp:") {
+            if let Ok(p) = port_str.trim().parse::<u16>() {
+                if p > 0 {
+                    return Some(DiscoveredRemote::Tcp(p));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_remote_daemon_with_bin(
+    ssh_bin: &str,
+    spec: &SshEndpoint,
+    timeout: Duration,
+) -> DiscoveredRemote {
+    let args = build_ssh_probe_args(spec, timeout);
+    let out = Command::new(ssh_bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(output) = out {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(found) = parse_remote_probe_output(&text) {
+                return found;
+            }
+        }
+    }
+    DiscoveredRemote::Tcp(DEFAULT_REMOTE_DAEMON_PORT)
 }
 
 /// Pure, deterministic OpenSSH argument builder for unit testing and execution.
@@ -89,7 +175,18 @@ pub struct SshTunnelGuard {
 
 impl SshTunnelGuard {
     /// Establish an OpenSSH local tunnel for `spec` and wait until ready or `timeout`.
-    pub fn establish(spec: &SshEndpoint, timeout: Duration) -> Result<Self> {
+    pub fn establish(spec: &SshEndpoint, use_tls: bool, timeout: Duration) -> Result<Self> {
+        let ssh_bin = default_ssh_bin();
+        Self::establish_with_bin(&ssh_bin, spec, use_tls, timeout)
+    }
+
+    /// Establish an OpenSSH local tunnel using an explicit `ssh` binary path (used by E2E tests).
+    pub fn establish_with_bin(
+        ssh_bin: &str,
+        spec: &SshEndpoint,
+        use_tls: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
         let uid = {
             #[cfg(unix)]
             {
@@ -107,7 +204,26 @@ impl SshTunnelGuard {
         let tag = &Uuid::new_v4().simple().to_string()[..10];
         let stderr_log = tun_dir.join(format!("ssh-{}-{tag}.err", std::process::id()));
 
-        let (bind, local_base_url, temp_socket) = if spec.remote_socket.is_some() {
+        let effective_tls = use_tls || spec.tls || spec.tls_fingerprint.is_some();
+        let mut effective_spec = spec.clone();
+
+        // Auto-discover remote user's default UDS socket (`/tmp/kore-v2-$(id -u)/daemon.sock`)
+        // when neither `?socket=`, `?port=`, nor TLS TCP mode was explicitly requested.
+        if effective_spec.remote_socket.is_none()
+            && effective_spec.remote_port.is_none()
+            && !effective_tls
+        {
+            match probe_remote_daemon_with_bin(ssh_bin, &effective_spec, timeout.min(Duration::from_secs(5))) {
+                DiscoveredRemote::Unix(sock) => {
+                    effective_spec.remote_socket = Some(sock);
+                }
+                DiscoveredRemote::Tcp(port) => {
+                    effective_spec.remote_port = Some(port);
+                }
+            }
+        }
+
+        let (bind, local_base_url, temp_socket) = if effective_spec.remote_socket.is_some() {
             let sock = tun_dir.join(format!("s-{tag}.sock"));
             let url = format!("unix://{}", sock.display());
             (LocalForwardBind::Unix(sock.clone()), url, Some(sock))
@@ -120,9 +236,10 @@ impl SshTunnelGuard {
                 .map_err(|e| CliExitError::runtime(format!("inspect ephemeral TCP port: {e}")))?
                 .port();
             drop(listener);
+            let scheme = if effective_tls { "https" } else { "http" };
             (
                 LocalForwardBind::Tcp(port),
-                format!("http://127.0.0.1:{port}"),
+                format!("{scheme}://127.0.0.1:{port}"),
                 None,
             )
         };
@@ -134,8 +251,8 @@ impl SshTunnelGuard {
             .open(&stderr_log)
             .map_err(|e| CliExitError::runtime(format!("open SSH stderr log: {e}")))?;
 
-        let args = build_ssh_args(spec, &bind);
-        let child = Command::new("ssh")
+        let args = build_ssh_args(&effective_spec, &bind);
+        let child = Command::new(ssh_bin)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -259,15 +376,134 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("alice@192.0.2.10"));
 
         let KoreEndpointSpec::Ssh(tcp_spec) =
-            KoreEndpointSpec::parse("ssh://studio.local?port=9198").unwrap()
+            KoreEndpointSpec::parse("ssh://studio.local?port=9198&tls=1").unwrap()
         else {
             panic!("expected ssh");
         };
+        assert!(tcp_spec.tls);
         let tcp_args = build_ssh_args(&tcp_spec, &LocalForwardBind::Tcp(41234));
         assert!(!tcp_args.contains(&"StreamLocalBindUnlink=yes".to_string()));
         assert!(tcp_args
             .windows(2)
             .any(|w| w == ["-L", "127.0.0.1:41234:127.0.0.1:9198"]));
         assert_eq!(tcp_args.last().map(String::as_str), Some("studio.local"));
+    }
+
+    #[test]
+    fn parses_remote_probe_output_for_uds_and_tcp() {
+        assert_eq!(
+            parse_remote_probe_output("unix:/tmp/kore-v2-501/daemon.sock\n"),
+            Some(DiscoveredRemote::Unix("/tmp/kore-v2-501/daemon.sock".into()))
+        );
+        assert_eq!(
+            parse_remote_probe_output("tcp:8198\n"),
+            Some(DiscoveredRemote::Tcp(8198))
+        );
+        assert_eq!(parse_remote_probe_output("garbage"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_ssh_e2e_verifies_uds_autodiscovery_and_tls_tcp_forwarding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kore-ssh-e2e-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arg_log = dir.join("ssh_calls.log");
+        let mock_ssh = dir.join("mock_ssh.py");
+
+        // Python mock ssh that:
+        // - on probe (no -N): prints `unix:/tmp/kore-v2-501/daemon.sock`
+        // - on -L local_sock:remote_sock: binds local_sock and accepts connections
+        // - on -L 127.0.0.1:local_port:127.0.0.1:remote_port: binds 127.0.0.1:local_port
+        let py = format!(
+            r#"#!/usr/bin/env python3
+import os, socket, sys, time
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+if "-N" not in args:
+    print("unix:/tmp/kore-v2-501/daemon.sock", flush=True)
+    sys.exit(0)
+idx = args.index("-L")
+spec = args[idx + 1]
+if spec.startswith("127.0.0.1:"):
+    parts = spec.split(":")
+    lport = int(parts[1])
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", lport))
+    s.listen(8)
+    while True:
+        try:
+            conn, _ = s.accept()
+            conn.close()
+        except Exception:
+            break
+else:
+    local_sock = spec.split(":", 1)[0]
+    if os.path.exists(local_sock):
+        os.unlink(local_sock)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(local_sock)
+    s.listen(8)
+    while True:
+        try:
+            conn, _ = s.accept()
+            conn.close()
+        except Exception:
+            break
+"#,
+            log = arg_log.to_string_lossy()
+        );
+        std::fs::write(&mock_ssh, py).unwrap();
+        std::fs::set_permissions(&mock_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Bare `ssh://alice@devbox` auto-discovers remote UDS via probe and forwards UDS.
+        let KoreEndpointSpec::Ssh(auto_spec) = KoreEndpointSpec::parse("ssh://alice@devbox").unwrap() else {
+            panic!("expected ssh");
+        };
+        let guard_uds = SshTunnelGuard::establish_with_bin(
+            mock_ssh.to_str().unwrap(),
+            &auto_spec,
+            false,
+            Duration::from_secs(5),
+        )
+        .expect("UDS auto-discovered ssh tunnel");
+        assert!(
+            guard_uds.local_base_url.starts_with("unix://"),
+            "expected unix:// local base URL, got {}",
+            guard_uds.local_base_url
+        );
+        drop(guard_uds);
+
+        // 2. TLS TCP forwarding (`ssh://alice@devbox?port=8198&tls=1`) produces `https://127.0.0.1:<port>`.
+        let KoreEndpointSpec::Ssh(tls_spec) =
+            KoreEndpointSpec::parse("ssh://alice@devbox?port=8198&tls=1").unwrap()
+        else {
+            panic!("expected ssh");
+        };
+        let guard_tls = SshTunnelGuard::establish_with_bin(
+            mock_ssh.to_str().unwrap(),
+            &tls_spec,
+            true,
+            Duration::from_secs(5),
+        )
+        .expect("TLS TCP ssh tunnel");
+        assert!(
+            guard_tls.local_base_url.starts_with("https://127.0.0.1:"),
+            "expected https:// local base URL for TLS tunnel, got {}",
+            guard_tls.local_base_url
+        );
+        drop(guard_tls);
+
+        let logged = std::fs::read_to_string(&arg_log).unwrap();
+        assert!(logged.contains("/tmp/kore-v2-501/daemon.sock"), "log:\n{logged}");
+        assert!(logged.contains(":127.0.0.1:8198"), "log:\n{logged}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

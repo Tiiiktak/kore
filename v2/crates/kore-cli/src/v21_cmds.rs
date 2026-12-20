@@ -104,7 +104,7 @@ pub enum SessionAction {
     /// Create a new session with one initial terminal window
     New(SessionNewArgs),
     /// List sessions on the server
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls(SessionLsArgs),
     /// Show a session, its attached clients, and its windows
     Inspect {
@@ -194,7 +194,7 @@ pub enum WindowAction {
         command: Vec<String>,
     },
     /// List windows in a session (or across all sessions with -A)
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls {
         /// Use session SESSION
         #[arg(short = 's', long = "session")]
@@ -310,7 +310,7 @@ pub enum BlockAction {
         command: Vec<String>,
     },
     /// List blocks in a session or window
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls {
         /// Use session SESSION
         #[arg(short = 's', long = "session")]
@@ -504,12 +504,18 @@ pub enum BlockAction {
     Move(V21MoveArgs),
     /// Swap two blocks in place (alias of `kore swap`)
     Swap(V21SwapArgs),
-    /// Stream a block's raw data ref (not yet implemented; exits 1)
+    /// Stream block data over `/ws/data` (`rex.data.bytes.v1`)
     Stream {
         /// Target block
         block: String,
-        /// Optional data ref name (e.g. `terminal`)
+        /// Optional data ref name (defaults to `pty`)
         data_ref: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
     },
 }
 
@@ -840,7 +846,7 @@ pub struct EventsArgs {
 #[derive(Subcommand, Debug)]
 pub enum ClientAction {
     /// List connected clients (hides CLI clients in human mode unless --all)
-    #[command(alias = "list")]
+    #[command(visible_alias = "list")]
     Ls {
         /// Filter to clients attached to SESSION
         #[arg(short = 's', long = "session")]
@@ -977,10 +983,19 @@ fn build_terminal_options(
     if !env_map.is_empty() {
         opts.insert("env".into(), Value::Object(env_map));
     }
+    let shell_trimmed = shell.map(str::trim).filter(|s| !s.is_empty());
     if !command.is_empty() {
-        let effective_cmd = match shell.map(str::trim).filter(|s| !s.is_empty()) {
-            Some("none") | None => command.to_vec(),
-            Some(sh) => {
+        let effective_cmd = match shell_trimmed {
+            Some("none") => command.to_vec(),
+            explicit => {
+                let sh = explicit
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        std::env::var("SHELL")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| "/bin/sh".to_string());
                 let mut joined = String::new();
                 for (i, arg) in command.iter().enumerate() {
                     if i > 0 {
@@ -988,7 +1003,7 @@ fn build_terminal_options(
                     }
                     joined.push_str(&shell_quote(arg));
                 }
-                let mut v = vec![sh.to_string(), "-l".to_string()];
+                let mut v = vec![sh, "-l".to_string()];
                 if interactive {
                     v.push("-i".to_string());
                 }
@@ -998,6 +1013,12 @@ fn build_terminal_options(
             }
         };
         opts.insert("command".into(), json!(effective_cmd));
+    } else if let Some(sh) = shell_trimmed.filter(|s| *s != "none") {
+        let mut v = vec![sh.to_string(), "-l".to_string()];
+        if interactive {
+            v.push("-i".to_string());
+        }
+        opts.insert("command".into(), json!(v));
     }
     if opts.is_empty() {
         Ok(None)
@@ -1299,7 +1320,7 @@ pub async fn cmd_session_kill(v21: &V21Client, sessions: &[String]) -> Result<()
                         "session.destroy",
                         &SessionDestroyRequest {
                             session_id: sid,
-                            undoable: None,
+                            undoable: Some(false),
                         },
                     )
                     .await?;
@@ -2495,11 +2516,106 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             cmd_swap(v21, args).await?;
             Ok(None)
         }
-        BlockAction::Stream { .. } => Err(CliExitError::runtime(
-            "command \"kore block stream\" is not implemented",
-        )
-        .into()),
+        BlockAction::Stream {
+            block,
+            data_ref,
+            session,
+            window,
+        } => {
+            cmd_block_stream(
+                v21,
+                &block,
+                data_ref.as_deref(),
+                session.as_deref(),
+                window.as_deref(),
+            )
+            .await?;
+            Ok(None)
+        }
     }
+}
+
+async fn cmd_block_stream(
+    v21: &V21Client,
+    block: &str,
+    data_ref: Option<&str>,
+    session: Option<&str>,
+    window: Option<&str>,
+) -> Result<()> {
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    let bt = v21.resolve_block(session, window, Some(block)).await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let ref_id = data_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pty");
+
+    let mut ctrl = v21.ws_connect().await?;
+    let _: SessionAttachResponse = ctrl
+        .request(
+            "session.attach",
+            &SessionRequest {
+                session_id: sid.clone(),
+            },
+        )
+        .await?;
+    let connect_resp: Value = ctrl
+        .request(
+            "data.connect",
+            &json!({
+                "session_id": sid,
+                "block_id": bid,
+                "data_ref_id": ref_id,
+                "subprotocol": "rex.data.bytes.v1",
+            }),
+        )
+        .await?;
+    let ticket = connect_resp["ticket"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CliExitError::runtime("data.connect response missing ticket"))?;
+
+    let (_sink, mut stream) =
+        crate::ws::connect_data_ws(v21.raw_client(), ticket, Some("rex.data.bytes.v1")).await?;
+    let mut stdout = io::stdout();
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(CliExitError::interrupted("interrupted").into());
+            }
+            next = stream.next() => {
+                match next {
+                    Some(Ok(WsMsg::Binary(bin))) => {
+                        if !bin.is_empty() {
+                            stdout.write_all(&bin)?;
+                            stdout.flush()?;
+                        }
+                    }
+                    Some(Ok(WsMsg::Text(txt))) => {
+                        if !txt.is_empty() {
+                            stdout.write_all(txt.as_bytes())?;
+                            stdout.flush()?;
+                        }
+                    }
+                    Some(Ok(WsMsg::Close(_))) | None => {
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        return Err(CliExitError::unreachable(format!("data stream error: {e}")).into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_float_bounds(
@@ -2572,82 +2688,116 @@ pub async fn cmd_run(v21: &V21Client, args: RunArgs) -> Result<WaitResult> {
         host: args.node.clone(),
     };
 
-    let created_block_id = if let Some((direction, side, ratio)) = split_params {
-        let anchor = v21
-            .resolve_block(
-                args.session.as_deref(),
-                args.window.as_deref(),
-                args.block.as_deref(),
-            )
-            .await?;
-        let sid = anchor
-            .session_id
-            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
-        let aid = anchor
-            .block_id
-            .ok_or_else(|| CliExitError::not_found("block target not found"))?;
-        let req = NewSplitRequest {
-            session_id: sid,
-            anchor_id: Some(AnyId(aid.0)),
-            direction,
-            side,
-            layout: LayoutSpec::Block(block_spec),
-            ratio: Some(ratio),
-            focus: Some(args.focus),
-            idempotency_key: Some(new_idempotency_key()),
-            window_id: None,
-        };
-        let resp: NewSplitResponse = v21.call("session.new_split", &req).await?;
-        let bid = resp
-            .block_ids
-            .first()
-            .map(|b| b.0.clone())
-            .unwrap_or_default();
-        if args.json {
-            print_json_pretty(&serde_json::to_value(&resp)?)?;
+    let (created_sid, created_block_id, mut wait_conn) =
+        if let Some((direction, side, ratio)) = split_params {
+            let anchor = v21
+                .resolve_block(
+                    args.session.as_deref(),
+                    args.window.as_deref(),
+                    args.block.as_deref(),
+                )
+                .await?;
+            let sid = anchor
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let aid = anchor
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let mut ws_conn = if args.wait {
+                let mut conn = v21.ws_connect().await?;
+                let _: SessionAttachResponse = conn
+                    .request(
+                        "session.attach",
+                        &SessionRequest {
+                            session_id: sid.clone(),
+                        },
+                    )
+                    .await?;
+                Some(conn)
+            } else {
+                None
+            };
+            let req = NewSplitRequest {
+                session_id: sid.clone(),
+                anchor_id: Some(AnyId(aid.0)),
+                direction,
+                side,
+                layout: LayoutSpec::Block(block_spec),
+                ratio: Some(ratio),
+                focus: Some(args.focus),
+                idempotency_key: Some(new_idempotency_key()),
+                window_id: None,
+            };
+            let resp: NewSplitResponse = if let Some(ref mut conn) = ws_conn {
+                conn.request("session.new_split", &req).await?
+            } else {
+                v21.call("session.new_split", &req).await?
+            };
+            let bid = resp
+                .block_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| CliExitError::runtime("session.new_split returned no block_id"))?;
+            if args.json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            } else {
+                println!("{bid}");
+            }
+            let _ = io::stdout().flush();
+            (sid, bid, ws_conn)
         } else {
-            println!("{bid}");
-        }
-        let _ = io::stdout().flush();
-        bid
-    } else {
-        let st = v21.resolve_session(args.session.as_deref()).await?;
-        let sid = st
-            .session_id
-            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
-        let req = NewWindowRequest {
-            session_id: sid,
-            focus: Some(args.focus),
-            idempotency_key: Some(new_idempotency_key()),
-            layout: Some(LayoutSpec::Block(block_spec)),
-            window_label: None,
+            let st = v21.resolve_session(args.session.as_deref()).await?;
+            let sid = st
+                .session_id
+                .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+            let mut ws_conn = if args.wait {
+                let mut conn = v21.ws_connect().await?;
+                let _: SessionAttachResponse = conn
+                    .request(
+                        "session.attach",
+                        &SessionRequest {
+                            session_id: sid.clone(),
+                        },
+                    )
+                    .await?;
+                Some(conn)
+            } else {
+                None
+            };
+            let req = NewWindowRequest {
+                session_id: sid.clone(),
+                focus: Some(args.focus),
+                idempotency_key: Some(new_idempotency_key()),
+                layout: Some(LayoutSpec::Block(block_spec)),
+                window_label: None,
+            };
+            let resp: NewWindowResponse = if let Some(ref mut conn) = ws_conn {
+                conn.request("session.new_window", &req).await?
+            } else {
+                v21.call("session.new_window", &req).await?
+            };
+            let bid = resp
+                .block_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| CliExitError::runtime("session.new_window returned no block_id"))?;
+            if args.json {
+                print_json_pretty(&serde_json::to_value(&resp)?)?;
+            } else {
+                println!("{bid}");
+            }
+            let _ = io::stdout().flush();
+            (sid, bid, ws_conn)
         };
-        let resp: NewWindowResponse = v21.call("session.new_window", &req).await?;
-        let bid = resp
-            .block_ids
-            .first()
-            .map(|b| b.0.clone())
-            .unwrap_or_default();
-        if args.json {
-            print_json_pretty(&serde_json::to_value(&resp)?)?;
-        } else {
-            println!("{bid}");
-        }
-        let _ = io::stdout().flush();
-        bid
-    };
 
     if !args.wait {
         return Ok(WaitResult::from_raw(Some(0)));
     }
-    crate::ws::wait_block(
-        v21.raw_client(),
-        &created_block_id,
-        args.node.as_deref(),
-        None,
-        false,
-    )
-    .await
+    if let Some(ref mut conn) = wait_conn {
+        crate::ws::wait_block_on_conn(conn, v21, &created_sid, &created_block_id, None).await
+    } else {
+        crate::ws::wait_block_v21(v21, &created_sid, &created_block_id, None).await
+    }
 }
 
 pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult> {
@@ -2678,8 +2828,23 @@ pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult
         .block_id
         .ok_or_else(|| CliExitError::not_found("block target not found"))?;
 
+    let mut ws_conn = if args.wait {
+        let mut conn = v21.ws_connect().await?;
+        let _: SessionAttachResponse = conn
+            .request(
+                "session.attach",
+                &SessionRequest {
+                    session_id: sid.clone(),
+                },
+            )
+            .await?;
+        Some(conn)
+    } else {
+        None
+    };
+
     let req = NewSplitRequest {
-        session_id: sid,
+        session_id: sid.clone(),
         anchor_id: Some(AnyId(aid.0)),
         direction,
         side,
@@ -2694,12 +2859,16 @@ pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult
         idempotency_key: Some(new_idempotency_key()),
         window_id: None,
     };
-    let resp: NewSplitResponse = v21.call("session.new_split", &req).await?;
+    let resp: NewSplitResponse = if let Some(ref mut conn) = ws_conn {
+        conn.request("session.new_split", &req).await?
+    } else {
+        v21.call("session.new_split", &req).await?
+    };
     let bid = resp
         .block_ids
         .first()
-        .map(|b| b.0.clone())
-        .unwrap_or_default();
+        .cloned()
+        .ok_or_else(|| CliExitError::runtime("session.new_split returned no block_id"))?;
     if args.json {
         print_json_pretty(&serde_json::to_value(&resp)?)?;
     } else {
@@ -2710,14 +2879,11 @@ pub async fn cmd_split(v21: &V21Client, args: V21SplitArgs) -> Result<WaitResult
     if !args.wait {
         return Ok(WaitResult::from_raw(Some(0)));
     }
-    crate::ws::wait_block(
-        v21.raw_client(),
-        &bid,
-        args.node.as_deref(),
-        None,
-        false,
-    )
-    .await
+    if let Some(ref mut conn) = ws_conn {
+        crate::ws::wait_block_on_conn(conn, v21, &sid, &bid, None).await
+    } else {
+        crate::ws::wait_block_v21(v21, &sid, &bid, None).await
+    }
 }
 
 pub async fn cmd_focus(v21: &V21Client, args: V21FocusArgs) -> Result<()> {
@@ -3605,14 +3771,10 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
         .await?;
 
     if let Some(bid) = resolved.block_id {
-        let outcome = crate::ws::wait_block(
-            v21.raw_client(),
-            bid.as_str(),
-            args.node.as_deref(),
-            wait_dur,
-            false,
-        )
-        .await?;
+        let sid = resolved
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        let outcome = crate::ws::wait_block_v21(v21, &sid, &bid, wait_dur).await?;
         if args.json {
             if outcome.exit_code == 0 {
                 println!("{}", serde_json::to_string(&json!({ "exit_code": 0 }))?);
@@ -4111,22 +4273,58 @@ fn parse_do_kv_args(base: Option<Value>, kvs: &[String]) -> Result<Option<Value>
     }
 }
 
+async fn resolve_do_scope(
+    v21: &V21Client,
+    sess_q: Option<&str>,
+    blk_q: Option<&str>,
+) -> Result<(Option<SessionId>, Option<BlockId>)> {
+    if blk_q.is_some() {
+        let bt = v21.resolve_block(sess_q, None, blk_q).await?;
+        Ok((bt.session_id, bt.block_id))
+    } else if sess_q.is_some() {
+        let st = v21.resolve_session(sess_q).await?;
+        Ok((st.session_id, None))
+    } else {
+        Ok((None, None))
+    }
+}
+
 pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
     let base_args = match args.args_json.as_deref() {
         Some(raw) => Some(read_json_arg(raw)?),
         None => None,
     };
-    if let Some(ref wf) = args.wait_for {
-        let _ = crate::exit::parse_duration(wf)?;
-    }
+    let wait_for_dur = match args.wait_for.as_deref() {
+        Some(wf) => Some(crate::exit::parse_duration(wf)?),
+        None => None,
+    };
+    let timeout_ms: Option<u64> = wait_for_dur.map(|d| d.as_millis().min(u64::MAX as u128) as u64);
+    let origin_str = match args.origin {
+        DoOrigin::Key => "key",
+        DoOrigin::Palette => "palette",
+        DoOrigin::Api => "api",
+        DoOrigin::Cli => "cli",
+    };
 
-    // Eval mode (`-e CODE`)
+    // Eval mode (`-e CODE`) -> WS v2.1 `client.action`
     if let Some(code) = args.eval {
-        let _merged = parse_do_kv_args(base_args, &args.positional)?;
-        let payload = json!({ "code": code, "action": args.action });
-        let _ = v21
-            .call_raw("client.action", Some(&payload), CliCommand::Api)
-            .await?;
+        let merged = parse_do_kv_args(base_args, &args.positional)?;
+        let (sid, bid) =
+            resolve_do_scope(v21, args.session.as_deref(), args.block.as_deref()).await?;
+        let mut payload = json!({
+            "code": code,
+            "action": args.action,
+            "args": merged,
+            "origin": origin_str,
+        });
+        if let Some(s) = sid {
+            payload["session_id"] = json!(s);
+        }
+        if let Some(b) = bid {
+            payload["block_id"] = json!(b);
+        }
+        let resp = call_ws_client_action(v21, &payload, wait_for_dur).await?;
+        print_do_result(&resp, args.json)?;
         return Ok(());
     }
 
@@ -4137,14 +4335,8 @@ pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
     }
     let target_name = &args.positional[0];
     let merged_args = parse_do_kv_args(base_args, &args.positional[1..])?;
-    let origin_str = match args.origin {
-        DoOrigin::Key => "key",
-        DoOrigin::Palette => "palette",
-        DoOrigin::Api => "api",
-        DoOrigin::Cli => "cli",
-    };
 
-    // Script from stdin (`-`) or existing local file path -> delegate to `client.action`
+    // Script from stdin (`-`) or existing local file path -> WS v2.1 `client.action`
     if target_name == "-" || std::path::Path::new(target_name).is_file() {
         let script = if target_name == "-" {
             let mut buf = String::new();
@@ -4156,20 +4348,22 @@ pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
             std::fs::read_to_string(target_name)
                 .map_err(|e| CliExitError::runtime(format!("read script {target_name}: {e}")))?
         };
-        let payload = json!({
+        let (sid, bid) =
+            resolve_do_scope(v21, args.session.as_deref(), args.block.as_deref()).await?;
+        let mut payload = json!({
             "script": script,
             "action": args.action,
             "args": merged_args,
             "origin": origin_str,
         });
-        let resp = v21
-            .call_raw("client.action", Some(&payload), CliCommand::Api)
-            .await?;
-        if args.json {
-            print_json_pretty(&resp)?;
-        } else {
-            println!("{}", serde_json::to_string(&resp)?);
+        if let Some(s) = sid {
+            payload["session_id"] = json!(s);
         }
+        if let Some(b) = bid {
+            payload["block_id"] = json!(b);
+        }
+        let resp = call_ws_client_action(v21, &payload, wait_for_dur).await?;
+        print_do_result(&resp, args.json)?;
         return Ok(());
     }
 
@@ -4193,13 +4387,14 @@ pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
                 args: merged_args,
                 client_seq: None,
             };
-            let resp = v21
-                .call_raw(
-                    "block.method",
-                    Some(&serde_json::to_value(&req)?),
-                    CliCommand::BlockCall,
-                )
-                .await?;
+            let req_val = serde_json::to_value(&req)?;
+            let fut = v21.call_raw("block.method", Some(&req_val), CliCommand::BlockCall);
+            let resp = match wait_for_dur {
+                Some(d) => tokio::time::timeout(d, fut)
+                    .await
+                    .map_err(|_| CliExitError::runtime(format!("timed out after {d:?}")))??,
+                None => fut.await?,
+            };
             if args.json {
                 print_json_pretty(&resp)?;
             } else {
@@ -4209,37 +4404,30 @@ pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
         }
     }
 
-    // Dotted client action (`pane.split`, `session.select`, ...) -> `client.perform`
+    // Dotted client action (`pane.split`, `session.select`, ...) -> WS v2.1 `client.perform`
     if target_name.contains('.') {
         let ct = v21.resolve_client(None).await?;
         let cid = ct
             .client_id
             .ok_or_else(|| CliExitError::not_found("client target not found"))?;
-        let (sid, bid) = if args.block.is_some() {
-            let bt = v21
-                .resolve_block(args.session.as_deref(), None, args.block.as_deref())
-                .await?;
-            (bt.session_id, bt.block_id)
-        } else if args.session.is_some() {
-            let st = v21.resolve_session(args.session.as_deref()).await?;
-            (st.session_id, None)
-        } else {
-            (None, None)
+        let (sid, bid) =
+            resolve_do_scope(v21, args.session.as_deref(), args.block.as_deref()).await?;
+        let req = ClientPerformRequest {
+            client_id: cid,
+            action: target_name.clone(),
+            args: merged_args,
+            origin: Some(origin_str.into()),
+            session_id: sid,
+            block_id: bid,
+            timeout_ms,
         };
-        let resp: ClientPerformResponse = v21
-            .call(
-                "client.perform",
-                &ClientPerformRequest {
-                    client_id: cid,
-                    action: target_name.clone(),
-                    args: merged_args,
-                    origin: Some(origin_str.into()),
-                    session_id: sid,
-                    block_id: bid,
-                    timeout_ms: None,
-                },
-            )
-            .await?;
+        let mut conn = v21.ws_connect().await?;
+        let resp: ClientPerformResponse = match wait_for_dur {
+            Some(d) => tokio::time::timeout(d, conn.request("client.perform", &req))
+                .await
+                .map_err(|_| CliExitError::runtime(format!("timed out after {d:?}")))??,
+            None => conn.request("client.perform", &req).await?,
+        };
         match resp.result {
             Some(val) => {
                 if args.json {
@@ -4257,19 +4445,46 @@ pub async fn cmd_do(v21: &V21Client, args: DoArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Named server/config action -> `client.action`
-    let payload = json!({
+    // Named server/config action -> WS v2.1 `client.action`
+    let (sid, bid) =
+        resolve_do_scope(v21, args.session.as_deref(), args.block.as_deref()).await?;
+    let mut payload = json!({
         "action": target_name,
         "args": merged_args,
         "origin": origin_str,
     });
-    let resp = v21
-        .call_raw("client.action", Some(&payload), CliCommand::Api)
-        .await?;
-    if args.json {
-        print_json_pretty(&resp)?;
-    } else {
-        println!("{}", serde_json::to_string(&resp)?);
+    if let Some(s) = sid {
+        payload["session_id"] = json!(s);
+    }
+    if let Some(b) = bid {
+        payload["block_id"] = json!(b);
+    }
+    let resp = call_ws_client_action(v21, &payload, wait_for_dur).await?;
+    print_do_result(&resp, args.json)?;
+    Ok(())
+}
+
+async fn call_ws_client_action(
+    v21: &V21Client,
+    payload: &Value,
+    timeout: Option<Duration>,
+) -> Result<Value> {
+    let mut conn = v21.ws_connect().await?;
+    let fut = conn.request::<Value, Value>("client.action", payload);
+    match timeout {
+        Some(d) => tokio::time::timeout(d, fut)
+            .await
+            .map_err(|_| CliExitError::runtime(format!("timed out after {d:?}")))?,
+        None => fut.await,
+    }
+}
+
+fn print_do_result(resp: &Value, json_out: bool) -> Result<()> {
+    let out = resp.get("result").unwrap_or(resp);
+    if json_out {
+        print_json_pretty(out)?;
+    } else if !out.is_null() {
+        println!("{}", serde_json::to_string(out)?);
     }
     Ok(())
 }
