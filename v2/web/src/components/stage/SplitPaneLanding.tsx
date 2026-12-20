@@ -136,9 +136,8 @@ export function SplitPaneLanding({
 
               <button
                 type="button"
-                onClick={() => defaultNodeIp && appStore.openFiles(defaultNodeIp, defaultCwd)}
-                disabled={!defaultNodeIp}
-                className="bg-card hover:bg-accent/70 border-border/65 dark:border-white/[0.08] flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors disabled:opacity-60"
+                onClick={() => appStore.openFiles(defaultNodeIp, defaultCwd)}
+                className="bg-card hover:bg-accent/70 border-border/65 dark:border-white/[0.08] flex items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors cursor-pointer"
               >
                 <span className="bg-brand-bg text-brand flex size-8 shrink-0 items-center justify-center rounded-full">
                   <FolderOpen className="size-4" />

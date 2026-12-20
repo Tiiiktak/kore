@@ -281,7 +281,7 @@ function WorkbenchApp() {
     [sessions, state.activities],
   )
   const doneSomewhere = useMemo(() => sessions.some((s) => s.state === 'done'), [sessions])
-  const health = wsHealthMeta(state.wsState, state.rttMs, state.roster?.version)
+  const health = wsHealthMeta(state.wsState, state.rttMs, state.model.serverStatus?.version || state.roster?.version)
 
   if (!state.ready) {
     return (

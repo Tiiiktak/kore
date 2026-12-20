@@ -462,7 +462,7 @@ export function CommandPalette({
         subtitle: activeNodeIp ? `${appStore.nodeLabel(activeNodeIp)} · ${shortCwd(activeCwd)}` : undefined,
         keywords: 'files fs 文件',
         icon: <FolderOpen className="size-4 text-muted-foreground" />,
-        run: after(() => activeNodeIp && appStore.openFiles(activeNodeIp, activeCwd)),
+        run: after(() => appStore.openFiles(activeNodeIp, activeCwd)),
       },
       ...(onOpenPair
         ? [

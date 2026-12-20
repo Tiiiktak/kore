@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ChevronRight, Folder, LayoutGrid, Loader2, Plus, RefreshCw, Search, Server, Terminal, TerminalSquare, X,
 } from 'lucide-react'
@@ -6,10 +6,10 @@ import { BrandMark } from '@/components/icons/BrandMark'
 import { ProgramIcon } from '@/components/icons/ProgramIcon'
 import { StatusDot, isSignalState } from '@/components/icons/StatusDot'
 import { appStore, useAppStore } from '@/core/store'
-import type { ActivityRecord, HostNode, SessionBlock, SessionState } from '@/core/types'
+import type { ActivityRecord, HostNode, NodeMetrics, SessionBlock, SessionState } from '@/core/types'
 import { basenamePath, cn } from '@/core/utils'
 import {
-  GroupHeader, OverviewSessionCard, ST_TILES, STATE_LABEL, activityStateToSession,
+  GroupHeader, HostTelemetryCard, OverviewSessionCard, ST_TILES, STATE_LABEL, activityStateToSession,
   fmtRelativeAge, nodeColor, stateRank, toVisualState, type StFilter,
 } from '@/views/OverviewCards'
 
@@ -20,7 +20,7 @@ export function OverviewView({
   mobile?: boolean
   onSwitchToProjects?: () => void
 } = {}) {
-  const { roster, sysinfo, activities } = useAppStore()
+  const { roster, sysinfo, activities, model, v21Ready } = useAppStore()
   const [refreshing, setRefreshing] = useState(false)
   const [spawning, setSpawning] = useState(false)
   const [nodeFilter, setNodeFilter] = useState('')
@@ -30,18 +30,57 @@ export function OverviewView({
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
-    void appStore.refreshSysinfo()
-    const timer = window.setInterval(() => void appStore.refreshSysinfo(), 10_000)
+    void appStore.refreshSysinfo().catch(() => undefined)
+    const timer = window.setInterval(() => void appStore.refreshSysinfo().catch(() => undefined), 10_000)
     return () => window.clearInterval(timer)
   }, [])
 
-  const nodes = useMemo(() => roster?.nodes ?? [], [roster])
+  const nodes = useMemo<HostNode[]>(() => {
+    if (roster?.nodes && roster.nodes.length > 0) return roster.nodes
+    if (!v21Ready && !model.serverStatus) return []
+    const selfIp = Object.keys(sysinfo)[0] || model.serverStatus?.host_id || 'local'
+    const out: HostNode[] = [{ node_ip: selfIp, self: true }]
+    for (const h of model.hosts) {
+      const id = h.node_id || h.host_id || h.id
+      if (id && id !== selfIp) {
+        out.push({ node_ip: id, self: false, hostname: h.label || undefined })
+      }
+    }
+    return out
+  }, [roster?.nodes, v21Ready, model.serverStatus, model.hosts, sysinfo])
+
   const nodeMap = useMemo(() => {
     const m = new Map<string, HostNode>()
     for (const n of nodes) m.set(n.node_ip, n)
     return m
   }, [nodes])
-  const unreachable = useMemo(() => new Set(roster?.unreachable_nodes ?? []), [roster])
+
+  const unreachable = useMemo(() => {
+    const set = new Set(roster?.unreachable_nodes ?? [])
+    for (const h of model.hosts) {
+      const online =
+        (h.node_id && h.node_id in model.hostReachability
+          ? model.hostReachability[h.node_id]
+          : h.online) !== false
+      if (!online) {
+        if (h.node_id) set.add(h.node_id)
+        if (h.host_id) set.add(h.host_id)
+      }
+    }
+    return set
+  }, [roster?.unreachable_nodes, model.hosts, model.hostReachability])
+
+  const metricsForNode = useCallback(
+    (ip: string, isSelf?: boolean): NodeMetrics | undefined => {
+      if (sysinfo[ip]) return sysinfo[ip]
+      if (isSelf) {
+        const vals = Object.values(sysinfo)
+        if (vals.length === 1) return vals[0]
+      }
+      return undefined
+    },
+    [sysinfo],
+  )
 
   const activityBySession = useMemo(() => {
     const m = new Map<string, ActivityRecord>()
@@ -53,14 +92,57 @@ export function OverviewView({
     return m
   }, [activities])
 
-  const allSessions = useMemo(() => (roster?.sessions ?? []).filter((s) => !s.ephemeral), [roster])
+  const allSessions = useMemo<SessionBlock[]>(() => {
+    const rosterSessions = (roster?.sessions ?? []).filter((s) => !s.ephemeral)
+    if (rosterSessions.length > 0) return rosterSessions
+    if (!v21Ready) return []
+    const selfIp = nodes.find((n) => n.self)?.node_ip || nodes[0]?.node_ip || ''
+    const projected: SessionBlock[] = []
+    const seen = new Set<string>()
+    for (const view of Object.values(model.views)) {
+      for (const win of view.windows) {
+        for (const layer of win.layers) {
+          for (const b of layer.blocks) {
+            if (seen.has(b.block_id)) continue
+            seen.add(b.block_id)
+            const meta = model.blockMeta[b.block_id]
+            const mappedState = activityStateToSession(meta?.activityState) ?? 'idle'
+            projected.push({
+              name: b.block_id,
+              node_ip: b.node_id || selfIp,
+              entity_id: b.block_id,
+              state: mappedState,
+              writable: b.reachable !== false,
+              cwd: meta?.pwd || '~',
+              live_cwd: meta?.pwd || '~',
+              title: meta?.title || b.label || win.label || view.label,
+              provider: meta?.primaryStatus?.effective_app || meta?.primaryStatus?.app || 'shell',
+            })
+          }
+        }
+      }
+    }
+    return projected
+  }, [roster?.sessions, v21Ready, model.views, model.blockMeta, nodes])
 
-  const resolvedState = (s: SessionBlock): SessionState => {
-    const rec = activityBySession.get(`${s.node_ip}/${s.name}`)
-    const live = activityStateToSession(rec?.state)
-    if (!live) return s.state
-    return stateRank(live) < stateRank(s.state) ? live : s.state
-  }
+  const resolvedState = useCallback(
+    (s: SessionBlock): SessionState => {
+      const raw = (s.state as string) === 'dead' ? 'exited' : s.state
+      const meta = s.entity_id ? model.blockMeta[s.entity_id] : undefined
+      const v21Live = activityStateToSession(meta?.activityState)
+      if (v21Live) {
+        return stateRank(v21Live) < stateRank(raw) ? v21Live : raw
+      }
+      if (meta?.lastExit && meta.lastExit.exit_code !== 0) {
+        return 'exited'
+      }
+      const rec = activityBySession.get(`${s.node_ip}/${s.name}`)
+      const live = activityStateToSession(rec?.state)
+      if (!live) return raw
+      return stateRank(live) < stateRank(raw) ? live : raw
+    },
+    [model.blockMeta, activityBySession],
+  )
 
   const countByNode = useMemo(() => {
     const m: Record<string, number> = {}
@@ -75,11 +157,17 @@ export function OverviewView({
       m[st] = (m[st] || 0) + 1
     }
     return m
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allSessions, activityBySession])
+  }, [allSessions, resolvedState])
 
   const sortedNodes = useMemo(
-    () => [...nodes].sort((a, b) => (a.self !== b.self ? (a.self ? -1 : 1) : appStore.nodeLabel(a.node_ip).localeCompare(appStore.nodeLabel(b.node_ip)))),
+    () =>
+      [...nodes].sort((a, b) =>
+        a.self !== b.self
+          ? a.self
+            ? -1
+            : 1
+          : appStore.nodeLabel(a.node_ip).localeCompare(appStore.nodeLabel(b.node_ip)),
+      ),
     [nodes],
   )
 
@@ -96,7 +184,8 @@ export function OverviewView({
         if (nodeFilter && s.node_ip !== nodeFilter) return false
         if (stFilter && resolvedState(s) !== stFilter) return false
         if (q) {
-          const hay = `${appStore.sessionTitle(s)} ${s.name} ${s.live_cwd || s.cwd || ''} ${s.provider || ''} ${s.first_prompt || ''} ${appStore.nodeLabel(s.node_ip)}`.toLowerCase()
+          const meta = s.entity_id ? model.blockMeta[s.entity_id] : undefined
+          const hay = `${meta?.title || appStore.sessionTitle(s)} ${s.name} ${meta?.pwd || s.live_cwd || s.cwd || ''} ${s.provider || ''} ${s.first_prompt || ''} ${appStore.nodeLabel(s.node_ip)}`.toLowerCase()
           if (!hay.includes(q)) return false
         }
         return true
@@ -106,8 +195,7 @@ export function OverviewView({
         const nb = nodeRank.get(b.node_ip) ?? 999
         return na !== nb ? na - nb : stateRank(resolvedState(a)) - stateRank(resolvedState(b))
       })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [allSessions, nodeFilter, stFilter, mobile, mobileQuery, nodeRank, activityBySession])
+  }, [allSessions, nodeFilter, stFilter, mobile, mobileQuery, nodeRank, resolvedState, model.blockMeta])
 
   const groups = useMemo(() => {
     const out: Array<{ ip: string; rows: SessionBlock[] }> = []
@@ -121,16 +209,17 @@ export function OverviewView({
 
   const hasFilters = Boolean(nodeFilter || stFilter)
   const clearFilters = () => { setNodeFilter(''); setStFilter(''); setMobileQuery('') }
+  const daemonVersion = model.serverStatus?.version || roster?.version || '2.1.0'
 
   async function handleRefresh() {
     setRefreshing(true)
-    try { await Promise.all([appStore.refreshRoster(), appStore.refreshSysinfo()]) } finally { setRefreshing(false) }
+    try { await appStore.syncNow() } finally { setRefreshing(false) }
   }
 
   async function handleNewTerminal(targetIp?: string) {
     setSpawning(true)
     try {
-      await appStore.launchTerminal({ node_ip: targetIp || nodeFilter || undefined, asNewWorkspace: true })
+      await appStore.launchTerminal({ node_ip: targetIp || nodeFilter || undefined })
       appStore.setMainView('workspace')
       appStore.setMobileTab('stage')
     } finally { setSpawning(false) }
@@ -190,6 +279,30 @@ export function OverviewView({
         )}
 
         <div className="scrollbar-sleek safe-bottom min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-8">
+          {sortedNodes.length > 0 && (
+            <div className="mb-3 flex flex-col gap-2">
+              {sortedNodes.map((n) => (
+                <HostTelemetryCard
+                  key={n.node_ip}
+                  node={n}
+                  color={nodeColor(n.node_ip, n.self)}
+                  metrics={metricsForNode(n.node_ip, n.self)}
+                  sessionCount={countByNode[n.node_ip] || 0}
+                  online={!unreachable.has(n.node_ip)}
+                  active={nodeFilter === n.node_ip}
+                  version={daemonVersion}
+                  onSelect={() => setNodeFilter(nodeFilter === n.node_ip ? '' : n.node_ip)}
+                  onNewTerm={() => void handleNewTerminal(n.node_ip)}
+                  onBrowseFiles={() => {
+                    appStore.openFiles(n.node_ip, '~')
+                    appStore.setMainView('workspace')
+                    appStore.setMobileTab('stage')
+                  }}
+                />
+              ))}
+            </div>
+          )}
+
           <div className="mb-3 flex items-center gap-1.5 overflow-x-auto [scrollbar-width:none]">
             <button type="button" onClick={() => setStFilter('')} className={cn('shrink-0 rounded-full px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer', !stFilter ? 'bg-primary text-primary-foreground' : 'bg-muted/70 text-muted-foreground')}>
               全部 {allSessions.length}
@@ -239,9 +352,10 @@ export function OverviewView({
                           const st = resolvedState(s)
                           const visualSt = toVisualState(st)
                           const rec = activityBySession.get(key)
-                          const title = appStore.sessionTitle(s)
-                          const prog = rec?.app || s.detected_provider || s.provider || s.fg_process || 'shell'
-                          const cwdBase = basenamePath(s.live_cwd || s.cwd || '~')
+                          const meta = s.entity_id ? model.blockMeta[s.entity_id] : undefined
+                          const title = meta?.title?.trim() || appStore.sessionTitle(s)
+                          const prog = meta?.primaryStatus?.effective_app || meta?.primaryStatus?.app || rec?.app || s.detected_provider || s.provider || s.fg_process || 'shell'
+                          const cwdBase = basenamePath(meta?.pwd || s.live_cwd || s.cwd || '~')
                           const age = fmtRelativeAge(s.state_since)
                           return (
                             <button key={key} type="button" onClick={() => jumpSession(s)} className="-mx-2 flex items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition-colors active:bg-accent cursor-pointer">
@@ -345,7 +459,7 @@ export function OverviewView({
               onClick={() => void handleRefresh()}
               disabled={refreshing}
               aria-label="刷新"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/75 bg-card/80 px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border/75 bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} /><span>刷新</span>
             </button>
@@ -361,7 +475,32 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="rounded-2xl border border-border/70 bg-card/80 p-3.5">
+        {/* Live Host Telemetry Cards (CPU / RAM / Disk + Friendly Host Names) */}
+        {sortedNodes.length > 0 && (
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-2.5">
+            {sortedNodes.map((n) => (
+              <HostTelemetryCard
+                key={n.node_ip}
+                node={n}
+                color={nodeColor(n.node_ip, n.self)}
+                metrics={metricsForNode(n.node_ip, n.self)}
+                sessionCount={countByNode[n.node_ip] || 0}
+                online={!unreachable.has(n.node_ip)}
+                active={nodeFilter === n.node_ip}
+                version={daemonVersion}
+                onSelect={() => setNodeFilter(nodeFilter === n.node_ip ? '' : n.node_ip)}
+                onNewTerm={() => void handleNewTerminal(n.node_ip)}
+                onBrowseFiles={() => {
+                  appStore.openFiles(n.node_ip, '~')
+                  appStore.setMainView('workspace')
+                  appStore.setMobileTab('stage')
+                }}
+              />
+            ))}
+          </div>
+        )}
+
+        <div className="rounded-2xl border border-border/70 bg-card/85 p-3.5">
           <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5">
             {groups.map((g) => {
               const node = nodeMap.get(g.ip)
@@ -371,7 +510,7 @@ export function OverviewView({
                   <GroupHeader
                     node={node ?? { node_ip: g.ip }}
                     color={nodeColor(g.ip, node?.self)}
-                    metrics={sysinfo[g.ip]}
+                    metrics={metricsForNode(g.ip, node?.self)}
                     count={g.rows.length}
                     online={online}
                     onNewTerm={() => void handleNewTerminal(g.ip)}
@@ -387,6 +526,7 @@ export function OverviewView({
                       s={s}
                       st={resolvedState(s)}
                       activity={activityBySession.get(`${s.node_ip}/${s.name}`)}
+                      blockMeta={s.entity_id ? model.blockMeta[s.entity_id] : undefined}
                       onOpen={jumpSession}
                     />
                   ))}

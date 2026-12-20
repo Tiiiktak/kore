@@ -129,6 +129,7 @@ export function HostRelayTab() {
       )
       if (!res.ok) throw new Error(res.error || '保存配置失败')
       setStatus(res)
+      setRelayToken('')
       toast.success('Relay 配置已保存')
     } catch (e) {
       toast.error(errMsg(e))
@@ -204,8 +205,13 @@ export function HostRelayTab() {
             <WifiOff className="size-4 shrink-0 text-muted-foreground" />
           )}
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-foreground">
               <span>Outbound Relay</span>
+              {status?.label && (
+                <span className="rounded-full bg-foreground/[0.06] px-2 py-0.5 text-[10.5px] font-medium text-foreground">
+                  {status.label}
+                </span>
+              )}
               <span
                 className={cn(
                   'rounded-full px-2 py-0.5 text-[10px] font-medium',
@@ -237,7 +243,7 @@ export function HostRelayTab() {
             ) : (
               <Play className="size-3.5" />
             )}
-            <span>启动</span>
+            <span>{status?.running ? '重连' : '启动'}</span>
           </button>
           <button
             type="button"

@@ -108,7 +108,7 @@ export function HostNotifyTab() {
     try {
       const res = await apiPost<{ ok: boolean; error?: string }>('/api/v2/notify/test', {
         title: 'Kore 测试通知',
-        body: '这是一条来自 Kore v2 工作台的测试消息',
+        body: '这是一条来自 Kore 2.1 工作台的测试消息',
       })
       if (!res.ok) throw new Error(res.error || '测试发送失败')
       toast.success('测试通知已触发')

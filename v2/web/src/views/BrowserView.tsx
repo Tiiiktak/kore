@@ -6,6 +6,8 @@ import type { PortInfo } from '@/core/types'
 import { cn } from '@/core/utils'
 import { errMsg, strToBase64UrlNoPad } from '@/views/viewUtils'
 
+const QUICK_FALLBACK_PORTS = [3000, 5173, 8000, 8080, 8427] as const
+
 function normalizeTargetUrl(raw: string): string {
   const s = raw.trim()
   if (!s) return ''
@@ -98,6 +100,7 @@ export function BrowserView({ initialUrl = '', nodeIp }: { initialUrl?: string; 
           <button
             type="button"
             onClick={() => {
+              if (!ticket) void refreshTicket()
               void refreshPorts()
               setFrameKey((k) => k + 1)
             }}
@@ -117,34 +120,52 @@ export function BrowserView({ initialUrl = '', nodeIp }: { initialUrl?: string; 
           </button>
         </form>
 
-        {ports.length > 0 && (
-          <div className="scrollbar-sleek flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            <span className="flex shrink-0 items-center gap-1 text-[10.5px] text-muted-foreground">
-              <Radio className="size-3 text-[var(--ok)]" />
-              <span>监听端口</span>
-            </span>
-            {ports.slice(0, 14).map((p) => {
-              const target = `http://127.0.0.1:${p.port}/`
-              const selected = activeUrl === target
-              return (
-                <button
-                  key={`${p.bind}:${p.port}`}
-                  type="button"
-                  onClick={() => navigateTo(target)}
-                  className={cn(
-                    'shrink-0 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors cursor-pointer',
-                    selected
-                      ? 'border-transparent bg-primary text-primary-foreground'
-                      : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground',
-                  )}
-                >
-                  :{p.port}
-                  {p.process ? ` ${p.process}` : ''}
-                </button>
-              )
-            })}
-          </div>
-        )}
+        <div className="scrollbar-sleek flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <span className="flex shrink-0 items-center gap-1 text-[10.5px] text-muted-foreground">
+            <Radio className={cn('size-3', ports.length > 0 ? 'text-[var(--ok)]' : 'text-muted-foreground/70')} />
+            <span>{ports.length > 0 ? '监听端口' : '快捷端口'}</span>
+          </span>
+          {ports.length > 0
+            ? ports.slice(0, 14).map((p, idx) => {
+                const target = `http://127.0.0.1:${p.port}/`
+                const selected = activeUrl === target
+                return (
+                  <button
+                    key={`${p.bind}:${p.port}:${p.pid ?? idx}`}
+                    type="button"
+                    onClick={() => navigateTo(target)}
+                    className={cn(
+                      'shrink-0 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors cursor-pointer',
+                      selected
+                        ? 'border-transparent bg-primary text-primary-foreground'
+                        : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground',
+                    )}
+                  >
+                    :{p.port}
+                    {p.process ? ` ${p.process}` : ''}
+                  </button>
+                )
+              })
+            : QUICK_FALLBACK_PORTS.map((port) => {
+                const target = `http://127.0.0.1:${port}/`
+                const selected = activeUrl === target
+                return (
+                  <button
+                    key={port}
+                    type="button"
+                    onClick={() => navigateTo(target)}
+                    className={cn(
+                      'shrink-0 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors cursor-pointer',
+                      selected
+                        ? 'border-transparent bg-primary text-primary-foreground'
+                        : 'border-border bg-card text-muted-foreground hover:bg-accent hover:text-foreground',
+                    )}
+                  >
+                    :{port}
+                  </button>
+                )
+              })}
+        </div>
       </div>
 
       <div className="relative min-h-0 flex-1 bg-background">

@@ -44,6 +44,7 @@ export function SidebarFilterControls({
     const path = addProjPath.trim()
     if (!path) return
     appStore.togglePinProject(addProjNode || defaultNodeIp, path)
+    if (groupBy !== 'project') appStore.setPrefs({ sidebarGroupBy: 'project' })
     setAddProjOpen(false)
     setAddProjPath('~')
     toast.success('已添加到侧栏项目')

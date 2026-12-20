@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { resolveFriendlyHostLabel } from './acp'
 import { apiGet, createBlock, setActiveConnection } from './api'
 import { idb } from './idb'
 import {
@@ -68,7 +69,6 @@ import {
   mergeRecentDir,
   mutateActiveWorkspace,
   reconcileWorkspacesWithRoster,
-  resolveNodeLabel,
   resolveSessionTitle,
   syncDocumentTitleAndBadge,
   updateRatioInActive,
@@ -258,6 +258,16 @@ function defaultNodeIp(): string {
     state.roster?.nodes[0]?.node_ip ||
     ''
   )
+}
+
+function activeWorkspaceIsUtility(): boolean {
+  const ws = state.workspaces.find((w) => w.id === state.activeWorkspaceId)
+  const focused = ws ? ws.panes[ws.focusedPaneId] : null
+  return Boolean(focused && (focused.kind === 'files' || focused.kind === 'browser'))
+}
+
+function exitUtilityPatch(): Partial<AppStoreSnapshot> {
+  return activeWorkspaceIsUtility() ? { activeWorkspaceId: null } : {}
 }
 
 function applyRoster(roster: RosterData): void {
@@ -590,7 +600,7 @@ export const appStore = {
       })
       const attached = await koreRpc.sessionAttach(res.session_id)
       const next = applySessionView({ ...state.model, activeSessionId: res.session_id }, attached.view)
-      patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+      patch({ ...exitUtilityPatch(), model: next, mainView: 'workspace', mobileTab: 'stage' })
       return true
     } catch {
       return false
@@ -614,6 +624,7 @@ export const appStore = {
 
   async selectSession(sessionId: string): Promise<void> {
     patch({
+      ...exitUtilityPatch(),
       model: { ...state.model, activeSessionId: sessionId },
       mainView: 'workspace',
       mobileTab: 'stage',
@@ -661,7 +672,7 @@ export const appStore = {
         focus: true,
       })
       scheduleSessionViewFetch(sid, syncCb)
-      patch({ mainView: 'workspace', mobileTab: 'stage' })
+      patch({ ...exitUtilityPatch(), mainView: 'workspace', mobileTab: 'stage' })
       return true
     } catch {
       return false
@@ -686,6 +697,7 @@ export const appStore = {
       ? { ...state.model.views, [sessionId]: { ...view, active_window_id: windowId } }
       : state.model.views
     patch({
+      ...exitUtilityPatch(),
       model: { ...state.model, activeSessionId: sessionId, views: nextViews },
       mainView: 'workspace',
       mobileTab: 'stage',
@@ -873,11 +885,15 @@ export const appStore = {
   ): Promise<boolean> {
     const normalizedHost = normalizeBlockHost(opts?.host, state.model, state.roster?.nodes)
     try {
-      return await v21SplitBlock(
+      const ok = await v21SplitBlock(
         state.model,
         { direction, anchorBlockId, ...opts, host: normalizedHost },
         syncCb,
       )
+      if (ok && activeWorkspaceIsUtility()) {
+        patch({ activeWorkspaceId: null, mainView: 'workspace', mobileTab: 'stage' })
+      }
+      return ok
     } catch {
       return false
     }
@@ -931,7 +947,7 @@ export const appStore = {
         }
       }
     }
-    patch({ model: nextModel, mainView: 'workspace', mobileTab: 'stage' })
+    patch({ ...exitUtilityPatch(), model: nextModel, mainView: 'workspace', mobileTab: 'stage' })
     try {
       await koreRpc.paneFocus(sessionId, blockId)
       await koreRpc.paneOwn(sessionId, [blockId], 'take')
@@ -1116,7 +1132,7 @@ export const appStore = {
         focus: true,
       })
       scheduleSessionViewFetch(sv.session_id, syncCb)
-      patch({ mainView: 'workspace', mobileTab: 'stage' })
+      patch({ ...exitUtilityPatch(), mainView: 'workspace', mobileTab: 'stage' })
       return true
     } catch {
       return false
@@ -1505,7 +1521,14 @@ export const appStore = {
     return resolveSessionTitle(state.roster, s)
   },
   nodeLabel(ip: string): string {
-    return resolveNodeLabel(state.roster, ip)
+    const activeProfile = state.profiles.find((p) => p.id === state.activeProfileId) ?? null
+    return resolveFriendlyHostLabel({
+      ipOrId: ip,
+      roster: state.roster,
+      hosts: state.model.hosts,
+      serverStatus: state.model.serverStatus,
+      activeProfile,
+    })
   },
 
   async resetLocalCache(): Promise<void> {
