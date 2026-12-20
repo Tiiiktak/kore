@@ -301,7 +301,9 @@ final class IOSUnreadTracker: ObservableObject {
 enum IOSProgramKind: Equatable, Sendable {
     case claude
     case codex
+    case antigravity
     case gemini
+    case opencode
     case git
     case neovim
     case turborepo
@@ -357,8 +359,12 @@ enum IOSProgramKind: Equatable, Sendable {
             return .claude
         case "codex", "openai":
             return .codex
-        case "gemini", "gemini-cli", "agy":
+        case "agy", "antigravity":
+            return .antigravity
+        case "gemini", "gemini-cli":
             return .gemini
+        case "opencode", "open-code":
+            return .opencode
         case "git", "lazygit", "tig", "gitui":
             return .git
         case "nvim", "neovim", "vim", "vi":
@@ -380,8 +386,19 @@ enum IOSProgramKind: Equatable, Sendable {
 
     var isCodingAgent: Bool {
         switch self {
-        case .claude, .codex, .gemini: return true
+        case .claude, .codex, .antigravity, .gemini, .opencode: return true
         default: return false
+        }
+    }
+
+    var agentBrand: KoreAgentBrand? {
+        switch self {
+        case .claude: return .claude
+        case .codex: return .codex
+        case .antigravity: return .antigravity
+        case .gemini: return .gemini
+        case .opencode: return .opencode
+        default: return nil
         }
     }
 
@@ -389,7 +406,9 @@ enum IOSProgramKind: Equatable, Sendable {
         switch self {
         case .claude: return "sun.max.fill"
         case .codex: return "cube.fill"
+        case .antigravity: return "sparkles"
         case .gemini: return "sparkle"
+        case .opencode: return "chevron.left.forwardslash.chevron.right"
         case .git: return "plusminus.circle"
         case .neovim: return "chevron.left.forwardslash.chevron.right"
         case .turborepo: return "circle.circle.fill"
@@ -405,7 +424,9 @@ enum IOSProgramKind: Equatable, Sendable {
         switch self {
         case .claude: return "sparkle"
         case .codex: return "cube"
+        case .antigravity: return "sparkles"
         case .gemini: return "sparkles"
+        case .opencode: return "chevron.left.forwardslash.chevron.right"
         case .git: return "plusminus.circle"
         case .neovim: return "chevron.left.forwardslash.chevron.right"
         case .turborepo: return "bolt.fill"
@@ -418,9 +439,11 @@ enum IOSProgramKind: Equatable, Sendable {
 
     var backgroundColor: Color {
         switch self {
-        case .claude: return Color(koreHex: 0xD9603B)
-        case .codex: return Color(koreHex: 0xF2A71B)
-        case .gemini: return Color(koreHex: 0xFFFFFF)
+        case .claude: return KoreAgentBrand.claude.brandColor.opacity(0.18)
+        case .codex: return KoreAgentBrand.codex.brandColor.opacity(0.18)
+        case .antigravity: return KoreAgentBrand.antigravity.brandColor.opacity(0.18)
+        case .gemini: return KoreAgentBrand.gemini.brandColor.opacity(0.16)
+        case .opencode: return KoreAgentBrand.opencode.brandColor.opacity(0.18)
         case .git: return Color(koreHex: 0x38B54A)
         case .neovim: return Color(koreHex: 0x1E9AD6)
         case .turborepo: return Color(koreHex: 0xFF1E8E)
@@ -650,9 +673,13 @@ struct IOSTabIconView: View {
                 shape.fill(isWhiteAgentCard ? Color.white : kind.backgroundColor)
             }
 
-            Image(systemName: agentFocusStyle && kind == .codex ? "circle.hexagongrid.fill" : kind.symbolName)
-                .font(.system(size: size * 0.50, weight: .semibold))
-                .foregroundStyle(isWhiteAgentCard && kind == .codex ? Color(koreHex: 0x1C1C1E) : kind.foregroundColor)
+            if let brand = kind.agentBrand {
+                KoreAgentBrandIcon(brand: brand, size: size * 0.58)
+            } else {
+                Image(systemName: kind.symbolName)
+                    .font(.system(size: size * 0.50, weight: .semibold))
+                    .foregroundStyle(kind.foregroundColor)
+            }
         }
         .frame(width: size, height: size)
         .overlay {

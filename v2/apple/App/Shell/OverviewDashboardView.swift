@@ -47,7 +47,7 @@ struct OverviewDashboardView: View {
 
     private var allItems: [OverviewItem] {
         let activeHostKey = model.activeHostID ?? model.host?.hostID ?? "local"
-        let activeHostName = model.activeHost?.label ?? (model.host?.label.isEmpty == false ? model.host!.label : (model.host?.hostname ?? "本机"))
+        let activeHostName = model.friendlyHostLabel(for: nil) ?? "本机"
 
         return model.tabOrder.map { tab in
             let win = model.window(tab)
@@ -55,9 +55,9 @@ struct OverviewDashboardView: View {
             let repBlock = repID.flatMap(model.block)
             let title = win.map { SidebarText.tabTitle($0, in: model) } ?? tab.windowID
             let sessionLabel = model.sessionLabel(tab.sessionID)
-            let remoteBadge = repID.flatMap { model.remoteHostBadge(for: $0) }
-            let hKey = repBlock?.hostID ?? activeHostKey
-            let hLabel = remoteBadge ?? activeHostName
+            let isLocalBlock = repBlock?.hostID.map { model.isLocalDaemonHostID($0) } ?? true
+            let hKey = isLocalBlock ? activeHostKey : (repBlock?.hostID ?? activeHostKey)
+            let hLabel = model.friendlyHostLabel(for: repBlock?.hostID) ?? activeHostName
             let state = ActivityState(window: win, in: model) ?? .idle
             return OverviewItem(
                 id: "\(tab.sessionID)::\(tab.windowID)",
@@ -115,7 +115,7 @@ struct OverviewDashboardView: View {
 
     private var hostSummaries: [HostSummary] {
         if model.hosts.isEmpty {
-            let name = model.host?.label.isEmpty == false ? model.host!.label : (model.host?.hostname ?? "当前主机")
+            let name = model.friendlyHostLabel(for: nil) ?? "当前主机"
             return [
                 HostSummary(
                     id: model.host?.hostID ?? "local",
@@ -439,11 +439,16 @@ struct OverviewDashboardView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 9) {
                     ZStack {
+                        let brand = KoreAgentBrand(block: item.block)
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.primary.opacity(scheme == .dark ? 0.10 : 0.06))
-                        Image(systemName: PaneTitle.glyph(item.block))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(statusColor(item.state) ?? theme.primaryText)
+                            .fill(brand == .shell
+                                  ? Color.primary.opacity(scheme == .dark ? 0.10 : 0.06)
+                                  : brand.brandColor.opacity(scheme == .dark ? 0.18 : 0.12))
+                        KoreAgentBrandIcon(
+                            brand: brand,
+                            size: 16,
+                            monochromeColor: brand == .shell ? (statusColor(item.state) ?? theme.primaryText) : nil
+                        )
                     }
                     .frame(width: 30, height: 30)
 

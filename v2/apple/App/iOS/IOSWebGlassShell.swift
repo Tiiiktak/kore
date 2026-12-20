@@ -488,9 +488,11 @@ struct IOSNewTerminalSheet: View {
                                         }
                                     } label: {
                                         HStack(spacing: 6) {
-                                            Image(systemName: preset.symbol)
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(isSelected ? .white : preset.tint)
+                                            KoreAgentBrandIcon(
+                                                provider: preset.driver,
+                                                size: 14,
+                                                monochromeColor: isSelected ? .white : nil
+                                            )
                                             Text(preset.label)
                                                 .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                                                 .foregroundStyle(isSelected ? .white : theme.primaryText)
@@ -576,7 +578,7 @@ struct IOSNewTerminalSheet: View {
                             if launching {
                                 ProgressView().tint(.white)
                             } else {
-                                Image(systemName: activePreset.driver == "shell" ? "terminal" : activePreset.symbol)
+                                KoreAgentBrandIcon(provider: activePreset.driver, size: 14, monochromeColor: .white)
                             }
                             Text(submitLabel)
                                 .font(.system(size: 15, weight: .semibold))
@@ -965,7 +967,7 @@ struct IOSWebGlassSidebarView: View {
                             Text("kore")
                                 .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(theme.primaryText)
-                            Text(hostStore.activeHost?.label ?? IOSBlockPresentation.hostDisplayName(model.host))
+                            Text(hostStore.activeHost?.label ?? model.friendlyHostLabel(for: nil) ?? IOSBlockPresentation.hostDisplayName(model.host))
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundStyle(theme.secondaryText)
                                 .lineLimit(1)
@@ -1822,7 +1824,17 @@ struct IOSOverviewDashboardView: View {
         } label: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    IOSTabIconView(kind: kind, paneCount: item.paneCount, size: 30, cornerRadius: 8)
+                    let brand = KoreAgentBrand(block: item.block)
+                    if brand != .shell {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(brand.brandColor.opacity(colorScheme == .dark ? 0.22 : 0.14))
+                            KoreAgentBrandIcon(brand: brand, size: 17)
+                        }
+                        .frame(width: 30, height: 30)
+                    } else {
+                        IOSTabIconView(kind: kind, paneCount: item.paneCount, size: 30, cornerRadius: 8)
+                    }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
                             .font(.system(size: 14.5, weight: .semibold))

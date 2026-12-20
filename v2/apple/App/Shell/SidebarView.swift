@@ -157,11 +157,7 @@ struct ShellSidebar: View {
     }
 
     private var activeHostLabel: String? {
-        if let active = model.activeHost?.label, !active.isEmpty { return active }
-        if let host = model.host {
-            return host.label.isEmpty ? host.hostname : host.label
-        }
-        return nil
+        model.friendlyHostLabel(for: nil)
     }
 
     // MARK: - 2. Search + Quick Launch Row
@@ -1082,10 +1078,13 @@ struct TabRow: View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: PaneTitle.glyph(focused))
-                        .font(.system(size: 12))
-                        .foregroundStyle(stateDotColor(state) ?? theme.secondaryText)
-                        .frame(width: 16, height: 16)
+                    let brand = KoreAgentBrand(block: focused)
+                    KoreAgentBrandIcon(
+                        brand: brand,
+                        size: 14,
+                        monochromeColor: brand == .shell ? (stateDotColor(state) ?? theme.secondaryText) : nil
+                    )
+                    .frame(width: 16, height: 16)
                     if isUnread {
                         Circle()
                             .fill(Color.accentColor)
