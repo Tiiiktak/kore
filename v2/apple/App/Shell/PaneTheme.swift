@@ -32,17 +32,21 @@ enum PaneTheme {
         scheme == .dark ? .standard : KoreRenderTheme(cursorColor: rgb(0x3A, 0x3D, 0x42))
     }
 
-    /// The card's terminal area. In Glass it is drawn at the pane tint
-    /// opacity, so Light uses Rex's measured 241 rather than white.
+    /// The card's terminal area. In Glass it is drawn at
+    /// `PaneFill.cardOpacity`.
     static func terminalFill(_ scheme: ColorScheme, glass: Bool) -> Color {
-        if scheme == .dark { return color(KoreVTTheme.kore.background) }
-        return glass ? Color(white: 241 / 255) : .white
+        if scheme == .light { return .white }
+        return glass ? glassTerminalFill : color(KoreVTTheme.kore.background)
     }
 
-    /// The header band: the terminal's colour, except Light Glass's 236.
+    /// Dark Glass: a lifted, slightly blue grey (rgb 18,21,26), because at
+    /// half opacity Kore's near-black terminal colour left the card darker
+    /// than Rex's (13 vs 17 over black).
+    static let glassTerminalFill = Color(red: 18 / 255, green: 21 / 255, blue: 26 / 255)
+
+    /// The header band: the terminal's colour, as in Rex.
     static func headerFill(_ scheme: ColorScheme, glass: Bool) -> Color {
-        if scheme == .light, glass { return Color(white: 236 / 255) }
-        return terminalFill(scheme, glass: glass)
+        terminalFill(scheme, glass: glass)
     }
 
     /// Rex's card hairlines: focused about rgb 198,199,198, unfocused about

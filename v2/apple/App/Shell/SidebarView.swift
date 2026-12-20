@@ -247,10 +247,14 @@ enum SidebarTabButtons {
 }
 
 /// An icon button of the sidebar chrome, with Rex's tooltip (text and
-/// shortcut, below the button after about 1.5 s). It has no hover look,
-/// as in Rex.
+/// shortcut, below the button after about 1.5 s). Hovering draws Rex's
+/// capsule, 2 pt inside the button at about 7% of the label colour (rgb
+/// 10 → 27 in Dark, in Classic and Glass alike), and brightens the glyph
+/// to the primary colour.
 struct ToolbarIconButton: View {
     @Environment(\.koreTheme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
     let symbol: String
     let title: String
     var tooltip: String? = nil
@@ -265,15 +269,19 @@ struct ToolbarIconButton: View {
             Image(systemName: symbol)
                 .font(.system(size: symbolSize, weight: .regular))
                 .frame(width: width, height: height)
+                .background(Capsule().fill(Color.primary.opacity(lit ? 0.07 : 0)).padding(2))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(theme.secondaryText)
+        .foregroundStyle(lit ? Color.primary : theme.secondaryText)
         .frame(width: width, height: height)
+        .onHover { hovering = $0 }
         .rexTooltip(tooltip ?? title)
         .accessibilityLabel(Text(title))
         .modifier(OptionalAccessibilityValue(value: value))
     }
+
+    private var lit: Bool { hovering && isEnabled }
 }
 
 private struct OptionalAccessibilityValue: ViewModifier {

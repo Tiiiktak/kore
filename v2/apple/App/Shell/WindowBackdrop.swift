@@ -18,13 +18,19 @@ import KoreDesign
 /// itself instead either keeps too much colour or washes out to white
 /// (`research/rex-ui-compare/kore-1[0-3]-*.png`).
 ///
-/// Rex's Light Glass canvas behind the pane cards is a neutral grey
-/// (226,226,225 over yellow, 216,216,217 over dark blue, 214,214,215 over
-/// purple), about 30 levels darker than its near-white sidebar (252–254),
-/// with almost no colour from the backdrop
-/// (`research/rex-ui-compare/interaction-inventory.md`, Scenario 9). So in
-/// Light Glass the backdrop has two parts: the sidebar's veil, and right of
-/// it a desaturated glass under a grey veil.
+/// Rex's Glass canvas behind the pane cards is darker and less coloured
+/// than its sidebar, so the backdrop has two parts: the sidebar's veil, and
+/// right of it a mostly desaturated glass under a grey veil.
+///
+/// The veils come from averaging Rex and Kore over solid black, white and
+/// blue (rgb 32,96,192) backdrop windows (Dec 2026, macOS 27). Rex Light:
+/// sidebar 212 / 255 / (223,228,237), canvas gaps about 202 / 237 /
+/// (212,216,224). The bare `NSGlassEffectView` gives 136 / 254 /
+/// (145,188,255), so `out = veil * tone + (1 - veil) * glass` solves to a
+/// white veil of 0.64 on the sidebar (glass at 40% saturation) and a 229
+/// grey at 0.69 on the canvas (30% saturation). Rex Dark: sidebar 21 / 48,
+/// gaps 16 / 39, which solve to tone 16 at 0.71 and tone 11 at 0.75 over
+/// the dark glass (32 / 124).
 struct WindowBackdrop: View {
     @EnvironmentObject private var shell: ShellState
     @Environment(\.koreAppearanceStyle) private var style
@@ -33,27 +39,18 @@ struct WindowBackdrop: View {
 
     var body: some View {
         if style == .glass, !reduceTransparency {
-            if scheme == .dark {
-                // The glass blurs and lifts what is behind; the canvas laid
-                // over it at most of its opacity keeps text contrast and
-                // leaves a tinge of the desktop.
-                ZStack {
-                    GlassBackdropRepresentable()
-                    ShellColors.canvas(scheme).opacity(Self.veil(scheme))
-                }
-            } else {
-                HStack(spacing: 0) {
-                    if shell.sidebarVisible {
-                        ZStack {
-                            GlassBackdropRepresentable().saturation(Self.sidebarSaturation)
-                            Self.sidebarTone.opacity(Self.veil(scheme))
-                        }
-                        .frame(width: shell.sidebarWidth)
-                    }
+            let tuning = GlassTuning(scheme)
+            HStack(spacing: 0) {
+                if shell.sidebarVisible {
                     ZStack {
-                        GlassBackdropRepresentable().saturation(0)
-                        Self.glassCanvas.opacity(Self.canvasVeil)
+                        GlassBackdropRepresentable().saturation(tuning.sidebarSaturation)
+                        tuning.sidebarTone.opacity(tuning.sidebarVeil)
                     }
+                    .frame(width: shell.sidebarWidth)
+                }
+                ZStack {
+                    GlassBackdropRepresentable().saturation(tuning.canvasSaturation)
+                    tuning.canvasTone.opacity(tuning.canvasVeil)
                 }
             }
         } else {
@@ -62,29 +59,32 @@ struct WindowBackdrop: View {
     }
 }
 
-extension WindowBackdrop {
-    /// Opacity of the canvas over the window glass (the sidebar in Light).
-    static func veil(_ scheme: ColorScheme) -> Double {
-        scheme == .dark ? 0.78 : tuning("KoreSidebarVeil", 0.96)
+/// The Glass backdrop's veils for one colour scheme (see `WindowBackdrop`).
+struct GlassTuning {
+    var sidebarTone: Color
+    var sidebarVeil: Double
+    var sidebarSaturation: Double
+    var canvasTone: Color
+    var canvasVeil: Double
+    var canvasSaturation: Double
+
+    init(_ scheme: ColorScheme) {
+        let dark = scheme == .dark
+        let prefix = dark ? "KoreDark" : "Kore"
+        sidebarTone = Self.grey(Self.tuning(prefix + "SidebarTone", dark ? 16 : 255))
+        sidebarVeil = Self.tuning(prefix + "SidebarVeil", dark ? 0.71 : 0.64)
+        sidebarSaturation = Self.tuning(prefix + "SidebarSaturation", dark ? 0.3 : 0.4)
+        canvasTone = Self.grey(Self.tuning(prefix + "CanvasGrey", dark ? 11 : 229))
+        canvasVeil = Self.tuning(prefix + "CanvasVeil", dark ? 0.75 : 0.69)
+        canvasSaturation = Self.tuning(prefix + "CanvasSaturation", 0.3)
     }
 
-    /// Light Glass: the grey behind the pane cards and its opacity over the
-    /// desaturated glass.
-    static var glassCanvas: Color {
-        let grey = tuning("KoreCanvasGrey", 218) / 255
-        return Color(red: grey, green: grey, blue: grey)
+    private static func grey(_ level: Double) -> Color {
+        Color(red: level / 255, green: level / 255, blue: level / 255)
     }
-    static var canvasVeil: Double { tuning("KoreCanvasVeil", 0.86) }
-    /// Light Glass sidebar: near-white (Rex 252–254, measured 251)
-    /// of the backdrop's colour.
-    static var sidebarTone: Color {
-        let tone = tuning("KoreSidebarTone", 255) / 255
-        return Color(red: tone, green: tone, blue: tone)
-    }
-    static var sidebarSaturation: Double { tuning("KoreSidebarSaturation", 1) }
 
-    /// Debug builds take `-KoreCanvasGrey 218 -KoreCanvasVeil 0.86
-    /// -KoreSidebarVeil 0.9` for measuring against Rex.
+    /// Debug builds take, for example, `-KoreCanvasVeil 0.7` or
+    /// `-KoreDarkSidebarVeil 0.7` for measuring against Rex.
     private static func tuning(_ key: String, _ value: Double) -> Double {
         #if DEBUG
         if UserDefaults.standard.object(forKey: key) != nil { return UserDefaults.standard.double(forKey: key) }
@@ -117,11 +117,24 @@ private struct GlassBackdropRepresentable: NSViewRepresentable {
 /// card is the terminal background at `KoreAdvancedAppearance`'s pane tint
 /// opacity over the window glass, and the terminal draws its default
 /// background clear, so the glass shows through the whole pane. Cells a
-/// program colours stay opaque. Rex's light pane measured about 93% opaque
-/// over a green backdrop (246,250,247 over 120,211,121).
+/// program colours stay opaque.
+///
+/// Rex's Glass cards pass more of the backdrop than the pane tint opacity
+/// alone: over black, white and blue backdrops its Light cards measured
+/// 230 / 255 / (236,239,245) and its Dark cards 17 / 29 / (19,24,32). Over
+/// Kore's canvas that is a white card at about 0.6 (Light, giving 233 /
+/// 248) and `PaneTheme.glassTerminalFill` at 0.5 (Dark, giving 17 / 28),
+/// which `cardOpacity` reaches at the default tint.
 struct PaneFill: Equatable {
     var opacity: Double
     var terminalIsClear: Bool
+
+    /// The card fill's opacity in `scheme`: the pane tint opacity, scaled
+    /// so the default 0.88 gives the measured 0.6 / 0.5.
+    func cardOpacity(_ scheme: ColorScheme) -> Double {
+        guard terminalIsClear else { return opacity }
+        return opacity * (scheme == .dark ? 0.5 : 0.6) / 0.88
+    }
 
     static let opaque = PaneFill(opacity: 1, terminalIsClear: false)
 

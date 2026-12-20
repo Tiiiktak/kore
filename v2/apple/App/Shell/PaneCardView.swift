@@ -41,10 +41,10 @@ struct PaneCardView: View {
                     // covered the header buttons, and SwiftUI turned real
                     // clicks on it into window drags. AXPress skips hit
                     // testing, which is why only real clicks failed.
-                    .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.opacity), ignoresSafeAreaEdges: [])
+                    .background(PaneTheme.headerFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
             }
             terminal
-                .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.opacity), ignoresSafeAreaEdges: [])
+                .background(PaneTheme.terminalFill(scheme, glass: glass).opacity(fill.cardOpacity(scheme)), ignoresSafeAreaEdges: [])
         }
         .overlay(alignment: .top) {
             if headerVisibility == .onHover, hovering {
@@ -375,6 +375,11 @@ struct PaneHeaderButtons: View {
     }
 }
 
+/// Rex's header buttons: a circle behind the glyph on hover (about 7% of
+/// the label colour, rgb 15 → 32 in Dark) and the glyph going from the
+/// secondary to the primary colour; the selected Restore button is an
+/// accent-tinted circle with an accent glyph (rgb 19,27,42 behind
+/// 59,107,203 in Dark).
 private struct PaneHeaderButton: View {
     let command: PaneCommand
     let symbol: String
@@ -390,12 +395,12 @@ private struct PaneHeaderButton: View {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .regular))
                 .frame(width: PaneHeaderMetrics.buttonSize, height: PaneHeaderMetrics.buttonSize)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(selected ? 0.12 : (hovering && enabled ? 0.07 : 0))))
-                .contentShape(Rectangle())
+                .background(Circle().fill(selected ? Color.accentColor.opacity(0.16)
+                    : Color.primary.opacity(hovering && enabled ? 0.07 : 0)))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(selected ? Color.primary : Color.secondary)
+        .foregroundStyle(selected ? Color.accentColor : (hovering && enabled ? Color.primary : Color.secondary))
         .opacity(enabled ? 1 : 0.4)
         .disabled(!enabled)
         .onHover { hovering = $0 }
