@@ -18,11 +18,21 @@ typealias IOSActionArgs = KoreWorkbench.KoreJSONValue
 ///    the terminal never steals first responder from a text field (N2).
 @MainActor
 final class IOSSceneShellState: ObservableObject {
+    enum MainView: Hashable { case workspace, overview }
+    enum HomeTab: Hashable { case projects, overview }
+    enum SidebarMode: String, CaseIterable, Hashable { case workspace, activity, project }
+
     @Published var sidebarVisible = false
+    @Published var mainView: MainView = .workspace
+    @Published var mobileHomeTab: HomeTab = .projects
+    @Published var sidebarMode: SidebarMode = .workspace
     @Published var showConnectSheet = false
     @Published var showSettingsSheet = false
     @Published var showCommandPalette = false
     @Published var showSessionSwitcher = false
+    @Published var showNewTerminalSheet = false
+    @Published var newTerminalDefaultCwd: String? = nil
+    @Published var showMobileDrawer = false
     @Published var pendingOpenConnect = false
     @Published var navigationPath: [String] = []
     @Published var activeBlockID: String?
@@ -32,6 +42,12 @@ final class IOSSceneShellState: ObservableObject {
     @Published var isComposerFocused = false
     @Published var isSearchFocused = false
     @Published var fontSizeOffset: Double = 0
+    /// Per-pane inline Find bar state on iOS/iPadOS.
+    @Published var findBarBlockID: String? = nil
+    @Published var findQuery: String = ""
+    @Published var findCaseSensitive: Bool = false
+    @Published private(set) var findMatches: [KoreTerminalPaneRenderState.SearchMatch] = []
+    @Published private(set) var findCurrentIndex: Int? = nil
     /// Whether this scene is currently showing the iPad workspace (supports sidebar toggle).
     @Published var supportsSidebar = false
     /// When the composer triggers the unsafe-paste alert, remember which block should receive
@@ -49,7 +65,7 @@ final class IOSSceneShellState: ObservableObject {
     weak var windowScene: UIWindowScene?
 
     var hasPresentedSheet: Bool {
-        showConnectSheet || showSettingsSheet || showCommandPalette || showSessionSwitcher
+        showConnectSheet || showSettingsSheet || showCommandPalette || showSessionSwitcher || showNewTerminalSheet || showMobileDrawer
     }
 
     func attach(window: UIWindow?) {
@@ -156,6 +172,57 @@ final class IOSSceneShellState: ObservableObject {
             pendingEnterAfterUnsafePasteBlockID = nil
             model.sendTerminalKey(blockID: blockID, KoreKeyEvent(key: .enter))
         }
+    }
+
+    func openFind(for blockID: String, in model: WorkspaceModel) {
+        findBarBlockID = blockID
+        refreshFindMatches(in: model, jumpToLatest: true)
+    }
+
+    func closeFind() {
+        findBarBlockID = nil
+        findMatches = []
+        findCurrentIndex = nil
+    }
+
+    func refreshFindMatches(in model: WorkspaceModel, jumpToLatest: Bool = false) {
+        guard let blockID = findBarBlockID, !findQuery.isEmpty else {
+            findMatches = []
+            findCurrentIndex = nil
+            return
+        }
+        let matches = model.searchTerminal(blockID: blockID, query: findQuery, caseSensitive: findCaseSensitive)
+        findMatches = matches
+        guard !matches.isEmpty else {
+            findCurrentIndex = nil
+            return
+        }
+        if jumpToLatest || findCurrentIndex == nil {
+            findCurrentIndex = matches.count - 1
+        } else if let idx = findCurrentIndex {
+            findCurrentIndex = min(max(0, idx), matches.count - 1)
+        }
+        if let idx = findCurrentIndex {
+            model.scrollTerminalToDocumentRow(blockID: blockID, row: matches[idx].documentRow)
+        }
+    }
+
+    func findNext(in model: WorkspaceModel) {
+        guard let blockID = findBarBlockID else { return }
+        if findMatches.isEmpty, !findQuery.isEmpty { refreshFindMatches(in: model) }
+        guard !findMatches.isEmpty else { return }
+        let next = ((findCurrentIndex ?? -1) + 1) % findMatches.count
+        findCurrentIndex = next
+        model.scrollTerminalToDocumentRow(blockID: blockID, row: findMatches[next].documentRow)
+    }
+
+    func findPrevious(in model: WorkspaceModel) {
+        guard let blockID = findBarBlockID else { return }
+        if findMatches.isEmpty, !findQuery.isEmpty { refreshFindMatches(in: model, jumpToLatest: true) }
+        guard !findMatches.isEmpty else { return }
+        let prev = ((findCurrentIndex ?? 0) - 1 + findMatches.count) % findMatches.count
+        findCurrentIndex = prev
+        model.scrollTerminalToDocumentRow(blockID: blockID, row: findMatches[prev].documentRow)
     }
 }
 

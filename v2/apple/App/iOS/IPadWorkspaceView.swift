@@ -92,17 +92,17 @@ struct IPadWorkspaceView: View {
     var body: some View {
         HStack(spacing: 0) {
             if shell.sidebarVisible {
-                IOSSessionsListView(
-                    style: .ipadSidebar,
+                IOSWebGlassSidebarView(
+                    shell: shell,
                     selectedBlockID: focusedBlockID,
                     onSelectBlock: { id in
                         selectPane(id)
                     },
                     onOpenSettings: onOpenSettings,
                     onOpenConnect: onOpenConnect,
-                    onSearchFocusChange: { shell.isSearchFocused = $0 }
+                    onCollapse: { shell.toggleSidebar() }
                 )
-                .frame(width: 284)
+                .frame(width: 264)
                 .transition(.move(edge: .leading))
 
                 Rectangle()
@@ -194,7 +194,21 @@ struct IPadWorkspaceView: View {
 
             ZStack(alignment: .topLeading) {
                 if !model.connected {
-                    disconnectedDetail
+                    IOSWebGlassConnectScreen()
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                } else if shell.mainView == .overview {
+                    IOSOverviewDashboardView(
+                        shell: shell,
+                        compact: false,
+                        onSelectBlock: { id in
+                            shell.mainView = .workspace
+                            selectPane(id)
+                        }
+                    )
+                    .background(
+                        (colorScheme == .dark ? Color(koreHex: KorePalette.groupedCanvasDark) : Color(koreHex: KorePalette.groupedCanvasLight)),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    )
                 } else if let window, !window.blockIDs.isEmpty {
                     if usePager {
                         iPadCompactPager(paneIDs: window.blockIDs, detailWidth: detailSize.width)
@@ -228,20 +242,31 @@ struct IPadWorkspaceView: View {
                     emptyDetail
                 }
 
-                floatingDetailHeaderBar(
-                    detailWidth: detailSize.width,
-                    layoutWouldUsePager: layoutWouldUsePager,
-                    usePager: usePager
-                )
-                    .onGeometryChange(for: CGSize.self) { proxy in
-                        proxy.size
-                    } action: { newSize in
-                        if newSize.width > 0 && newSize.height > 0 {
-                            headerSize = newSize
+                if model.connected && shell.mainView == .workspace {
+                    floatingDetailHeaderBar(
+                        detailWidth: detailSize.width,
+                        layoutWouldUsePager: layoutWouldUsePager,
+                        usePager: usePager
+                    )
+                        .onGeometryChange(for: CGSize.self) { proxy in
+                            proxy.size
+                        } action: { newSize in
+                            if newSize.width > 0 && newSize.height > 0 {
+                                headerSize = newSize
+                            }
                         }
+                        .padding(.top, 12)
+                        .padding(.leading, 12)
+
+                    if let focusedBlockID, shell.findBarBlockID == focusedBlockID {
+                        IOSInlineFindBar(shell: shell)
+                            .frame(maxWidth: 360)
+                            .padding(.top, 12)
+                            .padding(.trailing, 14)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
-                    .padding(.top, 12)
-                    .padding(.leading, 12)
+                }
 
                 VStack(spacing: 6) {
                     IOSConnectionStatusBanner()
@@ -251,7 +276,8 @@ struct IPadWorkspaceView: View {
                 .frame(maxWidth: 460)
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
-                if let window, let sessionID = focusedBlock?.sessionID ?? model.selectedSession {
+                if model.connected && shell.mainView == .workspace,
+                   let window, let sessionID = focusedBlock?.sessionID ?? model.selectedSession {
                     let minimized = window.layers.filter { $0.kind == .floating && $0.state == .minimized }
                     if !minimized.isEmpty {
                         IPadMinimizedFloatingDock(sessionID: sessionID, layers: minimized) { layer in
@@ -266,7 +292,15 @@ struct IPadWorkspaceView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     }
                 }
+
+                if let undoBanner = model.undoBanner {
+                    IOSUndoCloseBanner(banner: undoBanner)
+                        .padding(.bottom, 16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.undoBanner)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: layoutWouldUsePager) { _, wouldUsePager in
                 if !wouldUsePager && overrideCompactPager {
@@ -297,6 +331,11 @@ struct IPadWorkspaceView: View {
                             composerExpanded: $shell.composerExpanded,
                             onKey: { event in
                                 model.sendTerminalKey(blockID: activeID, event)
+                            },
+                            onPaste: {
+                                if let pasted = UIPasteboard.general.string {
+                                    model.sendTerminalPaste(blockID: activeID, pasted)
+                                }
                             },
                             onDismiss: {
                                 withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
@@ -501,6 +540,17 @@ struct IPadWorkspaceView: View {
                             }
                         }
                         Divider()
+                        Button {
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                if shell.findBarBlockID == activeID {
+                                    shell.closeFind()
+                                } else {
+                                    shell.openFind(for: activeID, in: model)
+                                }
+                            }
+                        } label: {
+                            Label(shell.findBarBlockID == activeID ? "关闭查找" : "在终端中查找…", systemImage: "magnifyingglass")
+                        }
                         Button {
                             withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                                 shell.showCommandPalette = true

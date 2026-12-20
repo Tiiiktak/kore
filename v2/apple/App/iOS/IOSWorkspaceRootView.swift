@@ -114,6 +114,17 @@ struct IOSWorkspaceRootView: View {
         .sheet(isPresented: $shell.showConnectSheet) {
             IOSConnectHostSheet()
         }
+        .sheet(isPresented: $shell.showNewTerminalSheet) {
+            IOSNewTerminalSheet(
+                shell: shell,
+                defaultCwd: shell.newTerminalDefaultCwd
+            ) { blockID in
+                shell.select(block: blockID, in: model, focusTerminal: true)
+                if !useIPadLayout {
+                    shell.navigationPath = [blockID]
+                }
+            }
+        }
         .sheet(item: $model.trustPrompt) { prompt in
             IOSTrustPromptSheet(prompt: prompt)
         }
@@ -155,33 +166,37 @@ struct IOSWorkspaceRootView: View {
         }
     }
 
+    @ViewBuilder
     private var compactNavigationRoot: some View {
-        let startAgentFocus: Bool
-        #if DEBUG
-        startAgentFocus = debugLaunchScreen == "agentFocus"
-        #else
-        startAgentFocus = false
-        #endif
-
-        return NavigationStack(path: $shell.navigationPath) {
-            IOSSessionsListView(
-                style: .iphoneCard,
-                initialAgentFocus: startAgentFocus,
-                selectedBlockID: shell.activeBlockID,
-                onSelectBlock: { blockID in
-                    shell.select(block: blockID, in: model, focusTerminal: false)
-                    shell.navigationPath = [blockID]
-                },
-                onOpenSettings: { shell.openSettings() },
-                onOpenConnect: { shell.openConnect() },
-                onSearchFocusChange: { shell.isSearchFocused = $0 }
-            )
-            .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: String.self) { blockID in
-                IOSFullScreenTerminalView(shell: shell, initialBlockID: blockID) {
-                    shell.composerExpanded = false
-                    shell.isComposerFocused = false
-                    shell.navigationPath.removeAll()
+        if !model.connected {
+            IOSWebGlassConnectScreen()
+        } else {
+            NavigationStack(path: $shell.navigationPath) {
+                IOSWebGlassHomeView(
+                    shell: shell,
+                    onSelectBlock: { blockID in
+                        shell.select(block: blockID, in: model, focusTerminal: false)
+                        shell.navigationPath = [blockID]
+                    },
+                    onOpenSettings: { shell.openSettings() },
+                    onOpenConnect: { shell.openConnect() }
+                )
+                .toolbar(.hidden, for: .navigationBar)
+                .overlay(alignment: .bottom) {
+                    if let undoBanner = model.undoBanner {
+                        IOSUndoCloseBanner(banner: undoBanner)
+                            .padding(.bottom, 64)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.undoBanner)
+                .navigationDestination(for: String.self) { blockID in
+                    IOSFullScreenTerminalView(shell: shell, initialBlockID: blockID) {
+                        shell.composerExpanded = false
+                        shell.isComposerFocused = false
+                        shell.showMobileDrawer = false
+                        shell.navigationPath.removeAll()
+                    }
                 }
             }
         }

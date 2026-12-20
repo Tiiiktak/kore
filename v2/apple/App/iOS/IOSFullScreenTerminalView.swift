@@ -62,39 +62,111 @@ struct IOSFullScreenTerminalView: View {
         IOSBlockPresentation.sessionTitle(activeBlock?.sessionID ?? shell.selectedSessionID ?? model.selectedSession, model: model)
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            topHeaderBar
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 6)
-
-            if let error = model.error {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(error)
-                        .font(.caption)
-                        .lineLimit(1)
-                    Spacer()
-                    Button { model.error = nil } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.orange.opacity(0.20))
-            }
-
-            IOSConnectionStatusBanner()
-                .padding(.horizontal, 12)
-                .padding(.bottom, 4)
-
-            panePager
+    private var hasOtherAlert: (waiting: Bool, done: Bool) {
+        var waiting = false
+        var done = false
+        for bid in model.allPaneIDs where bid != activeBlockID {
+            let st = IOSActivityState(block: model.block(bid), pane: model.terminalPanes[bid])
+            if st == .blocked || st == .error { waiting = true }
+            else if st == .done { done = true }
         }
+        return (waiting, done)
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            VStack(spacing: 0) {
+                topHeaderBar
+                    .padding(.horizontal, 12)
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
+
+                if shell.findBarBlockID == activeBlockID {
+                    IOSInlineFindBar(shell: shell)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+
+                if let error = model.error {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        Button { model.error = nil } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.orange.opacity(0.20))
+                }
+
+                IOSConnectionStatusBanner()
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 4)
+
+                panePager
+            }
+            .overlay(alignment: .bottom) {
+                if let undoBanner = model.undoBanner {
+                    IOSUndoCloseBanner(banner: undoBanner)
+                        .padding(.bottom, 14)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.undoBanner)
+
+            // Slide-over Liquid Glass Navigation Drawer
+            if shell.showMobileDrawer {
+                Color.black.opacity(0.42)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            shell.showMobileDrawer = false
+                        }
+                    }
+                    .transition(.opacity)
+
+                IOSWebGlassSidebarView(
+                    shell: shell,
+                    selectedBlockID: activeBlockID,
+                    isDrawer: true,
+                    onSelectBlock: { bid in
+                        shell.select(block: bid, in: model, focusTerminal: true)
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            shell.showMobileDrawer = false
+                        }
+                    },
+                    onOpenSettings: {
+                        shell.showMobileDrawer = false
+                        shell.openSettings()
+                    },
+                    onOpenConnect: {
+                        shell.showMobileDrawer = false
+                        shell.openConnect()
+                    },
+                    onCollapse: {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            shell.showMobileDrawer = false
+                        }
+                    }
+                )
+                .frame(width: 288)
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .padding(.vertical, 8)
+                .padding(.leading, 8)
+                .shadow(color: .black.opacity(0.35), radius: 24, x: 8)
+                .transition(.move(edge: .leading))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: shell.showMobileDrawer)
         .background(IOSBlockPresentation.terminalSurfaceColor.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .toolbar(.hidden, for: .navigationBar)
@@ -120,6 +192,11 @@ struct IOSFullScreenTerminalView: View {
                         composerExpanded: $shell.composerExpanded,
                         onKey: { event in
                             model.sendTerminalKey(blockID: activeBlockID, event)
+                        },
+                        onPaste: {
+                            if let pasted = UIPasteboard.general.string {
+                                model.sendTerminalPaste(blockID: activeBlockID, pasted)
+                            }
                         },
                         onDismiss: {
                             withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
@@ -193,26 +270,52 @@ struct IOSFullScreenTerminalView: View {
             isCurrentlyViewed: scenePhase == .active
         )
 
-        return KoreGlassContainer(spacing: 10) {
-            HStack(spacing: 12) {
+        let alertInfo = hasOtherAlert
+        let isFloating = activeBlock?.layerKind == .floating
+        return KoreGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        shell.showMobileDrawer.toggle()
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .contentShape(Circle())
+                        if alertInfo.waiting || alertInfo.done {
+                            Circle()
+                                .fill(alertInfo.waiting ? Color.orange : Color.green)
+                                .frame(width: 8, height: 8)
+                                .offset(x: -5, y: 6)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .koreGlassSurface(.interactive(), in: .circle)
+                .koreGlassID("drawer", in: headerNS)
+                .contextMenu {
+                    Button {
+                        onBack()
+                    } label: {
+                        Label("返回首页", systemImage: "house")
+                    }
+                }
+                .accessibilityLabel("Open Navigation Drawer")
+
                 Button(action: onBack) {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 34, height: 38)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .koreGlassSurface(.interactive(), in: .circle)
                 .koreGlassID("back", in: headerNS)
-                .contextMenu {
-                    Button {
-                        onBack()
-                    } label: {
-                        Label("Sessions", systemImage: "list.bullet")
-                    }
-                }
-                .accessibilityLabel("Back to Sessions")
+                .accessibilityLabel("Back to Home")
 
                 // Center title cluster matching S3 (icon + bold title + dim cwd + session subtitle).
                 HStack(spacing: 10) {
@@ -270,55 +373,93 @@ struct IOSFullScreenTerminalView: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        if shell.findBarBlockID == activeBlockID {
+                            shell.closeFind()
+                        } else {
+                            shell.openFind(for: activeBlockID, in: model)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(shell.findBarBlockID == activeBlockID ? Color(koreHex: KorePalette.accent) : .white)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .koreGlassSurface(
+                    shell.findBarBlockID == activeBlockID ? .tinted(Color.accentColor.opacity(0.25), interactive: true) : .interactive(),
+                    in: .circle
+                )
+                .koreGlassID("find", in: headerNS)
+                .accessibilityLabel("Find in Terminal")
+
                 Menu {
                     Button {
                         Task { await splitPane(direction: "right") }
                     } label: {
-                        Label("Split Right", systemImage: "rectangle.split.2x1")
+                        Label("向右分屏", systemImage: "rectangle.split.2x1")
                     }
                     Button {
                         Task { await splitPane(direction: "down") }
                     } label: {
-                        Label("Split Down", systemImage: "rectangle.split.1x2")
+                        Label("向下分屏", systemImage: "rectangle.split.1x2")
+                    }
+                    Button {
+                        Task { await model.toggleFloat(block: activeBlockID) }
+                    } label: {
+                        Label(
+                            isFloating ? "停靠面板" : "浮动面板",
+                            systemImage: isFloating ? "rectangle.inset.filled" : "macwindow.on.rectangle"
+                        )
+                    }
+                    .disabled(!isFloating && paneIDs.count < 2)
+                    Button {
+                        Task { await model.newFloatingLayer() }
+                    } label: {
+                        Label("新建浮动面板", systemImage: "plus.rectangle.on.rectangle")
                     }
                     Button {
                         Task { await model.zoom(block: activeBlockID) }
                     } label: {
                         let zoomed = zoomedBlockID == activeBlockID
                         Label(
-                            zoomed ? "Unzoom Pane" : "Zoom Pane",
+                            zoomed ? "还原缩放" : "缩放面板",
                             systemImage: zoomed ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
                         )
                     }
                     Button {
-                        Task { await createNewTab() }
+                        shell.newTerminalDefaultCwd = activeBlock?.cwd
+                        shell.showNewTerminalSheet = true
                     } label: {
-                        Label("New Tab", systemImage: "plus.square")
+                        Label("新建终端 / Agent…", systemImage: "plus.square")
                     }
                     Button {
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                             shell.composerExpanded.toggle()
                         }
                     } label: {
-                        Label(shell.composerExpanded ? "Hide Composer" : "Open Composer", systemImage: "text.bubble")
+                        Label(shell.composerExpanded ? "隐藏多行输入" : "打开多行输入", systemImage: "text.bubble")
                     }
 
                     Divider()
 
                     Button {
-                        UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: activeBlock?.sessionID, blockID: activeBlockID)
+                        shell.openSettings()
                     } label: {
-                        Label("Copy Tab Link", systemImage: "link")
+                        Label("设置", systemImage: "gearshape")
                     }
                     Button {
-                        UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: activeBlock?.sessionID)
+                        UIPasteboard.general.string = IOSBlockPresentation.koreLink(sessionID: activeBlock?.sessionID, blockID: activeBlockID)
                     } label: {
-                        Label("Copy Session Link", systemImage: "doc.on.doc")
+                        Label("复制标签链接", systemImage: "link")
                     }
                     Button {
                         Task { await model.refresh() }
                     } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                        Label("刷新", systemImage: "arrow.clockwise")
                     }
 
                     Divider()
@@ -326,13 +467,13 @@ struct IOSFullScreenTerminalView: View {
                     Button(role: .destructive) {
                         Task { await model.closeBlock(activeBlockID) }
                     } label: {
-                        Label("Close Pane", systemImage: "xmark")
+                        Label("关闭面板", systemImage: "xmark")
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 38, height: 38)
                         .contentShape(Circle())
                 }
                 .koreGlassSurface(.interactive(), in: .circle)

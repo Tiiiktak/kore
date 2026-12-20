@@ -373,9 +373,11 @@ struct IOSKeyboardKeyRowBar: View {
     @ObservedObject var sticky: IOSStickyModifierState
     @Binding var composerExpanded: Bool
     let onKey: (KoreKeyEvent) -> Void
+    var onPaste: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @Namespace private var rowNS
+    @State private var altLatched = false
 
     private var keyForeground: Color {
         colorScheme == .dark ? .white : Color(koreHex: KorePalette.textPrimaryLight)
@@ -412,8 +414,29 @@ struct IOSKeyboardKeyRowBar: View {
                     .koreGlassID("ctrl", in: rowNS)
                     .accessibilityLabel("Control Modifier")
 
+                    Button {
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+                            altLatched.toggle()
+                        }
+                    } label: {
+                        Text("Alt")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(altLatched ? Color.white : keyForeground)
+                            .padding(.horizontal, 10)
+                            .frame(minWidth: 38, minHeight: 34)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .koreGlassSurface(
+                        altLatched ? .tinted(Color(koreHex: KorePalette.ctaFill), interactive: true) : .interactive(),
+                        in: .capsule
+                    )
+                    .koreGlassID("alt", in: rowNS)
+                    .accessibilityLabel("Alt Modifier")
+
                     keyPill("⌃C", id: "ctrl-c") {
                         sticky.clear()
+                        altLatched = false
                         onKey(KoreKeyEvent(key: .c, modifiers: .control, text: "c"))
                     }
 
@@ -429,6 +452,12 @@ struct IOSKeyboardKeyRowBar: View {
                     }
                     symbolPill("arrow.right", id: "right", label: "Right Arrow") {
                         sendWithSticky(.arrowRight)
+                    }
+
+                    if let onPaste {
+                        symbolPill("doc.on.clipboard", id: "paste", label: "Paste") {
+                            onPaste()
+                        }
                     }
 
                     symbolPill(
@@ -467,7 +496,11 @@ struct IOSKeyboardKeyRowBar: View {
     }
 
     private func sendWithSticky(_ key: KorePhysicalKey) {
-        let mods: KoreKeyModifiers = sticky.consumeCtrl() ? .control : []
+        var mods: KoreKeyModifiers = sticky.consumeCtrl() ? .control : []
+        if altLatched {
+            mods.insert(.option)
+            altLatched = false
+        }
         onKey(KoreKeyEvent(key: key, modifiers: mods))
     }
 
@@ -532,27 +565,37 @@ struct IOSPaneSwitcherDock: View {
                 HStack(spacing: 2) {
                     ForEach(paneIDs, id: \.self) { id in
                         let isActive = id == activeBlockID
-                        let kind = IOSProgramKind(block: model.block(id))
+                        let block = model.block(id)
+                        let kind = IOSProgramKind(block: block)
+                        let isFloating = block?.layerKind == .floating
                         Button {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                 onSelectPane(id)
                             }
                         } label: {
-                            Image(systemName: kind.dockSymbolName)
-                                .font(.system(size: 13, weight: isActive ? .semibold : .regular))
-                                .foregroundStyle(isActive ? activeForeground : inactiveForeground)
-                                .frame(width: 38, height: 28)
-                                .background {
-                                    if isActive {
-                                        Capsule()
-                                            .fill(activePillFill)
-                                            .matchedGeometryEffect(id: "active-pane-pill", in: dockNS)
-                                    }
+                            HStack(spacing: 4) {
+                                if isFloating {
+                                    Image(systemName: "square.stack.3d.up.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Color(koreHex: KorePalette.accent))
                                 }
-                                .contentShape(Capsule())
+                                Image(systemName: kind.dockSymbolName)
+                                    .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                                    .foregroundStyle(isActive ? activeForeground : inactiveForeground)
+                            }
+                            .padding(.horizontal, isFloating ? 9 : 11)
+                            .frame(minWidth: 38, minHeight: 28, maxHeight: 28)
+                            .background {
+                                if isActive {
+                                    Capsule()
+                                        .fill(activePillFill)
+                                        .matchedGeometryEffect(id: "active-pane-pill", in: dockNS)
+                                }
+                            }
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(IOSBlockPresentation.displayTitle(model.block(id), fallback: id))
+                        .accessibilityLabel(IOSBlockPresentation.displayTitle(block, fallback: id))
                     }
                 }
                 .padding(3)
