@@ -31,6 +31,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/fs/readb", get(api_fs_readb))
         .route("/api/v2/fs/search", get(api_fs_search))
         .route("/api/v2/fs/mkdir", post(api_fs_mkdir))
+        .route("/api/v2/fs/write", post(api_fs_write))
         .route("/api/v2/fs/rename", post(api_fs_rename))
         .route("/api/v2/fs/delete", post(api_fs_delete))
         .route("/api/v2/fs/upload", post(api_fs_upload))
@@ -221,18 +222,83 @@ async fn api_fs_mkdir(
     if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
         return st.cluster.proxy_post(&peer, "/api/v2/fs/mkdir", &body).await;
     }
-    let path = body["path"].as_str().unwrap_or("").to_string();
+    let path = body["path"].as_str().unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        return bad_req("missing path");
+    }
     let cwds = current_block_cwds(&st);
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
         let p = fs_api::resolve_safe_path(&path, &roots, false, false)?;
-        fs::create_dir_all(p)?;
-        Ok::<_, anyhow::Error>(())
+        fs::create_dir_all(&p)?;
+        Ok::<_, anyhow::Error>(p.to_string_lossy().to_string())
     })
     .await
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
     match res {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(resolved) => (StatusCode::OK, Json(json!({ "ok": true, "path": resolved }))),
+        Err(e) => bad_req(e),
+    }
+}
+
+const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn api_fs_write(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
+        return st.cluster.proxy_post(&peer, "/api/v2/fs/write", &body).await;
+    }
+    let path = body["path"].as_str().unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        return bad_req("missing path");
+    }
+    let raw: Vec<u8> = if let Some(text) = body["content"].as_str().or_else(|| body["text"].as_str()) {
+        text.as_bytes().to_vec()
+    } else if let Some(b64) = body["data_b64"].as_str() {
+        match B64.decode(b64) {
+            Ok(bytes) => bytes,
+            Err(e) => return bad_req(format!("invalid base64: {e}")),
+        }
+    } else {
+        return bad_req("missing content, text, or data_b64");
+    };
+    if raw.len() > MAX_WRITE_BYTES {
+        return bad_req("write payload exceeds 16 MiB limit");
+    }
+    let create_dirs = body["create_dirs"].as_bool().unwrap_or(false);
+    let cwds = current_block_cwds(&st);
+    let byte_len = raw.len();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let roots = fs_api::collect_roots(&cwds, false);
+        let dst = fs_api::resolve_safe_path(&path, &roots, false, false)?;
+        if create_dirs {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&dst)?;
+        f.write_all(&raw)?;
+        Ok(dst.to_string_lossy().to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+    match res {
+        Ok(resolved) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "path": resolved, "bytes": byte_len, "size": byte_len })),
+        ),
         Err(e) => bad_req(e),
     }
 }
@@ -286,7 +352,10 @@ async fn api_fs_delete(
     if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
         return st.cluster.proxy_post(&peer, "/api/v2/fs/delete", &body).await;
     }
-    let path = body["path"].as_str().unwrap_or("").to_string();
+    let path = body["path"].as_str().unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        return bad_req("missing path");
+    }
     let cwds = current_block_cwds(&st);
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
@@ -311,7 +380,10 @@ async fn api_fs_upload(
     if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
         return st.cluster.proxy_post(&peer, "/api/v2/fs/upload", &body).await;
     }
-    let path = body["path"].as_str().unwrap_or("").to_string();
+    let path = body["path"].as_str().unwrap_or("").trim().to_string();
+    if path.is_empty() {
+        return bad_req("missing path");
+    }
     let data_b64 = body["data_b64"].as_str().or_else(|| body["data"].as_str()).unwrap_or("").to_string();
     let append = body["append"].as_bool().unwrap_or(false);
     let offset = body["offset"].as_u64();

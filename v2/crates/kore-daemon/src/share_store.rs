@@ -82,17 +82,27 @@ pub struct ShareRecord {
 
 impl ShareRecord {
     pub fn to_public_json(&self) -> Value {
-        json!({
-            "id": self.id,
-            "node_ip": self.node_ip,
-            "name": self.name,
-            "scope": self.scope,
-            "mode": self.mode,
-            "default_view": self.default_view,
-            "label": self.label,
-            "created_at": self.created_at,
-            "expires_at": self.expires_at,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(self.id));
+        obj.insert("node_ip".into(), json!(self.node_ip));
+        obj.insert("name".into(), json!(self.name));
+        obj.insert("scope".into(), json!(self.scope));
+        obj.insert("mode".into(), json!(self.mode));
+        obj.insert("default_view".into(), json!(self.default_view));
+        obj.insert("label".into(), json!(self.label));
+        obj.insert("created_at".into(), json!(self.created_at));
+        obj.insert("expires_at".into(), json!(self.expires_at));
+        if let Some(ref sid) = self.session_id {
+            obj.insert("session_id".into(), json!(sid));
+        }
+        if let Some(ref bid) = self.block_id {
+            obj.insert("block_id".into(), json!(bid));
+        }
+        Value::Object(obj)
+    }
+
+    pub fn target_block_ref(&self) -> &str {
+        self.block_id.as_deref().unwrap_or(&self.name)
     }
 }
 
@@ -129,7 +139,11 @@ impl ShareStore {
         g.shares
             .iter()
             .filter(|s| {
-                (node_ip.is_empty() || s.node_ip == node_ip) && (name.is_empty() || s.name == name)
+                let node_match = node_ip.is_empty() || s.node_ip.is_empty() || s.node_ip == node_ip;
+                let name_match = name.is_empty()
+                    || s.name == name
+                    || s.block_id.as_deref() == Some(name);
+                node_match && name_match
             })
             .map(ShareRecord::to_public_json)
             .collect()
@@ -181,12 +195,38 @@ impl ShareStore {
         ttl_s: u64,
         label: String,
     ) -> (ShareRecord, String) {
+        self.create_scoped_share_with_meta(
+            String::new(),
+            block_id.clone(),
+            session_id,
+            block_id,
+            ttl_s,
+            label,
+        )
+    }
+
+    /// Create a scoped share preserving `node_ip` and display `name` so Web/Apple
+    /// share modals filtering by `(node_ip, name)` match newly created shares.
+    pub fn create_scoped_share_with_meta(
+        &self,
+        node_ip: String,
+        name: String,
+        session_id: String,
+        block_id: String,
+        ttl_s: u64,
+        label: String,
+    ) -> (ShareRecord, String) {
         let now = unix_now();
         let raw_token = generate_token();
+        let display_name = if name.trim().is_empty() {
+            block_id.clone()
+        } else {
+            name
+        };
         let rec = ShareRecord {
             id: format!("sh_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-            node_ip: String::new(),
-            name: block_id.clone(),
+            node_ip,
+            name: display_name,
             scope: "read".into(),
             mode: "terminal".into(),
             default_view: "terminal".into(),

@@ -315,7 +315,7 @@ async fn api_delete_block(
         Err(e) => return e,
     };
     let sess_name = st.pty.get_block(&resolved).map(|b| full_session_name(&b.name));
-    match st.pty.kill_block(&resolved) {
+    match st.pty.kill_block_and_wait(&resolved).await {
         Ok(()) => {
             st.layout_remove_leaf(&resolved);
             if let Some(sn) = sess_name {
@@ -388,7 +388,7 @@ async fn api_kill_block(
         })
     };
     let sess_name = st.pty.get_block(&bid).map(|b| full_session_name(&b.name));
-    match st.pty.kill_block(&bid) {
+    match st.pty.kill_block_and_wait(&bid).await {
         Ok(()) => {
             st.layout_remove_leaf(&bid);
             if let Some(sn) = sess_name {

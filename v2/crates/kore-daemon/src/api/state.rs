@@ -1,10 +1,11 @@
 //! Workbench activity, shares, and BrowserView reverse proxy
 //! REST endpoints (`/api/v2/{activity,shares,share/*,wview*}`, `/s/:token`).
 
+use axum::body::Bytes as AxumBytes;
 use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -19,7 +20,13 @@ use crate::ws::BroadcastEvent;
 pub fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/api/v2/activity", get(api_activity_list).post(api_activity_post))
-        .route("/api/v2/shares", get(api_shares_list).post(api_shares_create))
+        .route(
+            "/api/v2/shares",
+            get(api_shares_list)
+                .post(api_shares_create)
+                .delete(api_shares_delete),
+        )
+        .route("/api/v2/shares/:id", delete(api_shares_delete_by_id))
         .route("/api/v2/shares/revoke", post(api_shares_revoke))
         .route("/s/:token", get(share_page_handler))
         .route("/api/v2/share/:token", get(api_share_info))
@@ -82,6 +89,8 @@ struct SharesQ {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     token: Option<String>,
 }
 
@@ -117,6 +126,13 @@ async fn api_shares_create(
     let ttl_s = body["ttl_s"].as_u64().unwrap_or(3600);
     let label = body["label"].as_str().unwrap_or("").to_string();
 
+    let req_node_ip = body["node_ip"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&st.self_ip)
+        .to_string();
+
     let snap = st.model_store.snapshot();
     let model_blk = raw_bid
         .as_deref()
@@ -124,7 +140,17 @@ async fn api_shares_create(
         .or_else(|| snap.blocks.iter().find(|b| b.block_id.as_str() == raw_name));
 
     let (rec, tok) = if let Some(blk) = model_blk {
-        st.store.shares.create_scoped_share(
+        let display_name = if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else {
+            st.pty
+                .get_block(blk.block_id.as_str())
+                .map(|b| b.name)
+                .unwrap_or_else(|| blk.block_id.0.clone())
+        };
+        st.store.shares.create_scoped_share_with_meta(
+            req_node_ip,
+            display_name,
             blk.session_id.0.clone(),
             blk.block_id.0.clone(),
             ttl_s,
@@ -134,9 +160,19 @@ async fn api_shares_create(
         body["session_id"].as_str().map(str::trim).filter(|s| !s.is_empty()),
         body["block_id"].as_str().map(str::trim).filter(|s| !s.is_empty()),
     ) {
-        st.store
-            .shares
-            .create_scoped_share(sid.to_string(), bid.to_string(), ttl_s, label)
+        let display_name = if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else {
+            bid.to_string()
+        };
+        st.store.shares.create_scoped_share_with_meta(
+            req_node_ip,
+            display_name,
+            sid.to_string(),
+            bid.to_string(),
+            ttl_s,
+            label,
+        )
     } else {
         return (
             StatusCode::NOT_FOUND,
@@ -152,6 +188,69 @@ async fn api_shares_create(
         obj.insert("token".into(), json!(tok));
     }
     (StatusCode::OK, Json(json!({ "ok": true, "share": v })))
+}
+
+async fn api_shares_delete(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<SharesQ>,
+    body: AxumBytes,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let body_id = (!body.is_empty())
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten()
+        .and_then(|v| v["id"].as_str().map(String::from));
+    let id = q
+        .id
+        .or(body_id)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "missing share id" })),
+        );
+    }
+    if st.store.shares.revoke_share(&id) {
+        (StatusCode::OK, Json(json!({ "ok": true, "id": id })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": format!("share not found: {id}") })),
+        )
+    }
+}
+
+async fn api_shares_delete_by_id(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "missing share id" })),
+        );
+    }
+    if st.store.shares.revoke_share(trimmed) {
+        (StatusCode::OK, Json(json!({ "ok": true, "id": trimmed })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": format!("share not found: {trimmed}") })),
+        )
+    }
 }
 
 async fn api_shares_revoke(
@@ -185,7 +284,7 @@ async fn share_page_handler(
     } else {
         let text = st
             .pty
-            .resolve_block_id(&share.name)
+            .resolve_block_id(share.target_block_ref())
             .and_then(|bid| st.pty.capture(&bid, 400, false, false).ok())
             .unwrap_or_default();
         (
@@ -208,7 +307,7 @@ async fn api_share_info(
         Json(json!({
             "ok": true,
             "share": share.to_public_json(),
-            "session": st.pty.get_block(&share.name).map(|b| block_to_session_json(&st, &b)),
+            "session": st.pty.get_block(share.target_block_ref()).map(|b| block_to_session_json(&st, &b)),
         })),
     )
 }
@@ -222,7 +321,7 @@ async fn api_share_read(
     };
     let text = st
         .pty
-        .resolve_block_id(&share.name)
+        .resolve_block_id(share.target_block_ref())
         .and_then(|bid| st.pty.capture(&bid, 400, true, false).ok())
         .unwrap_or_default();
     (StatusCode::OK, Json(json!({ "ok": true, "text": text, "output": text })))
@@ -237,7 +336,7 @@ async fn api_share_export(
     };
     let text = st
         .pty
-        .resolve_block_id(&share.name)
+        .resolve_block_id(share.target_block_ref())
         .and_then(|bid| st.pty.capture(&bid, 1000, false, false).ok())
         .unwrap_or_default();
     (

@@ -1,13 +1,15 @@
 //! Network, real TCP tunnels, real webhook notifications, dynamic remote relay,
 //! and single-use pairing code endpoints (`/api/v2/{tunnels,config,notify,remote,pair*}`).
 
-use axum::extract::{Extension, Query, State};
+use axum::body::Bytes as AxumBytes;
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use kore_proto::endpoint::TransportKind;
 use kore_proto::pairing::{PairClaimRequest, PairSessionCreateRequest};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{check_auth, remote_peer_for, TokenQ};
@@ -17,8 +19,18 @@ use crate::sysinfo;
 
 pub fn routes() -> Router<DaemonState> {
     Router::new()
-        .route("/api/v2/tunnels", get(api_tunnels_list).post(api_tunnels_post))
+        .route(
+            "/api/v2/tunnels",
+            get(api_tunnels_list)
+                .post(api_tunnels_post)
+                .delete(api_tunnels_delete),
+        )
+        .route("/api/v2/tunnels/:id", delete(api_tunnels_delete_by_id))
         .route("/api/v2/config", get(api_config_get).post(api_config_set))
+        .route(
+            "/api/v2/notify/config",
+            get(api_notify_config_get).post(api_notify_config_set),
+        )
         .route("/api/v2/notify/history", get(api_notify_history))
         .route("/api/v2/notify/test", post(api_notify_test))
         .route("/api/v2/remote/status", get(api_remote_status))
@@ -88,6 +100,99 @@ async fn api_tunnels_post(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct TunnelDeleteQ {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    node_ip: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn api_tunnels_delete(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TunnelDeleteQ>,
+    body: AxumBytes,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let parsed_body = (!body.is_empty())
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten();
+    let node_ip = q.node_ip.as_deref().or_else(|| {
+        parsed_body
+            .as_ref()
+            .and_then(|v| v["node_ip"].as_str())
+    });
+    let id = q
+        .id
+        .or_else(|| {
+            parsed_body
+                .as_ref()
+                .and_then(|v| v["id"].as_str().map(String::from))
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "missing tunnel id" })),
+        );
+    }
+    if let Some(peer) = remote_peer_for(&st, node_ip) {
+        return st
+            .cluster
+            .proxy_post(&peer, "/api/v2/tunnels", &json!({ "action": "delete", "id": id }))
+            .await;
+    }
+    if st.tunnels.delete(&id) {
+        (StatusCode::OK, Json(json!({ "ok": true, "id": id, "tunnels": st.tunnels.list() })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": format!("tunnel not found: {id}") })),
+        )
+    }
+}
+
+async fn api_tunnels_delete_by_id(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "missing tunnel id" })),
+        );
+    }
+    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
+        return st
+            .cluster
+            .proxy_post(&peer, "/api/v2/tunnels", &json!({ "action": "delete", "id": trimmed }))
+            .await;
+    }
+    if st.tunnels.delete(trimmed) {
+        (StatusCode::OK, Json(json!({ "ok": true, "id": trimmed, "tunnels": st.tunnels.list() })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not_found", "error": format!("tunnel not found: {trimmed}") })),
+        )
+    }
+}
+
 async fn api_config_get(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
@@ -112,6 +217,75 @@ async fn api_config_set(
     }
     let updated = st.store.patch_config(body);
     (StatusCode::OK, Json(json!({ "ok": true, "config": updated })))
+}
+
+fn notify_config_response(notif: Value) -> Value {
+    let enabled = notif["enabled"].as_bool().unwrap_or(false);
+    let cooldown_s = notif["cooldown_s"].as_u64().unwrap_or(60);
+    let events = notif.get("events").cloned().unwrap_or_else(|| {
+        json!({ "waiting": true, "done": true, "error": true })
+    });
+    let channels = notif
+        .get("channels")
+        .cloned()
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| json!([]));
+    json!({
+        "ok": true,
+        "enabled": enabled,
+        "cooldown_s": cooldown_s,
+        "events": events,
+        "channels": channels,
+        "config": notif,
+    })
+}
+
+async fn api_notify_config_get(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let cfg = st.store.get_config();
+    let notif = cfg.get("notifications").cloned().unwrap_or_else(|| json!({}));
+    (StatusCode::OK, Json(notify_config_response(notif)))
+}
+
+async fn api_notify_config_set(
+    State(st): State<DaemonState>,
+    Extension(is_uds): Extension<IsLocalUds>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQ>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
+    let incoming = body.get("notifications").unwrap_or(&body);
+    let Some(src_obj) = incoming.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad_request", "error": "notifications config must be a JSON object" })),
+        );
+    };
+    let mut merged = st
+        .store
+        .get_config()
+        .get("notifications")
+        .cloned()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    if let Some(dst_obj) = merged.as_object_mut() {
+        for (k, v) in src_obj {
+            dst_obj.insert(k.clone(), v.clone());
+        }
+    }
+    let updated = st.store.patch_config(json!({ "notifications": merged }));
+    let notif = updated.get("notifications").cloned().unwrap_or_else(|| json!({}));
+    (StatusCode::OK, Json(notify_config_response(notif)))
 }
 
 async fn api_notify_history(
@@ -142,14 +316,27 @@ async fn api_notify_test(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(body): Json<Value>,
+    body: AxumBytes,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    let ch_id = body["channel_id"].as_str();
-    let title = body["title"].as_str();
-    let msg = body["body"].as_str();
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "code": "bad_request", "error": format!("invalid json: {e}") })),
+                );
+            }
+        }
+    };
+    let ch_id = payload["channel_id"].as_str();
+    let title = payload["title"].as_str();
+    let msg = payload["body"].as_str();
     let res = st.notify.send_test(ch_id, title, msg).await;
     (StatusCode::OK, Json(res))
 }
@@ -302,7 +489,7 @@ async fn api_pair_create(
     Extension(is_uds): Extension<IsLocalUds>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
-    Json(req): Json<PairSessionCreateRequest>,
+    body: AxumBytes,
 ) -> impl IntoResponse {
     if !is_uds.0 && !st.authorized_master(&headers, q.token.as_deref()) {
         return (
@@ -310,6 +497,19 @@ async fn api_pair_create(
             Json(json!({ "ok": false, "error": "master token or local UDS required to create pairing session" })),
         );
     }
+    let req: PairSessionCreateRequest = if body.is_empty() {
+        PairSessionCreateRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "code": "bad_request", "error": format!("invalid json: {e}") })),
+                );
+            }
+        }
+    };
     let label = req
         .name
         .as_deref()
@@ -428,7 +628,11 @@ async fn api_pair_revoke(
             Json(json!({ "ok": false, "error": "master token or local UDS required to revoke devices" })),
         );
     }
-    let token_id = body["token_id"].as_str().unwrap_or("").trim();
+    let token_id = body["token_id"]
+        .as_str()
+        .or_else(|| body["id"].as_str())
+        .unwrap_or("")
+        .trim();
     if token_id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
