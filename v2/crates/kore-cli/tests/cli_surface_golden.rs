@@ -507,7 +507,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     let (rc, _, err) = s_out(&env.cmd().args(["wait", "-s", "capblk", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
     assert!(
-        err.trim().starts_with(r#"Error: block, window, or session target "zz-missing" not found"#),
+        err.trim().starts_with(r#"Error: block or window target "zz-missing" not found"#),
         "unexpected wait err: {err}"
     );
 
