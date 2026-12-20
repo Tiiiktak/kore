@@ -2,6 +2,7 @@
 import SwiftUI
 import KoreDesign
 import KoreProtocol
+import KoreTerminalCore
 
 /// Per-window shell state (Rex keeps it per `WorkspaceWindow`).
 @MainActor
@@ -22,8 +23,16 @@ final class ShellState: ObservableObject {
     @Published var hostsPopover = false
     @Published var hostScope: HostScope = .all
     /// Points added to the terminal font size by `client.font.increase` and
-    /// `client.font.decrease`; `client.font.reset` clears it.
+    /// `client.font.decrease` or pinch-to-zoom; `client.font.reset` clears it.
     @Published var fontSizeOffset: Double = 0
+
+    // MARK: Per-pane Find Bar
+    @Published var findBarBlockID: String?
+    @Published var findQuery: String = ""
+    @Published var findCaseSensitive: Bool = false
+    @Published private(set) var findMatches: [KoreTerminalPaneRenderState.SearchMatch] = []
+    @Published private(set) var findCurrentIndex: Int?
+
     /// The window this shell is drawn in, for routing keys and menu
     /// commands to the frontmost workspace.
     weak var window: NSWindow?
@@ -31,6 +40,70 @@ final class ShellState: ObservableObject {
     enum HostScope { case all, online }
 
     func toggleSidebar() { sidebarVisible.toggle() }
+
+    /// Smooth pinch-to-zoom adjustment keeping effective font size within 8...32 pt.
+    func adjustPinchFontSize(by deltaPoints: Double) {
+        let base = KoreSettingsWindowController.shared.store.number(forKey: "terminal.typography.size")
+        let target = min(max(base + fontSizeOffset + deltaPoints, 8), 32)
+        fontSizeOffset = target - base
+    }
+
+    func openFind(for blockID: String, in model: WorkspaceModel) {
+        if findBarBlockID != blockID {
+            findBarBlockID = blockID
+        }
+        refreshFindMatches(in: model, jumpToLatest: true)
+    }
+
+    func closeFind() {
+        findBarBlockID = nil
+        findMatches = []
+        findCurrentIndex = nil
+    }
+
+    func refreshFindMatches(in model: WorkspaceModel, jumpToLatest: Bool = false) {
+        guard let blockID = findBarBlockID, !findQuery.isEmpty else {
+            findMatches = []
+            findCurrentIndex = nil
+            return
+        }
+        let matches = model.searchTerminal(blockID: blockID, query: findQuery, caseSensitive: findCaseSensitive)
+        findMatches = matches
+        guard !matches.isEmpty else {
+            findCurrentIndex = nil
+            return
+        }
+        if jumpToLatest || findCurrentIndex == nil {
+            findCurrentIndex = matches.count - 1
+        } else if let idx = findCurrentIndex {
+            findCurrentIndex = min(max(0, idx), matches.count - 1)
+        }
+        if let idx = findCurrentIndex {
+            model.scrollTerminalToDocumentRow(blockID: blockID, row: matches[idx].documentRow)
+        }
+    }
+
+    func findNext(in model: WorkspaceModel) {
+        guard let blockID = findBarBlockID else { return }
+        if findMatches.isEmpty, !findQuery.isEmpty {
+            refreshFindMatches(in: model, jumpToLatest: false)
+        }
+        guard !findMatches.isEmpty else { return }
+        let next = ((findCurrentIndex ?? -1) + 1) % findMatches.count
+        findCurrentIndex = next
+        model.scrollTerminalToDocumentRow(blockID: blockID, row: findMatches[next].documentRow)
+    }
+
+    func findPrevious(in model: WorkspaceModel) {
+        guard let blockID = findBarBlockID else { return }
+        if findMatches.isEmpty, !findQuery.isEmpty {
+            refreshFindMatches(in: model, jumpToLatest: true)
+        }
+        guard !findMatches.isEmpty else { return }
+        let prev = ((findCurrentIndex ?? 0) - 1 + findMatches.count) % findMatches.count
+        findCurrentIndex = prev
+        model.scrollTerminalToDocumentRow(blockID: blockID, row: findMatches[prev].documentRow)
+    }
 
     /// Rex's New Session: create a session and switch the window to it.
     func newSession(_ model: WorkspaceModel) async {
@@ -241,6 +314,13 @@ struct ShellSettingsEnvironment: ViewModifier {
             .environment(\.koreAppearanceStyle, style)
             .environment(\.korePaneFill, PaneFill.resolve(style: style, reduceTransparency: reduceTransparency))
             .preferredColorScheme(scheme)
+            .onAppear { syncOptionAsAlt() }
+            .onChange(of: settings.choice(forKey: "terminal.keyboard.option")) { _, _ in syncOptionAsAlt() }
+    }
+
+    private func syncOptionAsAlt() {
+        let value = KoreOptionAsAlt.fromSetting(settings.choice(forKey: "terminal.keyboard.option"))
+        KoreOptionAsAlt.setSettingProvider { value }
     }
 
     /// Rex clamps the font size to the setting's 6...72 pt range.

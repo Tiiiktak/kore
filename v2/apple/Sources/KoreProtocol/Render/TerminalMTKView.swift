@@ -44,6 +44,14 @@ public final class KoreTerminalMTKView: MTKView {
         didSet { if selection != oldValue { renderer.selection = selection; requestDraw() } }
     }
 
+    public var hoveredLink: KoreHoveredLink? {
+        didSet { if hoveredLink != oldValue { renderer.hoveredLink = hoveredLink; requestDraw() } }
+    }
+
+    public var findHighlights: [KoreFindHighlight] = [] {
+        didSet { if findHighlights != oldValue { renderer.findHighlights = findHighlights; requestDraw() } }
+    }
+
     /// IME marked text drawn over the grid at the cursor; `nil` (or empty
     /// text, which is stored as `nil`) hides it. Never written to the grid.
     public var preedit: KorePreedit? {

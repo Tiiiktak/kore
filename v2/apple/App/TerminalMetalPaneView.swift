@@ -1,4 +1,5 @@
 import SwiftUI
+import KoreDesign
 import KoreProtocol
 import KoreTerminalCore
 
@@ -45,12 +46,16 @@ struct TerminalMetalPaneView: View {
 /// so a published grid invalidates this view and nothing above it.
 private struct TerminalMetalScreenView: View {
     @EnvironmentObject private var model: WorkspaceModel
+    #if os(macOS)
+    @EnvironmentObject private var shell: ShellState
+    #endif
     let id: String
     @ObservedObject private var screen: KoreTerminalPaneScreen
     @State private var layout: KoreTerminalLayout?
     /// IME marked text and its caret (in Characters), drawn at the cursor.
     @State private var markedText = ""
     @State private var markedCaret: Int?
+    @State private var hoveredLink: KoreHoveredLink?
     @Environment(\.koreTerminalFont) private var font
     /// Light draws the grid in the light palette (`PaneTheme`).
     @Environment(\.colorScheme) private var scheme
@@ -87,6 +92,8 @@ private struct TerminalMetalScreenView: View {
             KoreMetalTerminalView(
                 grid: Self.themed(screen.grid ?? Self.emptyGrid, scheme),
                 selection: screen.selection,
+                hoveredLink: hoveredLink,
+                findHighlights: findHighlights,
                 isFocused: isActive,
                 preedit: preedit,
                 fontName: font.name,
@@ -114,31 +121,51 @@ private struct TerminalMetalScreenView: View {
                 pointer: pointer
             )
         }
-        .overlay(alignment: .topTrailing) { TerminalStatusBadge(pane: pane) }
+        .overlay(alignment: .topTrailing) {
+            VStack(alignment: .trailing, spacing: 6) {
+                #if os(macOS)
+                if shell.findBarBlockID == id {
+                    TerminalFindBar(blockID: id)
+                        .padding(.top, 6)
+                        .padding(.trailing, 8)
+                }
+                #endif
+                TerminalStatusBadge(pane: pane)
+            }
+        }
         // SwiftUI may reuse this view (and its Metal view) for another
         // block; that block needs the size too.
         .onChange(of: id) { _, _ in
             if let layout { reportSize(layout) }
             markedText = ""
             markedCaret = nil
+            hoveredLink = nil
         }
         .overlay(alignment: .bottomTrailing) {
             if screen.scrollOffset > 0 {
                 Button { model.scrollTerminalToBottom(blockID: id) } label: {
-                    #if os(iOS)
-                    Label("Bottom (\(screen.scrollOffset))", systemImage: "arrow.down.to.line")
-                    #else
-                    Label("回到底部（\(screen.scrollOffset) 行）", systemImage: "arrow.down.to.line")
-                    #endif
+                    Label("Scroll to Bottom (\(screen.scrollOffset) lines)", systemImage: "arrow.down.to.line")
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .koreGlassSurface(.interactive(), in: .capsule)
                 .padding(8)
             }
         }
+    }
+
+    private var findHighlights: [KoreFindHighlight] {
+        #if os(macOS)
+        guard shell.findBarBlockID == id, !shell.findMatches.isEmpty else { return [] }
+        // Reference `screen.scrollOffset` and `screen.grid?.generation` so highlights update as we scroll.
+        _ = screen.scrollOffset
+        _ = screen.grid?.generation
+        return model.visibleTerminalFindHighlights(blockID: id, matches: shell.findMatches, currentIndex: shell.findCurrentIndex)
+        #else
+        return []
+        #endif
     }
 
     private static func themed(_ grid: KoreTerminalGrid, _ scheme: ColorScheme) -> KoreTerminalGrid {
@@ -169,6 +196,9 @@ private struct TerminalMetalScreenView: View {
     private var pointer: TerminalPointerConfig {
         let id = id
         let model = model
+        #if os(macOS)
+        let shell = shell
+        #endif
         return TerminalPointerConfig(
             cellSize: layout?.metrics.pointSize ?? CGSize(width: 8, height: 16),
             contentInset: KoreMetalTerminalView.contentInset,
@@ -182,7 +212,16 @@ private struct TerminalMetalScreenView: View {
             selectedText: { model.terminalSelectedText(blockID: id) },
             reportsMouse: { model.terminalReportsMouse(blockID: id) },
             onMouse: { model.sendTerminalMouse(blockID: id, $0, button: $1, cell: $2, modifiers: $3, buttonsHeld: $4) },
-            acceptsWheel: { model.terminalCanScroll(blockID: id) }
+            acceptsWheel: { model.terminalCanScroll(blockID: id) },
+            hyperlinkAt: { model.terminalHyperlink(at: $0, blockID: id) },
+            onHoveredLinkChange: { hoveredLink = $0 },
+            onOpenURL: { model.openURL($0) },
+            onFocusChange: { model.sendTerminalFocus(blockID: id, focused: $0) },
+            onPinchZoom: { delta in
+                #if os(macOS)
+                shell.adjustPinchFontSize(by: delta)
+                #endif
+            }
         )
     }
 
@@ -211,3 +250,88 @@ private struct TerminalMetalScreenView: View {
                                  rows: max(5, min(200, layout.rows)))
     }
 }
+
+#if os(macOS)
+/// Liquid Glass in-pane Find Bar (`⌘F`) searching scrollback + live viewport.
+private struct TerminalFindBar: View {
+    @EnvironmentObject private var model: WorkspaceModel
+    @EnvironmentObject private var shell: ShellState
+    let blockID: String
+    @FocusState private var queryFocused: Bool
+
+    private var countLabel: String {
+        guard !shell.findQuery.isEmpty else { return "" }
+        guard !shell.findMatches.isEmpty, let idx = shell.findCurrentIndex else { return "0 / 0" }
+        return "\(idx + 1) / \(shell.findMatches.count)"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            TextField("Find in terminal…", text: $shell.findQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .frame(width: 170)
+                .focused($queryFocused)
+                .onSubmit {
+                    if NSEvent.modifierFlags.contains(.shift) {
+                        shell.findPrevious(in: model)
+                    } else {
+                        shell.findNext(in: model)
+                    }
+                }
+                .onExitCommand { shell.closeFind() }
+                .onChange(of: shell.findQuery) { _, _ in
+                    shell.refreshFindMatches(in: model, jumpToLatest: true)
+                }
+            if !countLabel.isEmpty {
+                Text(countLabel)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(shell.findMatches.isEmpty ? Color.red : Color.secondary)
+                    .fixedSize()
+            }
+            Button {
+                shell.findCaseSensitive.toggle()
+                shell.refreshFindMatches(in: model, jumpToLatest: true)
+            } label: {
+                Text("Aa")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(shell.findCaseSensitive ? Color.accentColor.opacity(0.22) : Color.clear)
+                    )
+                    .foregroundStyle(shell.findCaseSensitive ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Match Case")
+            Divider().frame(height: 14)
+            Button { shell.findPrevious(in: model) } label: {
+                Image(systemName: "chevron.up").font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .disabled(shell.findMatches.isEmpty)
+            .help("Previous Match (⇧⌘G)")
+            Button { shell.findNext(in: model) } label: {
+                Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .disabled(shell.findMatches.isEmpty)
+            .help("Next Match (⌘G)")
+            Button { shell.closeFind() } label: {
+                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .help("Close Find Bar (Esc)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .koreGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+        .onAppear { queryFocused = true }
+    }
+}
+#endif

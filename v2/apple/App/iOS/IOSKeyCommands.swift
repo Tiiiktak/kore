@@ -87,6 +87,12 @@ final class IOSSceneShellState: ObservableObject {
         }
     }
 
+    func adjustPinchFontSize(by deltaPoints: Double) {
+        let base = IOSPreferences.shared.baseFontSize
+        let target = min(max(base + fontSizeOffset + deltaPoints, 8), 32)
+        fontSizeOffset = target - base
+    }
+
     func openSettings() {
         showSettingsSheet = true
     }
@@ -542,12 +548,15 @@ final class IOSWorkspaceActions: ObservableObject {
     /// the iPadOS Cmd-hold shortcut discoverability overlay, with `wantsPriorityOverSystemBehavior`,
     /// catalog-driven `repeatBehavior`, and human-readable labels taken from the keymap / catalog.
     /// Rebuilt only when the keymap, active mode, or command availability inputs change.
+    func adjustPinchFontSize(by deltaPoints: Double, in scene: UIWindowScene? = nil) {
+        shell(for: scene)?.adjustPinchFontSize(by: deltaPoints)
+    }
+
     func discoverableKeyCommands(action selector: Selector, in scene: UIWindowScene?) -> [UIKeyCommand] {
         let targetShell = shell(for: scene)
         let connected = model?.connected == true
         let hasPane = connected && selectedBlock(for: targetShell) != nil
-        // The v2.1 object API has no undo-close call yet.
-        let hasUndoClose = false
+        let hasUndoClose = connected
         let supportsSidebar = targetShell?.supportsSidebar == true
         let hasShell = targetShell != nil
 
@@ -747,15 +756,23 @@ final class IOSWorkspaceActions: ObservableObject {
         let hasPane = connected && selectedBlock(for: targetShell) != nil
         switch action {
         case "pane.split", "pane.close", "pane.zoom", "pane.focus", "pane.focus_next", "pane.focus_previous",
-             "pane.move", "pane.send_key", "pane.select_all", "pane.copy", "pane.paste",
+             "pane.move", "pane.send_key", "pane.select_all", "pane.copy", "pane.paste", "pane.reset",
              "client.scroll.top", "client.scroll.bottom", "client.scroll.page_up", "client.scroll.page_down",
              "client.scroll.lines", "client.tab.close", "client.tab.unread":
             return hasPane
+        case "pane.float":
+            let isFloating = selectedBlock(for: targetShell).flatMap { model?.block($0)?.layerKind } == .floating
+            return hasPane && (isFloating || (model?.selectedWindowPaneCount ?? 0) >= 2)
+        case "pane.new_floating":
+            return connected && model?.selectedSession != nil
+        case "pane.minimize_floating", "pane.minimize_all_floating", "pane.lower_floating":
+            return connected && (model?.selectedWindow?.layers.contains(where: { $0.kind == .floating }) == true)
         case "client.tab.new", "session.new", "session.refresh", "client.tab.next", "client.tab.previous",
-             "client.tab.goto", "client.host.disconnect":
+             "client.tab.goto", "client.host.disconnect", "session.undo_close", "client.undo_close",
+             "focus_history.reverse", "client.navigation.back":
             return connected
-        case "session.undo_close":
-            return false
+        case "client.navigation.forward":
+            return connected && model?.canNavigateForward == true
         case "client.sidebar.toggle":
             return targetShell?.supportsSidebar == true
         case "client.settings", "client.host.connect":
@@ -826,6 +843,36 @@ final class IOSWorkspaceActions: ObservableObject {
             if let tab = model.tab(containing: selected) { Task { await model.closeTab(tab) } }
         case "pane.zoom":
             if let id = selected { Task { await model.zoom(block: id) } }
+        case "pane.float":
+            if let id = selected { Task { await model.toggleFloat(block: id) } }
+        case "pane.new_floating":
+            Task { await model.newFloatingLayer() }
+        case "pane.minimize_floating":
+            Task { await model.toggleMinimizeFloating(block: selected) }
+        case "pane.minimize_all_floating":
+            Task { await model.toggleMinimizeAllFloating() }
+        case "pane.lower_floating":
+            Task { await model.lowerFloating(block: selected) }
+        case "pane.reset":
+            if let id = selected { Task { await model.resetTerminal(block: id) } }
+        case "session.undo_close", "client.undo_close":
+            Task {
+                if await model.undoClose(), let restored = model.selectedBlock {
+                    selectBlockInScene(restored, in: model, shell: targetShell)
+                }
+            }
+        case "focus_history.reverse", "client.navigation.back":
+            Task {
+                await model.navigateFocusBack()
+                if let focused = model.selectedBlock {
+                    selectBlockInScene(focused, in: model, shell: targetShell)
+                }
+            }
+        case "client.navigation.forward":
+            model.navigateFocusForward()
+            if let focused = model.selectedBlock {
+                selectBlockInScene(focused, in: model, shell: targetShell)
+            }
         case "pane.focus":
             guard let dir = args?["direction"]?.stringValue.flatMap(KoreFocusDirection.init(rawValue:)),
                   let window = focusWindow(for: targetShell),

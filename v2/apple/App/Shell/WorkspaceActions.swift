@@ -64,8 +64,9 @@ final class WorkspaceActions: ObservableObject {
         // titles ("Hide Sidebar" / "Show Sidebar"); republish their changes.
         shellObservers[ObjectIdentifier(shell)] = shell.$sidebarVisible.removeDuplicates().map { _ in () }
             .merge(with: shell.$showsActivity.removeDuplicates().map { _ in () },
-                   shell.$fontSizeOffset.removeDuplicates().map { _ in () })
-            .dropFirst(3)
+                   shell.$fontSizeOffset.removeDuplicates().map { _ in () },
+                   shell.$findBarBlockID.removeDuplicates().map { _ in () })
+            .dropFirst(4)
             .sink { [weak self] _ in DispatchQueue.main.async { self?.objectWillChange.send() } }
     }
 
@@ -189,12 +190,26 @@ final class WorkspaceActions: ObservableObject {
             // Rex disables Move Pane while the tab has one pane.
             return pane && (model?.selectedWindowPaneCount ?? 0) >= 2
         case "pane.float":
-            return pane && (model?.selectedWindowPaneCount ?? 0) >= 2
-                && model?.selectedBlock.flatMap { model?.block($0)?.layerKind } == .tiled
+            let isFloating = model?.selectedBlock.flatMap { model?.block($0)?.layerKind } == .floating
+            return pane && (isFloating || (model?.selectedWindowPaneCount ?? 0) >= 2)
+        case "pane.new_floating":
+            return connected && model?.selectedSession != nil
+        case "pane.minimize_floating", "pane.minimize_all_floating", "pane.lower_floating":
+            return connected && (model?.selectedWindow?.layers.contains(where: { $0.kind == .floating }) == true)
+        case "pane.reset":
+            return pane
+        case "session.undo_close", "client.undo_close":
+            return connected
+        case "focus_history.reverse", "client.navigation.back":
+            return connected
+        case "client.navigation.forward":
+            return connected && model?.canNavigateForward == true
         case "client.tab.close", "client.tab.move.backward", "client.tab.move.forward":
             return connected && model?.selectedTab != nil
         case "pane.rename", "pane.insert_path", "client.find.open":
             return pane
+        case "client.find.next", "client.find.previous":
+            return pane && shell?.findBarBlockID != nil
         case "client.tab.rename", "session.rename":
             return connected && model?.selectedSession != nil
         case "client.close":
@@ -247,7 +262,23 @@ final class WorkspaceActions: ObservableObject {
         case "client.tab.move.backward", "client.tab.move.forward":
             if let tab = model.selectedTab { model.moveTab(tab, by: resolved.action == "client.tab.move.forward" ? 1 : -1) }
         case "pane.float":
-            if let id = selected { Task { await model.float(block: id) } }
+            if let id = selected { Task { await model.toggleFloat(block: id) } }
+        case "pane.new_floating":
+            Task { await model.newFloatingLayer() }
+        case "pane.minimize_floating":
+            Task { await model.toggleMinimizeFloating(block: selected) }
+        case "pane.minimize_all_floating":
+            Task { await model.toggleMinimizeAllFloating() }
+        case "pane.lower_floating":
+            Task { await model.lowerFloating(block: selected) }
+        case "pane.reset":
+            if let id = selected { Task { await model.resetTerminal(block: id) } }
+        case "session.undo_close", "client.undo_close":
+            Task { _ = await model.undoClose() }
+        case "focus_history.reverse", "client.navigation.back":
+            Task { await model.navigateFocusBack() }
+        case "client.navigation.forward":
+            model.navigateFocusForward()
         case "client.close", "client.window.close":
             (NSApp.keyWindow ?? shell?.window)?.performClose(nil)
         case "pane.zoom":
@@ -317,8 +348,11 @@ final class WorkspaceActions: ObservableObject {
         case "pane.insert_path":
             if let id = selected { insertPath(into: id) }
         case "client.find.open":
-            // Kore's terminal has no find bar yet.
-            NSSound.beep()
+            if let id = selected { shell?.openFind(for: id, in: model) }
+        case "client.find.next":
+            shell?.findNext(in: model)
+        case "client.find.previous":
+            shell?.findPrevious(in: model)
         case "client.debug.copy":
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(debugInfo(model), forType: .string)

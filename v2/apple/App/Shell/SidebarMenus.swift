@@ -110,6 +110,7 @@ enum SidebarMenus {
 /// menu's items plus Tab Buttons and Pane Buttons.
 struct CustomizeViewMenu: View {
     @ObservedObject private var settings = KoreSettingsWindowController.shared.store
+    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = true
     @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
     @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
     @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
@@ -147,8 +148,7 @@ struct CustomizeViewMenu: View {
             }
             Divider()
             Menu("Tab Buttons") {
-                // Kore has no back/forward navigation buttons yet.
-                Toggle("Navigation", isOn: .constant(false)).disabled(true)
+                Toggle("Navigation", isOn: $showNavigation)
                 Divider()
                 Toggle("Activity", isOn: $showActivity)
                 Toggle("Command Palette", isOn: $showPalette)

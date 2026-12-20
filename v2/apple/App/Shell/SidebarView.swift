@@ -189,6 +189,7 @@ private struct SidebarTopRow: View {
     @EnvironmentObject private var model: WorkspaceModel
     @EnvironmentObject private var shell: ShellState
     @ObservedObject private var actions = WorkspaceActions.shared
+    @AppStorage(SidebarTabButtons.navigationKey) private var showNavigation = true
     @AppStorage(SidebarTabButtons.activityKey) private var showActivity = true
     @AppStorage(SidebarTabButtons.paletteKey) private var showPalette = true
     @AppStorage(SidebarTabButtons.newTabKey) private var showNewTab = true
@@ -215,6 +216,18 @@ private struct SidebarTopRow: View {
 
     private var buttons: [Item] {
         var items: [Item] = []
+        if showNavigation {
+            items.append(Item(id: "nav-back", symbol: "chevron.left", label: "Back",
+                              tooltip: "Previous Focused Pane", height: 24, value: nil,
+                              enabled: model.connected && model.canNavigateBack) {
+                WorkspaceActions.shared.perform("client.navigation.back")
+            })
+            items.append(Item(id: "nav-forward", symbol: "chevron.right", label: "Forward",
+                              tooltip: "Next Focused Pane", height: 24, value: nil,
+                              enabled: model.connected && model.canNavigateForward) {
+                WorkspaceActions.shared.perform("client.navigation.forward")
+            })
+        }
         let activity = shell.showsActivity
         if showActivity {
             items.append(Item(id: "activity", symbol: activity ? "bolt.horizontal.fill" : "bolt.horizontal",
@@ -262,6 +275,7 @@ struct SidebarToggleButton: View {
 
 /// The keys of Customize View > Tab Buttons (Rex's top-row buttons).
 enum SidebarTabButtons {
+    static let navigationKey = "kore.sidebar.tabButtons.navigation"
     static let activityKey = "kore.sidebar.tabButtons.activity"
     static let paletteKey = "kore.sidebar.tabButtons.palette"
     static let newTabKey = "kore.sidebar.tabButtons.newTab"

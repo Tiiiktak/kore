@@ -45,6 +45,8 @@ struct WorkspaceCommands: Commands {
             item("client.tab.close")
             item("session.close")
             item("client.window.close")
+            Divider()
+            item("session.undo_close", title: "Reopen Closed Pane")
         }
         CommandGroup(replacing: .saveItem) {}
         CommandGroup(replacing: .printItem) {}
@@ -55,6 +57,11 @@ struct WorkspaceCommands: Commands {
         // terminal answers them for the focused pane.
         // Paste and Match Style ⌥⇧⌘V is AppKit's `pasteAsPlainText:`, added
         // between Paste and Delete by `MenuBarFixups`.
+        CommandGroup(after: .undoRedo) {
+            Button("Undo Close Pane") { actions.perform("session.undo_close") }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(!actions.canPerform(KoreActionInvocation(action: "session.undo_close")))
+        }
         CommandGroup(after: .pasteboard) {
             Divider()
             item("pane.insert_path")
@@ -80,11 +87,15 @@ struct WorkspaceCommands: Commands {
                 item("pane.split.down", title: "Split Down")
                 item("pane.split.auto", title: "Split Best Fit")
                 Divider()
-                item("pane.float")
+                let isFloating = model.selectedBlock.flatMap { model.block($0)?.layerKind } == .floating
+                item("pane.float", title: isFloating ? "Dock Pane" : "Float Pane")
                 item("pane.new_floating")
                 item("pane.minimize_floating")
                 item("pane.minimize_all_floating")
+                item("pane.lower_floating", title: "Lower Floating Window")
                 item("pane.zoom")
+                Divider()
+                item("pane.reset", title: "Reset Terminal")
                 Divider()
                 item("pane.focus.left", title: "Focus Left")
                 item("pane.focus.right", title: "Focus Right")
