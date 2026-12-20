@@ -1115,6 +1115,59 @@ final class KoreTerminalStreamControllerTests: XCTestCase {
         XCTAssertEqual(controller.state, .open)
     }
 
+    func testReleaseViewportSizeDoesNotResendHiddenPaneSizeOnReconnect() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1", "b2"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("both subscriptions") { subs(socket).count == 2 }
+        let sub1 = subID(controller, "b1"), sub2 = subID(controller, "b2")
+
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47)
+        controller.reportViewportSize(blockID: "b2", cols: 52, rows: 47)
+        await waitUntil("both sizes") {
+            sizes(socket).contains(.size(subID: sub1, cols: 52, rows: 47))
+                && sizes(socket).contains(.size(subID: sub2, cols: 52, rows: 47))
+        }
+
+        // b2 goes off-screen; its desired size is released.
+        controller.releaseViewportSize(blockID: "b2")
+
+        // Reconnect: b1 asks for its visible size again, b2 does not.
+        socket.finish()
+        await waitUntil("a new connection") { sockets.count == 2 && socket.calls.contains(.open) }
+        socket.emit(welcomeEvent(bootID: "boot-2", resumed: false))
+        await waitUntil("both subscriptions again") { subs(socket).count == 2 }
+        await waitUntil("b1's size") { sizes(socket).contains(.size(subID: subID(controller, "b1"), cols: 52, rows: 47)) }
+        await settle()
+        XCTAssertFalse(sizes(socket).contains(.size(subID: subID(controller, "b2"), cols: 52, rows: 47)),
+                       "a hidden pane does not re-send its previous size on reconnect")
+
+        // Visible again at the same size: the report is sent at once.
+        controller.reportViewportSize(blockID: "b2", cols: 52, rows: 47)
+        await waitUntil("b2's size") { sizes(socket).contains(.size(subID: subID(controller, "b2"), cols: 52, rows: 47)) }
+    }
+
+    func testReportViewportSizeForceResendsIdenticalSize() async {
+        let controller = makeController()
+        controller.setTrackedBlocks(["b1"])
+        await connect(controller, bootID: "boot-1")
+        await waitUntil("the subscription") { subs(socket).count == 1 }
+        let sub = subID(controller, "b1")
+        let wanted = FakeTerminalSocket.Call.size(subID: sub, cols: 52, rows: 47)
+
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47)
+        await waitUntil("the first size") { sizes(socket).filter { $0 == wanted }.count == 1 }
+
+        // An identical report is skipped.
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47)
+        await settle()
+        XCTAssertEqual(sizes(socket).filter { $0 == wanted }.count, 1)
+
+        // A forced report is sent even though the size matches.
+        controller.reportViewportSize(blockID: "b1", cols: 52, rows: 47, force: true)
+        await waitUntil("the forced size") { sizes(socket).filter { $0 == wanted }.count == 2 }
+    }
+
     private static func crc32(_ data: Data) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
         for byte in data {

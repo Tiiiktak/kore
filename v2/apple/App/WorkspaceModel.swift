@@ -52,6 +52,9 @@ struct KoreTabRef: Hashable {
 final class WorkspaceModel: ObservableObject {
     @Published var address = ""
     @Published var token = ""
+    /// The certificate or SPKI pin of an HTTPS host with a self-signed
+    /// certificate (`KoreTLSPin`); nil trusts the system's CAs.
+    var tlsPin: KoreTLSPin?
     @Published var host: KoreHost?
     /// `session.list`, in the server's order.
     @Published private(set) var sessionList: [KoreSessionSummary] = []
@@ -93,6 +96,12 @@ final class WorkspaceModel: ObservableObject {
     /// Last size each pane's view reported, kept for blocks that are not
     /// tracked yet; pruned to the blocks that exist.
     private var terminalSizes: [String: (cols: Int, rows: Int)] = [:]
+    #if os(iOS)
+    /// Visible pane views claiming PTY size reporting for each block, so
+    /// releasing a hidden pane in one iPad scene never drops another
+    /// visible scene's size.
+    private var visibleSizeReporters: [String: Set<UUID>] = [:]
+    #endif
     private var terminalObservers: [AnyCancellable] = []
     private var generation = 0
     /// Sessions whose view is being read, and those to read again after.
@@ -182,7 +191,7 @@ final class WorkspaceModel: ObservableObject {
     func connect() async {
         guard !busy else { return }
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let endpoint = try? KoreEndpoint(baseURL: url, token: token) else {
+              let endpoint = try? KoreEndpoint(baseURL: url, token: token, tlsPin: tlsPin) else {
             error = "请输入有效的 HTTP 或 HTTPS 地址。"; return
         }
         generation += 1
@@ -191,7 +200,7 @@ final class WorkspaceModel: ObservableObject {
         let current = generation
         // Never send the token to a server reached via an HTTP redirect.
         let config = URLSessionConfiguration.ephemeral
-        let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: RedirectGuard(pin: endpoint.tlsPin), delegateQueue: nil)
         let http = KoreHTTPClient(endpoint: endpoint, session: session)
         let client = KoreObjectAPI(http: http)
         let resources = KoreResources(http: http)
@@ -228,6 +237,7 @@ final class WorkspaceModel: ObservableObject {
             let token = try await KoreAutoConnect.readToken(at: request.tokenFile)
             address = request.url.absoluteString
             self.token = token
+            tlsPin = nil
             await connect()
         } catch {
             self.error = "自动连接失败：\(error.localizedDescription)"
@@ -258,13 +268,16 @@ final class WorkspaceModel: ObservableObject {
         terminalState = .idle
         terminalPanes = [:]
         terminalSizes = [:]
+        #if os(iOS)
+        visibleSizeReporters = [:]
+        #endif
         terminalRTTms = nil
         terminalShouldRetry = false
         pendingPrompt = nil
         lastOpenURL = nil
         terminalNotifications = []
         selectedSession = nil; selectedBlock = nil; connected = false; busy = false
-        token = ""; error = nil
+        token = ""; tlsPin = nil; error = nil
         Self.autoConnectUsed = true
     }
 
@@ -652,10 +665,32 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
-    func reportTerminalSize(blockID: String, cols: Int, rows: Int) {
+    func reportTerminalSize(blockID: String, cols: Int, rows: Int, force: Bool = false) {
         terminalSizes[blockID] = (cols, rows)
-        terminalStream?.reportViewportSize(blockID: blockID, cols: cols, rows: rows)
+        terminalStream?.reportViewportSize(blockID: blockID, cols: cols, rows: rows, force: force)
     }
+
+    #if os(iOS)
+    func registerVisibleSizeReporter(_ token: UUID, for blockID: String) {
+        visibleSizeReporters[blockID, default: []].insert(token)
+    }
+
+    func unregisterVisibleSizeReporter(_ token: UUID, for blockID: String) {
+        guard var tokens = visibleSizeReporters[blockID] else { return }
+        tokens.remove(token)
+        if tokens.isEmpty {
+            visibleSizeReporters.removeValue(forKey: blockID)
+            releaseTerminalSize(blockID: blockID)
+        } else {
+            visibleSizeReporters[blockID] = tokens
+        }
+    }
+
+    func releaseTerminalSize(blockID: String) {
+        terminalSizes.removeValue(forKey: blockID)
+        terminalStream?.releaseViewportSize(blockID: blockID)
+    }
+    #endif
 
     func loadScrollback(blockID: String, count: Int = 200) {
         terminalStream?.loadScrollback(blockID: blockID, count: count)
@@ -746,7 +781,7 @@ final class WorkspaceModel: ObservableObject {
         terminalObservers.removeAll()
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
-        let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: RedirectGuard(pin: endpoint.tlsPin), delegateQueue: nil)
         let stream = KoreTerminalStreamController(endpoint: endpoint,
                                                   identity: KoreClientIdentity.process(kind: Self.clientKind),
                                                   clientKind: Self.clientKind, session: session,
@@ -795,6 +830,9 @@ final class WorkspaceModel: ObservableObject {
         let tracked = selectedWindow?.blockIDs ?? []
         let known = Set(views.values.flatMap { $0.windows.flatMap(\.blockIDs) })
         terminalSizes = terminalSizes.filter { known.contains($0.key) }
+        #if os(iOS)
+        visibleSizeReporters = visibleSizeReporters.filter { known.contains($0.key) }
+        #endif
         terminalStream.setTrackedBlocks(tracked)
         for id in tracked {
             if let size = terminalSizes[id] { terminalStream.reportViewportSize(blockID: id, cols: size.cols, rows: size.rows) }
@@ -837,7 +875,20 @@ private extension String {
     var nonEmptyLabel: String? { isEmpty ? nil : self }
 }
 
+/// Refuses redirects, and checks a pinned server certificate through
+/// `KoreTLSDelegate` (system trust when there is no pin).
 final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let tls: KoreTLSDelegate
+
+    init(pin: KoreTLSPin? = nil) {
+        tls = KoreTLSDelegate(pin: pin)
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        tls.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
     }
