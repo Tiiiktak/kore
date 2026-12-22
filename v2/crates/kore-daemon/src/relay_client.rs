@@ -110,6 +110,8 @@ impl RelayController {
             .clone()
             .unwrap_or_else(|| state.token.clone());
         let fp = self.relay_tls_fp.clone();
+        // Validate relay URL and optional TLS pin synchronously so invalid configs fail fast.
+        parse_relay_url_and_pin(&url, fp.as_deref())?;
 
         self.stop();
         let connected = Arc::clone(&self.connected);
@@ -196,6 +198,11 @@ fn parse_relay_url_and_pin(
     } else {
         base.to_string()
     };
+    if pin.is_some() && !ws_base.starts_with("wss://") {
+        return Err(format!(
+            "relay TLS fingerprint requires https://, wss://, or relay+tls:// (got {ws_base:?})"
+        ));
+    }
     Ok((ws_base, pin))
 }
 
@@ -300,6 +307,9 @@ where
 {
     let (mut sink, mut stream) = ws_stream.split();
     let (tunnel_out_tx, mut tunnel_out_rx) = mpsc::channel::<OutboundMsg>(RELAY_OUTBOUND_CH_CAP);
+    // Dedicated high-priority control channel for OP_CLIENT_CLOSE, OP_HTTP_RESP(503), and Pong
+    // so backpressure on terminal output never drops close/rejection control frames.
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OutboundMsg>(256);
     // Build the Axum Router ONCE per tunnel connection instead of rebuilding it on every HTTP RPC.
     let http_router = build_router(state.clone());
     let http_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNEL_HTTP));
@@ -310,6 +320,17 @@ where
         ping_tick.tick().await;
         loop {
             tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => {
+                    let Some(item) = ctrl else { break };
+                    let msg = match item {
+                        OutboundMsg::Frame(b) => Message::Binary(b.to_vec()),
+                        OutboundMsg::Pong(p) => Message::Pong(p),
+                    };
+                    if sink.send(msg).await.is_err() {
+                        break;
+                    }
+                }
                 _ = ping_tick.tick() => {
                     if sink.send(Message::Ping(Vec::new())).await.is_err() {
                         break;
@@ -364,11 +385,13 @@ where
                                     reason: "unauthorized".into(),
                                 })
                                 .unwrap_or_default();
-                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(encode_tunnel_msg(
-                                    OP_CLIENT_CLOSE,
-                                    conn_id,
-                                    &close_pl,
-                                )));
+                                let _ = ctrl_tx
+                                    .send(OutboundMsg::Frame(encode_tunnel_msg(
+                                        OP_CLIENT_CLOSE,
+                                        conn_id,
+                                        &close_pl,
+                                    )))
+                                    .await;
                                 continue;
                             }
                         };
@@ -432,10 +455,26 @@ where
                                     reason: "inbound queue overflow".into(),
                                 })
                                 .unwrap_or_default();
-                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(
-                                    encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &close_pl),
-                                ));
+                                let _ = ctrl_tx
+                                    .send(OutboundMsg::Frame(encode_tunnel_msg(
+                                        OP_CLIENT_CLOSE,
+                                        conn_id,
+                                        &close_pl,
+                                    )))
+                                    .await;
                             }
+                        } else {
+                            let close_pl = serde_json::to_vec(&ClientCloseMeta {
+                                code: 1008,
+                                reason: "unknown client session".into(),
+                            })
+                            .unwrap_or_default();
+                            let _ = ctrl_tx
+                                .try_send(OutboundMsg::Frame(encode_tunnel_msg(
+                                    OP_CLIENT_CLOSE,
+                                    conn_id,
+                                    &close_pl,
+                                )));
                         }
                     }
                     OP_CLIENT_BIN => {
@@ -450,10 +489,26 @@ where
                                     reason: "inbound queue overflow".into(),
                                 })
                                 .unwrap_or_default();
-                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(
-                                    encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &close_pl),
-                                ));
+                                let _ = ctrl_tx
+                                    .send(OutboundMsg::Frame(encode_tunnel_msg(
+                                        OP_CLIENT_CLOSE,
+                                        conn_id,
+                                        &close_pl,
+                                    )))
+                                    .await;
                             }
+                        } else {
+                            let close_pl = serde_json::to_vec(&ClientCloseMeta {
+                                code: 1008,
+                                reason: "unknown client session".into(),
+                            })
+                            .unwrap_or_default();
+                            let _ = ctrl_tx
+                                .try_send(OutboundMsg::Frame(encode_tunnel_msg(
+                                    OP_CLIENT_CLOSE,
+                                    conn_id,
+                                    &close_pl,
+                                )));
                         }
                     }
                     OP_HTTP_REQ => {
@@ -468,9 +523,13 @@ where
                                 body_b64: B64.encode(br#"{"ok":false,"error":"relay HTTP concurrency limit exceeded"}"#),
                             };
                             if let Ok(pl) = serde_json::to_vec(&busy) {
-                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(
-                                    encode_tunnel_msg(OP_HTTP_RESP, req_id, &pl),
-                                ));
+                                let _ = ctrl_tx
+                                    .send(OutboundMsg::Frame(encode_tunnel_msg(
+                                        OP_HTTP_RESP,
+                                        req_id,
+                                        &pl,
+                                    )))
+                                    .await;
                             }
                             continue;
                         };
@@ -479,7 +538,16 @@ where
                         tokio::spawn(async move {
                             let _permit = permit;
                             let tresp = execute_tunneled_http(router_clone, treq).await;
-                            if let Ok(pl) = serde_json::to_vec(&tresp) {
+                            let pl = match serde_json::to_vec(&tresp) {
+                                Ok(p) if p.len() + 5 <= 4 * 1024 * 1024 => p,
+                                _ => serde_json::to_vec(&TunnelHttpResponse {
+                                    status: 502,
+                                    headers: vec![("content-type".into(), "application/json".into())],
+                                    body_b64: B64.encode(br#"{"ok":false,"error":"tunneled HTTP response exceeded relay WS frame limit"}"#),
+                                })
+                                .unwrap_or_default(),
+                            };
+                            if !pl.is_empty() {
                                 let _ = t_tx
                                     .send(OutboundMsg::Frame(encode_tunnel_msg(
                                         OP_HTTP_RESP,
@@ -494,7 +562,7 @@ where
                 }
             }
             Message::Ping(p) => {
-                let _ = tunnel_out_tx.try_send(OutboundMsg::Pong(p));
+                let _ = ctrl_tx.try_send(OutboundMsg::Pong(p));
             }
             Message::Pong(_) => {}
             Message::Close(_) => break,
@@ -576,9 +644,18 @@ async fn execute_tunneled_http(
                     headers.push((k.as_str().to_string(), val.to_string()));
                 }
             }
-            let body = axum::body::to_bytes(resp.into_body(), MAX_TUNNEL_RESP_BYTES)
-                .await
-                .unwrap_or_default();
+            let body = match axum::body::to_bytes(resp.into_body(), MAX_TUNNEL_RESP_BYTES).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return TunnelHttpResponse {
+                        status: 502,
+                        headers: vec![("content-type".into(), "application/json".into())],
+                        body_b64: B64.encode(
+                            br#"{"ok":false,"error":"tunneled HTTP response exceeds 2.5 MiB relay limit"}"#,
+                        ),
+                    };
+                }
+            };
             TunnelHttpResponse {
                 status,
                 headers,

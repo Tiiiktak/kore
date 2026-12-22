@@ -221,23 +221,24 @@ async fn ws_host_handler(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     // Guard against silent `host_id` takeover by a different daemon sharing the relay token:
-    // if an active tunnel with a different `node_id` already owns `host_id`, reject with 409.
+    // if an active tunnel has a `node_id`, reject any incoming tunnel whose `node_id` does not
+    // match (including omitted `node_id == None`).
     {
         let map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&host_id) {
-            if let (Some(existing_nid), Some(incoming_nid)) =
-                (existing.node_id.as_deref(), node_id.as_deref())
+            if existing
+                .node_id
+                .as_deref()
+                .is_some_and(|existing_nid| node_id.as_deref() != Some(existing_nid))
             {
-                if existing_nid != incoming_nid {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "ok": false,
-                            "error": format!("host_id {host_id:?} is already owned by another active node")
-                        })),
-                    )
-                        .into_response();
-                }
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("host_id {host_id:?} is already owned by another active node")
+                    })),
+                )
+                    .into_response();
             }
         }
     }
@@ -265,20 +266,55 @@ async fn handle_host_socket(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    {
+    // Re-check ownership atomically under the hosts lock before inserting to prevent TOCTOU takeover.
+    let conflicted = {
         let mut map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(
-            host_id.clone(),
-            HostTunnel {
-                tunnel_id,
-                label: label.clone(),
-                node_id,
-                connected_at: now,
-                tx_to_daemon: tx_to_daemon.clone(),
-                clients: HashMap::new(),
-                http_pending: HashMap::new(),
-            },
-        );
+        if let Some(existing) = map.get(&host_id) {
+            if existing
+                .node_id
+                .as_deref()
+                .is_some_and(|existing_nid| node_id.as_deref() != Some(existing_nid))
+            {
+                true
+            } else {
+                map.insert(
+                    host_id.clone(),
+                    HostTunnel {
+                        tunnel_id,
+                        label: label.clone(),
+                        node_id,
+                        connected_at: now,
+                        tx_to_daemon: tx_to_daemon.clone(),
+                        clients: HashMap::new(),
+                        http_pending: HashMap::new(),
+                    },
+                );
+                false
+            }
+        } else {
+            map.insert(
+                host_id.clone(),
+                HostTunnel {
+                    tunnel_id,
+                    label: label.clone(),
+                    node_id,
+                    connected_at: now,
+                    tx_to_daemon: tx_to_daemon.clone(),
+                    clients: HashMap::new(),
+                    http_pending: HashMap::new(),
+                },
+            );
+            false
+        }
+    };
+    if conflicted {
+        let _ = sink
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1008,
+                reason: std::borrow::Cow::Borrowed("host_id owned by another active node"),
+            })))
+            .await;
+        return;
     }
     info!(%host_id, %label, tunnel_id, "host tunnel registered on relay");
 
@@ -483,13 +519,26 @@ async fn handle_client_socket(
     let (mut sink, mut stream) = socket.split();
     let (tx_to_client, mut rx_to_client) = mpsc::channel::<Message>(BOUNDED_CH_CAP);
 
-    let (tunnel_id, tx_to_daemon) = {
+    let inserted = {
         let mut map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tunnel) = map.get_mut(&host_id) else {
             return;
         };
-        tunnel.clients.insert(conn_id, tx_to_client.clone());
-        (tunnel.tunnel_id, tunnel.tx_to_daemon.clone())
+        if tunnel.clients.len() >= MAX_CLIENTS_PER_HOST {
+            None
+        } else {
+            tunnel.clients.insert(conn_id, tx_to_client.clone());
+            Some((tunnel.tunnel_id, tunnel.tx_to_daemon.clone()))
+        }
+    };
+    let Some((tunnel_id, tx_to_daemon)) = inserted else {
+        let _ = sink
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1013,
+                reason: std::borrow::Cow::Borrowed("relay host client limit exceeded"),
+            })))
+            .await;
+        return;
     };
 
     let open_payload = serde_json::to_vec(&open_meta).unwrap_or_default();
@@ -638,12 +687,24 @@ async fn tunnel_http_request(
         _ => target_path,
     };
 
-    let body_bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(_) => {
+    let body_bytes = match tokio::time::timeout(
+        Duration::from_secs(15),
+        axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(serde_json::json!({"ok": false, "error": "request body too large"})),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({"ok": false, "error": "request body read timed out"})),
             )
                 .into_response();
         }

@@ -135,7 +135,7 @@ async fn e2e_security_share_paired_tunnel_wview_sandbox_and_ratelimit() {
                             "block": {
                                 "label": "private-a",
                                 "panel_config": { "secret_note": "TOP_SECRET_A" },
-                                "options": { "cwd": dir.to_string_lossy(), "command": ["/bin/sh"] }
+                                "options": { "cwd": dir.to_string_lossy(), "command": ["/bin/sh", "-c", "stty icanon echo; exec cat"] }
                             }
                         },
                         "after": {

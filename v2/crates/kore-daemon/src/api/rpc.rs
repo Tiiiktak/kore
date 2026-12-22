@@ -850,7 +850,47 @@ async fn spawn_prepared_blocks(
 ) -> Result<(Vec<BlockId>, Vec<(BlockId, RemoteBlockRoute)>), RpcError> {
     let mut local_spawned: Vec<BlockId> = Vec::new();
     let mut remote_spawned: Vec<(BlockId, RemoteBlockRoute)> = Vec::new();
+    let rollback_all = |st: &DaemonState, local: &[BlockId], remote: &[(BlockId, RemoteBlockRoute)]| {
+        for bid in local {
+            let _ = st.pty.kill_block(bid.as_str());
+            st.data_tickets.close_tunnel_listener(bid.as_str());
+            st.input_queues.purge_block(bid.as_str());
+            st.model_store.set_local_pty(bid.clone(), None);
+        }
+        cleanup_remote_spawned(st, remote);
+    };
     for (pb, target) in prepared.iter_mut().zip(targets.iter()) {
+        // Enforce Access::Owner on privileged tunnel listeners BEFORE branching on Local vs Remote
+        // to prevent confused-deputy escalation through federated peers (whose RPC uses peer.token).
+        if pb.creator_name == TUNNEL_CREATOR && pb.flavor == TUNNEL_LISTEN_FLAVOR {
+            if pb
+                .options
+                .as_ref()
+                .and_then(|o| o.get("listen_unix"))
+                .and_then(Value::as_str)
+                .is_some()
+                && !Access::Owner.allows(auth.caller)
+            {
+                rollback_all(st, &local_spawned, &remote_spawned);
+                return Err(RpcError::new(
+                    ErrorCode::Refused,
+                    "unix tunnel listener requires owner access",
+                ));
+            }
+            let host = pb
+                .options
+                .as_ref()
+                .and_then(|o| o.get("listen_host"))
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1");
+            if !is_loopback_bind_host(host) && !Access::Owner.allows(auth.caller) {
+                rollback_all(st, &local_spawned, &remote_spawned);
+                return Err(RpcError::new(
+                    ErrorCode::Refused,
+                    "non-loopback tunnel listener requires owner access",
+                ));
+            }
+        }
         match target {
             ResolvedTargetHost::Local => {
                 if !is_terminal_block(&pb.creator_name, &pb.flavor) {
@@ -861,23 +901,23 @@ async fn spawn_prepared_blocks(
                             .and_then(|o| o.get("listen_unix"))
                             .and_then(Value::as_str)
                         {
-                            if !Access::Owner.allows(auth.caller) {
-                                Err("unix tunnel listener requires owner access".into())
-                            } else {
-                                match crate::data_stream::expand_server_socket_path(sock)
-                                    .and_then(|p| {
-                                        crate::data_stream::validate_tunnel_unix_path(
-                                            &st.runtime_dir,
-                                            &p,
-                                        )
-                                    }) {
-                                    Ok(()) => {
-                                        st.data_tickets
-                                            .start_unix_tunnel_listener(pb.block_id.as_str(), sock)
-                                            .await
-                                    }
-                                    Err(e) => Err(e),
-                                }
+                            match crate::data_stream::expand_server_socket_path(sock)
+                                .and_then(|p| {
+                                    crate::data_stream::validate_tunnel_unix_path(
+                                        &st.runtime_dir,
+                                        &p,
+                                    )
+                                }) {
+                                Ok(_) => st
+                                    .data_tickets
+                                    .start_unix_tunnel_listener(
+                                        &st.runtime_dir,
+                                        pb.block_id.as_str(),
+                                        sock,
+                                    )
+                                    .await
+                                    .map_err(|e| RpcError::new(ErrorCode::Internal, e)),
+                                Err(e) => Err(RpcError::new(ErrorCode::Refused, e)),
                             }
                         } else {
                             let host = pb
@@ -892,13 +932,10 @@ async fn spawn_prepared_blocks(
                                 .and_then(|o| o.get("listen_port"))
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0) as u16;
-                            if !is_loopback_bind_host(host) && !Access::Owner.allows(auth.caller) {
-                                Err("non-loopback tunnel listener requires owner access".into())
-                            } else {
-                                st.data_tickets
-                                    .start_tcp_tunnel_listener(pb.block_id.as_str(), host, port)
-                                    .await
-                            }
+                            st.data_tickets
+                                .start_tcp_tunnel_listener(pb.block_id.as_str(), host, port)
+                                .await
+                                .map_err(|e| RpcError::new(ErrorCode::Internal, e))
                         };
                         match listen_res {
                             Ok(bound) => {
@@ -908,16 +945,12 @@ async fn spawn_prepared_blocks(
                                 if let Some(obj) = opts.as_object_mut() {
                                     obj.insert("listen".into(), json!(bound));
                                 }
+                                // Track started listener so any subsequent rollback closes it.
+                                local_spawned.push(pb.block_id.clone());
                             }
                             Err(e) => {
-                                for bid in local_spawned {
-                                    let _ = st.pty.kill_block(bid.as_str());
-                                    st.data_tickets.close_tunnel_listener(bid.as_str());
-                                    st.input_queues.purge_block(bid.as_str());
-                                    st.model_store.set_local_pty(bid, None);
-                                }
-                                cleanup_remote_spawned(st, &remote_spawned);
-                                return Err(RpcError::new(ErrorCode::Internal, e));
+                                rollback_all(st, &local_spawned, &remote_spawned);
+                                return Err(e);
                             }
                         }
                     }
@@ -927,13 +960,7 @@ async fn spawn_prepared_blocks(
                 }
                 let opts = parse_pty_opts_from_prepared(st, session_id, pb);
                 if let Err(e) = st.pty.create_block(opts).await {
-                    for bid in local_spawned {
-                        let _ = st.pty.kill_block(bid.as_str());
-                        st.data_tickets.close_tunnel_listener(bid.as_str());
-                        st.input_queues.purge_block(bid.as_str());
-                        st.model_store.set_local_pty(bid, None);
-                    }
-                    cleanup_remote_spawned(st, &remote_spawned);
+                    rollback_all(st, &local_spawned, &remote_spawned);
                     return Err(RpcError::new(
                         ErrorCode::Internal,
                         format!("spawn terminal block failed: {e}"),
@@ -947,13 +974,7 @@ async fn spawn_prepared_blocks(
                         remote_spawned.push((pb.block_id.clone(), route));
                     }
                     Err(e) => {
-                        for bid in local_spawned {
-                            let _ = st.pty.kill_block(bid.as_str());
-                            st.data_tickets.close_tunnel_listener(bid.as_str());
-                            st.input_queues.purge_block(bid.as_str());
-                            st.model_store.set_local_pty(bid, None);
-                        }
-                        cleanup_remote_spawned(st, &remote_spawned);
+                        rollback_all(st, &local_spawned, &remote_spawned);
                         return Err(e);
                     }
                 }
@@ -1113,8 +1134,11 @@ fn cleanup_killed_ptys(st: &DaemonState, block_ids: &[BlockId]) {
 fn mark_live_ptys(st: &DaemonState, block_ids: &[BlockId]) {
     let home = Some(st.identity.node_id.clone());
     for bid in block_ids {
-        st.model_store
-            .set_local_pty(bid.clone(), Some(LocalPty::Live { home: home.clone() }));
+        // Skip non-PTY blocks (e.g. local tunnel listeners tracked in local_spawned for rollback).
+        if st.pty.get_block(bid.as_str()).is_some() {
+            st.model_store
+                .set_local_pty(bid.clone(), Some(LocalPty::Live { home: home.clone() }));
+        }
     }
 }
 
@@ -1865,6 +1889,11 @@ async fn handle_block_method_rpc(
             return Err(e);
         }
     };
+    if let Err(e) = check_share_scope_fields(auth, Some(&req.session_id), Some(&req.block_id)) {
+        st.model_store
+            .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
+        return Err(e);
+    }
     let canon = canonical_terminal_name(&req.method);
     let m_short = canon.rsplit_once('.').map_or(canon.as_ref(), |(_, m)| m);
 
@@ -1975,42 +2004,23 @@ fn validate_terminal_fs_path(
     };
     let roots = crate::fs_api::collect_roots(&cwds, false);
     let candidate_str = candidate.to_string_lossy();
-    let resolved = crate::fs_api::resolve_safe_path(&candidate_str, &roots, must_exist, false)
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("No such file") || msg.contains("not found") {
-                RpcError::new(ErrorCode::NotFound, format!("path not found: {candidate_str}"))
-            } else {
-                RpcError::new(ErrorCode::Refused, msg)
-            }
-        })?;
-    let canon_rt = std::fs::canonicalize(&st.runtime_dir)
-        .unwrap_or_else(|_| st.runtime_dir.clone());
-    if resolved.starts_with(&canon_rt) {
-        if !Access::Owner.allows(auth.caller) {
-            return Err(RpcError::new(
-                ErrorCode::Refused,
-                "access to daemon runtime directory is forbidden",
-            ));
+    let is_owner = Access::Owner.allows(auth.caller);
+    crate::fs_api::resolve_safe_path_guarded(
+        &candidate_str,
+        &roots,
+        &st.runtime_dir,
+        is_owner,
+        must_exist,
+        false,
+    )
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("No such file") || msg.contains("not found") {
+            RpcError::new(ErrorCode::NotFound, format!("path not found: {candidate_str}"))
+        } else {
+            RpcError::new(ErrorCode::Refused, msg)
         }
-        if let Ok(rel) = resolved.strip_prefix(&canon_rt) {
-            let first = rel
-                .components()
-                .next()
-                .and_then(|c| c.as_os_str().to_str())
-                .unwrap_or("");
-            if matches!(
-                first,
-                "state" | "tls" | "shims" | "vt" | "token" | "daemon.sock" | "daemon.lock" | "kore.toml"
-            ) {
-                return Err(RpcError::new(
-                    ErrorCode::Refused,
-                    "access to daemon internal state/secrets is forbidden",
-                ));
-            }
-        }
-    }
-    Ok(resolved)
+    })
 }
 
 /// Unified M4 `kore.terminal.*` / `com.superlogical.terminal.*` / `block.method` dispatcher.
@@ -2905,6 +2915,8 @@ async fn handle_terminal_method(
                     block_id: block_id.clone(),
                     data_ref_id: data_ref.to_string(),
                     path: canon.clone(),
+                    cwd: cwd.clone(),
+                    is_owner: Access::Owner.allows(auth.caller),
                     file_size: size,
                 },
                 Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()),
@@ -2963,6 +2975,8 @@ async fn handle_terminal_method(
                     block_id: block_id.clone(),
                     data_ref_id: data_ref.to_string(),
                     dest_path,
+                    cwd: cwd.clone(),
+                    is_owner: Access::Owner.allows(auth.caller),
                     expected_size: size,
                     batch,
                 },
@@ -3812,6 +3826,7 @@ async fn handle_session_create(
             )
         },
         |_store, op| {
+            register_remote_routes(st, &remote_spawned);
             let val = to_json(&op.value);
             if let (Some(ref k), Ok(ref v)) = (req.idempotency_key.as_ref(), &val) {
                 st.rpc_idempotency
@@ -3826,7 +3841,6 @@ async fn handle_session_create(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &local_spawned);
-            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -3929,6 +3943,7 @@ async fn handle_new_window(
             op_new_window(store, &st.limits, held, &req, prepared)
         },
         |_store, op| {
+            register_remote_routes(st, &remote_spawned);
             if let Some(ref place) = op.focus_push {
                 st.runtime.push_focus(&auth.identity, place.clone());
             }
@@ -3946,7 +3961,6 @@ async fn handle_new_window(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
-            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -4032,6 +4046,7 @@ async fn handle_new_split(
             op_new_split(store, &st.limits, held, &req, prepared)
         },
         |_store, op| {
+            register_remote_routes(st, &remote_spawned);
             if let Some(ref place) = op.focus_push {
                 st.runtime.push_focus(&auth.identity, place.clone());
             }
@@ -4049,7 +4064,6 @@ async fn handle_new_split(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
-            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -4141,6 +4155,7 @@ async fn handle_new_layer(
             op_new_layer(store, &st.limits, held, &req, prepared)
         },
         |_store, op| {
+            register_remote_routes(st, &remote_spawned);
             if let Some(ref place) = op.focus_push {
                 st.runtime.push_focus(&auth.identity, place.clone());
             }
@@ -4158,7 +4173,6 @@ async fn handle_new_layer(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
-            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -4264,6 +4278,7 @@ async fn handle_new_block(
             op_new_block(store, &st.limits, held, &req.session_id, prepared)
         },
         |_store, op| {
+            register_remote_routes(st, &remote_spawned);
             let mut events = op.events.clone();
             // Rex: an attached (joined) caller becomes owner of the new detached block.
             if let Some(cid) = origin.ws_client_id() {
@@ -4294,7 +4309,6 @@ async fn handle_new_block(
     match res {
         Ok(op) => {
             mark_live_ptys(st, &spawned);
-            register_remote_routes(st, &remote_spawned);
             to_json(op.value)
         }
         Err(e) => {
@@ -5396,7 +5410,13 @@ fn dispatch_readonly_or_runtime(
         }
         "hosts.list" => {
             let _: Empty = parse_payload(payload)?;
-            to_json(st.hosts_store.list()?)
+            let mut resp = st.hosts_store.list()?;
+            if !Access::Owner.allows(auth.caller) {
+                for h in &mut resp.hosts {
+                    h.extra.remove("token");
+                }
+            }
+            to_json(resp)
         }
         "hosts.put" => {
             let req: HostsPutRequest = parse_payload(payload)?;
@@ -6010,6 +6030,12 @@ fn dispatch_readonly_or_runtime(
                 .subprotocol
                 .or_else(|| Some(DATA_SUBPROTOCOL_BYTES_V1.to_string()));
             let kind = if blk.creator_name == TUNNEL_CREATOR {
+                if auth.caller == CallerKind::Share {
+                    return Err(RpcError::new(
+                        ErrorCode::Refused,
+                        "share links may not connect to tunnel data streams",
+                    ));
+                }
                 if blk.flavor == TUNNEL_LISTEN_FLAVOR || req.data_ref_id == "tunnel:accept" {
                     if !st.data_tickets.has_tunnel_listener(blk.block_id.as_str()) {
                         return Err(RpcError::new(

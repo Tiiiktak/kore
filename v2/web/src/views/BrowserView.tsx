@@ -279,7 +279,7 @@ export function BrowserView({
             src={iframeSrc}
             title={`Browser ${activeUrl}`}
             className="h-full w-full border-0 bg-white"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+            sandbox="allow-scripts allow-forms allow-popups allow-downloads"
           />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">

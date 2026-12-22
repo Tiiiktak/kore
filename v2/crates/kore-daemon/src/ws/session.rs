@@ -106,7 +106,39 @@ struct SessionCtx {
     num_to_id: HashMap<u16, String>,
     next_auto_sub: u16,
     ordered_tx: Option<mpsc::Sender<OrderedRpcJob>>,
+    input_rpc_tx: Option<mpsc::Sender<OrderedRpcJob>>,
     unordered_sem: Arc<Semaphore>,
+}
+
+/// True when a WS RPC mutates PTY input and therefore must preserve wire FIFO
+/// order per connection without blocking control-plane `ordered_tx` mutations.
+fn is_terminal_input_rpc(method: &str, payload: Option<&Value>) -> bool {
+    if matches!(
+        method,
+        "kore.terminal.write"
+            | "kore.terminal.send_key"
+            | "com.superlogical.terminal.write"
+            | "com.superlogical.terminal.send_key"
+    ) {
+        return true;
+    }
+    if method == "block.method" {
+        if let Some(m) = payload
+            .and_then(|v| v.get("method"))
+            .and_then(Value::as_str)
+        {
+            return matches!(
+                m,
+                "write"
+                    | "send_key"
+                    | "kore.terminal.write"
+                    | "kore.terminal.send_key"
+                    | "com.superlogical.terminal.write"
+                    | "com.superlogical.terminal.send_key"
+            );
+        }
+    }
+    false
 }
 
 /// Drive one unified WS v2.1 multiplexed session with a bounded inbound channel
@@ -224,6 +256,31 @@ async fn run_ws_session_inner(
         }
     });
 
+    // Dedicated bounded sequential worker for terminal input RPCs (`kore.terminal.write` /
+    // `send_key`) so pipelined WS writes preserve strict wire FIFO order without blocking
+    // control-plane `ordered_tx` layout mutations or read RPCs.
+    let (input_rpc_tx, mut input_rpc_rx) = mpsc::channel::<OrderedRpcJob>(MAX_ORDERED_RPC_QUEUE);
+    let inp_st = st.clone();
+    let inp_auth = auth.clone();
+    let inp_cid = hs.client_id.clone();
+    let inp_conn = hs.conn_id;
+    let inp_dedup = hs.dedup_key.clone();
+    let input_rpc_worker = tokio::spawn(async move {
+        while let Some(job) = input_rpc_rx.recv().await {
+            dispatch_ws_request(
+                &inp_st,
+                &inp_auth,
+                &inp_cid,
+                inp_conn,
+                &inp_dedup,
+                job.id,
+                &job.method,
+                job.payload.as_ref(),
+            )
+            .await;
+        }
+    });
+
     let mut ctx = SessionCtx {
         st: st.clone(),
         auth,
@@ -237,6 +294,7 @@ async fn run_ws_session_inner(
         num_to_id: HashMap::new(),
         next_auto_sub: 1,
         ordered_tx: Some(ordered_tx),
+        input_rpc_tx: Some(input_rpc_tx),
         unordered_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UNORDERED_RPCS)),
     };
 
@@ -254,7 +312,9 @@ async fn run_ws_session_inner(
     }
 
     ctx.ordered_tx.take();
+    ctx.input_rpc_tx.take();
     let _ = tokio::time::timeout(Duration::from_millis(200), ordered_worker).await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), input_rpc_worker).await;
     ctx.cleanup().await;
     ctx.st.event_bus.on_disconnect(&ctx.client_id, ctx.conn_id);
     // Fail any in-flight `client.perform` calls addressed to this client if it is now Lost,
@@ -569,6 +629,16 @@ impl SessionCtx {
                 };
                 if is_ordered_method(&req.method) {
                     if let Some(ref tx) = self.ordered_tx {
+                        let _ = tx
+                            .send(OrderedRpcJob {
+                                id: req.id,
+                                method: req.method,
+                                payload: req.payload,
+                            })
+                            .await;
+                    }
+                } else if is_terminal_input_rpc(&req.method, req.payload.as_ref()) {
+                    if let Some(ref tx) = self.input_rpc_tx {
                         let _ = tx
                             .send(OrderedRpcJob {
                                 id: req.id,

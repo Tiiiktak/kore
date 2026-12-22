@@ -1469,8 +1469,15 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             let _ = cp_pty.compress_idle_scrollbacks(60);
             let reaped = if cp_state.model_store.path().exists() {
                 let snap = cp_state.model_store.snapshot();
+                let held_ids: std::collections::HashSet<String> = cp_state
+                    .runtime
+                    .held_block_nodes()
+                    .into_iter()
+                    .map(|(bid, _)| bid.0)
+                    .collect();
                 cp_pty.sweep_exited_matching(15, |b| {
-                    b.ephemeral || snap.block(&BlockId::new(&b.id)).is_none()
+                    !held_ids.contains(&b.id)
+                        && (b.ephemeral || snap.block(&BlockId::new(&b.id)).is_none())
                 })
             } else {
                 cp_pty.sweep_exited_ephemeral(15)
@@ -1736,7 +1743,7 @@ async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket
         }
     });
 
-    let session_task = tokio::spawn(async move {
+    let mut session_task = tokio::spawn(async move {
         run_ws_session_bounded(st, auth, in_rx, outbox).await;
     });
 
@@ -1744,26 +1751,33 @@ async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket
         tokio::select! {
             _ = &mut writer => break,
             next = stream.next() => {
-                match next {
-                    Some(Ok(Message::Text(txt))) => {
-                        if in_tx.send(WsFrame::Text(txt)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(bin))) => {
-                        if in_tx.send(WsFrame::Binary(Bytes::from(bin))).await.is_err() {
-                            break;
-                        }
-                    }
+                let frame = match next {
+                    Some(Ok(Message::Text(txt))) => WsFrame::Text(txt),
+                    Some(Ok(Message::Binary(bin))) => WsFrame::Binary(Bytes::from(bin)),
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
+                    _ => continue,
+                };
+                // Race bounded inbound enqueue against writer shutdown so a saturated
+                // `in_tx` can never deadlock teardown when the connection is closed or taken over.
+                tokio::select! {
+                    _ = &mut writer => break,
+                    res = in_tx.send(frame) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
 
     drop(in_tx);
-    let _ = session_task.await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut session_task)
+        .await
+        .is_err()
+    {
+        session_task.abort();
+    }
     writer.abort();
 }
 

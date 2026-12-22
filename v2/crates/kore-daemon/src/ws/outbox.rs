@@ -491,6 +491,14 @@ impl PriorityOutbox {
     ///
     /// Returns `(evicted_sub, triggered_resync, evicted_any)`.
     fn evict_one_locked(g: &mut OutboxInner, idx: usize) -> (Option<u16>, bool, bool) {
+        Self::evict_one_locked_skip_resync(g, idx, None)
+    }
+
+    fn evict_one_locked_skip_resync(
+        g: &mut OutboxInner,
+        idx: usize,
+        skip_resync_sub: Option<u16>,
+    ) -> (Option<u16>, bool, bool) {
         let is_term_tier =
             idx == OutboxTier::Active as usize || idx == OutboxTier::Background as usize;
         if is_term_tier {
@@ -539,10 +547,12 @@ impl PriorityOutbox {
             }
 
             // 3. Oldest Resync pair: evict the entire pair atomically and re-flag resync.
-            if let Some(pos) = g.queues[idx]
-                .iter()
-                .position(|item| item.kind == FrameKind::Resync)
-            {
+            //    When `skip_resync_sub == Some(sid)`, spare `sid`'s own freshly-enqueued
+            //    Resync pair so `replace_sub_program_status` cannot evict its own resync
+            //    and trigger a 0ms CPU livelock.
+            if let Some(pos) = g.queues[idx].iter().position(|item| {
+                item.kind == FrameKind::Resync && (skip_resync_sub.is_none() || item.sub_id != skip_resync_sub)
+            }) {
                 if let Some(evicted) = g.queues[idx].remove(pos) {
                     g.dropped[idx] = g.dropped[idx].saturating_add(1);
                     if let Some(ev_sub) = evicted.sub_id {
@@ -1009,10 +1019,8 @@ impl PriorityOutbox {
             let mut trig = false;
             let target_len = TIER_CAPS[idx].saturating_sub(take_n);
             while g.queues[idx].len() > target_len {
-                let (_ev_sub, t, evicted_any) = Self::evict_one_locked(&mut g, idx);
-                // Always preserve `pending_resync`/`resync_edge` even if `sub_id`'s
-                // own `FrameKind::Resync` pair was evicted so the client is never left
-                // desynchronized without a fresh `seq_gap + TERM_VIEWPORT`.
+                let (_ev_sub, t, evicted_any) =
+                    Self::evict_one_locked_skip_resync(&mut g, idx, Some(sub_id));
                 trig |= t;
                 if !evicted_any {
                     break;

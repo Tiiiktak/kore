@@ -316,6 +316,22 @@ async fn api_delete_block(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => {
+            let (status, Json(resp)) = st
+                .cluster
+                .proxy_delete(&peer, &format!("/api/v2/blocks/{}", pct_q(&id)))
+                .await;
+            if status.is_success() && resp["ok"] == true {
+                st.layout_remove_leaf(&id);
+                st.runtime.remove_remote_block(&kore_proto::object_model::BlockId::new(&id));
+                st.notify_roster();
+            }
+            return (status, Json(resp));
+        }
+        Err(e) => return e,
+        Ok(None) => {}
+    }
     let resolved = match resolve_block_or_err(&st, &id) {
         Ok(b) => b,
         Err(e) => return e,
@@ -362,6 +378,7 @@ async fn api_kill_block(
                     .filter(|s| !s.is_empty())
                 {
                     st.layout_remove_leaf(bid);
+                    st.runtime.remove_remote_block(&kore_proto::object_model::BlockId::new(bid));
                 }
             }
             st.notify_roster();

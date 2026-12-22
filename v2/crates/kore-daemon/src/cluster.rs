@@ -68,7 +68,7 @@ pub struct ClusterRegistry {
 }
 
 impl ClusterRegistry {
-    pub fn new(initial_peers: Vec<PeerNodeConfig>, default_token: &str) -> Self {
+    pub fn new(initial_peers: Vec<PeerNodeConfig>, _default_token: &str) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(4))
@@ -80,11 +80,9 @@ impl ClusterRegistry {
             if p.node_ip.trim().is_empty() || p.base_url.trim().is_empty() {
                 continue;
             }
-            let tok = if p.token.trim().is_empty() {
-                default_token.to_string()
-            } else {
-                p.token.clone()
-            };
+            // Never silently fall back to the hub's own master token for a persisted peer
+            // saved without credentials; CLI `--peer` specs opt in explicitly via `parse_peer_spec`.
+            let tok = p.token.trim().to_string();
             let lbl = if p.label.trim().is_empty() {
                 p.node_ip.clone()
             } else {
@@ -310,15 +308,27 @@ impl ClusterRegistry {
     }
 }
 
-/// Remove `node_ip` query parameters from a proxied path+query string so the
-/// destination peer handles the request locally instead of re-resolving or looping.
+/// Remove `node_ip` query parameters (including percent-encoded key variants) from
+/// a proxied path+query string so the destination peer handles the request locally
+/// instead of re-resolving or looping.
 fn strip_node_ip_from_path(path_and_query: &str) -> String {
     let Some((path, query)) = path_and_query.split_once('?') else {
         return path_and_query.to_string();
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) != "node_ip")
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let raw_k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
+            let decoded_k = kore_proto::endpoint::parse_query_pairs(&format!("{raw_k}="))
+                .into_iter()
+                .next()
+                .map(|(k, _)| k)
+                .unwrap_or_else(|| raw_k.to_string());
+            decoded_k != "node_ip"
+        })
         .collect();
     if kept.is_empty() {
         path.to_string()

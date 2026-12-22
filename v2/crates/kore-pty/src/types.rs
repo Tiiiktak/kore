@@ -48,6 +48,9 @@ pub enum BlockEvent {
     Woken {
         block: Box<BlockInfo>,
     },
+    SeqGap {
+        seq: u64,
+    },
 }
 
 /// Server-wide block status / notification event broadcast regardless of whether

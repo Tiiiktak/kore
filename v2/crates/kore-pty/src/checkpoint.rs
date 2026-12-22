@@ -350,7 +350,18 @@ impl PtyManager {
         };
         let mut reaped = Vec::new();
         for id in stale {
-            if self.kill_block(&id).is_ok() {
+            // Re-verify under lock before killing so a concurrent `wake_block` transitioning
+            // the block back to `Running` is never killed by a stale sweep candidate.
+            let still_eligible = {
+                let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&id).is_some_and(|b| {
+                    b.info.status == BlockStatus::Exited
+                        && !b.waking
+                        && unix_now().saturating_sub(b.info.updated_at) >= grace_secs
+                        && pred(&b.info)
+                })
+            };
+            if still_eligible && self.kill_block(&id).is_ok() {
                 reaped.push(id);
             }
         }

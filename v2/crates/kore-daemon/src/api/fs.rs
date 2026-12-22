@@ -42,8 +42,18 @@ fn current_block_cwds(st: &DaemonState) -> Vec<String> {
     st.pty.list_blocks().into_iter().map(|b| b.cwd).collect()
 }
 
+fn is_master_caller(st: &DaemonState, headers: &HeaderMap, is_uds: IsLocalUds, q_token: Option<&str>) -> bool {
+    is_uds.0 || st.authorized_master(headers, q_token)
+}
+
 fn bad_req(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e.to_string() })))
+    let msg = e.to_string();
+    let status = if msg.contains("forbidden") || msg.contains("symlink") {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(json!({ "ok": false, "error": msg })))
 }
 
 #[derive(Deserialize)]
@@ -119,9 +129,11 @@ async fn api_fs_list(
     }
     let cwds = current_block_cwds(&st);
     let path_str = q.path;
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, cwd_pick);
-        let dir = fs_api::resolve_safe_path(&path_str, &roots, true, cwd_pick)?;
+        let dir = fs_api::resolve_safe_path_guarded(&path_str, &roots, &rdir, is_owner, true, cwd_pick)?;
         let (entries, truncated) = fs_api::list_dir(&dir, hidden)?;
         Ok::<_, anyhow::Error>((dir.to_string_lossy().to_string(), entries, truncated))
     })
@@ -150,9 +162,11 @@ async fn api_fs_read(
     }
     let cwds = current_block_cwds(&st);
     let (path_str, tail) = (q.path, q.tail);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        let p = fs_api::resolve_safe_path(&path_str, &roots, true, false)?;
+        let p = fs_api::resolve_safe_path_guarded(&path_str, &roots, &rdir, is_owner, true, false)?;
         let out = fs_api::read_text_file(&p, tail)?;
         Ok::<_, anyhow::Error>((p.to_string_lossy().to_string(), out))
     })
@@ -185,9 +199,11 @@ async fn api_fs_readb(
     }
     let cwds = current_block_cwds(&st);
     let (path_str, offset) = (q.path, q.offset);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        let p = fs_api::resolve_safe_path(&path_str, &roots, true, false)?;
+        let p = fs_api::resolve_safe_path_guarded(&path_str, &roots, &rdir, is_owner, true, false)?;
         fs_api::read_file_range(&p, offset, len)
     })
     .await
@@ -218,9 +234,11 @@ async fn api_fs_search(
     }
     let cwds = current_block_cwds(&st);
     let (root_str, query) = (q.root, q.q);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        let dir = fs_api::resolve_safe_path(&root_str, &roots, true, false)?;
+        let dir = fs_api::resolve_safe_path_guarded(&root_str, &roots, &rdir, is_owner, true, false)?;
         Ok::<_, anyhow::Error>(fs_api::search_dir(&dir, &query, limit))
     })
     .await
@@ -249,9 +267,11 @@ async fn api_fs_mkdir(
         return bad_req("missing path");
     }
     let cwds = current_block_cwds(&st);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        let p = fs_api::resolve_safe_path(&path, &roots, false, false)?;
+        let p = fs_api::resolve_safe_path_guarded(&path, &roots, &rdir, is_owner, false, false)?;
         fs::create_dir_all(&p)?;
         Ok::<_, anyhow::Error>(p.to_string_lossy().to_string())
     })
@@ -297,22 +317,18 @@ async fn api_fs_write(
     }
     let create_dirs = body["create_dirs"].as_bool().unwrap_or(false);
     let cwds = current_block_cwds(&st);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let byte_len = raw.len();
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         let roots = fs_api::collect_roots(&cwds, false);
-        let dst = fs_api::resolve_safe_path(&path, &roots, false, false)?;
+        let dst = fs_api::resolve_safe_path_guarded(&path, &roots, &rdir, is_owner, false, false)?;
         if create_dirs {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&dst)?;
+        let mut f = fs_api::open_file_in_safe_dir_nofollow(&dst, true)?;
         f.write_all(&raw)?;
         Ok(dst.to_string_lossy().to_string())
     })
@@ -352,10 +368,12 @@ async fn api_fs_rename(
         return bad_req("missing source or destination path");
     }
     let cwds = current_block_cwds(&st);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        let src = fs_api::resolve_safe_path(&from, &roots, true, false)?;
-        let dst = fs_api::resolve_safe_path(&to, &roots, false, false)?;
+        let src = fs_api::resolve_safe_path_guarded(&from, &roots, &rdir, is_owner, true, false)?;
+        let dst = fs_api::resolve_safe_path_guarded(&to, &roots, &rdir, is_owner, false, false)?;
         fs::rename(src, dst)?;
         Ok::<_, anyhow::Error>(())
     })
@@ -385,9 +403,11 @@ async fn api_fs_delete(
         return bad_req("missing path");
     }
     let cwds = current_block_cwds(&st);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        fs_api::safe_delete_path(&path, &roots)
+        fs_api::safe_delete_path_guarded(&path, &roots, &rdir, is_owner)
     })
     .await
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
@@ -421,9 +441,11 @@ async fn api_fs_upload(
         return bad_req("upload offset exceeds limit");
     }
     let cwds = current_block_cwds(&st);
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let roots = fs_api::collect_roots(&cwds, false);
-        let dst = fs_api::resolve_safe_path(&path, &roots, false, false)?;
+        let dst = fs_api::resolve_safe_path_guarded(&path, &roots, &rdir, is_owner, false, false)?;
         let raw = B64.decode(&data_b64)?;
         if append && offset.is_none() {
             let mut f = OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&dst)?;
@@ -475,6 +497,11 @@ async fn api_upload_file(
                 q.cwd.as_deref().map(|c| format!("&cwd={}", pct_q(c))).unwrap_or_default(),
                 q.name.as_deref().map(|n| format!("&name={}", pct_q(n))).unwrap_or_default(),
             );
+            if ct.contains("application/json") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    return st.cluster.proxy_post(&peer, &qs, &v).await;
+                }
+            }
             return st.cluster.proxy_raw_post(&peer, &qs, &ct, body.to_vec()).await;
         }
         Err(e) => return e,
@@ -505,11 +532,12 @@ async fn api_upload_file(
     }
 
     let cwds = current_block_cwds(&st);
-    let rdir = st.pty.runtime_dir().to_path_buf();
+    let rdir = st.runtime_dir.clone();
+    let is_owner = is_master_caller(&st, &headers, is_uds, q.token.as_deref());
     let byte_len = raw_bytes.len();
     let res = tokio::task::spawn_blocking(move || {
         let roots = fs_api::collect_roots(&cwds, false);
-        fs_api::save_uploaded_file(&rdir, cwd.as_deref(), &roots, &filename, &raw_bytes)
+        fs_api::save_uploaded_file(&rdir, cwd.as_deref(), &roots, is_owner, &filename, &raw_bytes)
     })
     .await
     .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));

@@ -169,7 +169,8 @@ pub async fn serve_tls_listener(
                         }
                     };
                     let io = TokioIo::new(tls_stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
+                    let svc = service_fn(move |mut req: Request<Incoming>| {
+                        req.extensions_mut().insert(axum::extract::ConnectInfo(peer_addr));
                         let mut app = router.clone();
                         async move { app.call(req).await }
                     });

@@ -142,6 +142,16 @@ async fn api_shares_create(
         .or_else(|| snap.blocks.iter().find(|b| b.block_id.as_str() == raw_name));
 
     let (rec, tok) = if let Some(blk) = model_blk {
+        if !kore_proto::object_model::is_terminal_block(&blk.creator_name, &blk.flavor) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "bad_request",
+                    "error": "share links may only target terminal blocks"
+                })),
+            );
+        }
         let display_name = if !raw_name.is_empty() {
             raw_name.to_string()
         } else {
@@ -375,6 +385,38 @@ async fn api_wview_proxy_path(
     proxy_wview(&st, &ticket, &b64, &rest).await
 }
 
+fn is_blocked_wview_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    // Block 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / AWS+GCP+Azure IMDS),
+    // 100.64.0.0/10 (CGNAT / Alibaba Cloud IMDS 100.100.100.200), broadcast, multicast.
+    octets[0] == 0
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+}
+
+fn is_blocked_wview_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_wview_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                // Link-local fe80::/10
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // Unique-Local Address fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+            {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_wview_ipv4(v4);
+            }
+            false
+        }
+    }
+}
+
 fn validate_wview_target_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     let url = reqwest::Url::parse(raw).map_err(|_| "Invalid preview URL")?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -388,25 +430,8 @@ fn validate_wview_target_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     };
     let host_unbracketed = raw_host.trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                if v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
-                    return Err("Preview target IP is blocked (metadata/link-local/unspecified)");
-                }
-            }
-            std::net::IpAddr::V6(v6) => {
-                if v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                {
-                    return Err("Preview target IPv6 is blocked (link-local/unspecified)");
-                }
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    if v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() {
-                        return Err("Preview target mapped IPv4 is blocked");
-                    }
-                }
-            }
+        if is_blocked_wview_ip(ip) {
+            return Err("Preview target IP is blocked (metadata/link-local/CGNAT/ULA/unspecified)");
         }
     } else {
         let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
@@ -438,13 +463,39 @@ async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> R
         Ok(u) => u,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
-    // Build a no-redirect request so upstream cannot bounce to cloud metadata endpoints.
-    let client = reqwest::Client::builder()
+    // Resolve hostname once, verify every resolved IP against our SSRF blocklist, and pin the
+    // vetted SocketAddrs on the reqwest client so DNS rebinding cannot bypass validation.
+    let host_str = parsed.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut client_builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| st.cluster.http().clone());
+        .timeout(std::time::Duration::from_secs(15));
+    if host_str.parse::<std::net::IpAddr>().is_err() {
+        let resolved_addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host_str.as_str(), port)).await {
+            Ok(iter) => iter.collect(),
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, format!("Preview DNS resolution failed: {e}")).into_response();
+            }
+        };
+        if resolved_addrs.is_empty() {
+            return (StatusCode::BAD_GATEWAY, "Preview host resolved to no addresses").into_response();
+        }
+        if resolved_addrs.iter().any(|sa| is_blocked_wview_ip(sa.ip())) {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Preview hostname resolves to a blocked IP (metadata/link-local/CGNAT/ULA)",
+            )
+                .into_response();
+        }
+        client_builder = client_builder.resolve_to_addrs(&host_str, &resolved_addrs);
+    }
+    let client = match client_builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Preview client error: {e}")).into_response();
+        }
+    };
     match client.get(parsed).send().await {
         Ok(mut resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);

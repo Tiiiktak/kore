@@ -281,7 +281,6 @@ async fn run_remote_bridge(
             "t": "sub",
             "id": profile.local_id,
             "sub_id": REMOTE_SUB_ID,
-            "node_ip": node_ip,
             "name": name,
             "since_seq": since_seq,
             "want_scrollback": want_scrollback,
@@ -337,7 +336,11 @@ async fn remote_bridge_loop(
 
     let mut clean_shutdown = false;
     let mut last_upstream_seq: u64 = 0;
-    let mut pending_resub_viewports: usize = 0;
+    let mut active_remote_sub_id: u16 = REMOTE_SUB_ID;
+    let mut awaiting_resync_viewport = false;
+    let next_remote_sub_id = |cur: u16| -> u16 {
+        if cur == u16::MAX { 1 } else { cur + 1 }
+    };
     loop {
         let is_paused = paused.load(Ordering::Relaxed);
         tokio::select! {
@@ -353,12 +356,11 @@ async fn remote_bridge_loop(
                 if paused.load(Ordering::Relaxed) {
                     continue;
                 }
-                // Use non-zero monotonic gap_seq (at least last_upstream_seq.max(1))
-                // so clients tracking lastAppliedSeq >= 0 never ignore seq_gap(seq=0),
-                // and suppress in-flight old upstream TERM_DATA until the resub
-                // TERM_VIEWPORT arrives.
+                // Rotate upstream sub_id on each resubscribe so any stale in-flight
+                // frames from earlier subscriptions are unambiguously dropped by sub_id.
                 let gap_seq = last_upstream_seq.max(1);
-                pending_resub_viewports = pending_resub_viewports.saturating_add(1);
+                active_remote_sub_id = next_remote_sub_id(active_remote_sub_id);
+                awaiting_resync_viewport = true;
                 let ev = serde_json::to_vec(&json!({
                     "type": "seq_gap",
                     "seq": gap_seq,
@@ -372,7 +374,7 @@ async fn remote_bridge_loop(
                 let resub = json!({
                     "t": "sub",
                     "id": local_id,
-                    "sub_id": REMOTE_SUB_ID,
+                    "sub_id": active_remote_sub_id,
                     "name": block_name,
                     "since_seq": 0,
                     "want_scrollback": false,
@@ -384,13 +386,23 @@ async fn remote_bridge_loop(
             outbound = peer_rx.recv() => {
                 match outbound {
                     Some(BridgeOutbound::Wire(msg)) => {
-                        if sink.send(msg).await.is_err() {
+                        let rewritten = match msg {
+                            TungMsg::Binary(mut bin) if bin.len() >= HEADER_LEN && bin[0] == WIRE_VERSION => {
+                                let be = active_remote_sub_id.to_be_bytes();
+                                bin[2] = be[0];
+                                bin[3] = be[1];
+                                TungMsg::Binary(bin)
+                            }
+                            other => other,
+                        };
+                        if sink.send(rewritten).await.is_err() {
                             break;
                         }
                     }
                     Some(BridgeOutbound::ResyncNow) => {
                         let gap_seq = last_upstream_seq.max(1);
-                        pending_resub_viewports = pending_resub_viewports.saturating_add(1);
+                        active_remote_sub_id = next_remote_sub_id(active_remote_sub_id);
+                        awaiting_resync_viewport = true;
                         let ev = serde_json::to_vec(&json!({
                             "type": "seq_gap",
                             "seq": gap_seq,
@@ -404,7 +416,7 @@ async fn remote_bridge_loop(
                         let resub = json!({
                             "t": "sub",
                             "id": local_id,
-                            "sub_id": REMOTE_SUB_ID,
+                            "sub_id": active_remote_sub_id,
                             "name": block_name,
                             "since_seq": 0,
                             "want_scrollback": false,
@@ -424,26 +436,40 @@ async fn remote_bridge_loop(
                     Some(Ok(TungMsg::Binary(mut raw))) => {
                         if raw.len() >= HEADER_LEN && raw[0] == WIRE_VERSION {
                             let ftype = raw[1];
+                            let upstream_sub_id = u16::from_be_bytes([raw[2], raw[3]]);
+                            if ftype != FTYPE_PING_PONG && upstream_sub_id != active_remote_sub_id {
+                                // Drop frames belonging to superseded upstream sub_ids.
+                                continue;
+                            }
                             let hdr_seq = u64::from_be_bytes([
                                 raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
                             ]);
+                            let be = local_sub_id.to_be_bytes();
+                            raw[2] = be[0];
+                            raw[3] = be[1];
                             if ftype == super::FTYPE_TERM_VIEWPORT {
-                                pending_resub_viewports = pending_resub_viewports.saturating_sub(1);
                                 last_upstream_seq = last_upstream_seq.max(hdr_seq);
-                                if pending_resub_viewports > 0 {
-                                    // An earlier in-flight viewport arrived while a newer
-                                    // resubscribe is still pending; drop stale snapshot.
-                                    continue;
+                                let was_resync = awaiting_resync_viewport;
+                                awaiting_resync_viewport = false;
+                                let ok = if was_resync {
+                                    outbox.send_resync_frames(
+                                        local_sub_id,
+                                        vec![WsFrame::Binary(Bytes::from(raw))],
+                                    )
+                                } else {
+                                    outbox.send_binary_sub(local_sub_id, Bytes::from(raw))
+                                };
+                                if !ok && outbox.is_closed() {
+                                    clean_shutdown = true;
+                                    break;
                                 }
+                                continue;
                             } else if ftype == super::FTYPE_TERM_DATA {
-                                if pending_resub_viewports > 0 {
+                                if awaiting_resync_viewport {
                                     continue;
                                 }
                                 last_upstream_seq = last_upstream_seq.max(hdr_seq);
                             }
-                            let be = local_sub_id.to_be_bytes();
-                            raw[2] = be[0];
-                            raw[3] = be[1];
                             let ok = match ftype {
                                 FTYPE_PING_PONG => outbox.send_binary(OutboxTier::Critical, Bytes::from(raw)),
                                 FTYPE_TERM_SCROLLBACK => outbox.send_binary(OutboxTier::Bulk, Bytes::from(raw)),
@@ -470,7 +496,10 @@ async fn remote_bridge_loop(
                                 }
                                 outbox.send_json(OutboxTier::Critical, &v)
                             }
-                            "err" => outbox.send_json(OutboxTier::Critical, &v),
+                            "err" => {
+                                awaiting_resync_viewport = false;
+                                outbox.send_json(OutboxTier::Critical, &v)
+                            }
                             _ => outbox.send_json_sub(local_sub_id, &v),
                         };
                         if !ok && outbox.is_closed() {

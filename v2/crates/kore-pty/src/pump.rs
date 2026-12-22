@@ -119,6 +119,7 @@ impl PtyManager {
                                 blk.vt.reset();
                                 blk.ring.set_watermark(bin.base_seq);
                                 blk.info.seq = bin.base_seq;
+                                let _ = blk.tx.send(BlockEvent::SeqGap { seq: bin.base_seq });
                             }
                         }
                     }
@@ -129,16 +130,17 @@ impl PtyManager {
                             if let Some(blk) = map.get_mut(&block_id) {
                                 // Detect shim replay ring-wrap skip: if `end_seq` jumped
                                 // ahead of `blk.info.seq + bytes.len()`, bytes were lost
-                                // in the shim ring, so reset VT and realign the ring watermark.
+                                // in the shim ring, so reset VT, realign the ring watermark,
+                                // and notify attached WS clients via `BlockEvent::SeqGap`.
                                 let chunk_len = bytes.len() as u64;
                                 if end_seq > 0
-                                    && blk.info.seq > 0
                                     && end_seq > blk.info.seq.saturating_add(chunk_len)
                                 {
                                     let skipped_to = end_seq.saturating_sub(chunk_len);
                                     blk.vt.reset();
                                     blk.ring.set_watermark(skipped_to);
                                     blk.info.seq = skipped_to;
+                                    let _ = blk.tx.send(BlockEvent::SeqGap { seq: skipped_to });
                                 }
                                 let prev_title = blk.vt.title().to_string();
                                 let prev_cwd = blk.vt.cwd().to_string();
@@ -186,20 +188,24 @@ impl PtyManager {
                                 let has_osc7501 = vt_events.iter().any(|ev| {
                                     matches!(ev, TerminalMetadataEvent::ProgramStatus(_))
                                 });
-                                let has_osc7577_marker = bytes.windows(6).any(|w| w == b"]7577;");
-                                let owner_stale = blk
-                                    .last_fg_owner_at
-                                    .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(2));
+                                let has_osc7577_marker = blk.osc7577.is_mid_sequence()
+                                    || bytes.windows(6).any(|w| w == b"]7577;")
+                                    || bytes.contains(&0x1b);
+                                let owner_pid = if blk.fg_pgid > 0 {
+                                    Some(blk.fg_pgid)
+                                } else {
+                                    blk.info.pid
+                                };
+                                let owner_pid_changed = blk.cached_fg_owner.as_ref().map(|o| o.pid) != owner_pid;
+                                let owner_stale = owner_pid_changed
+                                    || blk
+                                        .last_fg_owner_at
+                                        .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(2));
                                 let need_owner = title_changed
                                     || cwd_changed
                                     || has_osc7501
                                     || has_osc7577_marker;
                                 let fg_owner = if need_owner && (owner_stale || blk.cached_fg_owner.is_none()) {
-                                    let owner_pid = if blk.fg_pgid > 0 {
-                                        Some(blk.fg_pgid)
-                                    } else {
-                                        blk.info.pid
-                                    };
                                     let owner = owner_pid.and_then(read_process_owner);
                                     blk.cached_fg_owner = owner.clone();
                                     blk.last_fg_owner_at = Some(now_inst);
@@ -586,6 +592,8 @@ impl PtyManager {
             blk.input_writing = Arc::clone(&input_writing);
             blk.fg_pgid = bin.fg_pgid;
             blk.shim_mode_bits = bin.mode_bits;
+            blk.cached_fg_owner = None;
+            blk.last_fg_owner_at = None;
             // Reset stale alt-screen / modes cleanly and align ring watermark to fresh shim seq=0
             blk.vt.feed(b"\x1b[?1049l\x1b[0m\x1b[?25h\x1b[?2004l\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[r\r\n");
             let _ = blk.vt.take_pending_replies();

@@ -44,6 +44,8 @@ pub enum DataTicketKind {
         block_id: BlockId,
         data_ref_id: String,
         path: PathBuf,
+        cwd: String,
+        is_owner: bool,
         file_size: u64,
     },
     UploadFile {
@@ -51,6 +53,8 @@ pub enum DataTicketKind {
         block_id: BlockId,
         data_ref_id: String,
         dest_path: PathBuf,
+        cwd: String,
+        is_owner: bool,
         expected_size: u64,
         batch: Option<String>,
     },
@@ -201,23 +205,30 @@ impl DataTicketStore {
 
     pub async fn start_unix_tunnel_listener(
         &self,
+        runtime_dir: &Path,
         block_id: &str,
         raw_path: &str,
     ) -> Result<String, String> {
         #[cfg(not(unix))]
         {
-            let _ = (block_id, raw_path);
+            let _ = (runtime_dir, block_id, raw_path);
             return Err("Unix sockets are not supported on this platform".into());
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-            let resolved = expand_server_socket_path(raw_path)?;
+            let expanded = expand_server_socket_path(raw_path)?;
+            let resolved = validate_tunnel_unix_path(runtime_dir, &expanded)?;
             if let Some(parent) = resolved.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("create parent dir {}: {e}", parent.display()))?;
             }
+            // Re-validate canonical path after parent creation to prevent symlink races.
+            let resolved = validate_tunnel_unix_path(runtime_dir, &resolved)?;
             if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to bind unix socket through symlink: {}", resolved.display()));
+                }
                 if meta.file_type().is_socket() {
                     if std::os::unix::net::UnixStream::connect(&resolved).is_ok() {
                         return Err(format!("socket {} is already in use", resolved.display()));
@@ -405,15 +416,22 @@ async fn handle_data_ws(st: DaemonState, record: DataTicketRecord, socket: WebSo
         } => {
             handle_block_bytes_stream(st, block_id, access, socket).await;
         }
-        DataTicketKind::DownloadFile { path, .. } => {
-            handle_download_stream(path, socket).await;
+        DataTicketKind::DownloadFile {
+            path,
+            cwd,
+            is_owner,
+            ..
+        } => {
+            handle_download_stream(st, path, cwd, is_owner, socket).await;
         }
         DataTicketKind::UploadFile {
             dest_path,
+            cwd,
+            is_owner,
             expected_size,
             ..
         } => {
-            handle_upload_stream(dest_path, expected_size, socket).await;
+            handle_upload_stream(st, dest_path, cwd, is_owner, expected_size, socket).await;
         }
         DataTicketKind::TunnelStream {
             block_id,
@@ -430,7 +448,7 @@ async fn handle_data_ws(st: DaemonState, record: DataTicketRecord, socket: WebSo
             ..
         } => {
             let counter = st.data_tickets.block_conn_counter(block_id.as_str());
-            handle_tunnel_unix_dial(socket_path, counter, socket).await;
+            handle_tunnel_unix_dial(st.runtime_dir.clone(), socket_path, counter, socket).await;
         }
         DataTicketKind::TunnelAccept { block_id, .. } => {
             handle_tunnel_accept(st, block_id, socket).await;
@@ -459,18 +477,50 @@ pub fn expand_server_socket_path(raw: &str) -> Result<PathBuf, String> {
 
 /// Reject Unix socket tunnel targets that would escalate privilege into the
 /// daemon's own `SO_PEERCRED`-trusted UDS (`<runtime_dir>/*`) or privileged host
-/// container/system daemons.
-pub fn validate_tunnel_unix_path(runtime_dir: &Path, socket_path: &Path) -> Result<(), String> {
+/// container/system daemons. Walks up to the deepest existing ancestor so non-existent
+/// parent directories and `..` traversal cannot bypass canonicalization.
+pub fn validate_tunnel_unix_path(runtime_dir: &Path, socket_path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if socket_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing unix socket path containing '..': {}",
+            socket_path.display()
+        ));
+    }
     let canon_rt = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
-    let resolved = std::fs::canonicalize(socket_path).unwrap_or_else(|_| {
-        if let (Some(parent), Some(name)) = (socket_path.parent(), socket_path.file_name()) {
-            std::fs::canonicalize(parent)
-                .map(|p| p.join(name))
-                .unwrap_or_else(|_| socket_path.to_path_buf())
-        } else {
-            socket_path.to_path_buf()
+    let resolved = if socket_path.exists() {
+        std::fs::canonicalize(socket_path)
+            .map_err(|e| format!("canonicalize {}: {e}", socket_path.display()))?
+    } else {
+        // Walk up to the deepest existing ancestor, canonicalize it, and append validated normal components.
+        let mut cur = socket_path;
+        let mut suffix = Vec::new();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else {
+                return Err(format!("cannot resolve unix socket path: {}", socket_path.display()));
+            };
+            suffix.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                return Err(format!("invalid unix socket parent: {}", socket_path.display()));
+            };
+            cur = parent;
         }
-    });
+        let mut base = std::fs::canonicalize(cur)
+            .map_err(|e| format!("canonicalize {}: {e}", cur.display()))?;
+        for part in suffix.into_iter().rev() {
+            if Path::new(&part)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err("illegal unix socket path component".into());
+            }
+            base.push(part);
+        }
+        base
+    };
     if resolved.starts_with(&canon_rt) {
         return Err(format!(
             "refusing to tunnel into daemon runtime directory: {}",
@@ -486,6 +536,11 @@ pub fn validate_tunnel_unix_path(runtime_dir: &Path, socket_path: &Path) -> Resu
         "/var/run/dbus/",
         "/run/dbus/",
         "/run/systemd/",
+        "/var/run/systemd/",
+        "/run/podman/",
+        "/var/run/podman/",
+        "/run/crio/",
+        "/run/libvirt/",
     ];
     if forbidden_prefixes.iter().any(|p| s.as_ref() == *p || s.starts_with(p)) {
         return Err(format!(
@@ -493,7 +548,7 @@ pub fn validate_tunnel_unix_path(runtime_dir: &Path, socket_path: &Path) -> Resu
             resolved.display()
         ));
     }
-    Ok(())
+    Ok(resolved)
 }
 
 async fn handle_block_bytes_stream(
@@ -567,9 +622,35 @@ async fn handle_block_bytes_stream(
     writer.abort();
 }
 
-async fn handle_download_stream(path: PathBuf, mut socket: WebSocket) {
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(f) => f,
+async fn handle_download_stream(
+    st: DaemonState,
+    path: PathBuf,
+    cwd: String,
+    is_owner: bool,
+    mut socket: WebSocket,
+) {
+    // Re-validate canonical path + runtime_dir at ticket-redemption time and open with
+    // O_DIRECTORY | O_NOFOLLOW parent fd + openat(O_NOFOLLOW) to close the 60s TOCTOU window.
+    let open_res = {
+        let rdir = st.runtime_dir.clone();
+        let path_s = path.to_string_lossy().to_string();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
+            let cwds = if cwd.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![cwd]
+            };
+            let roots = crate::fs_api::collect_roots(&cwds, false);
+            let vetted = crate::fs_api::resolve_safe_path_guarded(
+                &path_s, &roots, &rdir, is_owner, true, false,
+            )?;
+            crate::fs_api::open_file_in_safe_dir_nofollow(&vetted, false)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+    };
+    let mut file = match open_res {
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => {
             let _ = socket
                 .send(Message::Text(
@@ -578,8 +659,8 @@ async fn handle_download_stream(path: PathBuf, mut socket: WebSocket) {
                 .await;
             let _ = socket
                 .send(Message::Close(Some(CloseFrame {
-                    code: 1011,
-                    reason: Cow::Borrowed("open failed"),
+                    code: 1008,
+                    reason: Cow::Borrowed("open refused or failed"),
                 })))
                 .await;
             return;
@@ -619,21 +700,50 @@ async fn handle_download_stream(path: PathBuf, mut socket: WebSocket) {
         .await;
 }
 
-async fn handle_upload_stream(dest_path: PathBuf, expected_size: u64, mut socket: WebSocket) {
-    if let Some(parent) = dest_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
+async fn handle_upload_stream(
+    st: DaemonState,
+    dest_path: PathBuf,
+    cwd: String,
+    is_owner: bool,
+    expected_size: u64,
+    mut socket: WebSocket,
+) {
+    // Re-validate canonical destination + parent dir at ticket redemption and open via
+    // O_DIRECTORY | O_NOFOLLOW parent fd + openat(O_NOFOLLOW) to prevent 60s parent-symlink TOCTOU.
     let open_res = {
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        opts.open(&dest_path).await
+        let rdir = st.runtime_dir.clone();
+        let dest_s = dest_path.to_string_lossy().to_string();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
+            let cwds = if cwd.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![cwd]
+            };
+            let roots = crate::fs_api::collect_roots(&cwds, false);
+            let vetted = crate::fs_api::resolve_safe_path_guarded(
+                &dest_s, &roots, &rdir, is_owner, false, false,
+            )?;
+            if let Some(parent) = vetted.parent() {
+                if !parent.exists() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            // Re-validate after mkdir so any newly created or swapped parent is verified.
+            let vetted = crate::fs_api::resolve_safe_path_guarded(
+                &vetted.to_string_lossy(),
+                &roots,
+                &rdir,
+                is_owner,
+                false,
+                false,
+            )?;
+            crate::fs_api::open_file_in_safe_dir_nofollow(&vetted, true)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
     };
     let mut file = match open_res {
-        Ok(f) => f,
+        Ok(f) => tokio::fs::File::from_std(f),
         Err(e) => {
             let _ = socket
                 .send(Message::Text(
@@ -774,13 +884,14 @@ async fn handle_tunnel_stream(
 }
 
 async fn handle_tunnel_unix_dial(
+    runtime_dir: PathBuf,
     socket_path: PathBuf,
     counter: Arc<AtomicU64>,
     socket: WebSocket,
 ) {
     #[cfg(not(unix))]
     {
-        let _ = (socket_path, counter);
+        let _ = (runtime_dir, socket_path, counter);
         let mut s = socket;
         let _ = s
             .send(Message::Close(Some(CloseFrame {
@@ -791,7 +902,34 @@ async fn handle_tunnel_unix_dial(
     }
     #[cfg(unix)]
     {
-        let Ok(unix) = tokio::net::UnixStream::connect(&socket_path).await else {
+        // Re-validate immediately before connect and reject symlinks to close the 60s TOCTOU window.
+        let vetted = match validate_tunnel_unix_path(&runtime_dir, &socket_path) {
+            Ok(p) => {
+                if std::fs::symlink_metadata(&socket_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    Err("refusing to dial unix socket through symlink".to_string())
+                } else {
+                    Ok(p)
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let vetted = match vetted {
+            Ok(p) => p,
+            Err(_) => {
+                let mut s = socket;
+                let _ = s
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 1008,
+                        reason: Cow::Borrowed("unix target refused"),
+                    })))
+                    .await;
+                return;
+            }
+        };
+        let Ok(unix) = tokio::net::UnixStream::connect(&vetted).await else {
             let mut s = socket;
             let _ = s
                 .send(Message::Close(Some(CloseFrame {

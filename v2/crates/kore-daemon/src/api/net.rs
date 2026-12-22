@@ -207,6 +207,28 @@ async fn api_tunnels_delete_by_id(
     }
 }
 
+fn redact_config_for_non_master(mut cfg: Value) -> Value {
+    if let Some(obj) = cfg.as_object_mut() {
+        for key in ["remote", "remote_access"] {
+            if let Some(r) = obj.get_mut(key).and_then(Value::as_object_mut) {
+                r.remove("relay_token");
+            }
+        }
+        if let Some(notif) = obj.get_mut("notifications").and_then(Value::as_object_mut) {
+            if let Some(channels) = notif.get_mut("channels").and_then(Value::as_array_mut) {
+                for ch in channels.iter_mut() {
+                    if let Some(co) = ch.as_object_mut() {
+                        for secret_key in ["token", "secret", "webhook", "webhook_url", "password", "api_key"] {
+                            co.remove(secret_key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cfg
+}
+
 async fn api_config_get(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
@@ -216,7 +238,13 @@ async fn api_config_get(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    (StatusCode::OK, Json(json!({ "ok": true, "config": st.store.get_config() })))
+    let cfg = st.store.get_config();
+    let out = if is_uds.0 || st.authorized_master(&headers, q.token.as_deref()) {
+        cfg
+    } else {
+        redact_config_for_non_master(cfg)
+    };
+    (StatusCode::OK, Json(json!({ "ok": true, "config": out })))
 }
 
 async fn api_config_set(
@@ -260,7 +288,7 @@ async fn api_notify_config_get(
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let cfg = st.store.get_config();
@@ -308,7 +336,7 @@ async fn api_notify_history(
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let cfg = st.store.get_config();
@@ -396,7 +424,7 @@ async fn api_remote_status(
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     (StatusCode::OK, Json(build_remote_status(&st)))

@@ -378,15 +378,20 @@ pub(crate) fn spawn_local_pump(
                             WsFrame::Binary(pack_frame(FTYPE_TERM_EVENT, sub_id, 0, &ev)),
                         );
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Ok(BlockEvent::SeqGap { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !paused.load(Ordering::Relaxed) {
                             if let Ok(att) = pty.attach_for_sub(&block_id, 0, prefer_ghostsnp) {
                                 if let Some(vp) = att.viewport {
                                     resync_floor_seq = vp.seq;
                                     last_sent_seq.store(vp.seq, Ordering::Relaxed);
                                     let mut frames = Vec::with_capacity(2);
+                                    let reason = if matches!(msg, Ok(BlockEvent::SeqGap { .. })) {
+                                        "shim_ring_wrap"
+                                    } else {
+                                        "lagged"
+                                    };
                                     let ev = serde_json::to_vec(
-                                        &json!({ "type": "seq_gap", "seq": vp.seq, "reason": "lagged" }),
+                                        &json!({ "type": "seq_gap", "seq": vp.seq, "reason": reason }),
                                     )
                                     .unwrap_or_default();
                                     frames.push(WsFrame::Binary(pack_frame(

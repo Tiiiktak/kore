@@ -303,7 +303,8 @@ impl RuntimeState {
         (result, events)
     }
 
-    /// Clear all ownership, desired sizes, theme, and remote routing records for blocks.
+    /// Clear ownership, desired sizes, and theme records for blocks.
+    /// Remote routing records are owned and removed by `cleanup_killed_ptys` / `grace_reaper`.
     pub fn forget_blocks(&self, block_ids: &[BlockId]) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for bid in block_ids {

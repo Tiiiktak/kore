@@ -2,9 +2,9 @@
 //! and drag-drop upload with strict canonical sandbox & symlink-escape protection.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -167,9 +167,144 @@ pub fn resolve_safe_path(
     bail!("path outside allowed workspace roots: {}", resolved.display())
 }
 
+/// Enforce daemon `<runtime_dir>` isolation for all filesystem endpoints (REST and RPC).
+/// Non-owner callers (e.g. `PairedClient`, `Share`) are denied any access inside `<runtime_dir>`.
+/// Even Owner callers are denied internal state, credentials, sockets, and config files inside
+/// `<runtime_dir>` (only `<runtime_dir>/uploads` is permitted for Owner).
+pub fn check_runtime_dir_access(resolved: &Path, runtime_dir: &Path, is_owner: bool) -> Result<()> {
+    let canon_rt = fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    if resolved.starts_with(&canon_rt) {
+        if !is_owner {
+            bail!("access to daemon runtime directory is forbidden");
+        }
+        if let Ok(rel) = resolved.strip_prefix(&canon_rt) {
+            let first = rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .unwrap_or("");
+            if first.is_empty()
+                || matches!(
+                    first,
+                    "state"
+                        | "tls"
+                        | "shims"
+                        | "vt"
+                        | "token"
+                        | "daemon.sock"
+                        | "daemon.lock"
+                        | "kore.toml"
+                        | "hosts.json"
+                        | "object_model.json"
+                        | "identity.json"
+                        | "telemetry.jsonl"
+                        | "node_id"
+                        | "host_id"
+                )
+            {
+                bail!("access to daemon internal state/secrets is forbidden");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve and sandbox-validate a user-supplied path against allowed roots AND `<runtime_dir>` isolation.
+pub fn resolve_safe_path_guarded(
+    raw: &str,
+    allowed_roots: &[FsRoot],
+    runtime_dir: &Path,
+    is_owner: bool,
+    must_exist: bool,
+    allow_root_wildcard: bool,
+) -> Result<PathBuf> {
+    let resolved = resolve_safe_path(raw, allowed_roots, must_exist, allow_root_wildcard)?;
+    check_runtime_dir_access(&resolved, runtime_dir, is_owner)?;
+    Ok(resolved)
+}
+
+/// Open a regular file inside a canonicalized, non-symlink parent directory using `O_DIRECTORY | O_NOFOLLOW`
+/// + `openat(..., O_NOFOLLOW)` so a 60-second TOCTOU parent/leaf symlink swap cannot escape the sandbox.
+#[cfg(unix)]
+pub fn open_file_in_safe_dir_nofollow(path: &Path, write_create: bool) -> Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let Some(parent) = path.parent() else {
+        bail!("invalid file path without parent");
+    };
+    let Some(name) = path.file_name() else {
+        bail!("invalid file path without filename");
+    };
+    if Path::new(name)
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        bail!("illegal filename component");
+    }
+    let parent_c = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("parent path contains NUL"))?;
+    let name_c = CString::new(name.as_bytes())
+        .map_err(|_| anyhow::anyhow!("filename contains NUL"))?;
+
+    let dir_fd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let flags = if write_create {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    } else {
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    };
+    let file_fd = unsafe { libc::openat(dir_fd, name_c.as_ptr(), flags, 0o600 as libc::c_uint) };
+    let err = if file_fd < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        libc::close(dir_fd);
+    }
+    if let Some(e) = err {
+        return Err(e.into());
+    }
+    let f = unsafe { fs::File::from_raw_fd(file_fd) };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        bail!("target is not a regular file");
+    }
+    Ok(f)
+}
+
+#[cfg(not(unix))]
+pub fn open_file_in_safe_dir_nofollow(path: &Path, write_create: bool) -> Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    if write_create {
+        opts.write(true).create(true).truncate(true);
+    } else {
+        opts.read(true);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.is_file() {
+        bail!("target is not a regular file");
+    }
+    Ok(f)
+}
+
 /// Safely delete a file, symlink, or directory inside allowed roots WITHOUT following a final symlink
-/// and refusing to delete any allowed root (or ancestor of a root).
-pub fn safe_delete_path(raw: &str, allowed_roots: &[FsRoot]) -> Result<()> {
+/// and refusing to delete any allowed root (or ancestor of a root) or daemon `<runtime_dir>` internals.
+pub fn safe_delete_path_guarded(
+    raw: &str,
+    allowed_roots: &[FsRoot],
+    runtime_dir: &Path,
+    is_owner: bool,
+) -> Result<()> {
     let expanded = expand_tilde(raw);
     let Some(parent) = expanded.parent() else {
         bail!("refusing to delete root path");
@@ -185,6 +320,7 @@ pub fn safe_delete_path(raw: &str, allowed_roots: &[FsRoot]) -> Result<()> {
     if !is_within_roots(&target, allowed_roots, false) {
         bail!("path outside allowed workspace roots: {}", target.display());
     }
+    check_runtime_dir_access(&target, runtime_dir, is_owner)?;
     // Never delete an allowed root itself or any ancestor of a root (e.g. $HOME or /tmp)
     for r in allowed_roots {
         let rp = Path::new(&r.path);
@@ -202,6 +338,10 @@ pub fn safe_delete_path(raw: &str, allowed_roots: &[FsRoot]) -> Result<()> {
             bail!("refusing to delete /tmp");
         }
     }
+    let canon_rt = fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    if canon_rt.starts_with(&target) {
+        bail!("refusing to delete daemon runtime directory or ancestor");
+    }
 
     let meta = fs::symlink_metadata(&target)?;
     if meta.file_type().is_symlink() || meta.file_type().is_file() {
@@ -212,6 +352,10 @@ pub fn safe_delete_path(raw: &str, allowed_roots: &[FsRoot]) -> Result<()> {
         bail!("unsupported file type for delete");
     }
     Ok(())
+}
+
+pub fn safe_delete_path(raw: &str, allowed_roots: &[FsRoot]) -> Result<()> {
+    safe_delete_path_guarded(raw, allowed_roots, Path::new("/nonexistent-kore-rt"), true)
 }
 
 pub fn list_dir(path: &Path, include_hidden: bool) -> Result<(Vec<FsEntry>, bool)> {
@@ -461,25 +605,38 @@ pub fn save_uploaded_file(
     runtime_dir: &Path,
     cwd: Option<&str>,
     allowed_roots: &[FsRoot],
+    is_owner: bool,
     filename: &str,
     bytes: &[u8],
 ) -> Result<PathBuf> {
     let dir = cwd
-        .and_then(|c| resolve_safe_path(c, allowed_roots, true, false).ok())
+        .and_then(|c| resolve_safe_path_guarded(c, allowed_roots, runtime_dir, is_owner, true, false).ok())
         .filter(|p| p.is_dir())
         .map(|p| p.join(".kore-uploads"))
         .unwrap_or_else(|| runtime_dir.join("uploads"));
-    fs::create_dir_all(&dir)?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    // Reject a pre-existing symlink at `.kore-uploads` (or `uploads`) BEFORE mkdir/chmod/open
+    // so an attacker cannot redirect uploads into `<runtime_dir>` or `~/.ssh`.
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            bail!("refusing unsafe upload directory (symlink or non-directory): {}", dir.display());
+        }
+    } else {
+        fs::create_dir_all(&dir)?;
+    }
+    let canon_dir = fs::canonicalize(&dir)?;
+    let canon_rt_uploads = fs::canonicalize(runtime_dir)
+        .unwrap_or_else(|_| runtime_dir.to_path_buf())
+        .join("uploads");
+    if canon_dir != canon_rt_uploads {
+        if !is_within_roots(&canon_dir, allowed_roots, false) {
+            bail!("upload directory escaped allowed workspace roots: {}", canon_dir.display());
+        }
+        check_runtime_dir_access(&canon_dir, runtime_dir, is_owner)?;
+    }
+    let _ = fs::set_permissions(&canon_dir, fs::Permissions::from_mode(0o700));
     let safe_name = sanitize_filename(filename);
-    let dst = dir.join(safe_name);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&dst)?;
+    let dst = canon_dir.join(safe_name);
+    let mut f = open_file_in_safe_dir_nofollow(&dst, true)?;
     f.write_all(bytes)?;
     Ok(dst)
 }

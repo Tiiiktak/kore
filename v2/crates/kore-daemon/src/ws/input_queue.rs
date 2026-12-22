@@ -505,11 +505,20 @@ impl KeyedInputQueues {
         }
     }
 
-    /// Remove all queues and shared byte counters targeting a killed block.
+    /// Remove all queues and shared byte counters targeting a killed block,
+    /// detaching worker handles immediately so idle workers exit without waiting 60s.
     pub fn purge_block(&self, block_id: &str) {
-        {
+        let removed: Vec<Arc<QueueSlot>> = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|(_, bid), _| bid != block_id);
+            let keys: Vec<(InputDedupKey, String)> = g
+                .keys()
+                .filter(|(_, bid)| bid == block_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+        };
+        for slot in removed {
+            *slot.worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         {
             let mut bg = self.block_bytes.lock().unwrap_or_else(|e| e.into_inner());

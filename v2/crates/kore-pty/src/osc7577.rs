@@ -873,6 +873,11 @@ impl Osc7577Scanner {
         self.records.clear();
     }
 
+    /// True while the scanner is mid-OSC/escape sequence across PTY read chunks.
+    pub fn is_mid_sequence(&self) -> bool {
+        self.state != ScanState::Ground
+    }
+
     fn recompute_chosen(&mut self) {
         let chosen_idx = self
             .records

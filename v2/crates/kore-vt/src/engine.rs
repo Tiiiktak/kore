@@ -530,10 +530,12 @@ impl GhosttyVtEngine {
             GHOSTTY_TERMINAL_COMPRESSION_MODE_INCREMENTAL
         };
         let mut res: GhosttyTerminalCompressionResult = GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED;
-        unsafe {
-            let _ = ghostty_terminal_compress(self.raw, mode, &mut res);
+        let rc = unsafe { ghostty_terminal_compress(self.raw, mode, &mut res) };
+        if rc == GHOSTTY_SUCCESS {
+            res
+        } else {
+            GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED
         }
-        res
     }
 
     /// Query the live cursor shape + blink state from `libghostty-vt` and map it

@@ -124,6 +124,7 @@ struct ShareInner {
 pub struct ShareStore {
     shares_path: PathBuf,
     inner: Arc<Mutex<ShareInner>>,
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl ShareStore {
@@ -137,7 +138,13 @@ impl ShareStore {
                 pair_codes: HashMap::new(),
                 wview_tickets: HashMap::new(),
             })),
+            io_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn persist_shares_snapshot(&self, snapshot: &[ShareRecord]) {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write_json_atomic(&self.shares_path, &snapshot);
     }
 
     pub fn list_shares(&self, node_ip: &str, name: &str) -> Vec<Value> {
@@ -184,13 +191,16 @@ impl ShareStore {
             session_id: None,
             block_id: None,
         };
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.shares.retain(|s| s.expires_at > now);
-        if g.shares.len() >= MAX_SHARES {
-            g.shares.remove(0);
-        }
-        g.shares.push(rec.clone());
-        let _ = write_json_atomic(&self.shares_path, &g.shares);
+        let snapshot = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.shares.retain(|s| s.expires_at > now);
+            if g.shares.len() >= MAX_SHARES {
+                g.shares.remove(0);
+            }
+            g.shares.push(rec.clone());
+            g.shares.clone()
+        };
+        self.persist_shares_snapshot(&snapshot);
         (rec, raw_token)
     }
 
@@ -245,13 +255,16 @@ impl ShareStore {
             session_id: Some(session_id),
             block_id: Some(block_id),
         };
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.shares.retain(|s| s.expires_at > now);
-        if g.shares.len() >= MAX_SHARES {
-            g.shares.remove(0);
-        }
-        g.shares.push(rec.clone());
-        let _ = write_json_atomic(&self.shares_path, &g.shares);
+        let snapshot = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.shares.retain(|s| s.expires_at > now);
+            if g.shares.len() >= MAX_SHARES {
+                g.shares.remove(0);
+            }
+            g.shares.push(rec.clone());
+            g.shares.clone()
+        };
+        self.persist_shares_snapshot(&snapshot);
         (rec, raw_token)
     }
 
@@ -269,12 +282,16 @@ impl ShareStore {
     }
 
     pub fn revoke_share(&self, id: &str) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let before = g.shares.len();
-        g.shares.retain(|s| s.id != id);
-        let changed = g.shares.len() != before;
-        if changed {
-            let _ = write_json_atomic(&self.shares_path, &g.shares);
+        let (changed, snapshot) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = g.shares.len();
+            g.shares.retain(|s| s.id != id);
+            let changed = g.shares.len() != before;
+            let snap = if changed { Some(g.shares.clone()) } else { None };
+            (changed, snap)
+        };
+        if let Some(snap) = snapshot {
+            self.persist_shares_snapshot(&snap);
         }
         changed
     }
