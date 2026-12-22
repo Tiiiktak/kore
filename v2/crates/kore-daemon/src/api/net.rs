@@ -1,8 +1,10 @@
 //! Network, real TCP tunnels, real webhook notifications, dynamic remote relay,
 //! and single-use pairing code endpoints (`/api/v2/{tunnels,config,notify,remote,pair*}`).
 
+use std::net::SocketAddr;
+
 use axum::body::Bytes as AxumBytes;
-use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -12,7 +14,7 @@ use kore_proto::pairing::{PairClaimRequest, PairSessionCreateRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{check_auth, remote_peer_for, TokenQ};
+use crate::api::{check_auth, check_master_auth, resolve_remote_peer, TokenQ};
 use crate::pairing::ClaimError;
 use crate::server::{DaemonState, IsLocalUds};
 use crate::sysinfo;
@@ -52,8 +54,10 @@ async fn api_tunnels_list(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        return st.cluster.proxy_get(&peer, "/api/v2/tunnels").await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => return st.cluster.proxy_get(&peer, "/api/v2/tunnels").await,
+        Err(e) => return e,
+        Ok(None) => {}
     }
     (StatusCode::OK, Json(json!({ "ok": true, "tunnels": st.tunnels.list() })))
 }
@@ -68,8 +72,10 @@ async fn api_tunnels_post(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        return st.cluster.proxy_post(&peer, "/api/v2/tunnels", &body).await;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/tunnels", &body).await,
+        Err(e) => return e,
+        Ok(None) => {}
     }
     match body["action"].as_str().unwrap_or("create") {
         "delete" | "remove" => {
@@ -144,11 +150,15 @@ async fn api_tunnels_delete(
             Json(json!({ "ok": false, "code": "bad_request", "error": "missing tunnel id" })),
         );
     }
-    if let Some(peer) = remote_peer_for(&st, node_ip) {
-        return st
-            .cluster
-            .proxy_post(&peer, "/api/v2/tunnels", &json!({ "action": "delete", "id": id }))
-            .await;
+    match resolve_remote_peer(&st, node_ip) {
+        Ok(Some(peer)) => {
+            return st
+                .cluster
+                .proxy_post(&peer, "/api/v2/tunnels", &json!({ "action": "delete", "id": id }))
+                .await;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     if st.tunnels.delete(&id) {
         (StatusCode::OK, Json(json!({ "ok": true, "id": id, "tunnels": st.tunnels.list() })))
@@ -177,11 +187,15 @@ async fn api_tunnels_delete_by_id(
             Json(json!({ "ok": false, "code": "bad_request", "error": "missing tunnel id" })),
         );
     }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        return st
-            .cluster
-            .proxy_post(&peer, "/api/v2/tunnels", &json!({ "action": "delete", "id": trimmed }))
-            .await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => {
+            return st
+                .cluster
+                .proxy_post(&peer, "/api/v2/tunnels", &json!({ "action": "delete", "id": trimmed }))
+                .await;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     if st.tunnels.delete(trimmed) {
         (StatusCode::OK, Json(json!({ "ok": true, "id": trimmed, "tunnels": st.tunnels.list() })))
@@ -212,7 +226,7 @@ async fn api_config_set(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let updated = st.store.patch_config(body);
@@ -261,7 +275,7 @@ async fn api_notify_config_set(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let incoming = body.get("notifications").unwrap_or(&body);
@@ -318,7 +332,7 @@ async fn api_notify_test(
     Query(q): Query<TokenQ>,
     body: AxumBytes,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let payload: Value = if body.is_empty() {
@@ -395,7 +409,7 @@ async fn api_remote_config(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let relay_url = body["relay_url"].as_str().map(String::from);
@@ -422,7 +436,7 @@ async fn api_remote_start(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let url_ov = body["relay_url"].as_str().map(String::from);
@@ -453,7 +467,7 @@ async fn api_remote_stop(
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     {
@@ -551,20 +565,22 @@ async fn api_pair_create(
 
 async fn api_pair_claim(
     State(st): State<DaemonState>,
-    headers: HeaderMap,
+    Extension(is_uds): Extension<IsLocalUds>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<PairClaimRequest>,
 ) -> Response {
-    let client_key = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| headers.get("user-agent").and_then(|v| v.to_str().ok()))
-        .unwrap_or("direct");
+    // Never trust spoofable request headers (X-Forwarded-For / User-Agent) for
+    // pairing brute-force rate limiting; key strictly by transport peer IP.
+    let client_key = if is_uds.0 {
+        "uds".to_string()
+    } else if let Some(ConnectInfo(addr)) = peer {
+        addr.ip().to_string()
+    } else {
+        "direct".to_string()
+    };
 
     match st.pairing.claim(
-        client_key,
+        &client_key,
         &req,
         &st.host_id,
         &st.label,

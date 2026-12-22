@@ -27,8 +27,9 @@ use kore_relay::router::{
     OP_DAEMON_BIN, OP_DAEMON_TEXT, OP_HTTP_REQ, OP_HTTP_RESP,
 };
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt as _;
 use tracing::{info, warn};
@@ -36,10 +37,15 @@ use tracing::{info, warn};
 use crate::auth::authenticate_request;
 use crate::server::{build_router, DaemonState, IsLocalUds};
 use crate::ws::outbox::{PriorityOutbox, WsFrame};
-use crate::ws::session::run_ws_session;
+use crate::ws::session::run_ws_session_bounded;
 
 const RELAY_PING_INTERVAL: Duration = Duration::from_secs(25);
-const MAX_TUNNEL_RESP_BYTES: usize = 4 * 1024 * 1024;
+/// Keep raw tunneled HTTP response <= 2.5 MiB so base64 (~3.33 MiB) + JSON envelope
+/// always fits safely under the 4 MiB relay WebSocket frame limit.
+const MAX_TUNNEL_RESP_BYTES: usize = 2_500_000;
+const RELAY_OUTBOUND_CH_CAP: usize = 512;
+const RELAY_CLIENT_INBOUND_CH_CAP: usize = 512;
+const MAX_CONCURRENT_TUNNEL_HTTP: usize = 64;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RelayStatus {
@@ -150,7 +156,11 @@ fn pct_encode(s: &str) -> String {
 }
 
 /// Extract optional `?fp=...` / `?tls_fingerprint=...` from a relay URL and normalize the WS base.
-fn parse_relay_url_and_pin(raw_url: &str, fp_override: Option<&str>) -> (String, Option<TlsPin>) {
+/// Fails closed if an explicit fingerprint is malformed (never silently downgrades to unpinned TLS).
+fn parse_relay_url_and_pin(
+    raw_url: &str,
+    fp_override: Option<&str>,
+) -> Result<(String, Option<TlsPin>), String> {
     let trimmed = raw_url.trim();
     let (without_query, query_opt) = match trimmed.split_once('?') {
         Some((base, q)) => (base, Some(q)),
@@ -169,13 +179,10 @@ fn parse_relay_url_and_pin(raw_url: &str, fp_override: Option<&str>) -> (String,
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or(embedded_fp);
-    let pin = effective_fp.as_deref().and_then(|s| match TlsPin::parse(s) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            warn!(fp = %s, error = %e, "ignoring invalid relay TLS fingerprint");
-            None
-        }
-    });
+    let pin = match effective_fp.as_deref() {
+        Some(s) => Some(TlsPin::parse(s).map_err(|e| format!("invalid relay TLS fingerprint {s:?}: {e}"))?),
+        None => None,
+    };
 
     let base = without_query.trim_end_matches('/');
     let ws_base = if let Some(rest) = base.strip_prefix("https://") {
@@ -189,7 +196,7 @@ fn parse_relay_url_and_pin(raw_url: &str, fp_override: Option<&str>) -> (String,
     } else {
         base.to_string()
     };
-    (ws_base, pin)
+    Ok((ws_base, pin))
 }
 
 /// Spawn a resilient background task maintaining an outbound WS/WSS tunnel to `relay_url`.
@@ -214,13 +221,35 @@ pub fn spawn_relay_task_with_fp(
         let _guard = ConnectedGuard(Arc::clone(&connected));
         let mut backoff = Duration::from_secs(1);
         loop {
-            let (ws_base, pin) = parse_relay_url_and_pin(&relay_url, relay_tls_fp.as_deref());
+            let (ws_base, pin) = match parse_relay_url_and_pin(&relay_url, relay_tls_fp.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(relay = %relay_url, error = %e, "refusing unpinned relay connect due to invalid TLS fingerprint");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(15));
+                    continue;
+                }
+            };
             let url = format!(
-                "{ws_base}/ws/host?host_id={}&label={}&token={}",
+                "{ws_base}/ws/host?host_id={}&label={}&node_id={}",
                 pct_encode(&state.host_id),
                 pct_encode(&state.label),
-                pct_encode(&relay_token)
+                pct_encode(&state.identity.node_id.0),
             );
+            let mut ws_req = match url.into_client_request() {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(relay = %ws_base, error = %e, "invalid relay websocket request");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(15));
+                    continue;
+                }
+            };
+            if !relay_token.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {relay_token}")) {
+                    ws_req.headers_mut().insert(axum::http::header::AUTHORIZATION, hv);
+                }
+            }
             let connector = match pin {
                 Some(p) => match crate::tls::build_pinned_ws_connector(p) {
                     Ok(c) => Some(c),
@@ -234,7 +263,7 @@ pub fn spawn_relay_task_with_fp(
                 None => None,
             };
             match tokio_tungstenite::connect_async_tls_with_config(
-                &url,
+                ws_req,
                 None,
                 false,
                 connector,
@@ -270,7 +299,10 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws_stream.split();
-    let (tunnel_out_tx, mut tunnel_out_rx) = mpsc::unbounded_channel::<OutboundMsg>();
+    let (tunnel_out_tx, mut tunnel_out_rx) = mpsc::channel::<OutboundMsg>(RELAY_OUTBOUND_CH_CAP);
+    // Build the Axum Router ONCE per tunnel connection instead of rebuilding it on every HTTP RPC.
+    let http_router = build_router(state.clone());
+    let http_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNEL_HTTP));
 
     let writer = tokio::spawn(async move {
         let mut ping_tick = tokio::time::interval(RELAY_PING_INTERVAL);
@@ -297,7 +329,7 @@ where
         }
     });
 
-    let mut clients: HashMap<u32, mpsc::UnboundedSender<WsFrame>> = HashMap::new();
+    let mut clients: HashMap<u32, mpsc::Sender<WsFrame>> = HashMap::new();
 
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
@@ -332,7 +364,7 @@ where
                                     reason: "unauthorized".into(),
                                 })
                                 .unwrap_or_default();
-                                let _ = tunnel_out_tx.send(OutboundMsg::Frame(encode_tunnel_msg(
+                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(encode_tunnel_msg(
                                     OP_CLIENT_CLOSE,
                                     conn_id,
                                     &close_pl,
@@ -342,7 +374,7 @@ where
                         };
                         auth.principal.transport = "relay".into();
 
-                        let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+                        let (in_tx, in_rx) = mpsc::channel::<WsFrame>(RELAY_CLIENT_INBOUND_CH_CAP);
                         let (outbox, mut out_rx) = PriorityOutbox::new();
                         clients.insert(conn_id, in_tx);
 
@@ -363,22 +395,24 @@ where
                                             reason,
                                         })
                                         .unwrap_or_default();
-                                        let _ = t_tx.send(OutboundMsg::Frame(encode_tunnel_msg(
-                                            OP_CLIENT_CLOSE,
-                                            conn_id,
-                                            &pl,
-                                        )));
+                                        let _ = t_tx
+                                            .send(OutboundMsg::Frame(encode_tunnel_msg(
+                                                OP_CLIENT_CLOSE,
+                                                conn_id,
+                                                &pl,
+                                            )))
+                                            .await;
                                         break;
                                     }
                                 };
-                                if t_tx.send(OutboundMsg::Frame(encoded)).is_err() {
+                                if t_tx.send(OutboundMsg::Frame(encoded)).await.is_err() {
                                     break;
                                 }
                             }
                         });
 
                         tokio::spawn(async move {
-                            run_ws_session(st_clone, auth, in_rx, outbox).await;
+                            run_ws_session_bounded(st_clone, auth, in_rx, outbox).await;
                         });
                     }
                     OP_CLIENT_CLOSE => {
@@ -386,14 +420,40 @@ where
                     }
                     OP_CLIENT_TEXT => {
                         if let Some(tx) = clients.get(&conn_id) {
-                            let _ = tx.send(WsFrame::Text(
-                                String::from_utf8_lossy(payload).to_string(),
-                            ));
+                            if tx
+                                .try_send(WsFrame::Text(
+                                    String::from_utf8_lossy(payload).to_string(),
+                                ))
+                                .is_err()
+                            {
+                                clients.remove(&conn_id);
+                                let close_pl = serde_json::to_vec(&ClientCloseMeta {
+                                    code: 1008,
+                                    reason: "inbound queue overflow".into(),
+                                })
+                                .unwrap_or_default();
+                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(
+                                    encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &close_pl),
+                                ));
+                            }
                         }
                     }
                     OP_CLIENT_BIN => {
                         if let Some(tx) = clients.get(&conn_id) {
-                            let _ = tx.send(WsFrame::Binary(Bytes::copy_from_slice(payload)));
+                            if tx
+                                .try_send(WsFrame::Binary(Bytes::copy_from_slice(payload)))
+                                .is_err()
+                            {
+                                clients.remove(&conn_id);
+                                let close_pl = serde_json::to_vec(&ClientCloseMeta {
+                                    code: 1008,
+                                    reason: "inbound queue overflow".into(),
+                                })
+                                .unwrap_or_default();
+                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(
+                                    encode_tunnel_msg(OP_CLIENT_CLOSE, conn_id, &close_pl),
+                                ));
+                            }
                         }
                     }
                     OP_HTTP_REQ => {
@@ -401,16 +461,32 @@ where
                         let Ok(treq) = serde_json::from_slice::<TunnelHttpRequest>(payload) else {
                             continue;
                         };
-                        let st_clone = state.clone();
+                        let Ok(permit) = Arc::clone(&http_sem).try_acquire_owned() else {
+                            let busy = TunnelHttpResponse {
+                                status: 503,
+                                headers: vec![("content-type".into(), "application/json".into())],
+                                body_b64: B64.encode(br#"{"ok":false,"error":"relay HTTP concurrency limit exceeded"}"#),
+                            };
+                            if let Ok(pl) = serde_json::to_vec(&busy) {
+                                let _ = tunnel_out_tx.try_send(OutboundMsg::Frame(
+                                    encode_tunnel_msg(OP_HTTP_RESP, req_id, &pl),
+                                ));
+                            }
+                            continue;
+                        };
+                        let router_clone = http_router.clone();
                         let t_tx = tunnel_out_tx.clone();
                         tokio::spawn(async move {
-                            let tresp = execute_tunneled_http(st_clone, treq).await;
+                            let _permit = permit;
+                            let tresp = execute_tunneled_http(router_clone, treq).await;
                             if let Ok(pl) = serde_json::to_vec(&tresp) {
-                                let _ = t_tx.send(OutboundMsg::Frame(encode_tunnel_msg(
-                                    OP_HTTP_RESP,
-                                    req_id,
-                                    &pl,
-                                )));
+                                let _ = t_tx
+                                    .send(OutboundMsg::Frame(encode_tunnel_msg(
+                                        OP_HTTP_RESP,
+                                        req_id,
+                                        &pl,
+                                    )))
+                                    .await;
                             }
                         });
                     }
@@ -418,7 +494,7 @@ where
                 }
             }
             Message::Ping(p) => {
-                let _ = tunnel_out_tx.send(OutboundMsg::Pong(p));
+                let _ = tunnel_out_tx.try_send(OutboundMsg::Pong(p));
             }
             Message::Pong(_) => {}
             Message::Close(_) => break,
@@ -431,7 +507,7 @@ where
 }
 
 async fn execute_tunneled_http(
-    state: DaemonState,
+    app: axum::Router,
     treq: TunnelHttpRequest,
 ) -> TunnelHttpResponse {
     let method = match Method::from_bytes(treq.method.as_bytes()) {
@@ -491,7 +567,6 @@ async fn execute_tunneled_http(
     // Explicitly enforce non-local-UDS auth on every tunneled HTTP RPC.
     req.extensions_mut().insert(IsLocalUds(false));
 
-    let app = build_router(state);
     match app.oneshot(req).await {
         Ok(resp) => {
             let status = resp.status().as_u16();

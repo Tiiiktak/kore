@@ -255,8 +255,8 @@ impl PtyManager {
         let blk = map
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        // shim_mode_bits bit 0x01 indicates canonical + echo; default to standard cooked shell flags when running.
-        let cooked = (blk.shim_mode_bits & 0x01) != 0;
+        // kore_pty_shim.c MODE_CANONICAL_ECHO = 0x20 (bit 5 = ICANON|ECHO).
+        let cooked = (blk.shim_mode_bits & 0x20) != 0;
         let signals = cooked || (blk.vt.mode_bits() & kore_proto::model::mode_bits::ALT_SCREEN) == 0;
         Ok((cooked, cooked, signals))
     }
@@ -322,6 +322,7 @@ impl PtyManager {
             provider: "shell".into(),
             created_at: now,
             home_node_id: home_node_id.clone(),
+            ephemeral: opts.ephemeral,
         };
         let window_id = opts
             .window_id
@@ -421,6 +422,8 @@ impl PtyManager {
             shim_mode_bits: bin.mode_bits,
             waking: false,
             last_output_at: None,
+            last_fg_owner_at: None,
+            cached_fg_owner: None,
             resume_token: resume_token.clone(),
             home_node_id,
             window_id,
@@ -524,12 +527,13 @@ impl PtyManager {
         map.get(&resolved).map(|b| b.info.clone())
     }
 
-    /// Update a block's ephemeral flag and synchronize its persisted `VtStore` checkpoint.
+    /// Update a block's ephemeral flag and synchronize its persisted `VtStore` checkpoint
+    /// (and live shim metadata when running).
     pub fn set_ephemeral(&self, block_id: &str, ephemeral: bool) -> Result<BlockInfo> {
         let resolved = self
             .resolve_block_id(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        let (info, checkpoint) = {
+        let (info, checkpoint, live_shim) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
                 .get_mut(&resolved)
@@ -541,14 +545,59 @@ impl PtyManager {
             } else {
                 None
             };
-            (blk.info.clone(), cp)
+            let live_shim = (blk.info.status == BlockStatus::Running).then(|| {
+                (
+                    blk.sock_path.clone(),
+                    ShimStoredMeta {
+                        id: blk.info.id.clone(),
+                        name: bound_meta_name(&blk.info.name),
+                        session_id: blk.info.session_id.clone(),
+                        cwd: bound_meta_cwd(&blk.info.cwd),
+                        command: bound_meta_command(&blk.command),
+                        provider: blk
+                            .info
+                            .agent
+                            .as_ref()
+                            .map(|a| a.provider.clone())
+                            .unwrap_or_else(|| "shell".into()),
+                        created_at: blk.info.created_at,
+                        home_node_id: blk.home_node_id.clone(),
+                        ephemeral,
+                    },
+                )
+            });
+            (blk.info.clone(), cp, live_shim)
         };
         if ephemeral {
             self.store.remove(&info.id);
         } else if let Some((meta, snap)) = checkpoint {
             self.save_checkpoint_pair(&meta, &snap);
         }
+        if let Some((sock_path, shim_meta)) = live_shim {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = update_shim_meta(&sock_path, &shim_meta).await;
+                });
+            }
+        }
         Ok(info)
+    }
+
+    /// Opportunistically compress scrollback pages on blocks that have been idle
+    /// for at least `idle_secs` seconds (bounding RSS for long-running sessions).
+    pub fn compress_idle_scrollbacks(&self, idle_secs: u64) -> u64 {
+        let now = Instant::now();
+        let mut compressed = 0u64;
+        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        for blk in map.values_mut() {
+            let idle = blk
+                .last_output_at
+                .is_none_or(|t| now.saturating_duration_since(t).as_secs() >= idle_secs);
+            if idle && blk.vt.scrollback_len() > 0 {
+                compressed = compressed.saturating_add(blk.vt.compress_scrollback(false));
+            }
+        }
+        compressed
     }
 
     pub fn promote_block(&self, block_id: &str) -> Result<BlockInfo> {
@@ -815,7 +864,7 @@ impl PtyManager {
             .get(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
         let mut bits = blk.vt.mode_bits();
-        if (blk.shim_mode_bits & 0x01) != 0 {
+        if (blk.shim_mode_bits & 0x20) != 0 {
             bits |= kore_proto::model::mode_bits::CANONICAL_ECHO;
         }
         Ok(bits)
@@ -1114,6 +1163,7 @@ impl PtyManager {
                     .unwrap_or_else(|| "shell".into()),
                 created_at: blk.info.created_at,
                 home_node_id: blk.home_node_id.clone(),
+                ephemeral: blk.info.ephemeral,
             };
             let (cp_meta, snap) = Self::build_checkpoint(blk);
             (
@@ -1174,6 +1224,7 @@ impl PtyManager {
                     .unwrap_or_else(|| "shell".into()),
                 created_at: blk.info.created_at,
                 home_node_id: blk.home_node_id.clone(),
+                ephemeral: blk.info.ephemeral,
             };
             (
                 blk.sock_path.clone(),

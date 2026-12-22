@@ -122,11 +122,24 @@ impl PtyManager {
                             }
                         }
                     }
-                    Ok(Some(ShimFrame::Data { bytes, .. })) => {
+                    Ok(Some(ShimFrame::Data { end_seq, bytes })) => {
                         let checkpoint_to_save = {
                             let mut map = mgr.blocks.lock().unwrap_or_else(|e| e.into_inner());
                             let mut cp_out = None;
                             if let Some(blk) = map.get_mut(&block_id) {
+                                // Detect shim replay ring-wrap skip: if `end_seq` jumped
+                                // ahead of `blk.info.seq + bytes.len()`, bytes were lost
+                                // in the shim ring, so reset VT and realign the ring watermark.
+                                let chunk_len = bytes.len() as u64;
+                                if end_seq > 0
+                                    && blk.info.seq > 0
+                                    && end_seq > blk.info.seq.saturating_add(chunk_len)
+                                {
+                                    let skipped_to = end_seq.saturating_sub(chunk_len);
+                                    blk.vt.reset();
+                                    blk.ring.set_watermark(skipped_to);
+                                    blk.info.seq = skipped_to;
+                                }
                                 let prev_title = blk.vt.title().to_string();
                                 let prev_cwd = blk.vt.cwd().to_string();
                                 let saw_bell = blk.bell_scanner.feed(&bytes);
@@ -135,7 +148,8 @@ impl PtyManager {
                                 let seq = blk.ring.push(&bytes);
                                 blk.info.seq = seq;
                                 blk.info.updated_at = unix_now();
-                                blk.last_output_at = Some(Instant::now());
+                                let now_inst = Instant::now();
+                                blk.last_output_at = Some(now_inst);
                                 let new_title = blk.vt.title().to_string();
                                 let new_cwd = blk.vt.cwd().to_string();
                                 if blk.info.custom_title.is_empty() && !new_title.is_empty() {
@@ -163,20 +177,46 @@ impl PtyManager {
                                         }
                                     }
                                 }
-                                let owner_pid = if blk.fg_pgid > 0 {
-                                    Some(blk.fg_pgid)
+                                // Drain VT metadata events first so we only read `/proc`
+                                // when an event actually needs `fg_owner` (title/pwd/OSC 7501/7577)
+                                // or at most once every 2 seconds.
+                                let vt_events = blk.vt.take_pending_events();
+                                let title_changed = new_title != prev_title;
+                                let cwd_changed = new_cwd != prev_cwd && !new_cwd.is_empty();
+                                let has_osc7501 = vt_events.iter().any(|ev| {
+                                    matches!(ev, TerminalMetadataEvent::ProgramStatus(_))
+                                });
+                                let has_osc7577_marker = bytes.windows(6).any(|w| w == b"]7577;");
+                                let owner_stale = blk
+                                    .last_fg_owner_at
+                                    .is_none_or(|t| now_inst.saturating_duration_since(t) >= Duration::from_secs(2));
+                                let need_owner = title_changed
+                                    || cwd_changed
+                                    || has_osc7501
+                                    || has_osc7577_marker;
+                                let fg_owner = if need_owner && (owner_stale || blk.cached_fg_owner.is_none()) {
+                                    let owner_pid = if blk.fg_pgid > 0 {
+                                        Some(blk.fg_pgid)
+                                    } else {
+                                        blk.info.pid
+                                    };
+                                    let owner = owner_pid.and_then(read_process_owner);
+                                    blk.cached_fg_owner = owner.clone();
+                                    blk.last_fg_owner_at = Some(now_inst);
+                                    owner
+                                } else if need_owner {
+                                    blk.cached_fg_owner.clone()
                                 } else {
-                                    blk.info.pid
+                                    None
                                 };
-                                let fg_owner = owner_pid.and_then(read_process_owner);
-                                if new_title != prev_title {
+                                if title_changed {
                                     let _ = mgr.global_tx.send(GlobalBlockEvent::TitleChanged {
                                         block_id: block_id.clone(),
                                         title: new_title,
                                         owner: fg_owner.clone(),
                                     });
                                 }
-                                if new_cwd != prev_cwd && !new_cwd.is_empty() {
+                                if cwd_changed {
                                     let _ = mgr.global_tx.send(GlobalBlockEvent::PwdChanged {
                                         block_id: block_id.clone(),
                                         pwd: new_cwd,
@@ -220,7 +260,7 @@ impl PtyManager {
                                     }
                                 }
                                 let _ = blk.tx.send(BlockEvent::Data { seq, bytes });
-                                for mut event in blk.vt.take_pending_events() {
+                                for mut event in vt_events {
                                     match &mut event {
                                         TerminalMetadataEvent::ProgramStatus(status) => {
                                             status.record.seq = seq;
@@ -423,6 +463,7 @@ impl PtyManager {
             size,
             sock_path,
             created_at,
+            ephemeral,
             new_token,
         ) = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,6 +506,7 @@ impl PtyManager {
                 blk.info.size,
                 blk.sock_path.clone(),
                 blk.info.created_at,
+                blk.info.ephemeral,
                 new_token,
             )
         };
@@ -478,6 +520,7 @@ impl PtyManager {
             provider: "shell".into(),
             created_at,
             home_node_id: home_node_id.clone(),
+            ephemeral,
         };
         let env_vars = self.build_block_env(
             block_id,

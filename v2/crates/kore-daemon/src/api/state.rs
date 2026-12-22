@@ -3,7 +3,7 @@
 
 use axum::body::Bytes as AxumBytes;
 use axum::extract::{Extension, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
@@ -11,6 +11,8 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+const MAX_WVIEW_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::api::cluster::block_to_session_json;
 use crate::api::{check_auth, TokenQ};
@@ -373,6 +375,51 @@ async fn api_wview_proxy_path(
     proxy_wview(&st, &ticket, &b64, &rest).await
 }
 
+fn validate_wview_target_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "Invalid preview URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http/https preview origins are permitted");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Embedded credentials are forbidden in preview URLs");
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err("Preview URL missing host");
+    };
+    let host_unbracketed = raw_host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                    return Err("Preview target IP is blocked (metadata/link-local/unspecified)");
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                {
+                    return Err("Preview target IPv6 is blocked (link-local/unspecified)");
+                }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() {
+                        return Err("Preview target mapped IPv4 is blocked");
+                    }
+                }
+            }
+        }
+    } else {
+        let lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "metadata.google.internal" | "metadata" | "instance-data"
+        ) {
+            return Err("Preview cloud metadata host is blocked");
+        }
+    }
+    Ok(url)
+}
+
 async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> Response {
     if !st.store.shares.verify_wview_ticket(ticket) {
         return (StatusCode::UNAUTHORIZED, "Invalid or expired preview ticket").into_response();
@@ -382,25 +429,71 @@ async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> R
         .or_else(|_| URL_SAFE.decode(b64))
         .unwrap_or_default();
     let origin = String::from_utf8_lossy(&origin_bytes).trim_end_matches('/').to_string();
-    if !(origin.starts_with("http://") || origin.starts_with("https://")) {
-        return (StatusCode::BAD_REQUEST, "Invalid preview origin").into_response();
-    }
     let target = if rest.is_empty() {
         format!("{origin}/")
     } else {
         format!("{origin}/{}", rest.trim_start_matches('/'))
     };
-    match st.cluster.http().get(&target).send().await {
-        Ok(resp) => {
+    let parsed = match validate_wview_target_url(&target) {
+        Ok(u) => u,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+    // Build a no-redirect request so upstream cannot bounce to cloud metadata endpoints.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| st.cluster.http().clone());
+    match client.get(parsed).send().await {
+        Ok(mut resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            if let Some(cl) = resp.content_length() {
+                if cl > MAX_WVIEW_BODY_BYTES as u64 {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "Preview response exceeds 16 MiB limit").into_response();
+                }
+            }
             let ct = resp
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or("application/octet-stream")
                 .to_string();
-            let bytes = resp.bytes().await.unwrap_or_default();
-            (status, [(axum::http::header::CONTENT_TYPE, ct)], bytes).into_response()
+            let mut body = Vec::new();
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(c)) => {
+                        if body.len().saturating_add(c.len()) > MAX_WVIEW_BODY_BYTES {
+                            return (StatusCode::PAYLOAD_TOO_LARGE, "Preview response exceeds 16 MiB limit").into_response();
+                        }
+                        body.extend_from_slice(&c);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        return (StatusCode::BAD_GATEWAY, format!("Preview stream error: {e}")).into_response();
+                    }
+                }
+            }
+            let mut res = (status, body).into_response();
+            let hdrs = res.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&ct) {
+                hdrs.insert(axum::http::header::CONTENT_TYPE, v);
+            }
+            // Isolate proxied content in an opaque sandbox origin (NO allow-same-origin)
+            // so upstream scripts can NEVER access Workbench localStorage/tokens/API.
+            hdrs.insert(
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox allow-scripts allow-forms allow-popups"),
+            );
+            hdrs.insert(
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            hdrs.insert(
+                axum::http::header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            res
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("Preview upstream error: {e}")).into_response(),
     }

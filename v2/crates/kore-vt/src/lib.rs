@@ -124,6 +124,11 @@ pub trait VtEngine: Send {
 
     /// Reset emulator grid and modes cleanly (e.g. on ring gap or dormant wake).
     fn reset(&mut self);
+
+    /// Opportunistically compress idle scrollback pages (returns pages compressed).
+    fn compress_scrollback(&mut self, _full: bool) -> u64 {
+        0
+    }
 }
 
 /// Construct the authoritative native VT engine backed by `libghostty-vt`.

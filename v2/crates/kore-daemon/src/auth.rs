@@ -216,12 +216,12 @@ pub fn authenticate_request(
         let token_id = hash[..16.min(hash.len())].to_string();
         let short = &token_id[..8.min(token_id.len())];
         return Ok(AuthContext {
-            caller: CallerKind::Token,
+            caller: CallerKind::PairedClient,
             identity: PrincipalIdentity::Token {
                 token_id: token_id.clone(),
             },
             principal: Principal {
-                kind: "token".into(),
+                kind: "paired".into(),
                 transport: if st.tls_enabled { "tls".into() } else { "tcp".into() },
                 display: format!("paired:{short}"),
                 ..Principal::default()

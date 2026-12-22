@@ -1289,6 +1289,9 @@ impl ObjectModelStore {
             if !session_ids.contains(&b.session_id) {
                 return Err(format!("block {} belongs to unknown session {}", b.block_id, b.session_id));
             }
+            if let Err(e) = validate_panel_config(b.panel_config.as_ref()) {
+                return Err(format!("block {}: {e}", b.block_id));
+            }
             if !seen_blocks.contains(&b.block_id) {
                 return Err(format!("block {} is neither placed nor detached", b.block_id));
             }
@@ -4697,6 +4700,7 @@ impl Event {
         match self {
             Event::SessionEvent(e) if on && &e.session_id == share.session_id => match &e.event {
                 SessionEvent::BlockEvent(be) => &be.block_id == share.block_id,
+                SessionEvent::BlockConfigChanged(cfg) => &cfg.block_id == share.block_id,
                 SessionEvent::ClientConnected(_)
                 | SessionEvent::ClientDisconnected(_)
                 | SessionEvent::ClientConnectionChanged(_) => false,
@@ -5727,6 +5731,11 @@ pub enum CallerKind {
     LocalSocket,
     /// A bearer token over TCP (`token`).
     Token,
+    /// A paired client bearer token (`kore_c_*`, scoped device token).
+    /// Allowed standard session/terminal operations (`Access::Any`), but NOT
+    /// owner-only administrative mutations (`Access::Owner`, e.g. `server.stop`,
+    /// `hosts.put`, `server.pairing.*`, UDS/non-loopback tunnels).
+    PairedClient,
     /// A federated peer daemon (`node`).
     Node,
     /// Kore: a `kore` CLI in a block running on another node, which that
@@ -5744,9 +5753,9 @@ impl Access {
     pub fn allows(self, caller: CallerKind) -> bool {
         use CallerKind::*;
         match self {
-            Access::Share => matches!(caller, LocalSocket | Token | Relayed | Share),
-            Access::Any => matches!(caller, LocalSocket | Token | Relayed),
-            Access::Federated => matches!(caller, LocalSocket | Token | Relayed | Node),
+            Access::Share => matches!(caller, LocalSocket | Token | PairedClient | Relayed | Share),
+            Access::Any => matches!(caller, LocalSocket | Token | PairedClient | Relayed),
+            Access::Federated => matches!(caller, LocalSocket | Token | PairedClient | Relayed | Node),
             Access::Owner => matches!(caller, LocalSocket | Token),
             Access::Local => caller == LocalSocket,
         }
@@ -5826,7 +5835,7 @@ pub const METHODS: &[MethodSpec] = &[
     m("session.resize_pane", true, A, B, true),
     m("session.zoom_block", true, A, B, true),
     m("session.set_block_label", false, A, B, true),
-    m("session.set_block_config", false, A, B, false),
+    m("session.set_block_config", true, A, B, false),
     m("session.own_block", true, J, W, true),
     m("session.disown_block", true, J, W, true),
     // focus
@@ -8072,7 +8081,13 @@ mod tests {
         .collect();
         // Ground truth orders every method that changes the layout
         // (rex-api/client.key.txt), which adds these four.
-        let layout_changes = ["session.resize_pane", "session.raise_layer", "session.lower_layer", "session.resize_layer"];
+        let layout_changes = [
+            "session.resize_pane",
+            "session.raise_layer",
+            "session.lower_layer",
+            "session.resize_layer",
+            "session.set_block_config",
+        ];
         let ordered: BTreeSet<&str> = METHODS.iter().filter(|m| m.ordered).map(|m| m.name).collect();
         let expected: BTreeSet<&str> = rex_ordered.iter().copied().chain(layout_changes).collect();
         assert_eq!(ordered, expected);

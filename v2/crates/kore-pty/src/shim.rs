@@ -91,6 +91,11 @@ pub struct ShimStoredMeta {
     /// `None` for pre-v2.1 shims (treated as this node's own during boot step 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_node_id: Option<String>,
+    /// Whether this block is ephemeral (skipped on checkpoint persistence and
+    /// auto-reaped after exit). Persisted in shim metadata so daemon restarts
+    /// never promote an ephemeral block into a persistent one.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone)]

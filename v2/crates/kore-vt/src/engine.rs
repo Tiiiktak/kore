@@ -152,7 +152,11 @@ impl DecscusrTracker {
 /// Safe, `Send` wrapper over a `libghostty-vt` `GhosttyTerminal` instance.
 pub struct GhosttyVtEngine {
     raw: GhosttyTerminal,
-    cb: Box<CallbackState>,
+    /// Heap-allocated callback state owned via raw pointer (`Box::into_raw`) so
+    /// moving `GhosttyVtEngine` NEVER invalidates C's `GHOSTTY_TERMINAL_OPT_USERDATA`
+    /// pointer under Stacked/Tree Borrows (`noalias`). Freed in `Drop` AFTER
+    /// `ghostty_terminal_free(self.raw)`.
+    cb: *mut CallbackState,
     size: PaneSize,
     max_scrollback: usize,
     decscusr: DecscusrTracker,
@@ -169,8 +173,8 @@ pub struct GhosttyVtEngine {
     scrollback_anchor_abs: u64,
 }
 
-// SAFETY: `GhosttyTerminal` and `Box<CallbackState>` are exclusively owned by
-// `GhosttyVtEngine` with no shared interior mutability across threads.
+// SAFETY: `GhosttyTerminal` and the heap `CallbackState` (`Box::into_raw`) are
+// exclusively owned by `GhosttyVtEngine` with no shared interior mutability across threads.
 unsafe impl Send for GhosttyVtEngine {}
 
 /// Return the runtime version string reported by the linked `libghostty-vt`.
@@ -224,9 +228,10 @@ impl GhosttyVtEngine {
         let rc = unsafe { ghostty_terminal_new(ptr::null(), &mut raw, sz.cols, sz.rows) };
         assert_eq!(rc, GHOSTTY_SUCCESS, "ghostty_terminal_new failed: {rc}");
 
+        let cb = Box::into_raw(Box::new(CallbackState::new()));
         let mut engine = Self {
             raw,
-            cb: Box::new(CallbackState::new()),
+            cb,
             size: sz,
             max_scrollback,
             decscusr: DecscusrTracker::default(),
@@ -240,8 +245,21 @@ impl GhosttyVtEngine {
         engine
     }
 
+    #[inline]
+    fn cb_ref(&self) -> &CallbackState {
+        // SAFETY: `self.cb` is exclusively owned, valid for the lifetime of `self`,
+        // and only accessed while C callbacks are not running.
+        unsafe { &*self.cb }
+    }
+
+    #[inline]
+    fn cb_mut(&mut self) -> &mut CallbackState {
+        // SAFETY: `&mut self` guarantees exclusive access and no C callback is active.
+        unsafe { &mut *self.cb }
+    }
+
     fn install_callbacks_and_limits(&mut self) {
-        let ud = (&mut *self.cb) as *mut CallbackState as *const c_void;
+        let ud = self.cb as *const c_void;
         unsafe {
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ud);
             ghostty_terminal_set(
@@ -420,8 +438,8 @@ impl GhosttyVtEngine {
     }
 
     fn update_scrollback_tracking(&mut self, before_len: usize, allow_active_pull: bool) {
-        if self.cb.reset_seen {
-            self.cb.reset_seen = false;
+        if self.cb_ref().reset_seen {
+            self.cb_mut().reset_seen = false;
             self.bump_scrollback_epoch();
             self.repin_scrollback_anchor();
             return;
@@ -594,6 +612,10 @@ impl Drop for GhosttyVtEngine {
                 ghostty_tracked_grid_ref_free(anchor);
             }
             ghostty_terminal_free(self.raw);
+            if !self.cb.is_null() {
+                drop(Box::from_raw(self.cb));
+                self.cb = ptr::null_mut();
+            }
         }
     }
 }
@@ -682,11 +704,11 @@ impl VtEngine for GhosttyVtEngine {
     }
 
     fn title(&self) -> &str {
-        &self.cb.title
+        &self.cb_ref().title
     }
 
     fn cwd(&self) -> &str {
-        &self.cb.cwd
+        &self.cb_ref().cwd
     }
 
     fn scrollback_len(&self) -> usize {
@@ -737,8 +759,8 @@ impl VtEngine for GhosttyVtEngine {
             scrollback_lines: sb_len,
             scrollback_base_line: self.scrollback_base_line,
             scrollback_epoch: self.scrollback_epoch,
-            title: self.cb.title.clone(),
-            cwd: self.cb.cwd.clone(),
+            title: self.cb_ref().title.clone(),
+            cwd: self.cb_ref().cwd.clone(),
             viewport_ansi,
             scrollback_ansi,
             restore_ansi,
@@ -889,11 +911,11 @@ impl VtEngine for GhosttyVtEngine {
     }
 
     fn take_pending_replies(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.cb.replies)
+        std::mem::take(&mut self.cb_mut().replies)
     }
 
     fn take_pending_events(&mut self) -> Vec<TerminalMetadataEvent> {
-        self.cb.events.drain(..).collect()
+        self.cb_mut().events.drain(..).collect()
     }
 
     fn restore_snapshot(&mut self, snap: &ViewportSnapshot) {
@@ -982,7 +1004,7 @@ impl VtEngine for GhosttyVtEngine {
                     (&s as *const GhosttyString).cast(),
                 );
             }
-            self.cb.title = snap.title.chars().take(MAX_TITLE_CHARS).collect();
+            self.cb_mut().title = snap.title.chars().take(MAX_TITLE_CHARS).collect();
         }
         if !snap.cwd.is_empty() {
             let s = GhosttyString {
@@ -996,11 +1018,14 @@ impl VtEngine for GhosttyVtEngine {
                     (&s as *const GhosttyString).cast(),
                 );
             }
-            self.cb.cwd = snap.cwd.chars().take(MAX_CWD_CHARS).collect();
+            self.cb_mut().cwd = snap.cwd.chars().take(MAX_CWD_CHARS).collect();
         }
-        self.cb.replies.clear();
-        self.cb.events.clear();
-        self.cb.reset_seen = false;
+        {
+            let cb = self.cb_mut();
+            cb.replies.clear();
+            cb.events.clear();
+            cb.reset_seen = false;
+        }
         // Allocate a fresh unique epoch namespace so even restoring a stale
         // checkpoint after a SIGKILL crash never collides with live epochs that
         // clients saw before the crash.
@@ -1020,12 +1045,24 @@ impl VtEngine for GhosttyVtEngine {
         }
         self.apply_scrollback_limits();
         self.decscusr.reset();
-        self.cb.title.clear();
-        self.cb.cwd.clear();
-        self.cb.replies.clear();
-        self.cb.events.clear();
-        self.cb.reset_seen = false;
+        {
+            let cb = self.cb_mut();
+            cb.title.clear();
+            cb.cwd.clear();
+            cb.replies.clear();
+            cb.events.clear();
+            cb.reset_seen = false;
+        }
         self.bump_scrollback_epoch();
+    }
+
+    fn compress_scrollback(&mut self, full: bool) -> u64 {
+        let res = GhosttyVtEngine::compress_scrollback(self, full);
+        if res == GHOSTTY_TERMINAL_COMPRESSION_RESULT_UNSUPPORTED {
+            0
+        } else {
+            1
+        }
     }
 }
 

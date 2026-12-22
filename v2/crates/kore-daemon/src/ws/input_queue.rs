@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use kore_proto::object_model::{InputDedupKey, InputVerdict};
+use kore_proto::object_model::{ErrorCode, InputDedupKey, InputVerdict, RpcError};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::server::DaemonState;
 use crate::ws::outbox::{OutboxTier, PriorityOutbox};
@@ -38,10 +38,15 @@ pub const LOCAL_SUB_INPUT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const BLOCK_INPUT_MAX_BYTES: usize = 32 * 1024 * 1024;
 const IDLE_WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 
+enum InputAck {
+    Ws(AckTarget),
+    Rpc(oneshot::Sender<Result<u64, RpcError>>),
+}
+
 struct QueuedInput {
     client_seq: u64,
     bytes: Bytes,
-    target: AckTarget,
+    ack: InputAck,
 }
 
 #[derive(Clone)]
@@ -75,23 +80,45 @@ impl AckTarget {
 }
 
 fn deliver_ack(
-    item_target: &AckTarget,
-    fallback: &Mutex<AckTarget>,
+    ack: InputAck,
+    fallback: &Mutex<Option<AckTarget>>,
     client_seq: u64,
+    bytes_written: u64,
     ok: bool,
     deduped: bool,
     error: Option<&str>,
 ) {
-    let latest = fallback.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // Same WS connection (e.g. same-conn resubscribe with a new sub_id): route to latest sub.
-    if item_target.outbox.same_channel(&latest.outbox) {
-        let _ = latest.send_ack(client_seq, ok, deduped, error);
-        return;
-    }
-    // Otherwise prefer the exact subscription that enqueued this item; fall back
-    // to the key's latest subscription only if that connection's outbox closed.
-    if !item_target.send_ack(client_seq, ok, deduped, error) {
-        let _ = latest.send_ack(client_seq, ok, deduped, error);
+    match ack {
+        InputAck::Rpc(tx) => {
+            if ok {
+                let _ = tx.send(Ok(if deduped { 0 } else { bytes_written }));
+            } else {
+                let msg = error.unwrap_or("terminal write failed");
+                let code = if msg == "in_flight" {
+                    ErrorCode::Conflict
+                } else {
+                    ErrorCode::Internal
+                };
+                let _ = tx.send(Err(RpcError::new(code, msg)));
+            }
+        }
+        InputAck::Ws(item_target) => {
+            let latest = fallback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(ref latest) = latest {
+                // Same WS connection (e.g. same-conn resubscribe with a new sub_id): route to latest sub.
+                if item_target.outbox.same_channel(&latest.outbox) {
+                    let _ = latest.send_ack(client_seq, ok, deduped, error);
+                    return;
+                }
+            }
+            // Otherwise prefer the exact subscription that enqueued this item; fall back
+            // to the key's latest subscription only if that connection's outbox closed.
+            if !item_target.send_ack(client_seq, ok, deduped, error) {
+                if let Some(latest) = latest {
+                    let _ = latest.send_ack(client_seq, ok, deduped, error);
+                }
+            }
+        }
     }
 }
 
@@ -109,7 +136,7 @@ struct QueueSlot {
     queued_bytes: Arc<AtomicUsize>,
     block_bytes: Arc<AtomicUsize>,
     backpressured: Arc<AtomicBool>,
-    fallback_ack: Arc<Mutex<AckTarget>>,
+    fallback_ack: Arc<Mutex<Option<AckTarget>>>,
     worker: Mutex<Option<WorkerHandle>>,
 }
 
@@ -138,7 +165,7 @@ impl KeyedInputQueues {
         &self,
         dedup_key: &InputDedupKey,
         block_id: &str,
-        initial_target: &AckTarget,
+        initial_target: Option<&AckTarget>,
     ) -> Arc<QueueSlot> {
         let key = (dedup_key.clone(), block_id.to_string());
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -153,7 +180,7 @@ impl KeyedInputQueues {
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             block_bytes,
             backpressured: Arc::new(AtomicBool::new(false)),
-            fallback_ack: Arc::new(Mutex::new(initial_target.clone())),
+            fallback_ack: Arc::new(Mutex::new(initial_target.cloned())),
             worker: Mutex::new(None),
         });
         g.insert(key, Arc::clone(&slot));
@@ -166,7 +193,7 @@ impl KeyedInputQueues {
     pub fn bind_ack_target(&self, dedup_key: &InputDedupKey, block_id: &str, target: AckTarget) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = g.get(&(dedup_key.clone(), block_id.to_string())) {
-            *slot.fallback_ack.lock().unwrap_or_else(|e| e.into_inner()) = target;
+            *slot.fallback_ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
         }
     }
 
@@ -222,7 +249,7 @@ impl KeyedInputQueues {
             return;
         }
 
-        let slot = self.get_or_create_slot(dedup_key, block_id, &target);
+        let slot = self.get_or_create_slot(dedup_key, block_id, Some(&target));
         let _submit_guard = slot.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let verdict = st
@@ -248,7 +275,7 @@ impl KeyedInputQueues {
         let mut pending_item = Some(QueuedInput {
             client_seq,
             bytes,
-            target: target.clone(),
+            ack: InputAck::Ws(target.clone()),
         });
 
         for attempt in 0..2 {
@@ -342,6 +369,139 @@ impl KeyedInputQueues {
                     return;
                 }
             }
+        }
+    }
+
+    /// Submit an RPC terminal write (`kore.terminal.write` / `send_key`) through
+    /// the exact same per-`(InputDedupKey, block_id)` FIFO queue, byte budgets, and
+    /// reliable shim backpressure worker as binary `TERM_INPUT`, so RPC writes never
+    /// overtake in-flight binary input or silently drop bytes.
+    pub async fn submit_rpc(
+        &self,
+        st: &DaemonState,
+        dedup_key: &InputDedupKey,
+        block_id: &str,
+        client_seq: u64,
+        bytes: Bytes,
+    ) -> Result<u64, RpcError> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+
+        let rx_res = {
+            let slot = self.get_or_create_slot(dedup_key, block_id, None);
+            let _submit_guard = slot.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            let verdict = st
+                .input_dedup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reserve(dedup_key, block_id, client_seq);
+            match verdict {
+                InputVerdict::Duplicate => return Ok(0),
+                InputVerdict::InFlight => {
+                    return Err(RpcError::new(ErrorCode::Conflict, "in_flight"));
+                }
+                InputVerdict::Write => {}
+            }
+
+            let byte_len = bytes.len();
+            let (ack_tx, ack_rx) = oneshot::channel();
+            let mut pending_item = Some(QueuedInput {
+                client_seq,
+                bytes,
+                ack: InputAck::Rpc(ack_tx),
+            });
+
+            let mut result_rx: Option<oneshot::Receiver<Result<u64, RpcError>>> = None;
+            for attempt in 0..2 {
+                let tx = self.ensure_worker(st, dedup_key, block_id, &slot);
+
+                if slot.backpressured.load(Ordering::Acquire) {
+                    let kb = slot.queued_bytes.load(Ordering::Relaxed);
+                    let bb = slot.block_bytes.load(Ordering::Relaxed);
+                    let has_room = (kb == 0
+                        && (bb == 0 || bb.saturating_add(byte_len) <= BLOCK_INPUT_MAX_BYTES))
+                        || (kb <= LOCAL_SUB_INPUT_MAX_BYTES / 2
+                            && bb <= BLOCK_INPUT_MAX_BYTES / 2
+                            && tx.capacity() >= LOCAL_SUB_INPUT_CAP / 2);
+                    if has_room {
+                        slot.backpressured.store(false, Ordering::Release);
+                    }
+                }
+
+                if client_seq > 0 && slot.backpressured.load(Ordering::Acquire) {
+                    st.input_dedup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .rollback(dedup_key, block_id, client_seq);
+                    return Err(RpcError::new(ErrorCode::Conflict, "in_flight"));
+                }
+
+                let prev_key = slot.queued_bytes.fetch_add(byte_len, Ordering::Relaxed);
+                let prev_block = slot.block_bytes.fetch_add(byte_len, Ordering::Relaxed);
+                let key_over =
+                    prev_key > 0 && prev_key.saturating_add(byte_len) > LOCAL_SUB_INPUT_MAX_BYTES;
+                let block_over =
+                    prev_block > 0 && prev_block.saturating_add(byte_len) > BLOCK_INPUT_MAX_BYTES;
+                if key_over || block_over {
+                    slot.queued_bytes.fetch_sub(byte_len, Ordering::Relaxed);
+                    slot.block_bytes.fetch_sub(byte_len, Ordering::Relaxed);
+                    if client_seq > 0 {
+                        slot.backpressured.store(true, Ordering::Release);
+                    }
+                    st.input_dedup
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .rollback(dedup_key, block_id, client_seq);
+                    return Err(RpcError::new(ErrorCode::Conflict, "in_flight"));
+                }
+
+                let item = pending_item.take().unwrap();
+                match tx.try_send(item) {
+                    Ok(()) => {
+                        result_rx = Some(ack_rx);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        slot.queued_bytes.fetch_sub(byte_len, Ordering::Relaxed);
+                        slot.block_bytes.fetch_sub(byte_len, Ordering::Relaxed);
+                        if client_seq > 0 {
+                            slot.backpressured.store(true, Ordering::Release);
+                        }
+                        st.input_dedup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .rollback(dedup_key, block_id, client_seq);
+                        return Err(RpcError::new(ErrorCode::Conflict, "in_flight"));
+                    }
+                    Err(mpsc::error::TrySendError::Closed(returned)) => {
+                        slot.queued_bytes.fetch_sub(byte_len, Ordering::Relaxed);
+                        slot.block_bytes.fetch_sub(byte_len, Ordering::Relaxed);
+                        *slot.worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        if attempt == 0 {
+                            pending_item = Some(returned);
+                            continue;
+                        }
+                        st.input_dedup
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .rollback(dedup_key, block_id, client_seq);
+                        return Err(RpcError::new(
+                            ErrorCode::Internal,
+                            "subscription input closed",
+                        ));
+                    }
+                }
+            }
+            result_rx
+        };
+
+        match rx_res {
+            Some(rx) => rx.await.unwrap_or_else(|_| {
+                Err(RpcError::new(ErrorCode::Internal, "input worker cancelled"))
+            }),
+            None => Err(RpcError::new(ErrorCode::Internal, "input queue unavailable")),
         }
     }
 
@@ -440,9 +600,10 @@ async fn run_keyed_input_worker(
                     .unwrap_or_else(|e| e.into_inner())
                     .rollback(&dedup_key, &block_id, item.client_seq);
                 deliver_ack(
-                    &item.target,
+                    item.ack,
                     &slot.fallback_ack,
                     item.client_seq,
+                    item_len as u64,
                     false,
                     false,
                     Some(&err_str),
@@ -452,13 +613,15 @@ async fn run_keyed_input_worker(
                 rx.close();
                 let mut dedup = st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
                 while let Ok(rem) = rx.try_recv() {
-                    slot.queued_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
-                    slot.block_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
+                    let rem_len = rem.bytes.len();
+                    slot.queued_bytes.fetch_sub(rem_len, Ordering::Relaxed);
+                    slot.block_bytes.fetch_sub(rem_len, Ordering::Relaxed);
                     dedup.rollback(&dedup_key, &block_id, rem.client_seq);
                     deliver_ack(
-                        &rem.target,
+                        rem.ack,
                         &slot.fallback_ack,
                         rem.client_seq,
+                        rem_len as u64,
                         false,
                         false,
                         Some(&err_str),
@@ -485,9 +648,10 @@ async fn run_keyed_input_worker(
 
         match wait_res {
             Ok(()) => deliver_ack(
-                &item.target,
+                item.ack,
                 &slot.fallback_ack,
                 item.client_seq,
+                item_len as u64,
                 true,
                 false,
                 None,
@@ -495,9 +659,10 @@ async fn run_keyed_input_worker(
             Err(e) => {
                 let err_str = e.to_string();
                 deliver_ack(
-                    &item.target,
+                    item.ack,
                     &slot.fallback_ack,
                     item.client_seq,
+                    item_len as u64,
                     false,
                     false,
                     Some(&err_str),
@@ -506,13 +671,15 @@ async fn run_keyed_input_worker(
                 rx.close();
                 let mut dedup = st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
                 while let Ok(rem) = rx.try_recv() {
-                    slot.queued_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
-                    slot.block_bytes.fetch_sub(rem.bytes.len(), Ordering::Relaxed);
+                    let rem_len = rem.bytes.len();
+                    slot.queued_bytes.fetch_sub(rem_len, Ordering::Relaxed);
+                    slot.block_bytes.fetch_sub(rem_len, Ordering::Relaxed);
                     dedup.rollback(&dedup_key, &block_id, rem.client_seq);
                     deliver_ack(
-                        &rem.target,
+                        rem.ack,
                         &slot.fallback_ack,
                         rem.client_seq,
+                        rem_len as u64,
                         false,
                         false,
                         Some(&err_str),

@@ -1009,13 +1009,11 @@ impl PriorityOutbox {
             let mut trig = false;
             let target_len = TIER_CAPS[idx].saturating_sub(take_n);
             while g.queues[idx].len() > target_len {
-                let (ev_sub, t, evicted_any) = Self::evict_one_locked(&mut g, idx);
-                if ev_sub != Some(sub_id) {
-                    trig |= t;
-                } else {
-                    g.pending_resync.remove(&sub_id);
-                    g.resync_edge.remove(&sub_id);
-                }
+                let (_ev_sub, t, evicted_any) = Self::evict_one_locked(&mut g, idx);
+                // Always preserve `pending_resync`/`resync_edge` even if `sub_id`'s
+                // own `FrameKind::Resync` pair was evicted so the client is never left
+                // desynchronized without a fresh `seq_gap + TERM_VIEWPORT`.
+                trig |= t;
                 if !evicted_any {
                     break;
                 }

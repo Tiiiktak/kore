@@ -107,7 +107,7 @@ impl PtyManager {
                             fg_process: String::new(),
                             fg_pid: None,
                             exit_code: None,
-                            ephemeral: false,
+                            ephemeral: meta.ephemeral,
                             agent,
                             created_at: if meta.created_at > 0 { meta.created_at } else { now },
                             updated_at: now,
@@ -135,6 +135,8 @@ impl PtyManager {
                             shim_mode_bits: bin.mode_bits,
                             waking: false,
                             last_output_at: None,
+                            last_fg_owner_at: None,
+                            cached_fg_owner: None,
                             resume_token: resume_token.clone(),
                             home_node_id,
                             window_id,
@@ -252,6 +254,8 @@ impl PtyManager {
                 shim_mode_bits: 0,
                 waking: false,
                 last_output_at: None,
+                last_fg_owner_at: None,
+                cached_fg_owner: None,
                 resume_token: meta.resume_token.clone(),
                 home_node_id: meta.home_node_id.clone(),
                 window_id: meta.window_id.clone(),
@@ -326,16 +330,20 @@ impl PtyManager {
         }
     }
 
-    /// Reap exited ephemeral blocks past `grace_secs` so aborted `run --wait` commands never leak.
-    pub fn sweep_exited_ephemeral(&self, grace_secs: u64) -> Vec<String> {
+    /// Reap exited blocks matching `pred` past `grace_secs` so aborted commands
+    /// and auto-closed shells never linger in `PtyManager`.
+    pub fn sweep_exited_matching<F>(&self, grace_secs: u64, pred: F) -> Vec<String>
+    where
+        F: Fn(&BlockInfo) -> bool,
+    {
         let now = unix_now();
         let stale: Vec<String> = {
             let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             map.values()
                 .filter(|b| {
-                    b.info.ephemeral
-                        && b.info.status == BlockStatus::Exited
+                    b.info.status == BlockStatus::Exited
                         && now.saturating_sub(b.info.updated_at) >= grace_secs
+                        && pred(&b.info)
                 })
                 .map(|b| b.info.id.clone())
                 .collect()
@@ -347,6 +355,11 @@ impl PtyManager {
             }
         }
         reaped
+    }
+
+    /// Reap exited ephemeral blocks past `grace_secs` so aborted `run --wait` commands never leak.
+    pub fn sweep_exited_ephemeral(&self, grace_secs: u64) -> Vec<String> {
+        self.sweep_exited_matching(grace_secs, |b| b.ephemeral)
     }
 }
 
@@ -509,6 +522,8 @@ mod tests {
             shim_mode_bits: 0,
             waking: false,
             last_output_at: None,
+            last_fg_owner_at: None,
+            cached_fg_owner: None,
             resume_token: String::new(),
             home_node_id: None,
             window_id: None,

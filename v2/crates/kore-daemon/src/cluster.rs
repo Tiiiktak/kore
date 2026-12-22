@@ -186,8 +186,12 @@ impl ClusterRegistry {
     }
 
     /// Forward a GET request transparently to a remote peer node.
+    /// Strips any `node_ip` query parameter so the destination peer handles the
+    /// request locally even when registered under a NAT/hostname/loopback IP,
+    /// preventing both false 404s and multi-hop proxy loops.
     pub async fn proxy_get(&self, peer: &PeerEntry, path_and_query: &str) -> (StatusCode, Json<Value>) {
-        let url = format!("{}{}", peer.base_url, path_and_query);
+        let stripped = strip_node_ip_from_path(path_and_query);
+        let url = format!("{}{}", peer.base_url, stripped);
         let mut rb = self.http.get(&url);
         if !peer.token.is_empty() {
             rb = rb.bearer_auth(&peer.token);
@@ -210,14 +214,21 @@ impl ClusterRegistry {
     }
 
     /// Forward a JSON POST request transparently to a remote peer node.
+    /// Strips top-level `node_ip` from the forwarded body and query so the
+    /// destination peer executes locally without re-resolving or looping.
     pub async fn proxy_post(
         &self,
         peer: &PeerEntry,
         path_and_query: &str,
         body: &Value,
     ) -> (StatusCode, Json<Value>) {
-        let url = format!("{}{}", peer.base_url, path_and_query);
-        let mut rb = self.http.post(&url).json(body);
+        let stripped = strip_node_ip_from_path(path_and_query);
+        let url = format!("{}{}", peer.base_url, stripped);
+        let mut forwarded_body = body.clone();
+        if let Some(obj) = forwarded_body.as_object_mut() {
+            obj.remove("node_ip");
+        }
+        let mut rb = self.http.post(&url).json(&forwarded_body);
         if !peer.token.is_empty() {
             rb = rb.bearer_auth(&peer.token);
         }
@@ -240,7 +251,8 @@ impl ClusterRegistry {
 
     /// Forward a DELETE request transparently to a remote peer node.
     pub async fn proxy_delete(&self, peer: &PeerEntry, path_and_query: &str) -> (StatusCode, Json<Value>) {
-        let url = format!("{}{}", peer.base_url, path_and_query);
+        let stripped = strip_node_ip_from_path(path_and_query);
+        let url = format!("{}{}", peer.base_url, stripped);
         let mut rb = self.http.delete(&url);
         if !peer.token.is_empty() {
             rb = rb.bearer_auth(&peer.token);
@@ -270,7 +282,8 @@ impl ClusterRegistry {
         content_type: &str,
         body: Vec<u8>,
     ) -> (StatusCode, Json<Value>) {
-        let url = format!("{}{}", peer.base_url, path_and_query);
+        let stripped = strip_node_ip_from_path(path_and_query);
+        let url = format!("{}{}", peer.base_url, stripped);
         let mut rb = self
             .http
             .post(&url)
@@ -297,7 +310,25 @@ impl ClusterRegistry {
     }
 }
 
+/// Remove `node_ip` query parameters from a proxied path+query string so the
+/// destination peer handles the request locally instead of re-resolving or looping.
+fn strip_node_ip_from_path(path_and_query: &str) -> String {
+    let Some((path, query)) = path_and_query.split_once('?') else {
+        return path_and_query.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split_once('=').map(|(k, _)| k).unwrap_or(pair) != "node_ip")
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
 /// Spawn periodic auto-join heartbeat task from a leaf/peer daemon to a hub daemon (`--join URL`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_hub_join_task(
     hub_url: String,
     token: String,
@@ -305,6 +336,9 @@ pub fn spawn_hub_join_task(
     hostname: String,
     label: String,
     bind_port: u16,
+    tls_enabled: bool,
+    host_id: String,
+    node_id: String,
     pty: Arc<kore_pty::PtyManager>,
 ) {
     tokio::spawn(async move {
@@ -314,7 +348,8 @@ pub fn spawn_hub_join_task(
             .build()
             .expect("join reqwest client");
         let url = format!("{}/api/v2/peers/register", hub_url.trim_end_matches('/'));
-        let self_base = format!("http://{self_ip}:{bind_port}");
+        let scheme = if tls_enabled { "https" } else { "http" };
+        let self_base = format!("{scheme}://{self_ip}:{bind_port}");
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         loop {
             tick.tick().await;
@@ -325,6 +360,8 @@ pub fn spawn_hub_join_task(
                 "label": label,
                 "base_url": self_base,
                 "token": token,
+                "host_id": host_id,
+                "node_id": node_id,
                 "version": kore_proto::APP_VERSION,
                 "sessions": blocks,
             });
@@ -341,4 +378,22 @@ pub fn spawn_hub_join_task(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_node_ip_from_path;
+
+    #[test]
+    fn strip_node_ip_removes_only_node_ip_query_param() {
+        assert_eq!(strip_node_ip_from_path("/api/v2/blocks"), "/api/v2/blocks");
+        assert_eq!(
+            strip_node_ip_from_path("/api/v2/blocks/b1?node_ip=127.0.0.1"),
+            "/api/v2/blocks/b1"
+        );
+        assert_eq!(
+            strip_node_ip_from_path("/api/v2/fs/list?path=%2Ftmp&node_ip=10.0.0.2&limit=50"),
+            "/api/v2/fs/list?path=%2Ftmp&limit=50"
+        );
+    }
 }

@@ -97,6 +97,20 @@ fn sync_parent_dir(target_path: &Path) {
 /// Write `bytes` to a private temp file and atomically rename it into `target_path`
 /// under `writer_lock` only if `StoreFile::may_rename(&ticket)` allows it.
 ///
+/// Run synchronous disk I/O (`fsync` + `rename`) via `tokio::task::block_in_place`
+/// when executing on a multi-threaded Tokio worker so other async tasks (WS pumps,
+/// RPCs, heartbeats) are never stalled by disk flushes; falls back inline on
+/// single-threaded runtimes or non-Tokio threads.
+#[inline]
+fn run_blocking_io<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Returns `Ok(true)` if renamed into place, `Ok(false)` if superseded by a newer
 /// capture generation (temp file already removed).
 fn commit_bytes_fenced(
@@ -105,25 +119,27 @@ fn commit_bytes_fenced(
     writer_lock: &Mutex<StoreFile>,
     ticket: &WriteTicket,
 ) -> Result<bool> {
-    let tmp = write_temp_0600(target_path, bytes)?;
-    let mut store_file = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !store_file.may_rename(ticket) {
-        drop(store_file);
-        let _ = fs::remove_file(&tmp);
-        return Ok(false);
-    }
-    if let Err(e) = fs::rename(&tmp, target_path) {
-        drop(store_file);
-        let _ = fs::remove_file(&tmp);
-        return Err(anyhow::Error::new(e).context(format!(
-            "rename {} -> {}",
-            tmp.display(),
-            target_path.display()
-        )));
-    }
-    sync_parent_dir(target_path);
-    store_file.renamed(ticket);
-    Ok(true)
+    run_blocking_io(|| {
+        let tmp = write_temp_0600(target_path, bytes)?;
+        let mut store_file = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !store_file.may_rename(ticket) {
+            drop(store_file);
+            let _ = fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        if let Err(e) = fs::rename(&tmp, target_path) {
+            drop(store_file);
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow::Error::new(e).context(format!(
+                "rename {} -> {}",
+                tmp.display(),
+                target_path.display()
+            )));
+        }
+        sync_parent_dir(target_path);
+        store_file.renamed(ticket);
+        Ok(true)
+    })
 }
 
 /// Write an [`ObjectModelStore`] during boot step 6 (`BootedStore::persist_restored`)
@@ -253,6 +269,13 @@ impl ModelStore {
                 return Err(err);
             }
         };
+
+        if booted_copy.store() == g.booted.store() {
+            // No-op mutation (e.g. identical `session.set_block_config` or focus):
+            // skip disk fsync while still emitting the atomic WS response under store_lock.
+            on_committed(g.booted.store(), &out);
+            return Ok(out);
+        }
 
         if let Err(violation) = booted_copy.store().check_invariants() {
             let err = kore_proto::object_model::RpcError::new(

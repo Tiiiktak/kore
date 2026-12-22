@@ -337,7 +337,7 @@ async fn remote_bridge_loop(
 
     let mut clean_shutdown = false;
     let mut last_upstream_seq: u64 = 0;
-    let mut awaiting_resub_viewport = false;
+    let mut pending_resub_viewports: usize = 0;
     loop {
         let is_paused = paused.load(Ordering::Relaxed);
         tokio::select! {
@@ -358,7 +358,7 @@ async fn remote_bridge_loop(
                 // and suppress in-flight old upstream TERM_DATA until the resub
                 // TERM_VIEWPORT arrives.
                 let gap_seq = last_upstream_seq.max(1);
-                awaiting_resub_viewport = true;
+                pending_resub_viewports = pending_resub_viewports.saturating_add(1);
                 let ev = serde_json::to_vec(&json!({
                     "type": "seq_gap",
                     "seq": gap_seq,
@@ -390,7 +390,7 @@ async fn remote_bridge_loop(
                     }
                     Some(BridgeOutbound::ResyncNow) => {
                         let gap_seq = last_upstream_seq.max(1);
-                        awaiting_resub_viewport = true;
+                        pending_resub_viewports = pending_resub_viewports.saturating_add(1);
                         let ev = serde_json::to_vec(&json!({
                             "type": "seq_gap",
                             "seq": gap_seq,
@@ -428,10 +428,15 @@ async fn remote_bridge_loop(
                                 raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
                             ]);
                             if ftype == super::FTYPE_TERM_VIEWPORT {
-                                awaiting_resub_viewport = false;
+                                pending_resub_viewports = pending_resub_viewports.saturating_sub(1);
                                 last_upstream_seq = last_upstream_seq.max(hdr_seq);
+                                if pending_resub_viewports > 0 {
+                                    // An earlier in-flight viewport arrived while a newer
+                                    // resubscribe is still pending; drop stale snapshot.
+                                    continue;
+                                }
                             } else if ftype == super::FTYPE_TERM_DATA {
-                                if awaiting_resub_viewport {
+                                if pending_resub_viewports > 0 {
                                     continue;
                                 }
                                 last_upstream_seq = last_upstream_seq.max(hdr_seq);

@@ -38,24 +38,32 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> std::io::Result<()> {
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let data = serde_json::to_vec_pretty(val).map_err(std::io::Error::other)?;
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let do_write = || -> std::io::Result<()> {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        let res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(do_write)
+        }
+        _ => do_write(),
     }
-    res
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,7 +301,7 @@ impl ShareStore {
 
     pub fn mint_wview_ticket(&self) -> (String, u64) {
         let now = unix_now();
-        let exp = now + 3600;
+        let exp = now + 900;
         let ticket: String = generate_token().chars().take(24).collect();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.wview_tickets.retain(|_, &mut e| e > now);

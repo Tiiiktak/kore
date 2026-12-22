@@ -615,6 +615,8 @@ pub(crate) struct ManagedBlock {
     pub(crate) shim_mode_bits: u8,
     pub(crate) waking: bool,
     pub(crate) last_output_at: Option<Instant>,
+    pub(crate) last_fg_owner_at: Option<Instant>,
+    pub(crate) cached_fg_owner: Option<kore_proto::terminal_event::ProcessOwner>,
     pub(crate) resume_token: String,
     pub(crate) home_node_id: Option<String>,
     pub(crate) window_id: Option<String>,
@@ -665,8 +667,8 @@ pub(crate) fn resolve_cwd(raw: Option<&str>) -> String {
 }
 
 pub(crate) fn apply_shim_canonical_echo(vp: &mut ViewportSnapshot, shim_mode_bits: u8) {
-    // kore_pty_shim.c bit 0x01 = ICANON|ECHO (canonical local echo active)
-    if (shim_mode_bits & 0x01) != 0 {
+    // kore_pty_shim.c MODE_CANONICAL_ECHO = 0x20 (bit 5 = ICANON|ECHO)
+    if (shim_mode_bits & 0x20) != 0 {
         vp.mode_bits |= mode_bits::CANONICAL_ECHO;
     } else {
         vp.mode_bits &= !mode_bits::CANONICAL_ECHO;

@@ -1378,7 +1378,8 @@ async fn e2e_m1_r2_ephemeral_survives_restart_and_rekeys_fail_closed() {
         .unwrap();
     guard.track(b2.pty.clone());
     assert!(b2.plan.reap().is_empty(), "ephemeral block must not be reaped: {:?}", b2.plan.reap());
-    assert!(b2.pty.get_block(&blk.id).is_some(), "ephemeral block lost across restart");
+    let recovered = b2.pty.get_block(&blk.id).expect("ephemeral block lost across restart");
+    assert!(recovered.ephemeral, "ephemeral flag must persist across daemon restart");
     drop(b2);
 
     // N3a: corrupt `vt/rekeys.json` MUST fail boot cleanly!

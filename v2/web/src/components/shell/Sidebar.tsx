@@ -64,7 +64,13 @@ export function Sidebar({
   const dragRef = useRef<{ x: number; width: number } | null>(null)
 
   const nodes = snap.roster?.nodes ?? []
-  const allSessions = snap.roster?.sessions ?? []
+  const allSessions = useMemo(
+    () =>
+      (snap.roster?.sessions ?? []).filter(
+        (s) => s.dormant || (s.state !== 'exited' && String(s.state) !== 'dead'),
+      ),
+    [snap.roster?.sessions],
+  )
   const unreachable = useMemo(
     () => new Set(snap.roster?.unreachable_nodes ?? []),
     [snap.roster?.unreachable_nodes],

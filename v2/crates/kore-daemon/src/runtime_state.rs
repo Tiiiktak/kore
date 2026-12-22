@@ -310,7 +310,9 @@ impl RuntimeState {
             g.ownership.remove(bid);
             g.desired_sizes.remove(bid);
             g.block_themes.remove(bid);
-            g.remote_blocks.remove(bid);
+            // Note: do NOT remove `remote_blocks` here; `cleanup_killed_ptys` /
+            // `grace_reaper` owns removing `remote_blocks` and closing the remote
+            // peer PTY, and `transfer_window` moves blocks without closing them.
         }
     }
 

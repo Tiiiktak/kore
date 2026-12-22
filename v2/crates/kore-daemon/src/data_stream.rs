@@ -16,7 +16,7 @@ use axum::response::IntoResponse;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use kore_proto::auth::generate_token;
-use kore_proto::object_model::{BlockId, SessionId};
+use kore_proto::object_model::{BlockId, DataAccess, SessionId};
 use kore_pty::BlockEvent;
 use serde::Deserialize;
 use serde_json::json;
@@ -37,6 +37,7 @@ pub enum DataTicketKind {
         session_id: SessionId,
         block_id: BlockId,
         data_ref_id: String,
+        access: DataAccess,
     },
     DownloadFile {
         session_id: SessionId,
@@ -399,8 +400,10 @@ pub async fn ws_data_handler(
 
 async fn handle_data_ws(st: DaemonState, record: DataTicketRecord, socket: WebSocket) {
     match record.kind {
-        DataTicketKind::BlockBytes { block_id, .. } => {
-            handle_block_bytes_stream(st, block_id, socket).await;
+        DataTicketKind::BlockBytes {
+            block_id, access, ..
+        } => {
+            handle_block_bytes_stream(st, block_id, access, socket).await;
         }
         DataTicketKind::DownloadFile { path, .. } => {
             handle_download_stream(path, socket).await;
@@ -454,7 +457,51 @@ pub fn expand_server_socket_path(raw: &str) -> Result<PathBuf, String> {
     Ok(p.to_path_buf())
 }
 
-async fn handle_block_bytes_stream(st: DaemonState, block_id: BlockId, socket: WebSocket) {
+/// Reject Unix socket tunnel targets that would escalate privilege into the
+/// daemon's own `SO_PEERCRED`-trusted UDS (`<runtime_dir>/*`) or privileged host
+/// container/system daemons.
+pub fn validate_tunnel_unix_path(runtime_dir: &Path, socket_path: &Path) -> Result<(), String> {
+    let canon_rt = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    let resolved = std::fs::canonicalize(socket_path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (socket_path.parent(), socket_path.file_name()) {
+            std::fs::canonicalize(parent)
+                .map(|p| p.join(name))
+                .unwrap_or_else(|_| socket_path.to_path_buf())
+        } else {
+            socket_path.to_path_buf()
+        }
+    });
+    if resolved.starts_with(&canon_rt) {
+        return Err(format!(
+            "refusing to tunnel into daemon runtime directory: {}",
+            resolved.display()
+        ));
+    }
+    let s = resolved.to_string_lossy();
+    let forbidden_prefixes = [
+        "/var/run/docker.sock",
+        "/run/docker.sock",
+        "/run/containerd/",
+        "/var/run/containerd/",
+        "/var/run/dbus/",
+        "/run/dbus/",
+        "/run/systemd/",
+    ];
+    if forbidden_prefixes.iter().any(|p| s.as_ref() == *p || s.starts_with(p)) {
+        return Err(format!(
+            "refusing to tunnel into privileged host socket: {}",
+            resolved.display()
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_block_bytes_stream(
+    st: DaemonState,
+    block_id: BlockId,
+    access: DataAccess,
+    socket: WebSocket,
+) {
     let Ok(mut rx) = st.pty.subscribe_block_events(block_id.as_str()) else {
         let mut s = socket;
         let _ = s
@@ -496,11 +543,17 @@ async fn handle_block_bytes_stream(st: DaemonState, block_id: BlockId, socket: W
             msg = stream.next() => {
                 match msg {
                     Some(Ok(Message::Binary(bin))) => {
+                        if !access.allows_input() {
+                            break;
+                        }
                         if !bin.is_empty() {
                             let _ = st.pty.write_input(block_id.as_str(), Bytes::from(bin));
                         }
                     }
                     Some(Ok(Message::Text(txt))) => {
+                        if !access.allows_input() {
+                            break;
+                        }
                         if !txt.is_empty() {
                             let _ = st.pty.write_input(block_id.as_str(), Bytes::from(txt.into_bytes()));
                         }
@@ -570,7 +623,16 @@ async fn handle_upload_stream(dest_path: PathBuf, expected_size: u64, mut socket
     if let Some(parent) = dest_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    let mut file = match tokio::fs::File::create(&dest_path).await {
+    let open_res = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&dest_path).await
+    };
+    let mut file = match open_res {
         Ok(f) => f,
         Err(e) => {
             let _ = socket
@@ -759,7 +821,18 @@ async fn handle_tunnel_accept(st: DaemonState, block_id: BlockId, mut socket: We
 
     let incoming = {
         let mut rx = rx_lock.lock().await;
-        rx.recv().await
+        tokio::select! {
+            conn = rx.recv() => conn,
+            ws_msg = socket.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                    _ => {
+                        // Continue waiting for an incoming tunnel connection unless the WS closed.
+                        rx.recv().await
+                    }
+                }
+            }
+        }
     };
 
     let Some(conn) = incoming else {

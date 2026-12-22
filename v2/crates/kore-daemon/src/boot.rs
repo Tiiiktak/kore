@@ -134,6 +134,23 @@ pub async fn boot_v2_1(
         tracker,
     ));
 
+    // Sync persisted `options.ephemeral` flags from `object_model.json` onto
+    // recovered local PTYs (handles pre-fix shims whose ShimStoredMeta lacked `ephemeral`).
+    {
+        let snap = model_store.snapshot();
+        for blk in &snap.blocks {
+            if blk
+                .options
+                .as_ref()
+                .and_then(|o| o.get("ephemeral"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let _ = pty.set_ephemeral(blk.block_id.as_str(), true);
+            }
+        }
+    }
+
     info!(
         host_id = %identity.host_id.0,
         node_id = %identity.node_id.0,

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 pub use crate::api::roster::{
     block_to_session_json, build_cluster_roster_json, build_local_roster_json,
 };
-use crate::api::{check_auth, remote_peer_for, TokenQ};
+use crate::api::{check_auth, check_master_auth, resolve_remote_peer, TokenQ};
 use crate::cluster::{ClusterRegistry, PeerEntry};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::share_store::unix_now;
@@ -63,7 +63,7 @@ async fn api_reap_foreign(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let home = body["home_node_id"]
@@ -251,7 +251,7 @@ async fn api_peers_register(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     let node_ip = body["node_ip"].as_str().unwrap_or("").trim().to_string();
@@ -261,7 +261,7 @@ async fn api_peers_register(
     }
     let hostname = body["hostname"].as_str().unwrap_or(&node_ip).to_string();
     let label = body["label"].as_str().unwrap_or(&hostname).to_string();
-    let token = body["token"].as_str().filter(|s| !s.is_empty()).unwrap_or(&st.token).to_string();
+    let token = body["token"].as_str().map(str::trim).unwrap_or("").to_string();
     let version = body["version"].as_str().unwrap_or("").to_string();
     let sessions = body["sessions"].as_u64().unwrap_or(0) as usize;
     let host_id = body["host_id"]
@@ -299,7 +299,7 @@ async fn api_peers_mutate(
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
+    if let Err(e) = check_master_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
     match body["action"].as_str().unwrap_or("add") {
@@ -312,7 +312,7 @@ async fn api_peers_mutate(
         }
         _ => {
             let url = body["url"].as_str().or_else(|| body["base_url"].as_str()).unwrap_or("");
-            let Some(mut cfg) = ClusterRegistry::parse_peer_spec(url, &st.token) else {
+            let Some(mut cfg) = ClusterRegistry::parse_peer_spec(url, "") else {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid peer url" })));
             };
             if let Some(nip) = body["node_ip"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -372,8 +372,10 @@ async fn api_ports(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        return st.cluster.proxy_get(&peer, "/api/v2/ports").await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => return st.cluster.proxy_get(&peer, "/api/v2/ports").await,
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let ports = tokio::task::spawn_blocking(sysinfo::list_listening_ports)
         .await

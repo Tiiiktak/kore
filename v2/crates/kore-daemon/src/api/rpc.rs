@@ -25,7 +25,7 @@ use axum::{Json, Router};
 use kore_proto::model::{mode_bits, BlockStatus, PaneSize};
 use kore_proto::object_model::{
     canonical_terminal_name, is_terminal_block, is_terminal_creator, method as lookup_method,
-    parse_payload, resolve_block_host, validate_panel_config, Attach, AttachAllRequest,
+    parse_payload, resolve_block_host, validate_panel_config, Access, Attach, AttachAllRequest,
     AttachedSession, BlockCloseRequest, BlockCreatorListResponse, BlockEntity, BlockEventRequest,
     BlockId, BlockListing, BlockMethodRequest, BlockOwnersResponse, BlockRequest, BlockView,
     BootstrapRequest, BootstrapResponse, CallerKind, ClientActionInfo, ClientId,
@@ -646,8 +646,9 @@ fn find_remote_peer_by_query(st: &DaemonState, raw: &str) -> Option<RemotePeerTa
                         .extra
                         .get("token")
                         .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| st.token.clone());
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string();
                     return Some(RemotePeerTarget {
                         base_url: base,
                         token: tok,
@@ -833,8 +834,16 @@ async fn spawn_remote_block_on_peer(
     Ok(route)
 }
 
+fn is_loopback_bind_host(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "127.0.0.1" | "::1" | "localhost"
+    )
+}
+
 async fn spawn_prepared_blocks(
     st: &DaemonState,
+    auth: &AuthContext,
     session_id: &SessionId,
     prepared: &mut [PreparedBlock],
     targets: &[ResolvedTargetHost],
@@ -852,9 +861,24 @@ async fn spawn_prepared_blocks(
                             .and_then(|o| o.get("listen_unix"))
                             .and_then(Value::as_str)
                         {
-                            st.data_tickets
-                                .start_unix_tunnel_listener(pb.block_id.as_str(), sock)
-                                .await
+                            if !Access::Owner.allows(auth.caller) {
+                                Err("unix tunnel listener requires owner access".into())
+                            } else {
+                                match crate::data_stream::expand_server_socket_path(sock)
+                                    .and_then(|p| {
+                                        crate::data_stream::validate_tunnel_unix_path(
+                                            &st.runtime_dir,
+                                            &p,
+                                        )
+                                    }) {
+                                    Ok(()) => {
+                                        st.data_tickets
+                                            .start_unix_tunnel_listener(pb.block_id.as_str(), sock)
+                                            .await
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
                         } else {
                             let host = pb
                                 .options
@@ -868,9 +892,13 @@ async fn spawn_prepared_blocks(
                                 .and_then(|o| o.get("listen_port"))
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0) as u16;
-                            st.data_tickets
-                                .start_tcp_tunnel_listener(pb.block_id.as_str(), host, port)
-                                .await
+                            if !is_loopback_bind_host(host) && !Access::Owner.allows(auth.caller) {
+                                Err("non-loopback tunnel listener requires owner access".into())
+                            } else {
+                                st.data_tickets
+                                    .start_tcp_tunnel_listener(pb.block_id.as_str(), host, port)
+                                    .await
+                            }
                         };
                         match listen_res {
                             Ok(bound) => {
@@ -885,8 +913,10 @@ async fn spawn_prepared_blocks(
                                 for bid in local_spawned {
                                     let _ = st.pty.kill_block(bid.as_str());
                                     st.data_tickets.close_tunnel_listener(bid.as_str());
+                                    st.input_queues.purge_block(bid.as_str());
                                     st.model_store.set_local_pty(bid, None);
                                 }
+                                cleanup_remote_spawned(st, &remote_spawned);
                                 return Err(RpcError::new(ErrorCode::Internal, e));
                             }
                         }
@@ -900,8 +930,10 @@ async fn spawn_prepared_blocks(
                     for bid in local_spawned {
                         let _ = st.pty.kill_block(bid.as_str());
                         st.data_tickets.close_tunnel_listener(bid.as_str());
+                        st.input_queues.purge_block(bid.as_str());
                         st.model_store.set_local_pty(bid, None);
                     }
+                    cleanup_remote_spawned(st, &remote_spawned);
                     return Err(RpcError::new(
                         ErrorCode::Internal,
                         format!("spawn terminal block failed: {e}"),
@@ -917,8 +949,11 @@ async fn spawn_prepared_blocks(
                     Err(e) => {
                         for bid in local_spawned {
                             let _ = st.pty.kill_block(bid.as_str());
+                            st.data_tickets.close_tunnel_listener(bid.as_str());
+                            st.input_queues.purge_block(bid.as_str());
                             st.model_store.set_local_pty(bid, None);
                         }
+                        cleanup_remote_spawned(st, &remote_spawned);
                         return Err(e);
                     }
                 }
@@ -1026,6 +1061,26 @@ fn parse_pty_opts_from_prepared(
     }
 }
 
+fn cleanup_remote_spawned(st: &DaemonState, routes: &[(BlockId, RemoteBlockRoute)]) {
+    for (_, route) in routes {
+        let st_c = st.clone();
+        let route_c = route.clone();
+        tokio::spawn(async move {
+            let _ = forward_rpc_to_peer(
+                &st_c,
+                &route_c.peer_base_url,
+                &route_c.peer_token,
+                "block.close",
+                &json!({
+                    "session_id": route_c.peer_session_id,
+                    "block_id": route_c.peer_block_id,
+                }),
+            )
+            .await;
+        });
+    }
+}
+
 fn cleanup_killed_ptys(st: &DaemonState, block_ids: &[BlockId]) {
     for bid in block_ids {
         if let Some(route) = st.runtime.remove_remote_block(bid) {
@@ -1046,6 +1101,7 @@ fn cleanup_killed_ptys(st: &DaemonState, block_ids: &[BlockId]) {
         }
         let _ = st.pty.kill_block(bid.as_str());
         st.data_tickets.close_tunnel_listener(bid.as_str());
+        st.input_queues.purge_block(bid.as_str());
         st.model_store.set_local_pty(bid.clone(), None);
         st.input_dedup
             .lock()
@@ -1066,37 +1122,36 @@ fn build_server_status(
     st: &DaemonState,
     store: &ObjectModelStore,
     foreign_count: u64,
+    is_share: bool,
 ) -> ServerStatus {
     let mut listeners = Vec::new();
-    let sock = st
-        .model_store
-        .path()
-        .parent()
-        .map(|p| p.join("daemon.sock"))
-        .unwrap_or_else(|| std::path::PathBuf::from("daemon.sock"));
-    listeners.push(Listener {
-        endpoint: format!("unix://{}", sock.display()),
-        transport: "unix".into(),
-        addresses: vec![sock.display().to_string()],
-        admission: Some("peer_uid".into()),
-        primary: Some(true),
-    });
-    if st.bind_port > 0 {
+    if !is_share {
+        let sock = st.runtime_dir.join("daemon.sock");
         listeners.push(Listener {
-            endpoint: format!("http://{}:{}", st.self_ip, st.bind_port),
-            transport: "tcp".into(),
-            addresses: vec![format!("{}:{}", st.self_ip, st.bind_port)],
-            admission: Some("bearer_token".into()),
-            primary: Some(false),
+            endpoint: format!("unix://{}", sock.display()),
+            transport: "unix".into(),
+            addresses: vec![sock.display().to_string()],
+            admission: Some("peer_uid".into()),
+            primary: Some(true),
         });
+        if st.bind_port > 0 {
+            let scheme = if st.tls_enabled { "https" } else { "http" };
+            listeners.push(Listener {
+                endpoint: format!("{scheme}://{}:{}", st.self_ip, st.bind_port),
+                transport: if st.tls_enabled { "tls".into() } else { "tcp".into() },
+                addresses: vec![format!("{}:{}", st.self_ip, st.bind_port)],
+                admission: Some("bearer_token".into()),
+                primary: Some(false),
+            });
+        }
     }
     ServerStatus {
-        pid: std::process::id() as i64,
+        pid: if is_share { 0 } else { std::process::id() as i64 },
         instance_id: st.identity.node_id.0.clone(),
         host_id: st.identity.host_id.clone(),
         started_at: unix_secs_to_rfc3339(st.started_epoch),
         exit_empty: false,
-        session_count: store.sessions.len() as u64,
+        session_count: if is_share { 1 } else { store.sessions.len() as u64 },
         config: ConfigStatus {
             generation: st.runtime.config_generation(),
             hash: st.hosts_store.hash(),
@@ -1105,11 +1160,11 @@ fn build_server_status(
         api_min_revision: Some(KORE_API_MIN_REVISION),
         listeners,
         tailscale: None,
-        pairing: Some(st.pairing.status_json()),
+        pairing: if is_share { None } else { Some(st.pairing.status_json()) },
         version: Some(APP_VERSION.to_string()),
         boot_id: Some(st.boot_id.clone()),
         node_id: Some(st.identity.node_id.clone()),
-        foreign_blocks: (foreign_count > 0).then_some(foreign_count),
+        foreign_blocks: if is_share { None } else { (foreign_count > 0).then_some(foreign_count) },
     }
 }
 
@@ -1117,6 +1172,7 @@ fn build_session_view(
     st: &DaemonState,
     store: &ObjectModelStore,
     session_id: &SessionId,
+    share_scope: Option<&crate::auth::OwnedShareScope>,
 ) -> Result<kore_proto::object_model::SessionView, RpcError> {
     let sess = store
         .sessions
@@ -1127,7 +1183,13 @@ fn build_session_view(
         })?;
     let view = sess.view(&|bid| {
         if let Some(b) = store.block(bid) {
-            block_entity_to_view(st, store, b)
+            let mut bv = block_entity_to_view(st, store, b);
+            if let Some(sh) = share_scope {
+                if &sh.block_id != bid {
+                    bv.panel_config = None;
+                }
+            }
+            bv
         } else {
             BlockView {
                 block_id: bid.clone(),
@@ -1896,6 +1958,61 @@ async fn handle_block_method_rpc(
     .await
 }
 
+/// Validate a terminal file-operation path (`list_dir`, `download_begin`, `upload_begin`)
+/// against the same canonical workspace sandbox as `/api/v2/fs/*` (`fs_api`), plus explicit
+/// protection of daemon credentials/sockets inside `<runtime_dir>`.
+fn validate_terminal_fs_path(
+    st: &DaemonState,
+    auth: &AuthContext,
+    block_cwd: &str,
+    candidate: &std::path::Path,
+    must_exist: bool,
+) -> Result<std::path::PathBuf, RpcError> {
+    let cwds: Vec<String> = if block_cwd.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![block_cwd.to_string()]
+    };
+    let roots = crate::fs_api::collect_roots(&cwds, false);
+    let candidate_str = candidate.to_string_lossy();
+    let resolved = crate::fs_api::resolve_safe_path(&candidate_str, &roots, must_exist, false)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("No such file") || msg.contains("not found") {
+                RpcError::new(ErrorCode::NotFound, format!("path not found: {candidate_str}"))
+            } else {
+                RpcError::new(ErrorCode::Refused, msg)
+            }
+        })?;
+    let canon_rt = std::fs::canonicalize(&st.runtime_dir)
+        .unwrap_or_else(|_| st.runtime_dir.clone());
+    if resolved.starts_with(&canon_rt) {
+        if !Access::Owner.allows(auth.caller) {
+            return Err(RpcError::new(
+                ErrorCode::Refused,
+                "access to daemon runtime directory is forbidden",
+            ));
+        }
+        if let Ok(rel) = resolved.strip_prefix(&canon_rt) {
+            let first = rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .unwrap_or("");
+            if matches!(
+                first,
+                "state" | "tls" | "shims" | "vt" | "token" | "daemon.sock" | "daemon.lock" | "kore.toml"
+            ) {
+                return Err(RpcError::new(
+                    ErrorCode::Refused,
+                    "access to daemon internal state/secrets is forbidden",
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Unified M4 `kore.terminal.*` / `com.superlogical.terminal.*` / `block.method` dispatcher.
 #[allow(clippy::too_many_arguments)]
 async fn handle_terminal_method(
@@ -2110,36 +2227,61 @@ async fn handle_terminal_method(
 
     let is_exited = last_exit.is_some();
     let outcome: Result<Value, RpcError> = match method_name {
-        "write" => (|| {
-            let parsed: TerminalWriteArgs = parse_payload(args.as_ref())?;
-            write_terminal_bytes_deduped(
-                st,
-                origin,
-                &block_id,
-                is_exited,
-                parsed.data.into_bytes(),
-                client_seq,
-            )
-        })(),
-        "send_key" => (|| {
-            let parsed: TerminalSendKeyArgs = parse_payload(args.as_ref())?;
-            let mut key_list = Vec::new();
-            if let Some(k) = parsed.key {
-                key_list.push(k);
+        "write" => match parse_payload::<TerminalWriteArgs>(args.as_ref()) {
+            Ok(parsed) => {
+                write_terminal_bytes_deduped(
+                    st,
+                    origin,
+                    &block_id,
+                    is_exited,
+                    parsed.data.into_bytes(),
+                    client_seq,
+                )
+                .await
             }
-            key_list.extend(parsed.keys);
-            if key_list.is_empty() {
-                return Err(RpcError::new(
-                    ErrorCode::BadRequest,
-                    "send_key requires key or non-empty keys",
-                ));
+            Err(e) => Err(e),
+        },
+        "send_key" => match parse_payload::<TerminalSendKeyArgs>(args.as_ref()) {
+            Ok(parsed) => {
+                let mut key_list = Vec::new();
+                if let Some(k) = parsed.key {
+                    key_list.push(k);
+                }
+                key_list.extend(parsed.keys);
+                if key_list.is_empty() {
+                    Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "send_key requires key or non-empty keys",
+                    ))
+                } else {
+                    let mut bytes = Vec::new();
+                    let mut encode_err = None;
+                    for k in &key_list {
+                        match encode_named_key(k) {
+                            Ok(b) => bytes.extend_from_slice(&b),
+                            Err(e) => {
+                                encode_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = encode_err {
+                        Err(e)
+                    } else {
+                        write_terminal_bytes_deduped(
+                            st,
+                            origin,
+                            &block_id,
+                            is_exited,
+                            bytes,
+                            client_seq,
+                        )
+                        .await
+                    }
+                }
             }
-            let mut bytes = Vec::new();
-            for k in &key_list {
-                bytes.extend_from_slice(&encode_named_key(k)?);
-            }
-            write_terminal_bytes_deduped(st, origin, &block_id, is_exited, bytes, client_seq)
-        })(),
+            Err(e) => Err(e),
+        },
         "resize" => (|| {
             let parsed: TerminalResizeArgs = parse_payload(args.as_ref())?;
             if parsed.columns == 0 || parsed.rows == 0 {
@@ -2513,7 +2655,7 @@ async fn handle_terminal_method(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let target_path = if raw_path.is_empty() {
+            let candidate = if raw_path.is_empty() {
                 std::path::PathBuf::from(&base_dir)
             } else if raw_path == "~" {
                 std::path::PathBuf::from(&home)
@@ -2527,6 +2669,13 @@ async fn handle_terminal_method(
                     std::path::PathBuf::from(&base_dir).join(p)
                 }
             };
+            let target_path =
+                match validate_terminal_fs_path(st, auth, &base_dir, &candidate, true) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err(e);
+                    }
+                };
             let prefix = obj.get("prefix").and_then(Value::as_str).unwrap_or("");
             let include_files = obj.get("files").and_then(Value::as_bool).unwrap_or(true);
             let limit = obj
@@ -2534,10 +2683,7 @@ async fn handle_terminal_method(
                 .and_then(Value::as_u64)
                 .unwrap_or(200)
                 .clamp(1, 1000) as usize;
-            let resolved_str = std::fs::canonicalize(&target_path)
-                .unwrap_or(target_path.clone())
-                .display()
-                .to_string();
+            let resolved_str = target_path.display().to_string();
             let rd = match std::fs::read_dir(&target_path) {
                 Ok(r) => r,
                 Err(e) => {
@@ -2710,12 +2856,13 @@ async fn handle_terminal_method(
                 .terminal_pwd(block_id.as_str())
                 .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
             let p = std::path::Path::new(raw_path);
-            let resolved = if p.is_absolute() {
+            let candidate = if p.is_absolute() {
                 p.to_path_buf()
             } else {
                 std::path::PathBuf::from(if cwd.is_empty() { "/" } else { &cwd }).join(p)
             };
-            let meta = std::fs::metadata(&resolved).map_err(|e| {
+            let canon = validate_terminal_fs_path(st, auth, &cwd, &candidate, true)?;
+            let meta = std::fs::metadata(&canon).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     RpcError::new(ErrorCode::NotFound, format!("file not found: {raw_path}"))
                 } else {
@@ -2728,7 +2875,6 @@ async fn handle_terminal_method(
                     "only regular files can be downloaded",
                 ));
             }
-            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
             let name = canon
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2805,11 +2951,12 @@ async fn handle_terminal_method(
                 .terminal_pwd(block_id.as_str())
                 .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
             let dest_dir = if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
-                std::path::PathBuf::from(cwd)
+                std::path::PathBuf::from(&cwd)
             } else {
                 std::env::temp_dir()
             };
-            let dest_path = dest_dir.join(clean_name);
+            let candidate = dest_dir.join(clean_name);
+            let dest_path = validate_terminal_fs_path(st, auth, &cwd, &candidate, false)?;
             let (ticket, expires_in_ms) = st.data_tickets.mint(
                 DataTicketKind::UploadFile {
                     session_id: session_id.clone(),
@@ -2872,7 +3019,7 @@ async fn handle_terminal_method(
     outcome
 }
 
-fn write_terminal_bytes_deduped(
+async fn write_terminal_bytes_deduped(
     st: &DaemonState,
     origin: &RpcOrigin,
     block_id: &BlockId,
@@ -2880,48 +3027,28 @@ fn write_terminal_bytes_deduped(
     bytes: Vec<u8>,
     client_seq: Option<u64>,
 ) -> Result<Value, RpcError> {
-    let dedup_seq = match (origin, client_seq) {
-        (RpcOrigin::Ws { dedup_key, .. }, Some(seq)) if seq > 0 => Some((dedup_key.clone(), seq)),
-        _ => None,
-    };
-
-    if let Some((ref key, seq)) = dedup_seq {
-        let verdict = st
-            .input_dedup
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserve(key, block_id.as_str(), seq);
-        match verdict {
-            InputVerdict::Duplicate => {
-                return to_json(TerminalWriteResult { bytes_written: 0 });
-            }
-            InputVerdict::InFlight => {
-                return Err(RpcError::new(ErrorCode::Conflict, "in_flight"));
-            }
-            InputVerdict::Write => {}
-        }
+    if is_exited || bytes.is_empty() {
+        return to_json(TerminalWriteResult { bytes_written: 0 });
     }
-
+    if let RpcOrigin::Ws { dedup_key, .. } = origin {
+        let seq = client_seq.unwrap_or(0);
+        let bytes_written = st
+            .input_queues
+            .submit_rpc(st, dedup_key, block_id.as_str(), seq, Bytes::from(bytes))
+            .await?;
+        return to_json(TerminalWriteResult { bytes_written });
+    }
     let len = bytes.len() as u64;
-    let write_res = if is_exited || bytes.is_empty() {
-        Ok(0u64)
-    } else {
-        st.pty
-            .write_input(block_id.as_str(), Bytes::from(bytes))
-            .map(|_| len)
-            .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
-    };
-
-    if let Some((ref key, seq)) = dedup_seq {
-        let mut cache = st.input_dedup.lock().unwrap_or_else(|e| e.into_inner());
-        if write_res.is_ok() {
-            cache.commit(key, block_id.as_str(), seq);
-        } else {
-            cache.rollback(key, block_id.as_str(), seq);
-        }
-    }
-
-    write_res.and_then(|bytes_written| to_json(TerminalWriteResult { bytes_written }))
+    let pending = st
+        .pty
+        .enqueue_input(block_id.as_str(), Bytes::from(bytes))
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    pending
+        .wait()
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+    to_json(TerminalWriteResult { bytes_written: len })
 }
 
 async fn dispatch_control_method(
@@ -3652,13 +3779,14 @@ async fn handle_session_create(
     let mut local_spawned = Vec::new();
     let mut remote_spawned = Vec::new();
     for (_, pbs, targets) in &mut prepared_windows {
-        match spawn_prepared_blocks(st, &session_id, pbs, targets).await {
+        match spawn_prepared_blocks(st, auth, &session_id, pbs, targets).await {
             Ok((loc, rem)) => {
                 local_spawned.extend(loc);
                 remote_spawned.extend(rem);
             }
             Err(e) => {
                 cleanup_killed_ptys(st, &local_spawned);
+                cleanup_remote_spawned(st, &remote_spawned);
                 st.model_store
                     .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
                 return Err(e);
@@ -3703,6 +3831,7 @@ async fn handle_session_create(
         }
         Err(e) => {
             cleanup_killed_ptys(st, &local_spawned);
+            cleanup_remote_spawned(st, &remote_spawned);
             Err(e)
         }
     }
@@ -3783,7 +3912,7 @@ async fn handle_new_window(
     }
 
     let (spawned, remote_spawned) =
-        match spawn_prepared_blocks(st, &req.session_id, &mut prepared, &targets).await {
+        match spawn_prepared_blocks(st, auth, &req.session_id, &mut prepared, &targets).await {
             Ok(s) => s,
             Err(e) => {
                 st.model_store
@@ -3822,6 +3951,7 @@ async fn handle_new_window(
         }
         Err(e) => {
             cleanup_killed_ptys(st, &spawned);
+            cleanup_remote_spawned(st, &remote_spawned);
             Err(e)
         }
     }
@@ -3885,7 +4015,7 @@ async fn handle_new_split(
     }
 
     let (spawned, remote_spawned) =
-        match spawn_prepared_blocks(st, &req.session_id, &mut prepared, &targets).await {
+        match spawn_prepared_blocks(st, auth, &req.session_id, &mut prepared, &targets).await {
             Ok(s) => s,
             Err(e) => {
                 st.model_store
@@ -3924,6 +4054,7 @@ async fn handle_new_split(
         }
         Err(e) => {
             cleanup_killed_ptys(st, &spawned);
+            cleanup_remote_spawned(st, &remote_spawned);
             Err(e)
         }
     }
@@ -3993,7 +4124,7 @@ async fn handle_new_layer(
     }
 
     let (spawned, remote_spawned) =
-        match spawn_prepared_blocks(st, &req.session_id, &mut prepared, &targets).await {
+        match spawn_prepared_blocks(st, auth, &req.session_id, &mut prepared, &targets).await {
             Ok(s) => s,
             Err(e) => {
                 st.model_store
@@ -4032,6 +4163,7 @@ async fn handle_new_layer(
         }
         Err(e) => {
             cleanup_killed_ptys(st, &spawned);
+            cleanup_remote_spawned(st, &remote_spawned);
             Err(e)
         }
     }
@@ -4109,6 +4241,7 @@ async fn handle_new_block(
 
     let (spawned, remote_spawned) = match spawn_prepared_blocks(
         st,
+        auth,
         &req.session_id,
         std::slice::from_mut(&mut prepared),
         std::slice::from_ref(&target),
@@ -4166,6 +4299,7 @@ async fn handle_new_block(
         }
         Err(e) => {
             cleanup_killed_ptys(st, &spawned);
+            cleanup_remote_spawned(st, &remote_spawned);
             Err(e)
         }
     }
@@ -5094,7 +5228,7 @@ fn dispatch_readonly_or_runtime(
     match name {
         "server.status" => {
             let _: Empty = parse_payload(payload)?;
-            to_json(build_server_status(st, store, foreign_count))
+            to_json(build_server_status(st, store, foreign_count, auth.caller == CallerKind::Share))
         }
         "server.version" => {
             let _: Empty = parse_payload(payload)?;
@@ -5325,7 +5459,7 @@ fn dispatch_readonly_or_runtime(
             let req: SessionRequest = parse_payload(payload)?;
             check_share_scope_fields(auth, Some(&req.session_id), None)?;
             check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
-            to_json(build_session_view(st, store, &req.session_id)?)
+            to_json(build_session_view(st, store, &req.session_id, auth.share_scope.as_ref())?)
         }
         "session.list_blocks" => {
             let req: SessionRequest = parse_payload(payload)?;
@@ -5410,7 +5544,7 @@ fn dispatch_readonly_or_runtime(
                 return Err(RpcError::new(ErrorCode::BadRequest, "ws only"));
             };
             st.event_bus.join_session(client_id, &req.session_id);
-            let view = build_session_view(st, store, &req.session_id)?;
+            let view = build_session_view(st, store, &req.session_id, auth.share_scope.as_ref())?;
             to_json(SessionAttachResponse {
                 client_id: client_id.clone(),
                 view,
@@ -5469,7 +5603,7 @@ fn dispatch_readonly_or_runtime(
                     for sid in explicit_ids {
                         if let Some(sess) = store.sessions.iter().find(|s| &s.session_id == sid) {
                             st.event_bus.join_session(client_id, sid);
-                            let view = build_session_view(st, store, sid)?;
+                            let view = build_session_view(st, store, sid, auth.share_scope.as_ref())?;
                             attached.push(AttachedSession {
                                 session: SessionSummary {
                                     session_id: sess.session_id.clone(),
@@ -5490,7 +5624,7 @@ fn dispatch_readonly_or_runtime(
                         .cloned();
                     let sel = if let Some(summary) = pick {
                         st.event_bus.join_session(client_id, &summary.session_id);
-                        let view = build_session_view(st, store, &summary.session_id)?;
+                        let view = build_session_view(st, store, &summary.session_id, auth.share_scope.as_ref())?;
                         Some(AttachedSession {
                             session: summary,
                             view,
@@ -5520,6 +5654,7 @@ fn dispatch_readonly_or_runtime(
                     let req_creator = canonical_terminal_name(&dt_req.creator_name);
                     for blk in store.blocks.iter().filter(|b| {
                         attached_sids.contains(&b.session_id)
+                            && is_terminal_block(&b.creator_name, &b.flavor)
                             && (b.creator_name == req_creator.as_ref()
                                 || b.creator_name == dt_req.creator_name)
                             && auth
@@ -5536,6 +5671,7 @@ fn dispatch_readonly_or_runtime(
                                 session_id: blk.session_id.clone(),
                                 block_id: blk.block_id.clone(),
                                 data_ref_id: dt_req.data_ref_id.clone(),
+                                access: auth.data_access(),
                             },
                             subproto.clone(),
                         );
@@ -5553,7 +5689,7 @@ fn dispatch_readonly_or_runtime(
 
             to_json(BootstrapResponse {
                 client_id: client_id.clone(),
-                server_status: build_server_status(st, store, foreign_count),
+                server_status: build_server_status(st, store, foreign_count, auth.caller == CallerKind::Share),
                 attach_all: SessionListResponse {
                     sessions: visible_sessions,
                 },
@@ -5891,8 +6027,16 @@ fn dispatch_readonly_or_runtime(
                         .and_then(|o| o.get("connect_unix"))
                         .and_then(Value::as_str)
                     {
+                        if !Access::Owner.allows(auth.caller) {
+                            return Err(RpcError::new(
+                                ErrorCode::Refused,
+                                "unix socket tunnel dial requires owner access",
+                            ));
+                        }
                         let resolved = crate::data_stream::expand_server_socket_path(unix_path)
                             .map_err(|e| RpcError::new(ErrorCode::BadRequest, e))?;
+                        crate::data_stream::validate_tunnel_unix_path(&st.runtime_dir, &resolved)
+                            .map_err(|e| RpcError::new(ErrorCode::Refused, e))?;
                         DataTicketKind::TunnelDialUnix {
                             session_id: req.session_id,
                             block_id: req.block_id,
@@ -5909,8 +6053,16 @@ fn dispatch_readonly_or_runtime(
                             target_port: port as u16,
                         }
                     } else if let Some(rest) = req.data_ref_id.strip_prefix("tunnel:dial:unix:") {
+                        if !Access::Owner.allows(auth.caller) {
+                            return Err(RpcError::new(
+                                ErrorCode::Refused,
+                                "unix socket tunnel dial requires owner access",
+                            ));
+                        }
                         let resolved = crate::data_stream::expand_server_socket_path(rest)
                             .map_err(|e| RpcError::new(ErrorCode::BadRequest, e))?;
+                        crate::data_stream::validate_tunnel_unix_path(&st.runtime_dir, &resolved)
+                            .map_err(|e| RpcError::new(ErrorCode::Refused, e))?;
                         DataTicketKind::TunnelDialUnix {
                             session_id: req.session_id,
                             block_id: req.block_id,
@@ -5949,6 +6101,7 @@ fn dispatch_readonly_or_runtime(
                     session_id: req.session_id,
                     block_id: req.block_id,
                     data_ref_id: req.data_ref_id,
+                    access: auth.data_access(),
                 }
             };
             let (ticket, expires_in_ms) = st.data_tickets.mint(kind, subproto);

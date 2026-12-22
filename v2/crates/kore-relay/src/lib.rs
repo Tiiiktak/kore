@@ -44,8 +44,11 @@ use crate::router::{
 };
 
 const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Keep raw HTTP body <= 2.5 MiB so base64 (~3.33 MiB) + JSON envelope fits under 4 MiB WS frame.
+const MAX_HTTP_BODY_BYTES: usize = 2_500_000;
 const BOUNDED_CH_CAP: usize = 512;
+const MAX_CLIENTS_PER_HOST: usize = 128;
+const MAX_PENDING_HTTP_PER_HOST: usize = 256;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const CLIENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +65,7 @@ pub struct RelayHostSummary {
 struct HostTunnel {
     tunnel_id: u64,
     label: String,
+    node_id: Option<String>,
     connected_at: u64,
     tx_to_daemon: mpsc::Sender<Bytes>,
     clients: HashMap<u32, mpsc::Sender<Message>>,
@@ -133,6 +137,8 @@ struct HostQuery {
     host_id: String,
     #[serde(default)]
     label: String,
+    #[serde(default)]
+    node_id: Option<String>,
     #[serde(default)]
     token: Option<String>,
 }
@@ -208,16 +214,49 @@ async fn ws_host_handler(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let host_id = q.host_id;
+    let node_id = q
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    // Guard against silent `host_id` takeover by a different daemon sharing the relay token:
+    // if an active tunnel with a different `node_id` already owns `host_id`, reject with 409.
+    {
+        let map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&host_id) {
+            if let (Some(existing_nid), Some(incoming_nid)) =
+                (existing.node_id.as_deref(), node_id.as_deref())
+            {
+                if existing_nid != incoming_nid {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!("host_id {host_id:?} is already owned by another active node")
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     let label = if q.label.trim().is_empty() {
         host_id.clone()
     } else {
         q.label.trim().to_string()
     };
     ws.max_message_size(MAX_WS_MSG_BYTES)
-        .on_upgrade(move |socket| handle_host_socket(st, host_id, label, socket))
+        .on_upgrade(move |socket| handle_host_socket(st, host_id, label, node_id, socket))
 }
 
-async fn handle_host_socket(st: RelayState, host_id: String, label: String, socket: WebSocket) {
+async fn handle_host_socket(
+    st: RelayState,
+    host_id: String,
+    label: String,
+    node_id: Option<String>,
+    socket: WebSocket,
+) {
     let tunnel_id = st.next_tunnel_id.fetch_add(1, Ordering::Relaxed);
     let (mut sink, mut stream) = socket.split();
     let (tx_to_daemon, mut rx_to_daemon) = mpsc::channel::<Bytes>(BOUNDED_CH_CAP);
@@ -233,6 +272,7 @@ async fn handle_host_socket(st: RelayState, host_id: String, label: String, sock
             HostTunnel {
                 tunnel_id,
                 label: label.clone(),
+                node_id,
                 connected_at: now,
                 tx_to_daemon: tx_to_daemon.clone(),
                 clients: HashMap::new(),
@@ -416,13 +456,14 @@ async fn ws_client_handler(
     if auth_header.is_none() && query_token.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !st
-        .hosts
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&host_id)
     {
-        return StatusCode::NOT_FOUND.into_response();
+        let map = st.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tunnel) = map.get(&host_id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if tunnel.clients.len() >= MAX_CLIENTS_PER_HOST {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
     }
     let open_meta = ClientOpenMeta {
         authorization: auth_header,
@@ -634,6 +675,16 @@ async fn tunnel_http_request(
             )
                 .into_response();
         };
+        if tunnel.http_pending.len() >= MAX_PENDING_HTTP_PER_HOST {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "relay host pending HTTP request limit exceeded"
+                })),
+            )
+                .into_response();
+        }
         tunnel.http_pending.insert(req_id, resp_tx);
         (tunnel.tunnel_id, tunnel.tx_to_daemon.clone())
     };

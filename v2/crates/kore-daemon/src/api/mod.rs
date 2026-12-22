@@ -50,12 +50,31 @@ pub fn check_auth(
     }
 }
 
-pub fn remote_peer_for(st: &DaemonState, node_ip: Option<&str>) -> Option<PeerEntry> {
-    let nip = node_ip?.trim();
-    if nip.is_empty() || nip == st.self_ip {
-        return None;
+/// Owner-only REST authorization: requires local UDS (`SO_PEERCRED`) or the daemon's
+/// primary master bearer token (paired client tokens are rejected with 403/401).
+pub fn check_master_auth(
+    st: &DaemonState,
+    headers: &HeaderMap,
+    is_uds: IsLocalUds,
+    q_token: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if is_uds.0 || st.authorized_master(headers, q_token) {
+        Ok(())
+    } else if st.authorized(headers, q_token) {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "code": "refused",
+                "error": "master token or local UDS required for this administrative operation"
+            })),
+        ))
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        ))
     }
-    st.cluster.get_peer(nip)
 }
 
 /// Resolve an optional `node_ip` to local (`Ok(None)`), a known remote peer

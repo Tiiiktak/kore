@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::{check_auth, parse_bool_q, pct_q, remote_peer_for, resolve_remote_peer, TokenQ, PREFIX};
+use crate::api::{check_auth, parse_bool_q, pct_q, resolve_remote_peer, TokenQ, PREFIX};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::share_store::unix_now;
 use crate::state_store::UndoCloseRecord;
@@ -104,9 +104,13 @@ async fn api_get_block(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        let path = format!("/api/v2/blocks/{}", pct_q(&id));
-        return st.cluster.proxy_get(&peer, &path).await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => {
+            let path = format!("/api/v2/blocks/{}", pct_q(&id));
+            return st.cluster.proxy_get(&peer, &path).await;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let bid = match resolve_block_or_err(&st, &id) {
         Ok(b) => b,
@@ -207,8 +211,10 @@ async fn api_list_blocks(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        return st.cluster.proxy_get(&peer, "/api/v2/blocks").await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => return st.cluster.proxy_get(&peer, "/api/v2/blocks").await,
+        Err(e) => return e,
+        Ok(None) => {}
     }
     (StatusCode::OK, Json(json!({ "ok": true, "host": st.host_info(), "blocks": st.pty.list_blocks() })))
 }
@@ -423,10 +429,14 @@ async fn api_wake_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/wake", &body).await;
-        st.notify_roster();
-        return resp;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => {
+            let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/wake", &body).await;
+            st.notify_roster();
+            return resp;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let name = block_name_arg(&body);
     let bid = match resolve_block_or_err(&st, name) {
@@ -456,10 +466,14 @@ async fn api_promote_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/promote", &body).await;
-        st.notify_roster();
-        return resp;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => {
+            let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/promote", &body).await;
+            st.notify_roster();
+            return resp;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let name = block_name_arg(&body);
     let bid = match resolve_block_or_err(&st, name) {
@@ -498,10 +512,14 @@ async fn api_set_title(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/title", &body).await;
-        st.notify_roster();
-        return resp;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => {
+            let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/title", &body).await;
+            st.notify_roster();
+            return resp;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let name = block_name_arg(&body);
     let bid = match resolve_block_or_err(&st, name) {
@@ -527,8 +545,10 @@ async fn api_input_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        return st.cluster.proxy_post(&peer, "/api/v2/blocks/input", &body).await;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/blocks/input", &body).await,
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let name = block_name_arg(&body);
     let bid = match resolve_block_or_err(&st, name) {
@@ -572,8 +592,10 @@ async fn api_resize_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, body["node_ip"].as_str()) {
-        return st.cluster.proxy_post(&peer, "/api/v2/blocks/resize", &body).await;
+    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+        Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/blocks/resize", &body).await,
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let name = block_name_arg(&body);
     let bid = match resolve_block_or_err(&st, name) {
@@ -653,23 +675,27 @@ async fn api_capture_block(
         None if explicit_format => None,
         None => Some(200),
     };
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        let mut qs = format!(
-            "/api/v2/blocks/capture?name={}&screen={}&trim={}&unwrap={}",
-            pct_q(&q.name),
-            usize::from(screen),
-            usize::from(trim),
-            usize::from(unwrap),
-        );
-        if let Some(ref fmt) = q.format {
-            qs.push_str(&format!("&format={}", pct_q(fmt)));
-        } else if ansi {
-            qs.push_str("&ansi=1");
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => {
+            let mut qs = format!(
+                "/api/v2/blocks/capture?name={}&screen={}&trim={}&unwrap={}",
+                pct_q(&q.name),
+                usize::from(screen),
+                usize::from(trim),
+                usize::from(unwrap),
+            );
+            if let Some(ref fmt) = q.format {
+                qs.push_str(&format!("&format={}", pct_q(fmt)));
+            } else if ansi {
+                qs.push_str("&ansi=1");
+            }
+            if let Some(n) = effective_lines {
+                qs.push_str(&format!("&lines={n}"));
+            }
+            return st.cluster.proxy_get(&peer, &qs).await;
         }
-        if let Some(n) = effective_lines {
-            qs.push_str(&format!("&lines={n}"));
-        }
-        return st.cluster.proxy_get(&peer, &qs).await;
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let bid = match resolve_block_or_err(&st, &q.name) {
         Ok(b) => b,
@@ -707,9 +733,13 @@ async fn api_block_program_status(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        let path = format!("/api/v2/blocks/{}/program-status", pct_q(&id));
-        return st.cluster.proxy_get(&peer, &path).await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => {
+            let path = format!("/api/v2/blocks/{}/program-status", pct_q(&id));
+            return st.cluster.proxy_get(&peer, &path).await;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let bid = match resolve_block_or_err(&st, &id) {
         Ok(b) => b,
@@ -740,9 +770,13 @@ async fn api_block_program_resume(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    if let Some(peer) = remote_peer_for(&st, q.node_ip.as_deref()) {
-        let path = format!("/api/v2/blocks/{}/program-resume", pct_q(&id));
-        return st.cluster.proxy_get(&peer, &path).await;
+    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+        Ok(Some(peer)) => {
+            let path = format!("/api/v2/blocks/{}/program-resume", pct_q(&id));
+            return st.cluster.proxy_get(&peer, &path).await;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let bid = match resolve_block_or_err(&st, &id) {
         Ok(b) => b,

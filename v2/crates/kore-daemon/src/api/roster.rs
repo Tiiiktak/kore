@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use kore_proto::model::{AgentActivity, BlockInfo, BlockStatus};
+use kore_proto::object_model::BlockId;
 use kore_proto::APP_VERSION;
 use serde_json::{json, Value};
 
@@ -133,7 +134,25 @@ pub fn build_local_roster_json(st: &DaemonState) -> Value {
 }
 
 fn build_local_roster_json_for(st: &DaemonState, blocks: &[BlockInfo]) -> Value {
-    let sessions: Vec<Value> = blocks.iter().map(|b| block_to_session_json(st, b)).collect();
+    let model_snap = st.model_store.path().exists().then(|| st.model_store.snapshot());
+    let sessions: Vec<Value> = blocks
+        .iter()
+        .filter(|b| {
+            if b.status != BlockStatus::Exited {
+                return true;
+            }
+            if b.ephemeral {
+                return false;
+            }
+            // Exited non-ephemeral blocks with default `exit: "close"` have already been
+            // removed from `object_model.json`; keep only explicit `keep_open` blocks in roster.
+            match model_snap.as_ref() {
+                Some(snap) => snap.block(&BlockId::new(&b.id)).is_some(),
+                None => true,
+            }
+        })
+        .map(|b| block_to_session_json(st, b))
+        .collect();
     let mut labels = st.store.labels();
     if !st.label.is_empty() && !labels.nodes.contains_key(&st.self_ip) {
         labels.nodes.insert(

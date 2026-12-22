@@ -58,7 +58,7 @@ use crate::tunnels::TunnelManager;
 use crate::ws::dedup::InputDedupCache;
 use crate::ws::input_queue::KeyedInputQueues;
 use crate::ws::outbox::{PriorityOutbox, WsFrame};
-use crate::ws::session::run_ws_session;
+use crate::ws::session::run_ws_session_bounded;
 use crate::ws::BroadcastEvent;
 
 pub const EMBEDDED_WORKBENCH_HTML: &str =
@@ -259,6 +259,7 @@ pub struct DaemonState {
     pub hostname: String,
     pub self_ip: String,
     pub bind_port: u16,
+    pub runtime_dir: PathBuf,
     pub token: String,
     pub started_at: Instant,
     pub started_epoch: u64,
@@ -419,6 +420,7 @@ impl DaemonState {
             event_bus: EventBus::new(),
             rpc_idempotency: RpcIdempotencyCache::new(),
             runtime: RuntimeState::new(),
+            runtime_dir: runtime_dir.to_path_buf(),
             hosts_store: HostsStore::open(runtime_dir),
             data_tickets: DataTicketStore::new(),
             keymap: KeymapStore::open(runtime_dir),
@@ -1450,6 +1452,9 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             hostname,
             cfg.label.clone(),
             bound_port,
+            state.tls_enabled,
+            boot.identity.host_id.0.clone(),
+            boot.identity.node_id.0.clone(),
             Arc::clone(&pty),
         );
     }
@@ -1461,9 +1466,18 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         loop {
             tick.tick().await;
             cp_pty.flush_checkpoints();
-            let reaped = cp_pty.sweep_exited_ephemeral(15);
+            let _ = cp_pty.compress_idle_scrollbacks(60);
+            let reaped = if cp_state.model_store.path().exists() {
+                let snap = cp_state.model_store.snapshot();
+                cp_pty.sweep_exited_matching(15, |b| {
+                    b.ephemeral || snap.block(&BlockId::new(&b.id)).is_none()
+                })
+            } else {
+                cp_pty.sweep_exited_ephemeral(15)
+            };
             if !reaped.is_empty() {
                 for bid in reaped {
+                    cp_state.input_queues.purge_block(&bid);
                     cp_state.input_dedup
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1536,7 +1550,23 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             }
             kill_ids.extend(exp_kills);
             for bid in kill_ids {
+                if let Some(route) = grace_state.runtime.remove_remote_block(&bid) {
+                    let st_c = grace_state.clone();
+                    tokio::spawn(async move {
+                        let url = format!("{}/api/v2/call/block.close", route.peer_base_url.trim_end_matches('/'));
+                        let mut rb = st_c.cluster.http().post(&url).json(&serde_json::json!({
+                            "session_id": route.peer_session_id,
+                            "block_id": route.peer_block_id,
+                        }));
+                        if !route.peer_token.is_empty() {
+                            rb = rb.bearer_auth(&route.peer_token);
+                        }
+                        let _ = rb.send().await;
+                    });
+                }
                 let _ = grace_state.pty.kill_block(bid.as_str());
+                grace_state.data_tickets.close_tunnel_listener(bid.as_str());
+                grace_state.input_queues.purge_block(bid.as_str());
                 grace_state.model_store.set_local_pty(bid.clone(), None);
                 grace_state
                     .input_dedup
@@ -1579,7 +1609,10 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
             .await?;
         } else {
             info!(bind = %bound_addr, uds = %sock_path.display(), host_id = %cfg.host_id, node_id = %boot.identity.node_id.0, "kore-daemon v2 listening");
-            axum::serve(listener, app)
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
                 .with_graceful_shutdown(async move {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {}
@@ -1673,7 +1706,7 @@ async fn ws_handler(
 
 async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<WsFrame>();
+    let (in_tx, in_rx) = mpsc::channel::<WsFrame>(512);
     let (outbox, mut out_rx) = PriorityOutbox::new();
 
     let mut writer = tokio::spawn(async move {
@@ -1704,7 +1737,7 @@ async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket
     });
 
     let session_task = tokio::spawn(async move {
-        run_ws_session(st, auth, in_rx, outbox).await;
+        run_ws_session_bounded(st, auth, in_rx, outbox).await;
     });
 
     loop {
@@ -1713,12 +1746,12 @@ async fn handle_unified_ws(st: DaemonState, auth: AuthContext, socket: WebSocket
             next = stream.next() => {
                 match next {
                     Some(Ok(Message::Text(txt))) => {
-                        if in_tx.send(WsFrame::Text(txt)).is_err() {
+                        if in_tx.send(WsFrame::Text(txt)).await.is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
-                        if in_tx.send(WsFrame::Binary(Bytes::from(bin))).is_err() {
+                        if in_tx.send(WsFrame::Binary(Bytes::from(bin))).await.is_err() {
                             break;
                         }
                     }

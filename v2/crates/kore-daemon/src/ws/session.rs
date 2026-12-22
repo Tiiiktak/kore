@@ -42,6 +42,21 @@ use crate::ws::{
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_UNORDERED_RPCS: usize = 64;
 const MAX_ORDERED_RPC_QUEUE: usize = 128;
+const MAX_SUBS_PER_CONN: usize = 1024;
+
+enum InboundRx {
+    Bounded(mpsc::Receiver<WsFrame>),
+    Unbounded(mpsc::UnboundedReceiver<WsFrame>),
+}
+
+impl InboundRx {
+    async fn recv(&mut self) -> Option<WsFrame> {
+        match self {
+            InboundRx::Bounded(rx) => rx.recv().await,
+            InboundRx::Unbounded(rx) => rx.recv().await,
+        }
+    }
+}
 
 enum SubBackend {
     Local {
@@ -94,6 +109,24 @@ struct SessionCtx {
     unordered_sem: Arc<Semaphore>,
 }
 
+/// Drive one unified WS v2.1 multiplexed session with a bounded inbound channel
+/// (production `/ws` and `kore-relay` paths) and the standard 5-second `hello` timeout.
+pub async fn run_ws_session_bounded(
+    st: DaemonState,
+    auth: AuthContext,
+    inbound_rx: mpsc::Receiver<WsFrame>,
+    outbox: PriorityOutbox,
+) {
+    run_ws_session_inner(
+        st,
+        auth,
+        InboundRx::Bounded(inbound_rx),
+        outbox,
+        HELLO_TIMEOUT,
+    )
+    .await;
+}
+
 /// Drive one unified WS v2.1 multiplexed session with the standard 5-second `hello` timeout.
 pub async fn run_ws_session(
     st: DaemonState,
@@ -108,7 +141,24 @@ pub async fn run_ws_session(
 pub async fn run_ws_session_with_hello_timeout(
     st: DaemonState,
     auth: AuthContext,
-    mut inbound_rx: mpsc::UnboundedReceiver<WsFrame>,
+    inbound_rx: mpsc::UnboundedReceiver<WsFrame>,
+    outbox: PriorityOutbox,
+    hello_timeout: Duration,
+) {
+    run_ws_session_inner(
+        st,
+        auth,
+        InboundRx::Unbounded(inbound_rx),
+        outbox,
+        hello_timeout,
+    )
+    .await;
+}
+
+async fn run_ws_session_inner(
+    st: DaemonState,
+    auth: AuthContext,
+    mut inbound_rx: InboundRx,
     outbox: PriorityOutbox,
     hello_timeout: Duration,
 ) {
@@ -260,17 +310,24 @@ impl SessionCtx {
         self.outbox.send_json(OutboxTier::Critical, &msg);
     }
 
-    fn alloc_sub_id(&mut self, requested: u16) -> u16 {
+    fn alloc_sub_id(&mut self, requested: u16) -> Option<u16> {
         if requested > 0 {
-            return requested;
+            if !self.num_to_id.contains_key(&requested) && self.num_to_id.len() >= MAX_SUBS_PER_CONN {
+                return None;
+            }
+            return Some(requested);
         }
-        loop {
+        if self.num_to_id.len() >= MAX_SUBS_PER_CONN {
+            return None;
+        }
+        for _ in 0..u16::MAX {
             let cand = self.next_auto_sub;
             self.next_auto_sub = self.next_auto_sub.wrapping_add(1).max(1);
             if !self.num_to_id.contains_key(&cand) {
-                return cand;
+                return Some(cand);
             }
         }
+        None
     }
 
     fn resolve_sub_key(&self, v: &Value) -> Option<String> {
@@ -600,20 +657,32 @@ impl SessionCtx {
             .or_else(|| v["sub_num"].as_u64())
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(0);
-        let sub_id = self.alloc_sub_id(req_sub);
+        let Some(sub_id) = self.alloc_sub_id(req_sub) else {
+            let fallback_id = v["id"].as_str().unwrap_or("sub-limit");
+            self.send_err(
+                fallback_id,
+                format!("too many concurrent subscriptions (max {MAX_SUBS_PER_CONN})"),
+                Some(ErrorCode::TooLarge),
+            );
+            return;
+        };
         let id = v["id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("sub-{sub_id}"));
-        let node_ip = v["node_ip"]
+        let explicit_node_ip = v["node_ip"]
             .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut node_ip = explicit_node_ip
             .unwrap_or(&self.st.self_ip)
-            .trim()
             .to_string();
-        let name = v["name"]
+        // Prefer canonical `block_id` over display `name` when both are provided.
+        let mut name = v["block_id"]
             .as_str()
-            .or_else(|| v["block_id"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| v["name"].as_str())
             .unwrap_or("")
             .trim()
             .to_string();
@@ -621,11 +690,36 @@ impl SessionCtx {
         let want_sb = v["want_scrollback"].as_bool().unwrap_or(false);
         let prefer_ghostsnp = self.client_supports_ghostsnp
             && v["snapshot_format"].as_str() == Some("ghostsnp");
-        let remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
+        let mut remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
+        let mut federated_ws_url: Option<String> = None;
 
         if name.is_empty() {
             self.send_err(&id, "missing block name", Some(ErrorCode::BadRequest));
             return;
+        }
+
+        // Auto-route federated v2.1 blocks even when the client omitted `node_ip`
+        // (using `RuntimeState::remote_blocks` populated at create/boot time).
+        if !remote_requested {
+            let bid = kore_proto::object_model::BlockId::new(&name);
+            if let Some(route) = self.st.runtime.remote_block_route(&bid) {
+                remote_requested = true;
+                node_ip = route.peer_node_ip.clone();
+                name = route.peer_block_id.0.clone();
+                let base = route.peer_base_url.trim_end_matches('/');
+                let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+                    format!("wss://{rest}")
+                } else if let Some(rest) = base.strip_prefix("http://") {
+                    format!("ws://{rest}")
+                } else {
+                    format!("ws://{base}")
+                };
+                federated_ws_url = Some(if route.peer_token.is_empty() {
+                    format!("{ws_base}/ws")
+                } else {
+                    format!("{ws_base}/ws?token={}", crate::api::pct_q(&route.peer_token))
+                });
+            }
         }
 
         if let Some(ref share) = self.auth.share_scope {
@@ -655,20 +749,25 @@ impl SessionCtx {
         }
 
         if remote_requested {
-            let Some(peer) = self.st.cluster.get_peer(&node_ip) else {
-                self.send_err(
-                    &id,
-                    format!("unknown remote node: {node_ip}"),
-                    Some(ErrorCode::NotFound),
-                );
-                return;
+            let ws_url = if let Some(u) = federated_ws_url {
+                u
+            } else {
+                let Some(peer) = self.st.cluster.get_peer(&node_ip) else {
+                    self.send_err(
+                        &id,
+                        format!("unknown remote node: {node_ip}"),
+                        Some(ErrorCode::NotFound),
+                    );
+                    return;
+                };
+                peer.ws_v2_url()
             };
             if self.focused.load(Ordering::Relaxed) == 0 {
                 self.focused.store(sub_id, Ordering::Relaxed);
                 self.outbox.set_focused_sub(sub_id);
             }
             let bridge = RemoteBridge::spawn(
-                peer.ws_v2_url(),
+                ws_url,
                 self.st.identity.node_id.0.clone(),
                 self.dedup_key.forwarded_instance_id(),
                 id.clone(),
@@ -690,29 +789,41 @@ impl SessionCtx {
             return;
         }
 
-        let Some(block_id) = self.st.pty.resolve_block_id(&name) else {
-            let non_terminal_flavor = self.st.model_store.read_locked(|store| {
-                store
-                    .blocks
-                    .iter()
-                    .find(|b| b.block_id.as_str() == name)
-                    .filter(|b| !kore_proto::object_model::is_terminal_block(&b.creator_name, &b.flavor))
-                    .map(|b| b.flavor.clone())
-            });
-            if let Some(flavor) = non_terminal_flavor {
+        let block_id = match self.st.pty.resolve_block_id_checked(&name) {
+            Ok(bid) => bid,
+            Err(kore_pty::ResolveBlockError::Ambiguous { candidates, .. }) => {
+                let ids: Vec<&str> = candidates.iter().map(|b| b.id.as_str()).collect();
                 self.send_err(
                     &id,
-                    format!("block {name} (flavor {flavor:?}) is not a terminal panel"),
-                    Some(ErrorCode::BadRequest),
+                    format!("ambiguous block target {name:?}: matches {}", ids.join(", ")),
+                    Some(ErrorCode::Conflict),
                 );
-            } else {
-                self.send_err(
-                    &id,
-                    format!("session not found: {name}"),
-                    Some(ErrorCode::NotFound),
-                );
+                return;
             }
-            return;
+            Err(kore_pty::ResolveBlockError::NotFound(_)) => {
+                let non_terminal_flavor = self.st.model_store.read_locked(|store| {
+                    store
+                        .blocks
+                        .iter()
+                        .find(|b| b.block_id.as_str() == name)
+                        .filter(|b| !kore_proto::object_model::is_terminal_block(&b.creator_name, &b.flavor))
+                        .map(|b| b.flavor.clone())
+                });
+                if let Some(flavor) = non_terminal_flavor {
+                    self.send_err(
+                        &id,
+                        format!("block {name} (flavor {flavor:?}) is not a terminal panel"),
+                        Some(ErrorCode::BadRequest),
+                    );
+                } else {
+                    self.send_err(
+                        &id,
+                        format!("session not found: {name}"),
+                        Some(ErrorCode::NotFound),
+                    );
+                }
+                return;
+            }
         };
         let attach = match self.st.pty.attach_for_sub(&block_id, since_seq, prefer_ghostsnp) {
             Ok(a) => a,
