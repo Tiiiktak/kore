@@ -253,7 +253,7 @@ async fn e2e_relay_tls_pinned_http_rpc_ws_hello_per_host_auth_and_close() {
         .unwrap();
     assert_eq!(ver_resp.status().as_u16(), 200);
     let ver: Value = ver_resp.json().await.unwrap();
-    assert_eq!(ver["rex_version"], "2.1.0");
+    assert_eq!(ver["rex_version"], kore_proto::APP_VERSION);
 
     let create_resp = http
         .post(format!("{rpc_base}/api/v2/call/session.create"))

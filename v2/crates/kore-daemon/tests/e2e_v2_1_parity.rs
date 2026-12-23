@@ -146,10 +146,10 @@ async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
     let (base, port, state, dir, _guard) = spawn_daemon("main", token).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // 1. server.version -> 2.1.0 + real platform_string + commit + built_at
+    // 1. server.version -> APP_VERSION + real platform_string + commit + built_at
     let (code, ver) = rpc_post(&http, &base, token, "server.version", json!({})).await;
     assert_eq!(code, 200);
-    assert_eq!(ver["rex_version"], "2.1.0");
+    assert_eq!(ver["rex_version"], kore_proto::APP_VERSION);
     assert!(!ver["platform"].as_str().unwrap().contains("macos"));
     assert!(ver["commit"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(ver["built_at"].as_str().is_some_and(|s| !s.is_empty()));
