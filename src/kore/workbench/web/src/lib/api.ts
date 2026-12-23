@@ -3,6 +3,7 @@
 
 import { withBase } from '@/lib/base'
 import type { AgentProfile } from '@/lib/agents'
+import { normalizeRemoteStatus } from '@/lib/remote-status'
 
 const TOKEN_STORAGE_KEY = 'kore.v082.token'
 
@@ -514,15 +515,17 @@ export async function kNotifyTest(opts: {
   return v2Post('/api/v2/notify/test', opts)
 }
 
-export const kRemoteStatus = (): Promise<RemoteStatusResp> => apiGet('/api/v2/remote/status')
+export const kRemoteStatus = async (): Promise<RemoteStatusResp> =>
+  normalizeRemoteStatus(await apiGet<Record<string, unknown>>('/api/v2/remote/status'))
 
-export const kRemoteConfig = (cfg: Partial<RemoteAccessConfig>) =>
-  v2Post<RemoteStatusResp>('/api/v2/remote/config', cfg)
+export const kRemoteConfig = async (cfg: Partial<RemoteAccessConfig>): Promise<RemoteStatusResp> =>
+  normalizeRemoteStatus(await v2Post<Record<string, unknown>>('/api/v2/remote/config', cfg))
 
-export const kRemoteStart = (cfg?: Partial<RemoteAccessConfig>) =>
-  v2Post<RemoteStatusResp>('/api/v2/remote/start', cfg ?? {})
+export const kRemoteStart = async (cfg?: Partial<RemoteAccessConfig>): Promise<RemoteStatusResp> =>
+  normalizeRemoteStatus(await v2Post<Record<string, unknown>>('/api/v2/remote/start', cfg ?? {}))
 
-export const kRemoteStop = () => v2Post<RemoteStatusResp>('/api/v2/remote/stop', {})
+export const kRemoteStop = async (): Promise<RemoteStatusResp> =>
+  normalizeRemoteStatus(await v2Post<Record<string, unknown>>('/api/v2/remote/stop', {}))
 
 export interface PairedDevice {
   token_id: string
