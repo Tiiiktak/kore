@@ -300,17 +300,57 @@ export async function kFsReadB(
 
 // ---- Cluster, Peers, Version, Sysinfo --------------------------------------------------
 
-export interface LatestResp {
-  ok: boolean
-  current: string
-  latest: string
-  outdated: boolean
-  source?: string
-  error?: string
+export interface ProgramResumeRecord {
+  id?: string
+  app?: string
+  program?: string
+  session_id?: string
+  cwd?: string
+  command?: string[]
+  trusted?: boolean
+  reason?: string
+  updated_at?: number
 }
 
-export const kLatest = (force = false): Promise<LatestResp> =>
-  apiGet<LatestResp>('/api/v2/latest' + (force ? '?force=1' : ''))
+export const kBlockProgramStatus = (nodeIp: string, blockIdOrName: string) =>
+  apiGet<{
+    ok: boolean
+    block_id?: string
+    activity?: string
+    records?: Array<Record<string, unknown>>
+    program_status?: Record<string, unknown>
+    error?: string
+  }>(
+    `/api/v2/blocks/${encodeURIComponent(blockIdOrName)}/program-status` +
+      (nodeIp ? `?node_ip=${encodeURIComponent(nodeIp)}` : ''),
+  )
+
+export const kBlockProgramResume = (nodeIp: string, blockIdOrName: string) =>
+  apiGet<{
+    ok: boolean
+    block_id?: string
+    records?: ProgramResumeRecord[]
+    error?: string
+  }>(
+    `/api/v2/blocks/${encodeURIComponent(blockIdOrName)}/program-resume` +
+      (nodeIp ? `?node_ip=${encodeURIComponent(nodeIp)}` : ''),
+  )
+
+export interface HostStatusResp {
+  ok: boolean
+  version?: string
+  host_id?: string
+  hostname?: string
+  label?: string
+  online?: boolean
+  uptime_s?: number
+  blocks?: number
+  node_id?: string
+  foreign_ptys?: number
+  vt_engine?: string
+}
+
+export const kHostInfo = (): Promise<HostStatusResp> => apiGet<HostStatusResp>('/api/v2/host')
 
 export const kJoin = <T = Record<string, unknown>>() => apiGet<T>('/api/v2/join')
 
@@ -324,14 +364,6 @@ export const kPeerAction = (body: {
   label?: string
   token?: string
 }) => v2Post<{ ok: boolean; error?: string }>('/api/v2/peers', body)
-
-export async function kNode<T = unknown>(
-  target: 'server' | 'node',
-  action: 'restart' | 'upgrade',
-  opts: { node_ip?: string; version?: string } = {},
-): Promise<T> {
-  return v2Post<T>(`/api/v2/${target}/${action}`, opts)
-}
 
 export interface GpuMetric {
   util: number
@@ -492,8 +524,37 @@ export const kRemoteStart = (cfg?: Partial<RemoteAccessConfig>) =>
 
 export const kRemoteStop = () => v2Post<RemoteStatusResp>('/api/v2/remote/stop', {})
 
-export const kRemotePair = (ttl_s = 300) =>
-  v2Post<RemotePairResp>('/api/v2/remote/pair', { ttl_s })
+export interface PairedDevice {
+  token_id: string
+  device_name: string
+  platform?: string
+  scope?: string
+  created_at: number
+  last_used_at?: number | null
+}
+
+export const kRemotePair = async (ttl_s = 300): Promise<RemotePairResp> => {
+  const raw = await v2Post<Record<string, unknown>>('/api/v2/pair', { ttl_s })
+  const code = String(raw.code ?? '')
+  const pairUrl = String(raw.pair_url ?? raw.uri ?? '')
+  const addrs = Array.isArray(raw.addrs) ? raw.addrs.map(String) : []
+  const baseUrl = String(raw.base_url ?? addrs[0] ?? (typeof window !== 'undefined' ? window.location.origin : ''))
+  return {
+    ok: raw.ok !== false,
+    code,
+    expires_at: Number(raw.expires_at ?? Math.floor(Date.now() / 1000) + ttl_s),
+    ttl_s: Number(raw.ttl_s ?? ttl_s),
+    pair_url: pairUrl || (code ? `${baseUrl}/?pair=${encodeURIComponent(code)}` : baseUrl),
+    lan_pair_url: String(raw.lan_pair_url ?? pairUrl ?? baseUrl),
+    base_url: baseUrl,
+  }
+}
+
+export const kPairDevices = (): Promise<{ ok: boolean; devices: PairedDevice[] }> =>
+  apiGet('/api/v2/pair/devices')
+
+export const kPairRevoke = (tokenId: string): Promise<{ ok: boolean; revoked?: string; error?: string }> =>
+  v2Post('/api/v2/pair/revoke', { token_id: tokenId })
 
 // Token appended for transports that cannot set a header (WebSocket / download / img).
 export const withToken = (path: string): string => {
@@ -755,18 +816,6 @@ export const kTunnelClose = (tunnelId: string) =>
     id: tunnelId,
   })
 
-export const kUndoCloseList = () =>
-  Promise.resolve<{ ok: boolean; entries?: UndoableEntry[]; items?: UndoableEntry[] }>({
-    ok: true,
-    entries: [],
-  })
-
-export const kUndoCloseSoftClose = (_nodeIp: string, _name: string, _undoableForSecs = 60) =>
-  Promise.resolve<{ ok: boolean; entry?: UndoableEntry; error?: string }>({ ok: true })
-
-export const kUndoCloseRestore = (_undoId: string) =>
-  Promise.resolve<{ ok: boolean; session?: Record<string, unknown>; error?: string }>({ ok: false, error: 'not_supported' })
-
 export const kActivityList = () =>
   apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/v2/activity')
 
@@ -782,37 +831,6 @@ export const kActivityAction = (
     ...fields,
   })
 }
-
-export const kUiPromptReply = (promptId: string, value: string, cancelled = false) =>
-  v2Post<{ ok: boolean }>('/api/v2/ui-prompt', {
-    action: 'reply',
-    id: promptId,
-    prompt_id: promptId,
-    value,
-    cancelled,
-  })
-
-export const kOpenUrl = (nodeIp: string, session: string, url: string) =>
-  v2Post<{ ok: boolean; tunnel_id?: string; open_url?: string }>('/api/v2/open-url', {
-    node_ip: nodeIp,
-    session,
-    url,
-  })
-
-export const kAudioGet = () =>
-  apiGet<{ ok: boolean; enabled: boolean; codec?: string }>('/api/v2/audio')
-
-export const kAudioSet = (enabled: boolean, codec = 'pcm16k_mono') =>
-  v2Post<{ ok: boolean; enabled: boolean; codec?: string }>('/api/v2/audio', {
-    enabled,
-    codec,
-  })
-
-export const kHostPause = (nodeIp: string, action: 'suspend' | 'resume') =>
-  v2Post<{ ok: boolean; node_ip?: string; paused?: boolean; suspended?: boolean; error?: string }>(
-    '/api/v2/host/pause',
-    { node_ip: nodeIp, paused: action === 'suspend' },
-  )
 
 /** Validate that a URL uses strictly http: or https: scheme (rejects javascript:, data:, file:). */
 export function safeHttpUrl(raw: string | null | undefined): string | null {
@@ -834,5 +852,5 @@ export const kApiHelp = () =>
     protocol_version?: number
     version?: string
     runtime?: string
-    endpoints?: Array<{ method: string; path: string; summary: string }>
-  }>('/api/v2/capabilities')
+    methods?: Record<string, unknown>
+  }>('/api/v2/help')

@@ -21,6 +21,23 @@ import { copyText } from '@/lib/clipboard'
 import { markActed } from '@/lib/seen'
 import { getResolvedTheme, subscribeTheme } from '@/lib/theme'
 import { kws } from './kws'
+import { chunkPastePayload } from './paste-guard'
+import {
+  advanceScrollbackCursor,
+  buildAtomicViewportRestore,
+  computeResumeAckNextSeq,
+  initScrollbackCursor,
+  type ScrollbackCursor,
+} from './protocol-state'
+import {
+  MAX_WEBGL_PANES,
+  scheduleAllWebglModelResets,
+  webglModelResetters,
+  webglPoolAcquire,
+  webglPoolRemove,
+  webglPoolSize,
+  webglPoolTouch,
+} from './webgl-pool'
 import {
   FTYPE_TERM_DATA,
   FTYPE_TERM_EVENT,
@@ -30,11 +47,9 @@ import {
   FTYPE_TERM_VIEWPORT,
   MODE_ALT_SCREEN,
   MODE_APP_CURSOR_KEYS,
-  MODE_AUTO_WRAP,
   MODE_BRACKETED_PASTE,
   MODE_CANONICAL_ECHO,
   MODE_CURSOR_VISIBLE,
-  MODE_FOCUS_EVENTS,
   MODE_MOUSE_ANY,
   decodeUtf8Json,
   decodeViewportSnapshot,
@@ -124,7 +139,6 @@ const MAX_WS_INFLIGHT = 16
 const HIDDEN_PAUSE_MS = 2_000
 const PAUSED_BUFFER_MAX_BYTES = 1024 * 1024
 const RESIZE_DEBOUNCE_MS = 120
-const MAX_WEBGL_PANES = 4
 const MAX_PROMPT_MARKS = 500
 const LAZY_SB_CHUNK_SIZE = 250
 const LAZY_SB_MAX_LINES = 2_000
@@ -270,6 +284,7 @@ export interface KoreTerminal {
   toggleCopyMode(): boolean
   exitCopyMode(): void
   triggerCopySelection(): void
+  isBracketedPasteActive(): boolean
   getCursorMetric(): CursorMetric | null
   getMobileHandle(): TerminalMobileHandle
   dispose(): void
@@ -278,24 +293,8 @@ export interface KoreTerminal {
 // Live terminals, so settings changes (font / renderer / mouse / theme / contrast / cursor)
 // broadcast live to every mounted terminal pane, and Quick Look (⌘Y) can read xterm selections.
 const registry = new Set<KoreTerminal>()
-const webglModelResetters = new Set<() => void>()
 let activeFocusedTerminal: KoreTerminal | null = null
 let lastFocusedTerminalWinId: string | null = null
-
-let sharedWebglSyncRaf = 0
-function scheduleAllWebglModelResets(): void {
-  if (sharedWebglSyncRaf) return
-  sharedWebglSyncRaf = requestAnimationFrame(() => {
-    sharedWebglSyncRaf = 0
-    for (const resetModel of webglModelResetters) {
-      try {
-        resetModel()
-      } catch {
-        /* ignore */
-      }
-    }
-  })
-}
 
 let fontsReadyHooked = false
 function ensureFontsReadyHook(): void {
@@ -316,64 +315,6 @@ function ensureFontsReadyHook(): void {
     }
     scheduleAllWebglModelResets()
   })
-}
-
-// WebGL2 LRU Pool (MAX_WEBGL_PANES = 4): prevents Chromium's 16-context limit exhaustion
-// across multi-pane workbenches without ever poisoning global GPU rendering / backdrop-blur.
-interface WebglPoolEntry {
-  key: string
-  isFocused: () => boolean
-  isVisible: () => boolean
-  release: () => void
-  lastUsedAt: number
-}
-
-const webglPool = new Map<string, WebglPoolEntry>()
-let webglPoolTick = 0
-
-function webglPoolTouch(key: string): void {
-  const entry = webglPool.get(key)
-  if (entry) entry.lastUsedAt = ++webglPoolTick
-}
-
-function webglPoolRemove(key: string): void {
-  webglPool.delete(key)
-}
-
-function webglPoolAcquire(entry: WebglPoolEntry): boolean {
-  const existing = webglPool.get(entry.key)
-  if (existing) {
-    existing.lastUsedAt = ++webglPoolTick
-    return true
-  }
-  while (webglPool.size >= MAX_WEBGL_PANES) {
-    let victim: WebglPoolEntry | null = null
-    for (const candidate of webglPool.values()) {
-      if (candidate.key === entry.key) continue
-      if (!victim) {
-        victim = candidate
-        continue
-      }
-      const candScore = (candidate.isVisible() ? 2 : 0) + (candidate.isFocused() ? 4 : 0)
-      const vicScore = (victim.isVisible() ? 2 : 0) + (victim.isFocused() ? 4 : 0)
-      if (
-        candScore < vicScore ||
-        (candScore === vicScore && candidate.lastUsedAt < victim.lastUsedAt)
-      ) {
-        victim = candidate
-      }
-    }
-    if (!victim) return false
-    webglPool.delete(victim.key)
-    try {
-      victim.release()
-    } catch {
-      /* ignore */
-    }
-  }
-  entry.lastUsedAt = ++webglPoolTick
-  webglPool.set(entry.key, entry)
-  return true
 }
 
 function recordLastFocusedTerm(winId: string, ctl: KoreTerminal): void {
@@ -633,10 +574,12 @@ export function createKoreTerminal(
 
   // True lazy scrollback pagination state (`FTYPE_TERM_SCROLLBACK_REQ (0x07)` -> `0x06`)
   let lazySbGen = -1
-  let lazySbNextBefore: number | null = null
-  let lazySbBaseLine = 0
-  let lazySbEpoch: number | undefined = undefined
-  let lazySbFetchedLines = 0
+  let lazySbCursor: ScrollbackCursor = {
+    baseLine: 0,
+    epoch: undefined,
+    nextBefore: null,
+    fetchedLines: 0,
+  }
   let lazySbCommittedPages = 0
   let lazySbPages: string[][] = []
   let lazySbInFlight = false
@@ -1469,8 +1412,7 @@ export function createKoreTerminal(
       lazySbTimer = 0
     }
     lazySbGen = -1
-    lazySbNextBefore = null
-    lazySbFetchedLines = 0
+    lazySbCursor = { baseLine: 0, epoch: undefined, nextBefore: null, fetchedLines: 0 }
     lazySbCommittedPages = 0
     lazySbPages = []
     lazySbInFlight = false
@@ -1529,37 +1471,6 @@ export function createKoreTerminal(
     }
   }
 
-  function buildAtomicViewportRestore(snap: ViewportSnapshot): string {
-    const cols = Math.max(2, snap.size.cols | 0)
-    const rows = Math.max(2, snap.size.rows | 0)
-    const cx = Math.max(0, Math.min(cols - 1, snap.cursor.x | 0))
-    const cy = Math.max(0, Math.min(rows - 1, snap.cursor.y | 0))
-    const inAlt = (snap.mode_bits & MODE_ALT_SCREEN) !== 0
-    const curVis = snap.cursor.visible || (snap.mode_bits & MODE_CURSOR_VISIBLE) !== 0
-    const autoWrap = (snap.mode_bits & MODE_AUTO_WRAP) !== 0 || snap.mode_bits === 0
-    const bracketed = (snap.mode_bits & MODE_BRACKETED_PASTE) !== 0
-    const appCursor = (snap.mode_bits & MODE_APP_CURSOR_KEYS) !== 0
-    const focusEv = (snap.mode_bits & MODE_FOCUS_EVENTS) !== 0
-
-    let vp = ''
-    if (inAlt) {
-      vp += '\x1b[?1049h'
-    }
-    vp += '\x1b[0m\x1b[2J\x1b[H'
-    vp += snap.viewport_ansi || ''
-    vp += '\x1b[0m'
-    if (snap.restore_ansi) {
-      vp += snap.restore_ansi
-    }
-    vp += autoWrap ? '\x1b[?7h' : '\x1b[?7l'
-    if (bracketed) vp += '\x1b[?2004h'
-    if (appCursor) vp += '\x1b[?1h'
-    if (focusEv) vp += '\x1b[?1004h'
-    vp += `\x1b[${cy + 1};${cx + 1}H`
-    vp += curVis ? '\x1b[?25h' : '\x1b[?25l'
-    return vp
-  }
-
   function requestNextScrollbackPage(expectedGen: number) {
     if (disposed || subGen !== expectedGen || lazySbGen !== expectedGen) return
     if (lazySbDone || lazySbInFlight) return
@@ -1567,7 +1478,7 @@ export function createKoreTerminal(
       cancelLazyScrollback()
       return
     }
-    const remaining = LAZY_SB_MAX_LINES - lazySbFetchedLines
+    const remaining = LAZY_SB_MAX_LINES - lazySbCursor.fetchedLines
     if (remaining <= 0) {
       lazySbDone = true
       lazySbLiveChunks = []
@@ -1582,7 +1493,7 @@ export function createKoreTerminal(
     }
     const count = Math.min(LAZY_SB_CHUNK_SIZE, remaining)
     lazySbInFlight = true
-    const sent = kws.requestScrollback(activeSubId, lazySbNextBefore, count, lazySbEpoch)
+    const sent = kws.requestScrollback(activeSubId, lazySbCursor.nextBefore, count, lazySbCursor.epoch)
     if (!sent) {
       cancelLazyScrollback()
     }
@@ -1654,7 +1565,12 @@ export function createKoreTerminal(
     if (disposed || lazySbGen !== subGen || lazySbDone) return
     lazySbInFlight = false
     const expectedGen = subGen
-    if (!chunk || !Array.isArray(chunk.lines) || chunk.lines.length === 0) {
+    const step = advanceScrollbackCursor(lazySbCursor, chunk, LAZY_SB_MAX_LINES)
+    if (step.action === 'discard_epoch_mismatch') {
+      cancelLazyScrollback()
+      return
+    }
+    if (step.action === 'done') {
       if (lazySbPages.length > lazySbCommittedPages) {
         rehydrateLazyScrollback(expectedGen)
       }
@@ -1664,27 +1580,11 @@ export function createKoreTerminal(
       lazySbPages = []
       return
     }
-    if (
-      typeof chunk.epoch === 'number' &&
-      chunk.epoch > 0 &&
-      typeof lazySbEpoch === 'number' &&
-      lazySbEpoch > 0 &&
-      chunk.epoch !== lazySbEpoch
-    ) {
-      // Daemon scrollback epoch rotated mid-pagination: discard stale pages cleanly
-      cancelLazyScrollback()
-      return
-    }
-    if (typeof chunk.base_line === 'number' && chunk.base_line >= 0) {
-      lazySbBaseLine = chunk.base_line
-    }
 
     // Chunks walk backward toward base_line -> unshift to maintain oldest-first ordering
-    lazySbPages.unshift(chunk.lines)
-    lazySbFetchedLines += chunk.lines.length
-    lazySbNextBefore = chunk.start_line
-
-    const hasMore = chunk.start_line > lazySbBaseLine && lazySbFetchedLines < LAZY_SB_MAX_LINES
+    lazySbPages.unshift(chunk!.lines)
+    lazySbCursor = step.nextCursor
+    const hasMore = step.hasMore
 
     // Commit immediately on first page (recent 250 lines available in ~10ms) and on final page
     if (lazySbCommittedPages === 0 || !hasMore) {
@@ -1793,13 +1693,7 @@ export function createKoreTerminal(
       // True lazy scrollback pagination (250-line chunks walking back to base_line, capped at 2,000 lines)
       if (!inAlt && snap.scrollback_lines > 0 && !snap.scrollback_ansi) {
         lazySbGen = myGen
-        lazySbBaseLine = typeof snap.scrollback_base_line === 'number' ? Math.max(0, snap.scrollback_base_line) : 0
-        lazySbEpoch = typeof snap.scrollback_epoch === 'number' && snap.scrollback_epoch > 0 ? snap.scrollback_epoch : undefined
-        lazySbNextBefore =
-          lazySbEpoch !== undefined
-            ? lazySbBaseLine + snap.scrollback_lines
-            : null
-        lazySbFetchedLines = 0
+        lazySbCursor = initScrollbackCursor(snap)
         lazySbCommittedPages = 0
         lazySbPages = []
         lazySbInFlight = false
@@ -1911,12 +1805,17 @@ export function createKoreTerminal(
       predictedEchoCols += predCols
     }
 
-    inputQueue.push({
-      clientSeq: 0,
-      data,
-      inflight: false,
-      sentAt: Date.now(),
-    })
+    // Chunk large pastes into UTF-8-safe 64 KiB slices to cooperate with Rust KeyedInputQueues backpressure
+    const pieces = chunkPastePayload(data)
+    const nowTs = Date.now()
+    for (const piece of pieces) {
+      inputQueue.push({
+        clientSeq: 0,
+        data: piece,
+        inflight: false,
+        sentAt: nowTs,
+      })
+    }
     emitQueued()
     pumpInput()
   }
@@ -2171,13 +2070,7 @@ export function createKoreTerminal(
       case FTYPE_TERM_RESUME_ACK: {
         const info = decodeUtf8Json<TermResumeAck>(frame.payload)
         const ackSeq = Math.max(frame.seq, info?.seq || 0)
-        // Only advance lastSeq immediately when there is no trailing TERM_DATA delta frame
-        // (delta_bytes === 0). When delta_bytes > 0, the immediately following TERM_DATA
-        // frame carries head_seq and advances lastSeq upon delivery.
-        const deltaBytes = typeof info?.delta_bytes === 'number' ? info.delta_bytes : 0
-        if (deltaBytes === 0 && ackSeq > lastSeq) {
-          lastSeq = ackSeq
-        }
+        lastSeq = computeResumeAckNextSeq(lastSeq, ackSeq, info?.delta_bytes)
         pendingGapReset = false
         errRetries = 0
         noteFirstFrame('bytes', frame.payload.byteLength)
@@ -3043,7 +2936,7 @@ export function createKoreTerminal(
       return
     }
     // Don't evict an active/focused pane just to give WebGL2 to an unfocused background tile
-    if (!focused && webglPool.size >= MAX_WEBGL_PANES) return
+    if (!focused && webglPoolSize() >= MAX_WEBGL_PANES) return
     const acquired = webglPoolAcquire({
       key: id,
       isFocused: () => focused,
@@ -3342,7 +3235,7 @@ export function createKoreTerminal(
           }
         }
         flushPausedRenderBuffer()
-        if (wantsWebglForPane() && (focused || webglPool.size < MAX_WEBGL_PANES)) {
+        if (wantsWebglForPane() && (focused || webglPoolSize() < MAX_WEBGL_PANES)) {
           mountWebgl()
         }
         const myGen = subGen
@@ -3462,6 +3355,9 @@ export function createKoreTerminal(
     },
     triggerCopySelection() {
       doCopySelection()
+    },
+    isBracketedPasteActive() {
+      return bracketedPasteActive
     },
     getCursorMetric() {
       return computeCursorMetric(true)

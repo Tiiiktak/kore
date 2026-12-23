@@ -29,7 +29,8 @@ import type { CopyModeState } from '@/lib/term/copy-mode'
 import type { TerminalMobileHandle } from '@/lib/term/mobile-display'
 import { initAudioBridge } from '@/lib/term/audio-bridge'
 import { kws } from '@/lib/term/kws'
-import { kBlockWake, TOKEN } from '@/lib/api'
+import { kBlockProgramResume, kBlockWake, TOKEN, type ProgramResumeRecord } from '@/lib/api'
+import { inspectPasteSafety, type PasteSafetyReport } from '@/lib/term/paste-guard'
 import { withBase } from '@/lib/base'
 import type { SessionState } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -243,8 +244,10 @@ export function TerminalView({
   const [selectedText, setSelectedText] = useState('')
   const [waiting, setWaiting] = useState<WaitingState | null>(null)
   const [dormant, setDormant] = useState<DormantState | null>(null)
+  const [resumeRecord, setResumeRecord] = useState<ProgramResumeRecord | null>(null)
   const [liveWoken, setLiveWoken] = useState(false)
   const [waking, setWaking] = useState(false)
+  const [pendingPaste, setPendingPaste] = useState<{ text: string; report: PasteSafetyReport } | null>(null)
   const [queuedChars, setQueuedChars] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchMatch, setSearchMatch] = useState({ resultIndex: -1, resultCount: 0 })
@@ -653,6 +656,21 @@ export function TerminalView({
       e.preventDefault()
       e.stopPropagation()
       void uploadFiles(imageFiles, true)
+      return
+    }
+    // Safe multi-line / control-sequence paste guard (skip non-terminal inputs like search bar)
+    const target = e.target as Element | null
+    if (target && !target.closest('.xterm') && target.closest('input, textarea, select')) {
+      return
+    }
+    const text = e.clipboardData.getData('text/plain')
+    if (!text) return
+    const report = inspectPasteSafety(text)
+    const inBracketed = engineRef.current?.isBracketedPasteActive() ?? false
+    if (report.hasDangerousControl || (report.hasNewline && !inBracketed)) {
+      e.preventDefault()
+      e.stopPropagation()
+      setPendingPaste({ text, report })
     }
   }
 
@@ -683,16 +701,39 @@ export function TerminalView({
   }
 
   const isDormant = Boolean(dormant?.active || (sessionState === 'dormant' && !liveWoken))
+
+  // Fetch verified OSC 7577 program-resume metadata from Rust daemon when session is dormant
+  useEffect(() => {
+    if (!isDormant) {
+      setResumeRecord(null)
+      return
+    }
+    let alive = true
+    void kBlockProgramResume(nodeIp, name)
+      .then((res) => {
+        if (!alive || !res.ok || !Array.isArray(res.records)) return
+        const trusted = res.records.find((r) => r.trusted) || res.records[0] || null
+        setResumeRecord(trusted)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [isDormant, nodeIp, name])
+
   const wakingNow = waking || Boolean(dormant?.waking)
   const dormantProviderRaw = String(dormant?.provider || provider || '').trim().toLowerCase()
   const dormantIsShell = !dormantProviderRaw || dormantProviderRaw === 'shell'
   const dormantCwd = (dormant?.cwd || cwd || '').trim()
   const dormantProviderLabel = DORMANT_PROVIDER_LABELS[dormantProviderRaw] || dormantProviderRaw
-  const dormantHint = dormantIsShell
-    ? `Shell${dormantCwd ? ` · ${dormantCwd}` : ''}`
-    : dormant?.boundSessionId || boundSessionId
-      ? `${dormantProviderLabel} · 可恢复对话`
-      : `${dormantProviderLabel} · 可恢复会话`
+  const dormantHint =
+    resumeRecord?.trusted && resumeRecord.command?.length
+      ? `${resumeRecord.app || dormantProviderLabel} · OSC 7577 已验证恢复 (${resumeRecord.command.slice(0, 3).join(' ')})`
+      : dormantIsShell
+        ? `Shell${dormantCwd ? ` · ${dormantCwd}` : ''}`
+        : dormant?.boundSessionId || boundSessionId
+          ? `${dormantProviderLabel} · 可恢复对话`
+          : `${dormantProviderLabel} · 可恢复会话`
 
   return (
     <div
@@ -1009,6 +1050,63 @@ export function TerminalView({
               <Copy className="size-3.5" />
               <span>复制选区</span>
             </button>
+          </div>
+        )}
+
+        {/* Safe multi-line / control-byte paste confirmation (aligned with Rex/Ghostty) */}
+        {pendingPaste && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-[8] flex justify-center px-3">
+            <div
+              role="dialog"
+              aria-label="确认粘贴多行或控制字符内容"
+              className="border-border/80 bg-popover/95 text-popover-foreground pointer-events-auto flex w-full max-w-[460px] flex-col gap-2 rounded-xl border p-3 text-xs shadow-2xl backdrop-blur-md"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium text-[var(--warn)]">
+                  <ShieldAlert className="size-3.5 shrink-0" />
+                  <span>
+                    确认粘贴 {pendingPaste.report.lineCount} 行内容（{pendingPaste.report.byteLength} 字节）？
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPendingPaste(null)}
+                  className="text-muted-foreground hover:text-foreground rounded p-0.5"
+                  aria-label="取消粘贴"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+              <pre className="bg-background/80 border-border/60 max-h-28 overflow-auto rounded-lg border px-2.5 py-1.5 font-mono text-[11px] leading-snug whitespace-pre-wrap text-foreground/90">
+                {pendingPaste.report.preview}
+              </pre>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingPaste(null)
+                    engineRef.current?.focus(true)
+                  }}
+                  className="border-border text-muted-foreground hover:text-foreground rounded-md border px-2.5 py-1 text-[11.5px]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const text = pendingPaste.text
+                    setPendingPaste(null)
+                    const inBracketed = engineRef.current?.isBracketedPasteActive() ?? false
+                    const payload = inBracketed ? `\x1b[200~${text}\x1b[201~` : text.replace(/\r?\n/g, '\r')
+                    engineRef.current?.insertText(payload)
+                    engineRef.current?.focus(true)
+                  }}
+                  className="bg-[var(--claude)] rounded-md px-2.5 py-1 text-[11.5px] font-medium text-white hover:opacity-90"
+                >
+                  确认粘贴
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

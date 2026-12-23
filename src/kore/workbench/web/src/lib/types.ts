@@ -51,6 +51,26 @@ export interface Session {
   // immortal dormant session metadata
   dormant?: boolean
   resume_capable?: boolean
+  // OSC 7501 structured program status from kore-pty / libghostty-vt
+  program_status?: ProgramStatusSnapshot | null
+}
+
+export interface ProgramStatusRecord {
+  id: string
+  state?: 'working' | 'blocked' | 'done' | 'error' | 'idle' | string
+  kind?: 'permission' | 'question' | 'auth' | string
+  progress?: number | null
+  app?: string
+  title?: string
+  msg?: string
+  updated_at?: number
+  priority?: number
+}
+
+export interface ProgramStatusSnapshot {
+  activity?: 'working' | 'blocked' | 'done' | 'error' | 'idle' | string
+  focused_record_id?: string
+  records?: ProgramStatusRecord[]
 }
 
 export interface NodeInfo {

@@ -12,7 +12,6 @@ import {
   type QuickLookTarget,
 } from '@/components/shell/PathBrowserDialog'
 import { QuickTerminalOverlay } from '@/components/shell/QuickTerminalOverlay'
-import { UiPromptModal } from '@/components/shell/UiPromptModal'
 import { WhichKeyHud } from '@/components/shell/WhichKeyHud'
 import { TabGroupStage } from '@/components/pane/TabGroupStage'
 import { Overview, type OpenPayload } from '@/components/overview/Overview'
@@ -31,22 +30,7 @@ import { TokenGateOverlay } from '@/components/TokenGateOverlay'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useVisualViewport } from '@/hooks/useVisualViewport'
 import { activityStore, useActivityRosterObserver, type BusyCloseItem } from '@/lib/activity'
-import {
-  kUndoCloseRestore,
-  kUndoCloseSoftClose,
-  safeHttpUrl,
-  type LayoutSyncPayload,
-} from '@/lib/api'
-import {
-  findGroupInState,
-  parseEntityOrSessionRef,
-  registerClientActionOverride,
-  registerClientActionRosterProvider,
-  resolveActiveGroupTarget,
-  resolveSessionFromRoster,
-  resolveWorkspaceTarget,
-  wireKwsClientActions,
-} from '@/lib/client-actions'
+import { safeHttpUrl, type LayoutSyncPayload } from '@/lib/api'
 import {
   formatChordForDisplay,
   formatCommandShortcut,
@@ -71,7 +55,6 @@ import {
   type OpenUrlNotice,
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
-import { kws } from '@/lib/term/kws'
 import { undoableForSecsGet, useAutoTitleMode } from '@/lib/term/settings'
 import { sendToFocusedTerminal } from '@/lib/term/terminal'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
@@ -537,18 +520,6 @@ function Shell() {
         if (seen.has(key)) continue
         seen.add(key)
         paneStore.markUndoProtected(tab.node_ip, tab.name, graceSecs)
-        const sentWs = kws.sendControl({
-          t: 'undo_close',
-          action: 'close',
-          node_ip: tab.node_ip,
-          name: tab.name,
-          undoable_for_secs: graceSecs,
-        })
-        if (!sentWs) {
-          void kUndoCloseSoftClose(tab.node_ip, tab.name, graceSecs)
-            .then(() => clientRuntime.refreshUndoable())
-            .catch(() => {})
-        }
       }
     },
     [],
@@ -651,295 +622,6 @@ function Shell() {
     [executeCloseWorkspace],
   )
 
-  // Register browser UI hooks into the unified WS v3 ClientActionRegistry on mount
-  // (for `kore -C CLIENT do ...`) and cleanly unregister on unmount.
-  useEffect(() => {
-    wireKwsClientActions()
-
-    const parseBool = (v: unknown): boolean | undefined => {
-      if (typeof v === 'boolean') return v
-      if (typeof v === 'string') {
-        const low = v.trim().toLowerCase()
-        if (low === 'true' || low === '1' || low === 'on' || low === 'yes') return true
-        if (low === 'false' || low === '0' || low === 'off' || low === 'no') return false
-      }
-      return undefined
-    }
-
-    const unsubs: Array<() => void> = [
-      registerClientActionRosterProvider(() => rosterRef.current),
-
-      registerClientActionOverride('chrome.toggle_sidebar', (args) => {
-        const s = paneStore.get()
-        const explicit = parseBool(args.open)
-        setPeekChrome(false)
-        setHoverChromeOpen(false)
-        if (explicit !== undefined) {
-          if (explicit && s.mainMode === 'overview') paneStore.setMainMode('workbench')
-          paneStore.setLeftOpen(explicit)
-        } else if (s.mainMode === 'overview') {
-          paneStore.setMainMode('workbench')
-          paneStore.setLeftOpen(true)
-        } else {
-          paneStore.toggleLeft()
-        }
-        const next = paneStore.get()
-        return { ok: true, result: { left_open: next.leftOpen, main_mode: next.mainMode } }
-      }),
-
-      registerClientActionOverride('activity.toggle', (args) => {
-        const rawFilter = typeof args.filter === 'string' ? args.filter.trim().toLowerCase() : ''
-        const filter =
-          rawFilter === 'blocked' || rawFilter === 'done' || rawFilter === 'all'
-            ? rawFilter
-            : undefined
-        if (filter) setActivityFilter(filter)
-        const explicit = parseBool(args.open)
-        const nextOpen = explicit !== undefined ? explicit : filter ? true : !activityOpenRef.current
-        activityOpenRef.current = nextOpen
-        setActivityOpen(nextOpen)
-        return { ok: true, result: { open: nextOpen, filter: filter || null } }
-      }),
-
-      registerClientActionOverride('palette.open', (args) => {
-        const mode = typeof args.mode === 'string' && args.mode.trim().toLowerCase() === 'go' ? 'go' : 'all'
-        if (mode === 'go') openGoToAnything()
-        else openCommandPalette('all')
-        return { ok: true, result: { mode } }
-      }),
-
-      registerClientActionOverride('quick_terminal.toggle', (args) => {
-        const nodeIp =
-          (typeof args.node_ip === 'string' && args.node_ip.trim()) ||
-          (typeof args.nodeIp === 'string' && args.nodeIp.trim()) ||
-          undefined
-        if (nodeIp) setQuickTermNodeIp(nodeIp)
-        const explicit = parseBool(args.open)
-        const nextOpen = explicit !== undefined ? explicit : !quickTermOpenRef.current
-        quickTermOpenRef.current = nextOpen
-        setQuickTermOpen(nextOpen)
-        return { ok: true, result: { open: nextOpen, node_ip: nodeIp || null } }
-      }),
-
-      registerClientActionOverride('session.select', (args, meta) => {
-        const curRoster = rosterRef.current
-        const prefix = curRoster?.prefix || 'kore-'
-        const labels = curRoster?.labels || emptyLabels
-        const nodes = buildNodes(curRoster?.nodes || [])
-
-        const reqSessionId =
-          (typeof args.session_id === 'string' && args.session_id.trim()) ||
-          (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
-          ''
-        const reqSessionKey =
-          (typeof args.session_key === 'string' && args.session_key.trim()) ||
-          (typeof args.sessionKey === 'string' && args.sessionKey.trim()) ||
-          meta.session_key ||
-          ''
-        const reqSession = typeof args.session === 'string' ? args.session.trim() : ''
-        const reqBlockId =
-          (typeof args.block_id === 'string' && args.block_id.trim()) ||
-          (typeof args.blockId === 'string' && args.blockId.trim()) ||
-          meta.block_id ||
-          ''
-        const reqName = typeof args.name === 'string' ? args.name.trim() : ''
-        const reqNodeIp =
-          (typeof args.node_ip === 'string' && args.node_ip.trim()) ||
-          (typeof args.nodeIp === 'string' && args.nodeIp.trim()) ||
-          ''
-
-        const live = resolveSessionFromRoster(
-          {
-            sessionId: reqSessionId || undefined,
-            sessionKey: reqSessionKey || undefined,
-            session: reqSession || undefined,
-            blockId: reqBlockId || undefined,
-            name: reqName || undefined,
-            nodeIp: reqNodeIp || undefined,
-          },
-          curRoster,
-        )
-
-        if (live) {
-          const sk = `${live.node_ip}/${live.name}`
-          activityStore.markRead(sk)
-          paneStore.setMainMode('workbench')
-          paneStore.openSession({
-            node_ip: live.node_ip,
-            name: live.name,
-            writable: live.writable,
-            label: labels.sessions?.[sk]?.name || sessName(live, labels, prefix),
-            node: nodeNameOf(live.node_ip, nodes, labels),
-            provider: effectiveSessionProvider(live),
-            runtime: live.runtime,
-            cwd: live.live_cwd || live.cwd,
-          })
-          const next = paneStore.get()
-          return {
-            ok: true,
-            result: {
-              session_key: sk,
-              active_workspace_id: next.activeWorkspaceId,
-              focused_group_id: next.focusedGroupId,
-            },
-          }
-        }
-
-        const s = paneStore.get()
-        const hit = findGroupInState(s, {
-          sessionId: reqSessionId || undefined,
-          sessionKey: reqSessionKey || undefined,
-          session: reqSession || undefined,
-          blockId: reqBlockId || undefined,
-          name: reqName || undefined,
-          nodeIp: reqNodeIp || undefined,
-          allowCrossWorkspace: true,
-        })
-        if (hit) {
-          paneStore.setMainMode('workbench')
-          if (hit.workspaceId !== s.activeWorkspaceId) paneStore.activateWorkspace(hit.workspaceId)
-          paneStore.focusGroup(hit.groupId)
-          const next = paneStore.get()
-          const focusedGroup = next.groups[next.focusedGroupId]
-          const activeTab = focusedGroup?.activeTabId ? next.tabs[focusedGroup.activeTabId] : null
-          const sk =
-            activeTab && activeTab.kind === 'terminal'
-              ? `${activeTab.node_ip}/${activeTab.name}`
-              : reqSessionKey || undefined
-          if (sk) activityStore.markRead(sk)
-          return {
-            ok: true,
-            result: {
-              ...(sk ? { session_key: sk } : {}),
-              active_workspace_id: next.activeWorkspaceId,
-              focused_group_id: next.focusedGroupId,
-            },
-          }
-        }
-
-        for (const rawRef of [reqSessionKey, reqSessionId, reqSession, reqBlockId]) {
-          const parsed = parseEntityOrSessionRef(rawRef, prefix)
-          if (parsed) {
-            jumpToSessionKey(parsed.sessionKey)
-            const next = paneStore.get()
-            return {
-              ok: true,
-              result: {
-                session_key: parsed.sessionKey,
-                active_workspace_id: next.activeWorkspaceId,
-                focused_group_id: next.focusedGroupId,
-              },
-            }
-          }
-        }
-
-        const fallbackName =
-          reqName ||
-          (reqSession && !reqSession.includes('/') && !reqSession.includes(':') ? reqSession : '') ||
-          (reqSessionId && !reqSessionId.includes('/') && !reqSessionId.includes(':')
-            ? reqSessionId
-            : '')
-        if (reqNodeIp && fallbackName) {
-          const sk = `${reqNodeIp}/${fallbackName}`
-          jumpToSessionKey(sk)
-          const next = paneStore.get()
-          return {
-            ok: true,
-            result: {
-              session_key: sk,
-              active_workspace_id: next.activeWorkspaceId,
-              focused_group_id: next.focusedGroupId,
-            },
-          }
-        }
-
-        return {
-          ok: false,
-          error:
-            'Session not found (pass session_id, session_key, session, block_id, or name)',
-        }
-      }),
-
-      registerClientActionOverride('pane.close', (args, meta) => {
-        const s = paneStore.get()
-        const gid = resolveActiveGroupTarget(args, meta, true)
-        if (!gid || !s.groups[gid]) return { ok: false, error: 'Target pane not found' }
-        if (parseBool(args.guard) === true && parseBool(args.force) !== true) {
-          const outcome = requestCloseGroupWithGuard(gid)
-          const next = paneStore.get()
-          if (outcome === 'pending_confirmation') {
-            return {
-              ok: true,
-              result: {
-                pending_confirmation: true,
-                group_id: gid,
-                active_workspace_id: next.activeWorkspaceId,
-                focused_group_id: next.focusedGroupId,
-              },
-            }
-          }
-        } else {
-          executeCloseGroup(gid)
-        }
-        const next = paneStore.get()
-        return {
-          ok: true,
-          result: {
-            closed_group_id: gid,
-            active_workspace_id: next.activeWorkspaceId,
-            focused_group_id: next.focusedGroupId,
-          },
-        }
-      }),
-
-      registerClientActionOverride('window.close', (args) => {
-        const s = paneStore.get()
-        const ws = resolveWorkspaceTarget(s, args)
-        if (!ws) return { ok: false, error: 'workspace not found' }
-        if (parseBool(args.guard) === true && parseBool(args.force) !== true) {
-          const outcome = requestCloseWorkspaceWithGuard(ws.id)
-          const next = paneStore.get()
-          if (outcome === 'pending_confirmation') {
-            return {
-              ok: true,
-              result: {
-                pending_confirmation: true,
-                workspace_id: ws.id,
-                active_workspace_id: next.activeWorkspaceId,
-                focused_group_id: next.focusedGroupId,
-              },
-            }
-          }
-        } else {
-          executeCloseWorkspace(ws.id)
-        }
-        const next = paneStore.get()
-        return {
-          ok: true,
-          result: {
-            closed_workspace_id: ws.id,
-            active_workspace_id: next.activeWorkspaceId,
-            focused_group_id: next.focusedGroupId,
-          },
-        }
-      }),
-    ]
-
-    if (kws.connected()) {
-      kws.announceClientCaps()
-    }
-
-    return () => {
-      for (const fn of unsubs) fn()
-    }
-  }, [
-    executeCloseGroup,
-    executeCloseWorkspace,
-    jumpToSessionKey,
-    requestCloseGroupWithGuard,
-    requestCloseWorkspaceWithGuard,
-  ])
-
   const executeCloseFloating = useCallback(
     (floatingId: string) => {
       const s = paneStore.get()
@@ -988,14 +670,6 @@ function Shell() {
         return
       }
       try {
-        const sentWs = kws.sendControl({
-          t: 'undo_close',
-          action: 'restore',
-          undo_id: target.undo_id,
-        })
-        if (!sentWs) {
-          await kUndoCloseRestore(target.undo_id)
-        }
         paneStore.clearUndoProtected(target.node_ip, target.name)
         toast.success('已恢复关闭的活进程会话', {
           description: target.label || target.name,
@@ -1012,7 +686,6 @@ function Shell() {
         setTimeout(() => restoreActiveTerminalFocus(), 100)
         setTimeout(() => {
           refresh()
-          void clientRuntime.refreshUndoable()
         }, 400)
       } catch (e) {
         toast.error('恢复失败', { description: (e as Error).message })
@@ -1580,7 +1253,6 @@ function Shell() {
       />
       <QuickLookModal target={quickLookTarget} onClose={() => setQuickLookTarget(null)} />
       <WhichKeyHud />
-      <UiPromptModal />
       <HostManagerModal
         open={hostManagerOpen}
         onOpenChange={setHostManagerOpen}

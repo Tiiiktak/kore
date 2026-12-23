@@ -11,7 +11,7 @@ use anyhow::Result;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -1655,8 +1655,84 @@ struct WsQuery {
     token: Option<String>,
 }
 
-async fn index_handler() -> impl IntoResponse {
-    Html(EMBEDDED_WORKBENCH_HTML)
+struct CachedWorkbenchHtml {
+    etag: String,
+    gzip: axum::body::Bytes,
+}
+
+static WORKBENCH_HTML_CACHE: std::sync::OnceLock<CachedWorkbenchHtml> = std::sync::OnceLock::new();
+
+fn workbench_html_cache() -> &'static CachedWorkbenchHtml {
+    WORKBENCH_HTML_CACHE.get_or_init(|| {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let raw = EMBEDDED_WORKBENCH_HTML.as_bytes();
+        let crc = crc32fast::hash(raw);
+        let etag = format!("\"{:08x}-{:x}\"", crc, raw.len());
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::default());
+        let _ = enc.write_all(raw);
+        let gzip = axum::body::Bytes::from(enc.finish().unwrap_or_default());
+        CachedWorkbenchHtml { etag, gzip }
+    })
+}
+
+async fn index_handler(headers: HeaderMap) -> Response {
+    let cache = workbench_html_cache();
+    if let Some(inm) = headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if inm.split(',').any(|tag| {
+            let t = tag.trim();
+            let stripped = t.strip_prefix("W/").unwrap_or(t);
+            stripped == cache.etag || t == "*"
+        }) {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (axum::http::header::ETAG, cache.etag.as_str()),
+                    (axum::http::header::CACHE_CONTROL, "no-cache"),
+                    (axum::http::header::VARY, "Accept-Encoding"),
+                ],
+            )
+                .into_response();
+        }
+    }
+    let wants_gzip = headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| {
+            enc.split(',').any(|p| {
+                let p = p.trim();
+                p.starts_with("gzip") && !p.contains("q=0")
+            })
+        });
+    if wants_gzip && !cache.gzip.is_empty() {
+        return (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (axum::http::header::CONTENT_ENCODING, "gzip"),
+                (axum::http::header::ETAG, cache.etag.as_str()),
+                (axum::http::header::CACHE_CONTROL, "no-cache"),
+                (axum::http::header::VARY, "Accept-Encoding"),
+            ],
+            cache.gzip.clone(),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::ETAG, cache.etag.as_str()),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::VARY, "Accept-Encoding"),
+        ],
+        EMBEDDED_WORKBENCH_HTML,
+    )
+        .into_response()
 }
 
 async fn pwa_manifest_handler() -> impl IntoResponse {
@@ -1916,5 +1992,43 @@ mod tests {
             after_partial_cluster.leaf_ids(),
             vec!["local-1".to_string(), "remote-b".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn index_handler_supports_gzip_and_etag_304() {
+        use axum::http::HeaderValue;
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        // 1. Request with Accept-Encoding: gzip returns compressed HTML + ETag
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+        let resp = index_handler(h).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(axum::http::header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let etag = resp
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("etag header present")
+            .to_string();
+        let gz_bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap();
+        let mut decoded = String::new();
+        GzDecoder::new(&gz_bytes[..]).read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, EMBEDDED_WORKBENCH_HTML);
+
+        // 2. Conditional request with matching If-None-Match returns 304 Not Modified
+        let mut h2 = HeaderMap::new();
+        h2.insert(axum::http::header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let resp2 = index_handler(h2).await;
+        assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+
+        // 3. Request without Accept-Encoding returns raw uncompressed HTML
+        let resp3 = index_handler(HeaderMap::new()).await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+        assert!(resp3.headers().get(axum::http::header::CONTENT_ENCODING).is_none());
     }
 }

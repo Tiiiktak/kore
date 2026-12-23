@@ -318,10 +318,19 @@ function parseViewportSnapshotJson(jsonBytes: Uint8Array): ViewportSnapshot | nu
       mode_bits: typeof raw.mode_bits === 'number' ? raw.mode_bits >>> 0 : MODE_CURSOR_VISIBLE,
       seq: typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : 0,
       scrollback_lines: Math.max(0, Number(raw.scrollback_lines ?? 0) | 0),
+      scrollback_base_line:
+        typeof raw.scrollback_base_line === 'number' && Number.isFinite(raw.scrollback_base_line)
+          ? Math.max(0, Math.floor(raw.scrollback_base_line))
+          : undefined,
+      scrollback_epoch:
+        typeof raw.scrollback_epoch === 'number' && Number.isFinite(raw.scrollback_epoch)
+          ? Math.max(0, Math.floor(raw.scrollback_epoch))
+          : undefined,
       title: typeof raw.title === 'string' ? raw.title : '',
       cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
       viewport_ansi: typeof raw.viewport_ansi === 'string' ? raw.viewport_ansi : '',
       scrollback_ansi: typeof raw.scrollback_ansi === 'string' ? raw.scrollback_ansi : '',
+      restore_ansi: typeof raw.restore_ansi === 'string' ? raw.restore_ansi : undefined,
     }
   } catch {
     return null
@@ -393,10 +402,12 @@ export function packScrollbackReq(
   subId: number,
   beforeLine: number | null,
   count = 250,
+  epoch?: number,
 ): Uint8Array<ArrayBuffer> {
   const req: ScrollbackRequest = {
     before_line: beforeLine,
     count: Math.max(1, Math.min(2000, Math.floor(count))),
+    ...(typeof epoch === 'number' && epoch > 0 ? { epoch } : {}),
   }
   return packFrame(FTYPE_TERM_SCROLLBACK_REQ, subId, 0, encodeJsonPayload(req))
 }

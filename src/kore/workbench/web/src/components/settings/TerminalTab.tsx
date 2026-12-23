@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { ChevronRight, RotateCcw } from 'lucide-react'
+import { RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { Segmented } from '@/components/Segmented'
 import { SettingRow, SettingSection } from '@/components/settings/SettingRow'
@@ -7,7 +7,6 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { activityStore, useActivityStore } from '@/lib/activity'
-import { kAudioGet, kAudioSet } from '@/lib/api'
 import { formatChordForDisplay, keybindingsStore, useKeybindings } from '@/lib/keybindings'
 import { buildNodes, emptyLabels, nodeName, nodeOrder } from '@/lib/kore'
 import { useRosterCtx } from '@/lib/roster-context'
@@ -106,7 +105,7 @@ const MOBILE_DISPLAY_DESC: Record<MobileDisplayMode, string> = {
   fit: '按手机屏宽重排终端列数（软键盘弹起时普通屏幕冻结行高）。',
 }
 
-export function TerminalTab({ open = true }: { open?: boolean }) {
+export function TerminalTab({ open: _open = true }: { open?: boolean }) {
   const { roster } = useRosterCtx()
   const act = useActivityStore()
   const kb = useKeybindings()
@@ -157,10 +156,6 @@ export function TerminalTab({ open = true }: { open?: boolean }) {
   const [predictiveEcho, setPredictiveEchoState] = useState(predictiveEchoGet)
   const [undoSecs, setUndoSecsState] = useState(undoableForSecsGet)
 
-  // Experimental remote audio
-  const [remoteAudioOn, setRemoteAudioOn] = useState(false)
-  const [expOpen, setExpOpen] = useState(false)
-
   useEffect(() => {
     const sync = () => {
       setDefaultNodeIpState(defaultNodeIpGet())
@@ -187,19 +182,6 @@ export function TerminalTab({ open = true }: { open?: boolean }) {
     }
     return subscribeTermSettings(sync)
   }, [])
-
-  useEffect(() => {
-    if (!open) return
-    let alive = true
-    void kAudioGet()
-      .then((res) => {
-        if (alive) setRemoteAudioOn(Boolean(res?.enabled))
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-    }
-  }, [open])
 
   const labels = roster?.labels || emptyLabels
   const nodeOptions = useMemo(() => {
@@ -778,56 +760,6 @@ export function TerminalTab({ open = true }: { open?: boolean }) {
           />
         </SettingRow>
       </SettingSection>
-
-      {/* Collapsible Experimental: Remote Audio PCM */}
-      <div className="rounded-2xl border border-border/55 bg-foreground/[0.015] dark:border-white/[0.07] dark:bg-white/[0.02]">
-        <button
-          type="button"
-          aria-expanded={expOpen}
-          onClick={() => setExpOpen((v) => !v)}
-          className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-2xl"
-        >
-          <span className="flex items-center gap-2">
-            <span>实验性：远端语音块 (AUDIO_PCM)</span>
-            {remoteAudioOn && (
-              <span className="rounded-full bg-[var(--claude)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--claude)]">
-                已开启
-              </span>
-            )}
-          </span>
-          <ChevronRight
-            className={cn('size-3.5 transition-transform duration-150', expOpen && 'rotate-90')}
-          />
-        </button>
-        {expOpen && (
-          <div className="border-t border-border/50 px-3.5 py-3 dark:border-white/[0.06]">
-            <SettingRow
-              label="启用 16kHz PCM 远端语音通道"
-              desc={
-                <>
-                  开启{' '}
-                  <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    /api/v2/audio
-                  </code>{' '}
-                  通道，用于移动端 Push-to-Talk 语音编程。
-                </>
-              }
-            >
-              <Switch
-                ariaLabel="实验性远端语音块"
-                checked={remoteAudioOn}
-                onCheckedChange={(v) => {
-                  setRemoteAudioOn(v)
-                  void kAudioSet(v).catch(() => {
-                    setRemoteAudioOn(!v)
-                    toast.error('当前服务端暂不支持远端音频通道')
-                  })
-                }}
-              />
-            </SettingRow>
-          </div>
-        )}
-      </div>
     </div>
   )
 }

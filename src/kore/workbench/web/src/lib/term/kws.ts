@@ -23,6 +23,7 @@ import {
   type DecodedBinaryFrame,
   type TermResizeFrame,
 } from './binary-wire'
+import { buildControlHelloFrame } from './protocol-state'
 import { isMobileTerminalEnv } from './mobile-display'
 import { setTelemetryClientId, trackTelemetry } from '@/lib/telemetry'
 
@@ -730,24 +731,15 @@ function makeKws() {
       })
 
       // Mandatory v2.1 ControlHello MUST be the very first frame (strict deny_unknown_fields).
-      const helloFrame: Record<string, unknown> = {
-        t: 'hello',
-        api_revision: 1,
-        api_min_revision: 1,
-        client: {
-          kind: 'app',
-          platform: 'web',
-          name: 'kore-web',
+      rawsend(
+        buildControlHelloFrame({
+          instanceId,
           version: '0.8.2',
           label: 'Kore Web',
-          instance_id: instanceId,
-        },
-      }
-      if (reconnectToken) {
-        helloFrame.reconnect_token = reconnectToken
-        if (lastEventSeq > 0) helloFrame.last_seq = lastEventSeq
-      }
-      rawsend(helloFrame)
+          reconnectToken: reconnectToken || undefined,
+          lastEventSeq,
+        }),
+      )
     }
 
     sock.onmessage = (ev) => {

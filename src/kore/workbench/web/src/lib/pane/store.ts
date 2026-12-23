@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { kBlockKill, kHostPause, kLayoutSave, type LayoutSyncPayload } from '@/lib/api'
+import { kBlockKill, type LayoutSyncPayload } from '@/lib/api'
 import type { ServerLayoutTree, ServerSplitNode } from '@/lib/contracts.generated'
 import { keybindingsStore } from '@/lib/keybindings'
 import {
@@ -89,7 +89,6 @@ let suppressHistoryPush = false
 let layoutRevision = 0
 let serverLayoutTreeRevision = 0
 let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null
-let applyingRemoteLayout = false
 
 // Debounced localStorage persistence for high-frequency drag/resize (zero 20x sync writes during drags)
 const PERSIST_DEBOUNCE_MS = 250
@@ -697,48 +696,8 @@ function restoreState(): PaneState {
 
 let state: PaneState = restoreState()
 
-function buildLayoutSyncPayload(s: PaneState): LayoutSyncPayload {
-  return {
-    workspaces: s.workspaces as unknown as Record<string, unknown>,
-    workspaceOrder: s.workspaceOrder,
-    activeWorkspaceId: s.activeWorkspaceId,
-    dockPosition: s.dockPosition,
-    chromeVisibility: s.chromeVisibility,
-    paneHeaderVisibility: s.paneHeaderVisibility,
-    density: s.density,
-    fillProgramColors: s.fillProgramColors,
-    fillIncludeHeader: s.fillIncludeHeader,
-    themeId: themeIdGet(),
-    keybindings: keybindingsStore.getSyncedOverrides(),
-    pausedHosts: s.pausedHosts,
-  }
-}
-
 function scheduleServerLayoutSync(): void {
-  if (applyingRemoteLayout) return
-  if (layoutSyncTimer) clearTimeout(layoutSyncTimer)
-  layoutSyncTimer = setTimeout(() => {
-    layoutSyncTimer = null
-    const payload = buildLayoutSyncPayload(state)
-    const clientId = kws.clientId()
-    const sentWs = kws.sendControl({
-      t: 'layout_sync',
-      revision: layoutRevision,
-      profile: 'default',
-      payload,
-      ...(clientId ? { client_id: clientId } : {}),
-    })
-    if (sentWs) return
-    void kLayoutSave(payload, layoutRevision, 'default', clientId || undefined)
-      .then((res) => {
-        if (res && typeof res.revision === 'number') {
-          layoutRevision = Math.max(layoutRevision, res.revision)
-        }
-      })
-      .catch(() => {
-        // Keep localStorage-backed if server /api/v2/layout is unavailable
-      })
-  }, 900)
+  // Layout preferences persist locally in localStorage (writeStateNow); no server /api/v2/layout push.
 }
 
 function writeStateNow(): void {
@@ -2447,9 +2406,6 @@ export const paneStore = {
       ? state.pausedHosts.filter((ip) => ip !== nodeIp)
       : [...state.pausedHosts, nodeIp]
     commit({ ...state, pausedHosts: next }, { skipSyncActive: true })
-    void kHostPause(nodeIp, nextPaused ? 'suspend' : 'resume').catch(() => {
-      /* server /api/v2/host/pause unavailable */
-    })
     return nextPaused
   },
 
@@ -2931,7 +2887,6 @@ export const paneStore = {
       layoutSyncTimer = null
     }
     layoutRevision = Math.max(layoutRevision, revision)
-    applyingRemoteLayout = true
     try {
       const now = Date.now()
       const isRemotePush = Boolean(originClientId && (!myId || originClientId !== myId))
@@ -3056,8 +3011,8 @@ export const paneStore = {
       if (Object.keys(nextPatch).length > 0) {
         commit({ ...state, ...nextPatch }, { skipSyncActive: true, skipServerSync: true })
       }
-    } finally {
-      applyingRemoteLayout = false
+    } catch {
+      /* ignore malformed remote layout payload */
     }
   },
 

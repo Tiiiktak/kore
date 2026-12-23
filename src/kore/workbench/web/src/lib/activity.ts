@@ -20,6 +20,8 @@ import { useRosterCtx } from '@/lib/roster-context'
 import { effectiveState } from '@/lib/seen'
 import { initAudioBridge } from '@/lib/term/audio-bridge'
 import { soundVolumeGet } from '@/lib/term/settings'
+import { extractProgramStatusRecords } from '@/lib/program-status'
+export { extractProgramStatusRecords }
 import type { Labels, Session } from '@/lib/types'
 import type { NodeView } from '@/lib/kore'
 
@@ -568,6 +570,7 @@ export function useActivityStore(): ActivitySnapshot {
  * Unified roster edge-detection observer (mounted once in AppShell).
  * Watches roster polls for `waiting` / `done` / `error` transitions and routes alerts
  * strictly through `activityStore.notifyRosterEdge` (the single 4x4 notification matrix).
+ * Also ingests real-time OSC 7501 `program_status` records from Rust `kore-daemon`.
  * First roster snapshot only seeds `known` so page reloads never blast stale alerts.
  */
 export function useActivityRosterObserver(getVisibleKeys: () => Set<string>): void {
@@ -582,6 +585,10 @@ export function useActivityRosterObserver(getVisibleKeys: () => Set<string>): vo
   useEffect(() => {
     if (!roster || roster.ok === false) return
     const sessions = roster.sessions || []
+    const oscRecords = extractProgramStatusRecords(sessions)
+    if (oscRecords.length > 0) {
+      activityStore.ingestBulk(oscRecords, seeded.current)
+    }
     const labels: Labels = roster.labels || emptyLabels
     const prefix = roster.prefix || 'kore-'
     const nodes: Record<string, NodeView> = buildNodes(roster.nodes || [])

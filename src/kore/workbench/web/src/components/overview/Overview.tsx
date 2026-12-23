@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   ChevronDown,
   ChevronRight,
-  CircleFadingArrowUp,
   Ellipsis,
   Folder,
   LayoutGrid,
@@ -10,7 +9,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCw,
   Search,
   Server,
   Star,
@@ -19,8 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { toast } from 'sonner'
-import { kNode, type NodeMetrics } from '@/lib/api'
+import type { NodeMetrics } from '@/lib/api'
 import { useQuickTerminal } from '@/hooks/useQuickTerminal'
 import { useSysinfo } from '@/hooks/useSysinfo'
 import { useIsMobile } from '@/hooks/useIsMobile'
@@ -1338,7 +1335,6 @@ function GroupHeader({
   name,
   host,
   ip,
-  agentStarted,
   sys,
   board,
   count,
@@ -1373,140 +1369,7 @@ function GroupHeader({
       <SysStrip sys={sys} />
       {!self && <VersionChip ver={sys?.kore_version} board={board} />}
       <span className="ml-auto shrink-0 tabular-nums">{count} 个</span>
-      <NodeActions self={self} ip={ip} agentStarted={agentStarted} />
     </div>
   )
 }
 
-// A privileged lifecycle action: an icon button that opens the shared ConfirmPopover. The server
-// builds the command; we only name the target. The node drops offline briefly as its agent/board
-// is replaced — the roster poll shows it come back, so we don't block on the response.
-function NodeAction({
-  icon: Icon,
-  title,
-  desc,
-  confirmLabel,
-  toastMsg,
-  run,
-  onFired,
-}: {
-  icon: typeof RotateCw
-  title: string
-  desc: string
-  confirmLabel: string
-  toastMsg: string
-  run: () => Promise<unknown>
-  onFired?: () => void
-}) {
-  return (
-    <ConfirmPopover
-      hint={title}
-      title={title}
-      desc={desc}
-      confirmLabel={confirmLabel}
-      run={async () => {
-        await run()
-        onFired?.()
-        toast(toastMsg, { description: '这台机器会短暂掉线重连，稍候自动恢复' })
-      }}
-    >
-      <button
-        aria-label={title}
-        onClick={(e) => e.stopPropagation()}
-        className="text-muted-foreground hover:bg-accent hover:text-foreground data-[state=open]:bg-accent flex shrink-0 items-center rounded px-1 py-0.5 transition-colors"
-      >
-        <Icon className="size-3.5" />
-      </button>
-    </ConfirmPopover>
-  )
-}
-
-// Per-machine lifecycle controls in the group header: a client can be restarted or upgraded;
-// the server (self) can be upgraded-and-restarted. All go through the WB-gated node endpoints.
-// After a client action we WATCH the node's agent_started: it only changes when the agent
-// process actually bounced, so "重启中…" → "已重启 ✓" is real confirmation (the restart is too
-// fast to see otherwise). We force-refresh the roster during the watch so that signal lands.
-function NodeActions({ self, ip, agentStarted }: { self: boolean; ip: string; agentStarted?: number }) {
-  const { refresh } = useRosterCtx()
-  const refreshRef = useRef(refresh)
-  useEffect(() => {
-    refreshRef.current = refresh
-  }, [refresh])
-  // 'watching' only when the node reports agent_started (new client) so a real bounce can be
-  // confirmed; 'sent' is the honest fallback for an old client that never reports it (or a
-  // watch that timed out) — we dispatched the command but can't prove the restart.
-  const [phase, setPhase] = useState<'idle' | 'watching' | 'done' | 'sent'>('idle')
-  const before = useRef<number | null>(null)
-
-  // Poll (force) while watching, capped so a node that never comes back doesn't poll forever.
-  useEffect(() => {
-    if (phase !== 'watching') return
-    let n = 0
-    const iv = setInterval(() => {
-      refreshRef.current()
-      if (++n >= 18) setPhase('sent') // ~36s without a changed agent_started → just "已下发"
-    }, 2000)
-    return () => clearInterval(iv)
-  }, [phase])
-
-  // agent_started changed → the agent really bounced.
-  useEffect(() => {
-    if (phase === 'watching' && agentStarted != null && before.current != null && agentStarted !== before.current)
-      setPhase('done')
-  }, [phase, agentStarted])
-
-  // auto-clear the transient confirmations
-  useEffect(() => {
-    if (phase === 'done' || phase === 'sent') {
-      const to = setTimeout(() => setPhase('idle'), phase === 'done' ? 2500 : 3000)
-      return () => clearTimeout(to)
-    }
-  }, [phase])
-
-  const startWatch = () => {
-    refreshRef.current()
-    if (agentStarted == null) {
-      setPhase('sent') // old client: no started_at to watch — show 已下发, don't hang on 重启中
-      return
-    }
-    before.current = agentStarted
-    setPhase('watching')
-  }
-
-  return (
-    <div className="flex shrink-0 items-center gap-1">
-      {phase === 'watching' && (
-        <span className="text-warn flex items-center gap-1 text-[11px]">
-          <RotateCw className="size-3 animate-spin" />
-          重启中…
-        </span>
-      )}
-      {phase === 'done' && <span className="text-ok text-[11px] font-medium">已重启 ✓</span>}
-      {phase === 'sent' && <span className="text-muted-foreground text-[11px]">已下发</span>}
-      {!self && (
-        <NodeAction
-          icon={RotateCw}
-          title="重启 agent"
-          desc="重启这台机器的 kore daemon。它会短暂掉线并自动重连；正在运行的 PTY 终端与 Agent 会话不受影响。"
-          confirmLabel="重启"
-          toastMsg="正在重启 agent"
-          run={() => kNode('node', 'restart', { node_ip: ip })}
-          onFired={startWatch}
-        />
-      )}
-      <NodeAction
-        icon={CircleFadingArrowUp}
-        title={self ? '升级并重启 server' : '升级并重启该 client'}
-        desc={
-          self
-            ? '升级并热重启本机 kore daemon。看板会短暂断开并自动重连；正在运行的 PTY 终端与 Agent 会话不受影响。'
-            : '在这台机器上升级并热重启 kore daemon。期间它短暂掉线自动重连；正在运行的 PTY 终端与 Agent 会话不受影响。'
-        }
-        confirmLabel="升级并重启"
-        toastMsg={self ? '正在升级并重启 server' : '正在升级并重启该 client'}
-        run={() => (self ? kNode('server', 'upgrade') : kNode('node', 'upgrade', { node_ip: ip }))}
-        onFired={self ? undefined : startWatch}
-      />
-    </div>
-  )
-}

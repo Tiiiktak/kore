@@ -16,10 +16,8 @@ import {
   apiGet,
   kActivityList,
   kTunnelsList,
-  kUndoCloseList,
   safeHttpUrl,
   setKorePrefix,
-  TOKEN,
   type ActivityRecord,
   type LayoutSyncPayload,
   type TunnelRecord,
@@ -27,12 +25,10 @@ import {
   type UndoableEntry,
 } from '@/lib/api'
 import { activityStore } from '@/lib/activity'
-import { withBase } from '@/lib/base'
 import {
   PROTOCOL_VERSION,
   type CapabilitiesManifest,
   type CommandReceipt,
-  type CommandType,
   type ControlServerFrame,
   type ProviderCapabilities,
   type RuntimeMode,
@@ -41,6 +37,7 @@ import {
   type SessionProjection,
 } from '@/lib/contracts.generated'
 import { kws } from '@/lib/term/kws'
+import { classifyControlEvent } from '@/lib/term/protocol-state'
 import type { Roster } from '@/lib/types'
 
 const ALL_RUNTIME_MODES: RuntimeMode[] = [
@@ -429,23 +426,7 @@ async function fetchRosterHttp(force = false): Promise<void> {
 }
 
 async function fetchCapabilitiesHttp(): Promise<void> {
-  try {
-    const res = await apiGet<
-      { ok: boolean; providers?: Record<string, ProviderCapabilities> | Array<string | Partial<ProviderCapabilities>> } &
-        Partial<CapabilitiesManifest>
-    >('/api/v2/capabilities')
-    if (res && res.providers) {
-      updateState({
-        capabilities: {
-          protocol_version: res.protocol_version ?? PROTOCOL_VERSION,
-          providers: mergeProviders(res.providers),
-          profiles: Array.isArray(res.profiles) ? res.profiles : state.capabilities.profiles,
-        },
-      })
-    }
-  } catch {
-    /* keep fallback manifest */
-  }
+  // v0.8.2 Rust daemon uses static native-pty capabilities (no /api/v2/capabilities endpoint).
 }
 
 function dispatchLayoutSyncEvent(
@@ -526,35 +507,7 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
 
     case 'event': {
       if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
-      const outer =
-        f.payload && typeof f.payload === 'object' ? (f.payload as Record<string, unknown>) : null
-      const outerType =
-        typeof outer?.type === 'string'
-          ? outer.type
-          : typeof f.event === 'string'
-            ? f.event
-            : ''
-      const inner =
-        outer?.payload && typeof outer.payload === 'object'
-          ? (outer.payload as Record<string, unknown>)
-          : null
-      const innerEv =
-        inner?.event && typeof inner.event === 'object'
-          ? (inner.event as Record<string, unknown>)
-          : null
-      const innerType = typeof innerEv?.type === 'string' ? innerEv.type : ''
-      if (
-        outerType === 'session_created' ||
-        outerType === 'session_destroyed' ||
-        outerType === 'session_moved' ||
-        outerType === 'hosts_changed' ||
-        outerType === 'block_created' ||
-        outerType === 'block_closed' ||
-        outerType === 'block_exited' ||
-        (outerType === 'session_event' &&
-          innerType !== 'client_connected' &&
-          innerType !== 'client_disconnected')
-      ) {
+      if (classifyControlEvent(f).shouldRefreshRoster) {
         scheduleEventRosterRefresh()
       }
       return
@@ -876,18 +829,7 @@ export const clientRuntime = {
     return fetchCapabilitiesHttp()
   },
   refreshUndoable(): Promise<void> {
-    return kUndoCloseList()
-      .then((res) => {
-        const list = Array.isArray(res.entries)
-          ? res.entries
-          : Array.isArray(res.items)
-            ? res.items
-            : null
-        if (res.ok && list) {
-          updateState({ undoableEntries: list })
-        }
-      })
-      .catch(() => {})
+    return Promise.resolve()
   },
   refreshTunnels(): Promise<void> {
     return kTunnelsList()
@@ -967,79 +909,4 @@ export function useSessionProjection(nodeIp: string, name: string): SessionProje
   const fullKey = `${nodeIp}/${full}`
   const bareKey = `${nodeIp}/${name}`
   return snap.projections[fullKey] ?? snap.projections[bareKey] ?? null
-}
-
-export function generateCommandId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `cmd_${crypto.randomUUID()}`
-  }
-  return `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
-}
-
-function isTransientStatus(status: number): boolean {
-  return status === 502 || status === 503 || status === 504 || status === 408
-}
-
-export async function dispatchCommand<T = Record<string, unknown>>(
-  commandType: CommandType,
-  nodeIp: string,
-  name: string,
-  payload: Record<string, unknown> = {},
-  opts: { commandId?: string; sync?: boolean; retry?: boolean } = {},
-): Promise<T & { ok: boolean; receipt?: CommandReceipt }> {
-  const full = fullSessionName(name)
-  const commandId = opts.commandId || generateCommandId()
-  const bodyStr = JSON.stringify({
-    command_id: commandId,
-    command_type: commandType,
-    node_ip: nodeIp,
-    ip: nodeIp,
-    name: full,
-    payload,
-    sync: opts.sync ?? true,
-  })
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}),
-  }
-
-  const maxAttempts = opts.retry === false ? 1 : 2
-  let lastErr: Error | null = null
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      const res = await fetch(withBase('/api/v2/command'), {
-        method: 'POST',
-        headers,
-        body: bodyStr,
-      })
-      if (!res.ok && isTransientStatus(res.status) && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 350))
-        continue
-      }
-      const data = (await res.json().catch(() => ({ error: 'HTTP ' + res.status }))) as Record<
-        string,
-        unknown
-      >
-      if (!res.ok) {
-        const msg =
-          (typeof data.refused === 'string' && data.refused) ||
-          (typeof data.error === 'string' && data.error) ||
-          'HTTP ' + res.status
-        throw new Error(msg)
-      }
-      return data as T & { ok: boolean; receipt?: CommandReceipt }
-    } catch (err) {
-      const e = err instanceof Error ? err : new Error(String(err))
-      lastErr = e
-      // Retry once on transient network failures (reusing identical command_id for idempotency)
-      const isNetworkErr = err instanceof TypeError
-      if (isNetworkErr && attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 350))
-        continue
-      }
-      throw e
-    }
-  }
-  throw lastErr ?? new Error('Command dispatch failed')
 }

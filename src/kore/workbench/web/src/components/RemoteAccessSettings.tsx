@@ -7,16 +7,21 @@ import {
   Play,
   QrCode,
   RefreshCw,
+  Smartphone,
   Square,
   Terminal,
+  Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
+  kPairDevices,
+  kPairRevoke,
   kRemoteConfig,
   kRemotePair,
   kRemoteStart,
   kRemoteStatus,
   kRemoteStop,
+  type PairedDevice,
   type RemoteAccessConfig,
   type RemotePairResp,
   type RemoteStatusResp,
@@ -42,8 +47,31 @@ export function RemoteAccessSettings() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<'save' | 'start' | 'stop' | 'pair' | null>(null)
   const [pair, setPair] = useState<RemotePairResp | null>(null)
+  const [devices, setDevices] = useState<PairedDevice[]>([])
+  const [revokingId, setRevokingId] = useState<string | null>(null)
   const [copiedUrl, setCopiedUrl] = useState(false)
   const [showLogs, setShowLogs] = useState(false)
+
+  const refreshDevices = () => {
+    void kPairDevices()
+      .then((res) => {
+        if (res.ok && Array.isArray(res.devices)) setDevices(res.devices)
+      })
+      .catch(() => {})
+  }
+
+  const revokeDevice = async (tokenId: string) => {
+    setRevokingId(tokenId)
+    try {
+      await kPairRevoke(tokenId)
+      setDevices((prev) => prev.filter((d) => d.token_id !== tokenId))
+      toast.success('已吊销配对设备凭证')
+    } catch (err) {
+      toast.error('吊销失败', { description: (err as Error).message })
+    } finally {
+      setRevokingId(null)
+    }
+  }
 
   const load = async () => {
     try {
@@ -59,6 +87,7 @@ export function RemoteAccessSettings() {
 
   useEffect(() => {
     let alive = true
+    refreshDevices()
     kRemoteStatus()
       .then((st) => {
         if (!alive) return
@@ -131,6 +160,7 @@ export function RemoteAccessSettings() {
     try {
       const res = await kRemotePair(300)
       setPair(res)
+      refreshDevices()
     } catch (err) {
       toast.error('生成配对码失败', { description: (err as Error).message })
     } finally {
@@ -478,6 +508,59 @@ export function RemoteAccessSettings() {
           </div>
         </div>
       )}
+
+      {/* Paired Devices (/api/v2/pair/devices + /api/v2/pair/revoke) */}
+      <div className="flex flex-col gap-2 rounded-xl border border-border/60 p-3.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="flex items-center gap-1.5 font-medium text-foreground">
+            <Smartphone className="size-3.5 text-muted-foreground" />
+            <span>已配对设备 ({devices.length})</span>
+          </span>
+          <button
+            type="button"
+            onClick={refreshDevices}
+            className="text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            刷新
+          </button>
+        </div>
+        {devices.length === 0 ? (
+          <p className="text-[11.5px] text-muted-foreground">暂无已配对设备。点击上方「生成配对码」即可扫码绑定手机或桌面端。</p>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            {devices.map((dev) => (
+              <div
+                key={dev.token_id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-background/60 px-2.5 py-1.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-medium text-foreground">
+                    {dev.device_name || dev.token_id}
+                    {dev.platform ? (
+                      <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground">
+                        {dev.platform}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    {dev.token_id}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={revokingId === dev.token_id}
+                  onClick={() => void revokeDevice(dev.token_id)}
+                  className="h-7 px-2 text-xs text-[var(--bad)] hover:bg-[var(--bad)]/10 hover:text-[var(--bad)]"
+                >
+                  <Trash2 className="size-3" />
+                  <span>吊销</span>
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Tunnel runtime logs */}
       {status.logs.length > 0 && (
