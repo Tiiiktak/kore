@@ -402,6 +402,8 @@ mod tests {
             server_env: Mutex::new(ServerEnv {
                 server_url: String::new(),
                 host_id: "host-init".into(),
+                node_label: String::new(),
+                node_ip: String::new(),
             }),
             blocks: Arc::new(Mutex::new(HashMap::new())),
             global_tx,

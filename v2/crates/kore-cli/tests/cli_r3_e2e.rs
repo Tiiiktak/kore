@@ -219,7 +219,7 @@ fn e2e_cold_autostart_concurrent_sigkill_wait_and_secret_stripping() {
         "SIGKILL stderr should mention signal: {wait_stderr:?}"
     );
     let _ = base_cmd(&rdir_cold, &home)
-        .args(["kill", "secret-sess", "sigkill-sess"])
+        .args(["session", "kill", "secret-sess", "sigkill-sess"])
         .output();
 
     // 4. Five rounds of 3-way concurrent first-run autostarts against fresh empty runtime dirs

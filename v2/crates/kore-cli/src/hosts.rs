@@ -223,6 +223,12 @@ impl HostsConfig {
         Self::load_from(&hosts_config_path()).unwrap_or_default()
     }
 
+    /// Fail-closed loader for mutating `hosts add/edit/rm/default` operations so
+    /// a corrupt or transiently unreadable `hosts.json` is NEVER silently wiped.
+    pub fn load_default_strict() -> Result<Self> {
+        Self::load_from(&hosts_config_path())
+    }
+
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -240,20 +246,9 @@ impl HostsConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create config dir {}", parent.display()))?;
-        }
         let body = serde_json::to_string_pretty(self)? + "\n";
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body).with_context(|| format!("write temp hosts {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp, path)
-            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        kore_proto::fs_sec::atomic_write_private(path, body.as_bytes(), 0o600)
+            .with_context(|| format!("atomically save hosts config {}", path.display()))?;
         Ok(())
     }
 
@@ -381,12 +376,16 @@ pub fn default_runtime_dir() -> PathBuf {
 
 /// Candidate local Unix Domain Socket paths probed when no `-S` or `KORE_SERVER` is specified.
 pub fn candidate_uds_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    // When `KORE_RUNTIME_DIR` is explicitly set (e.g. isolated test or dedicated
+    // daemon instance), honor it strictly and NEVER fall through to global
+    // `/tmp/kore-*` sockets belonging to another daemon!
     if let Ok(rdir) = std::env::var("KORE_RUNTIME_DIR") {
-        if !rdir.trim().is_empty() {
-            out.push(PathBuf::from(rdir.trim()).join("daemon.sock"));
+        let trimmed = rdir.trim();
+        if !trimmed.is_empty() {
+            return vec![PathBuf::from(trimmed).join("daemon.sock")];
         }
     }
+    let mut out = Vec::new();
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.trim().is_empty() {
             out.push(PathBuf::from(xdg.trim()).join("kore").join("daemon.sock"));
@@ -395,6 +394,8 @@ pub fn candidate_uds_paths() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         let uid = unsafe { libc::geteuid() };
+        out.push(PathBuf::from(format!("/tmp/kore-{uid}/pty/daemon.sock")));
+        out.push(PathBuf::from(format!("/tmp/kore-{uid}/daemon.sock")));
         out.push(PathBuf::from(format!("/tmp/kore-v2-{uid}/daemon.sock")));
     }
     out
@@ -490,8 +491,57 @@ fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(str::trim).filter(|v| !v.is_empty()).map(String::from)
 }
 
+/// Probe the live local UDS daemon (fast 200ms blocking check) to see if a bare
+/// `-S <label>` matches a currently joined Hub cluster peer (e.g. `-S 丹秘机`).
+#[cfg(unix)]
+fn probe_local_hub_peer(sock: &Path, query: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let mut stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    stream
+        .write_all(b"GET /api/v2/peers HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .ok()?;
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..sep]).ok()?;
+    if !head.starts_with("HTTP/1.0 200") && !head.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&raw[sep + 4..]).ok()?;
+    let peers = val.get("peers")?.as_array()?;
+    let q = query.trim();
+    for p in peers {
+        let label = p.get("label").and_then(|v| v.as_str()).unwrap_or("");
+        let nip = p.get("node_ip").and_then(|v| v.as_str()).unwrap_or("");
+        let host = p.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+        let hid = p.get("host_id").and_then(|v| v.as_str()).unwrap_or("");
+        let nid = p.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+        if label.eq_ignore_ascii_case(q)
+            || nip.eq_ignore_ascii_case(q)
+            || host.eq_ignore_ascii_case(q)
+            || hid.eq_ignore_ascii_case(q)
+            || nid.eq_ignore_ascii_case(q)
+        {
+            return Some(if !label.is_empty() {
+                label.to_string()
+            } else {
+                nip.to_string()
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn probe_local_hub_peer(_sock: &Path, _query: &str) -> Option<String> {
+    None
+}
+
 /// Resolve server URL, auth token, and optional `node_ip` following precedence:
-/// `-S <alias|address>` -> `KORE_SERVER` env -> local UDS -> `hosts.json` default -> local default fallback.
+/// `-S <alias|peer|address>` -> `KORE_SERVER` env -> local UDS -> `hosts.json` default -> local default fallback.
 pub fn resolve_target(
     explicit_server: Option<&str>,
     explicit_token: Option<&str>,
@@ -499,21 +549,37 @@ pub fn resolve_target(
     cfg: &HostsConfig,
 ) -> Result<ResolvedTarget> {
     let env_server = std::env::var("KORE_SERVER").ok();
-    let local_uds = if non_empty(explicit_server).is_none() && non_empty(env_server.as_deref()).is_none() {
-        discover_local_uds()
-    } else {
-        None
-    };
-    resolve_target_with(
+    let local_uds = discover_local_uds();
+    // If `-S <bare-label>` misses hosts.json, check if it names a live joined Hub peer!
+    if let Some(raw) = non_empty(explicit_server) {
+        if cfg.find(&raw).is_none() && normalize_server_address(&raw).is_none() {
+            if let Some(ref sock) = local_uds {
+                if let Some(peer_label) = probe_local_hub_peer(sock, &raw) {
+                    return Ok(ResolvedTarget {
+                        server: format!("unix://{}", sock.display()),
+                        token: String::new(),
+                        node_ip: non_empty(explicit_node).or(Some(peer_label)),
+                        tls_fingerprint: None,
+                        source: format!("hub-peer:{raw}"),
+                        explicit_server: true,
+                    });
+                }
+            }
+        }
+    }
+    let env_token = std::env::var("KORE_TOKEN").ok();
+    resolve_target_with_env_token(
         explicit_server,
         env_server.as_deref(),
         explicit_token,
+        env_token.as_deref(),
         explicit_node,
         local_uds.as_deref(),
         cfg,
     )
 }
 
+#[cfg(test)]
 pub fn resolve_target_with(
     explicit_server: Option<&str>,
     env_server: Option<&str>,
@@ -522,17 +588,50 @@ pub fn resolve_target_with(
     local_uds: Option<&Path>,
     cfg: &HostsConfig,
 ) -> Result<ResolvedTarget> {
-    let tok_override = non_empty(explicit_token);
+    resolve_target_with_env_token(
+        explicit_server,
+        env_server,
+        explicit_token,
+        None,
+        explicit_node,
+        local_uds,
+        cfg,
+    )
+}
+
+fn resolve_target_with_env_token(
+    explicit_server: Option<&str>,
+    env_server: Option<&str>,
+    explicit_token: Option<&str>,
+    env_token: Option<&str>,
+    explicit_node: Option<&str>,
+    local_uds: Option<&Path>,
+    cfg: &HostsConfig,
+) -> Result<ResolvedTarget> {
+    let cli_tok = non_empty(explicit_token);
+    let amb_tok = non_empty(env_token);
     let node_override = non_empty(explicit_node);
 
-    let resolve_entry = |entry: &HostEntry, source: String, explicit: bool| ResolvedTarget {
-        server: entry.primary_endpoint(),
-        token: tok_override.clone().unwrap_or_else(|| entry.token.clone()),
-        node_ip: node_override.clone().or_else(|| non_empty(Some(&entry.node_ip))),
-        tls_fingerprint: entry.tls_fingerprint.clone(),
-        source,
-        explicit_server: explicit,
+    let resolve_entry = |entry: &HostEntry, source: String, explicit: bool| {
+        // Explicit `-T/--token` overrides `entry.token`, while ambient `KORE_TOKEN`
+        // NEVER clobbers a host's stored `entry.token`.
+        let effective_tok = if let Some(t) = cli_tok.clone() {
+            t
+        } else if !entry.token.is_empty() {
+            entry.token.clone()
+        } else {
+            amb_tok.clone().unwrap_or_default()
+        };
+        ResolvedTarget {
+            server: entry.primary_endpoint(),
+            token: effective_tok,
+            node_ip: node_override.clone().or_else(|| non_empty(Some(&entry.node_ip))),
+            tls_fingerprint: entry.tls_fingerprint.clone(),
+            source,
+            explicit_server: explicit,
+        }
     };
+    let tok_override = cli_tok.clone().or_else(|| amb_tok.clone());
 
     if let Some(raw) = non_empty(explicit_server) {
         if let Some(entry) = cfg.find(&raw) {
@@ -544,9 +643,14 @@ pub fn resolve_target_with(
         let embedded_fp = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&addr)
             .ok()
             .and_then(|s| s.tls_fingerprint().map(String::from));
+        let token = if addr.starts_with("unix://") {
+            String::new()
+        } else {
+            tok_override.unwrap_or_default()
+        };
         return Ok(ResolvedTarget {
             server: addr,
-            token: tok_override.unwrap_or_default(),
+            token,
             node_ip: node_override,
             tls_fingerprint: embedded_fp,
             source: "flag:-S".into(),
@@ -562,9 +666,14 @@ pub fn resolve_target_with(
         let embedded_fp = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&addr)
             .ok()
             .and_then(|s| s.tls_fingerprint().map(String::from));
+        let token = if addr.starts_with("unix://") {
+            String::new()
+        } else {
+            tok_override.unwrap_or_default()
+        };
         return Ok(ResolvedTarget {
             server: addr,
-            token: tok_override.unwrap_or_default(),
+            token,
             node_ip: node_override,
             tls_fingerprint: embedded_fp,
             source: "env:KORE_SERVER".into(),
@@ -575,7 +684,7 @@ pub fn resolve_target_with(
     if let Some(sock) = local_uds {
         return Ok(ResolvedTarget {
             server: format!("unix://{}", sock.display()),
-            token: tok_override.unwrap_or_default(),
+            token: String::new(),
             node_ip: node_override,
             tls_fingerprint: None,
             source: "uds:auto".into(),

@@ -9,7 +9,7 @@ use kore_pty::CreateBlockOpts;
 use serde_json::{json, Value};
 
 use crate::api::blocks::{full_session_name, parse_and_validate_env, resolve_block_or_err};
-use crate::api::{check_auth, resolve_remote_peer, TokenQ};
+use crate::api::{check_auth, resolve_remote_peer_owner, TokenQ};
 use crate::layout_tree::parse_split_dir;
 use crate::server::{DaemonState, IsLocalUds};
 use crate::ws::BroadcastEvent;
@@ -105,7 +105,7 @@ async fn api_layout_split(
         }
     }
 
-    let target_remote_peer = match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    let target_remote_peer = match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(p) => p,
         Err(e) => return e,
     };

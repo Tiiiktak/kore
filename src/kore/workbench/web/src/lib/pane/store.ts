@@ -18,6 +18,14 @@ import { broadcastTerminalSettings } from '@/lib/term/terminal'
 import { normUrl } from '@/lib/wm/web'
 import type { Labels, Roster, Session } from '@/lib/types'
 import {
+  findTerminalSessionMatch,
+  patchBlockConfig as patchBlockConfigPure,
+  reconcileSessionView as reconcileSessionViewPure,
+  removeSessionFromPaneState as removeSessionFromPaneStatePure,
+  type V21FocusSnapshot,
+  type V21SessionView,
+} from '@/lib/v21-layout-bridge'
+import {
   balanceSplitTree,
   collectGroupIds,
   computeGroupRects,
@@ -300,6 +308,8 @@ function sanitizeFloatingPanes(raw: unknown, bump: (id: string) => void): Floati
     out.push({
       id: r.id,
       tab,
+      ...(typeof r.v21LayerId === 'string' && r.v21LayerId ? { v21LayerId: r.v21LayerId } : {}),
+      ...(typeof r.v21SessionId === 'string' && r.v21SessionId ? { v21SessionId: r.v21SessionId } : {}),
       ...rect,
       minimized: r.minimized === true,
       corner: VALID_CORNERS.has(r.corner as FloatingCorner)
@@ -384,6 +394,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
   if (typeof r.id !== 'string' || !r.id) return null
+  const blockId = typeof r.blockId === 'string' && r.blockId ? r.blockId : undefined
   switch (r.kind) {
     // Legacy v0.8.1 'chat' tabs transparently upgrade to native-pty 'terminal' tabs
     case 'chat':
@@ -392,6 +403,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
       return {
         id: r.id,
         kind: 'terminal',
+        ...(blockId ? { blockId } : {}),
         node_ip: r.node_ip,
         name: r.name,
         label: typeof r.label === 'string' ? r.label : undefined,
@@ -408,6 +420,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
       return {
         id: r.id,
         kind: 'browser',
+        ...(blockId ? { blockId } : {}),
         url: typeof r.url === 'string' ? r.url : '',
         title: typeof r.title === 'string' ? r.title : undefined,
       }
@@ -416,6 +429,7 @@ function sanitizeTab(raw: unknown): PaneTab | null {
       return {
         id: r.id,
         kind: 'files',
+        ...(blockId ? { blockId } : {}),
         node_ip: r.node_ip,
         root: r.root,
         path: typeof r.path === 'string' ? r.path : r.root,
@@ -557,6 +571,8 @@ function sanitizeWorkspacesPayload(
     workspaces[wid] = {
       id: wid,
       title: typeof w.title === 'string' && w.title.trim() ? w.title.trim() : undefined,
+      ...(typeof w.v21SessionId === 'string' && w.v21SessionId ? { v21SessionId: w.v21SessionId } : {}),
+      ...(typeof w.v21WindowId === 'string' && w.v21WindowId ? { v21WindowId: w.v21WindowId } : {}),
       node_ip: typeof w.node_ip === 'string' ? w.node_ip : '',
       cwd: normalizeProjectPath(typeof w.cwd === 'string' ? w.cwd : '~'),
       pinned: w.pinned === true ? true : undefined,
@@ -839,6 +855,16 @@ function normalizeZoom(root: PaneSplitNode, zoomed: string | null): string | nul
 }
 
 function matchesTab(existing: PaneTab, spec: NewPaneTab): boolean {
+  if (
+    existing.kind === spec.kind &&
+    'blockId' in existing &&
+    'blockId' in spec &&
+    existing.blockId &&
+    spec.blockId &&
+    existing.blockId === spec.blockId
+  ) {
+    return true
+  }
   if (spec.kind === 'terminal' && existing.kind === 'terminal') {
     return existing.node_ip === spec.node_ip && existing.name === spec.name
   }
@@ -871,31 +897,6 @@ function findHitInLayout(
     for (const tid of g.tabIds) {
       const t = layout.tabs[tid]
       if (t && matchesTab(t, spec)) return { groupId: gid, tabId: tid }
-    }
-  }
-  return null
-}
-
-function findSessionAcrossWorkspaces(
-  s: PaneState,
-  nodeIp: string,
-  name: string,
-): { workspaceId: string; groupId: string; tabId: string; tab: TerminalPaneTab } | null {
-  // Prefer active workspace first
-  const order = [s.activeWorkspaceId, ...s.workspaceOrder.filter((id) => id !== s.activeWorkspaceId)]
-  for (const wid of order) {
-    const ws = s.workspaces[wid]
-    if (!ws) continue
-    const layout = wid === s.activeWorkspaceId ? s : ws.layout
-    for (const gid of listGroupIds(layout.root)) {
-      const g = layout.groups[gid]
-      if (!g) continue
-      for (const tid of g.tabIds) {
-        const t = layout.tabs[tid]
-        if (t && t.kind === 'terminal' && t.node_ip === nodeIp && t.name === name) {
-          return { workspaceId: wid, groupId: gid, tabId: tid, tab: t }
-        }
-      }
     }
   }
   return null
@@ -1421,10 +1422,16 @@ export const paneStore = {
 
   openTab(
     tabSpec: NewPaneTab,
-    opts?: { groupId?: string; split?: 'right' | 'down' | 'left' | 'up'; dedupe?: boolean },
+    opts?: {
+      groupId?: string
+      split?: 'right' | 'down' | 'left' | 'up'
+      dedupe?: boolean
+      focus?: boolean
+    },
   ): string {
     const targetGroupId = resolveGroupId(state, opts?.groupId)
     const dedupe = opts?.dedupe ?? true
+    const shouldFocus = opts?.focus !== false
     const nextDismissedForSpec =
       tabSpec.kind === 'terminal'
         ? state.dismissedSessions.filter((k) => k !== `${tabSpec.node_ip}/${tabSpec.name}`)
@@ -1440,6 +1447,7 @@ export const paneStore = {
           const merged: PaneTab = {
             id: prevTab.id,
             kind: 'terminal',
+            blockId: tabSpec.blockId ?? prevTab.blockId,
             node_ip: prevTab.node_ip,
             name: prevTab.name,
             writable: tabSpec.writable,
@@ -1462,10 +1470,13 @@ export const paneStore = {
             [hit.groupId]: { ...g, tabIds: [hit.tabId], activeTabId: hit.tabId },
           },
           dismissedSessions: nextDismissedForSpec,
-          focusedGroupId: hit.groupId,
-          zoomedGroupId:
-            state.zoomedGroupId && state.zoomedGroupId !== hit.groupId ? null : state.zoomedGroupId,
-          mainMode: 'workbench',
+          focusedGroupId: shouldFocus ? hit.groupId : state.focusedGroupId,
+          zoomedGroupId: shouldFocus
+            ? state.zoomedGroupId && state.zoomedGroupId !== hit.groupId
+              ? null
+              : state.zoomedGroupId
+            : state.zoomedGroupId,
+          mainMode: shouldFocus ? 'workbench' : state.mainMode,
         })
         return hit.tabId
       }
@@ -1501,9 +1512,9 @@ export const paneStore = {
           root: nextRoot,
           groups: { ...state.groups, [newGroupId]: newGroup },
           tabs: { ...state.tabs, [tab.id]: tab },
-          focusedGroupId: newGroupId,
-          zoomedGroupId: null,
-          mainMode: 'workbench',
+          focusedGroupId: shouldFocus ? newGroupId : state.focusedGroupId,
+          zoomedGroupId: shouldFocus ? null : state.zoomedGroupId,
+          mainMode: shouldFocus ? 'workbench' : state.mainMode,
         })
         return tab.id
       }
@@ -1532,10 +1543,13 @@ export const paneStore = {
       dismissedSessions: nextDismissedForSpec,
       groups: { ...state.groups, [targetGroupId]: nextGroup },
       tabs: nextTabs,
-      focusedGroupId: targetGroupId,
-      zoomedGroupId:
-        state.zoomedGroupId && state.zoomedGroupId !== targetGroupId ? null : state.zoomedGroupId,
-      mainMode: 'workbench',
+      focusedGroupId: shouldFocus ? targetGroupId : state.focusedGroupId,
+      zoomedGroupId: shouldFocus
+        ? state.zoomedGroupId && state.zoomedGroupId !== targetGroupId
+          ? null
+          : state.zoomedGroupId
+        : state.zoomedGroupId,
+      mainMode: shouldFocus ? 'workbench' : state.mainMode,
     })
     if (replacedTabs.length > 0) {
       cleanupClosedEphemeralTabs(replacedTabs, state.workspaces, state.activeWorkspaceId, nextTabs)
@@ -1548,6 +1562,7 @@ export const paneStore = {
       node_ip: string
       name: string
       writable: boolean
+      blockId?: string
       label?: string
       node?: string
       provider?: string
@@ -1558,6 +1573,7 @@ export const paneStore = {
   ): string {
     const spec: NewPaneTab = {
       kind: 'terminal',
+      ...(session.blockId ? { blockId: session.blockId } : {}),
       node_ip: session.node_ip,
       name: session.name,
       writable: session.writable,
@@ -1574,29 +1590,54 @@ export const paneStore = {
     }
 
     // Workspace-level open (from Overview, CommandPalette, or NewSession):
-    // 0) If this session is currently floating -> bring it to front & unminimize!
-    const existingFloat = state.floatingPanes.find(
-      (f) =>
-        f.tab.kind === 'terminal' &&
-        f.tab.node_ip === session.node_ip &&
-        f.tab.name === session.name,
-    )
-    if (existingFloat) {
-      this.bringFloatingToFront(existingFloat.id)
-      return existingFloat.tab.id
+    // 0) If this session is currently floating or already in ANY workspace -> focus it (matching by
+    //    `(node_ip, name)` or `blockId` fallback) and backfill `blockId` / live session metadata.
+    const matched = findTerminalSessionMatch(state, session)
+    if (matched?.kind === 'floating') {
+      const prevTab = matched.tab
+      const needsUpdate =
+        (session.blockId && prevTab.blockId !== session.blockId) ||
+        (session.provider && prevTab.provider !== session.provider) ||
+        (session.name && prevTab.name !== session.name) ||
+        (session.node_ip && prevTab.node_ip !== session.node_ip)
+      if (needsUpdate) {
+        const updatedTab: TerminalPaneTab = {
+          ...prevTab,
+          ...(session.blockId ? { blockId: session.blockId } : {}),
+          ...(session.provider ? { provider: session.provider } : {}),
+          node_ip: session.node_ip || prevTab.node_ip,
+          name: session.name || prevTab.name,
+        }
+        const nextFloats = state.floatingPanes.map((p) =>
+          p.id === matched.floatingId ? { ...p, tab: updatedTab } : p,
+        )
+        commit({ ...state, floatingPanes: nextFloats }, { skipSyncActive: true })
+      }
+      this.bringFloatingToFront(matched.floatingId)
+      return matched.tabId
     }
 
     // 1) If this session already belongs to ANY workspace -> switch atomically to that workspace!
-    const existing = findSessionAcrossWorkspaces(state, session.node_ip, session.name)
-    if (existing) {
-      this.activateWorkspace(existing.workspaceId)
-      if (session.provider && existing.tab.provider !== session.provider) {
-        this.updateTab(existing.tabId, {
-          provider: session.provider,
-        })
+    if (matched?.kind === 'workspace') {
+      this.activateWorkspace(matched.workspaceId)
+      const patch: Partial<TerminalPaneTab> = {}
+      if (session.provider && matched.tab.provider !== session.provider) {
+        patch.provider = session.provider
       }
-      this.focusGroup(existing.groupId)
-      return existing.tabId
+      if (session.blockId && matched.tab.blockId !== session.blockId) {
+        patch.blockId = session.blockId
+      }
+      if (session.name && matched.tab.name !== session.name) {
+        patch.name = session.name
+      }
+      if (session.node_ip && matched.tab.node_ip !== session.node_ip) {
+        patch.node_ip = session.node_ip
+      }
+      if (Object.keys(patch).length > 0) {
+        this.updateTab(matched.tabId, patch)
+      }
+      this.focusGroup(matched.groupId)
+      return matched.tabId
     }
 
     // 2) Otherwise -> create a fresh Workspace for this session and switch to it!
@@ -1608,18 +1649,43 @@ export const paneStore = {
     return activeTab ? Object.keys(activeTab)[0] || '' : ''
   },
 
-  openBrowser(url: string, opts?: { groupId?: string; split?: 'right' | 'down' }): string {
+  openBrowser(
+    url: string,
+    opts?: {
+      groupId?: string
+      split?: 'right' | 'down' | 'left' | 'up'
+      focus?: boolean
+      title?: string
+      blockId?: string
+    },
+  ): string {
     const normalized = url.trim() ? normUrl(url.trim()) : ''
-    return this.openTab({ kind: 'browser', url: normalized }, opts)
+    return this.openTab(
+      {
+        kind: 'browser',
+        url: normalized,
+        ...(opts?.title ? { title: opts.title } : {}),
+        ...(opts?.blockId ? { blockId: opts.blockId } : {}),
+      },
+      { groupId: opts?.groupId, split: opts?.split, focus: opts?.focus },
+    )
   },
 
   openFiles(
-    spec: { node_ip: string; root: string; path: string; nodeName?: string; selectedFile?: string },
-    opts?: { groupId?: string; split?: 'right' | 'down' },
+    spec: {
+      node_ip: string
+      root: string
+      path: string
+      nodeName?: string
+      selectedFile?: string
+      blockId?: string
+    },
+    opts?: { groupId?: string; split?: 'right' | 'down' | 'left' | 'up'; focus?: boolean },
   ): string {
     return this.openTab(
       {
         kind: 'files',
+        ...(spec.blockId ? { blockId: spec.blockId } : {}),
         node_ip: spec.node_ip,
         root: spec.root,
         path: spec.path || spec.root,
@@ -1717,16 +1783,28 @@ export const paneStore = {
     groupId: string,
     dir: SplitDir,
     initialTab?: NewPaneTab,
-    opts?: { place?: SplitPlace; ratio?: number },
+    opts?: {
+      place?: SplitPlace
+      ratio?: number
+      focus?: boolean
+      split?: 'right' | 'down' | 'left' | 'up'
+    },
   ): string {
     const targetGroupId = resolveGroupId(state, groupId)
     const newGroupId = uid('g')
-    const place: SplitPlace = opts?.place === 'before' ? 'before' : 'after'
+    const resolved = opts?.split ? splitSpecToDirPlace(opts.split) : null
+    const effectiveDir: SplitDir = resolved ? resolved.dir : dir
+    const place: SplitPlace = resolved
+      ? resolved.place
+      : opts?.place === 'before'
+        ? 'before'
+        : 'after'
+    const shouldFocus = opts?.focus !== false
     const hasCustomRatio = typeof opts?.ratio === 'number' && Number.isFinite(opts.ratio)
     const inserted = insertGroupSplitWithRatio(
       state.root,
       targetGroupId,
-      dir,
+      effectiveDir,
       place,
       newGroupId,
       uid('s'),
@@ -1755,9 +1833,9 @@ export const paneStore = {
         [newGroupId]: { id: newGroupId, tabIds, activeTabId },
       },
       tabs: nextTabs,
-      focusedGroupId: newGroupId,
-      zoomedGroupId: null,
-      mainMode: 'workbench',
+      focusedGroupId: shouldFocus ? newGroupId : state.focusedGroupId,
+      zoomedGroupId: shouldFocus ? null : state.zoomedGroupId,
+      mainMode: shouldFocus ? 'workbench' : state.mainMode,
     })
     return newGroupId
   },
@@ -2021,7 +2099,11 @@ export const paneStore = {
     const now = Date.now()
     pruneExpiredUndoProtected(now)
     const byKey = new Map<string, Session>()
-    for (const s of sessions) byKey.set(`${s.node_ip}/${s.name}`, s)
+    const byBlockId = new Map<string, Session>()
+    for (const s of sessions) {
+      byKey.set(`${s.node_ip}/${s.name}`, s)
+      if (s.entity_id) byBlockId.set(s.entity_id, s)
+    }
     lastRosterSessionKeys.clear()
     for (const k of byKey.keys()) lastRosterSessionKeys.add(k)
 
@@ -2057,7 +2139,7 @@ export const paneStore = {
       for (const tab of Object.values(layout.tabs)) {
         if (tab.kind !== 'terminal') continue
         const key = `${tab.node_ip}/${tab.name}`
-        const live = byKey.get(key)
+        const live = byKey.get(key) ?? (tab.blockId ? byBlockId.get(tab.blockId) : undefined)
         if (!live) {
           if (!protectedSessions.has(key) && reachableIps.has(tab.node_ip)) {
             deadTabIds.add(tab.id)
@@ -2068,21 +2150,30 @@ export const paneStore = {
           }
           continue
         }
+        const liveKey = `${live.node_ip}/${live.name}`
+        coveredSessions.add(liveKey)
         coveredSessions.add(key)
         const liveCwd = normalizeProjectPath(live.live_cwd || live.cwd || tab.cwd || '~')
         const liveLabel = sessName(live, labels, prefix)
         const liveNode = nodeNameOf(live.node_ip, nodes, labels)
         const liveProvider = effectiveSessionProvider(live)
+        const liveBlockId = live.entity_id || tab.blockId
         if (
+          tab.name !== live.name ||
+          tab.node_ip !== live.node_ip ||
           tab.cwd !== liveCwd ||
           tab.label !== liveLabel ||
           tab.node !== liveNode ||
           tab.provider !== liveProvider ||
           tab.runtime !== live.runtime ||
+          tab.blockId !== liveBlockId ||
           Boolean(tab.writable) !== Boolean(live.writable)
         ) {
           nextTabs[tab.id] = {
             ...tab,
+            name: live.name,
+            node_ip: live.node_ip,
+            ...(liveBlockId ? { blockId: liveBlockId } : {}),
             writable: live.writable,
             cwd: liveCwd,
             label: liveLabel,
@@ -2153,7 +2244,7 @@ export const paneStore = {
     for (const flt of state.floatingPanes) {
       if (flt.tab.kind === 'terminal') {
         const key = `${flt.tab.node_ip}/${flt.tab.name}`
-        const live = byKey.get(key)
+        const live = byKey.get(key) ?? (flt.tab.blockId ? byBlockId.get(flt.tab.blockId) : undefined)
         if (!live) {
           if (!protectedSessions.has(key) && reachableIps.has(flt.tab.node_ip)) {
             changed = true
@@ -2163,23 +2254,32 @@ export const paneStore = {
           nextFloatingPanes.push(flt)
           continue
         }
+        const liveKey = `${live.node_ip}/${live.name}`
+        coveredSessions.add(liveKey)
         coveredSessions.add(key)
         const liveCwd = normalizeProjectPath(live.live_cwd || live.cwd || flt.tab.cwd || '~')
         const liveLabel = sessName(live, labels, prefix)
         const liveNode = nodeNameOf(live.node_ip, nodes, labels)
         const liveProvider = effectiveSessionProvider(live)
+        const liveBlockId = live.entity_id || flt.tab.blockId
         if (
+          flt.tab.name !== live.name ||
+          flt.tab.node_ip !== live.node_ip ||
           flt.tab.cwd !== liveCwd ||
           flt.tab.label !== liveLabel ||
           flt.tab.node !== liveNode ||
           flt.tab.provider !== liveProvider ||
           flt.tab.runtime !== live.runtime ||
+          flt.tab.blockId !== liveBlockId ||
           Boolean(flt.tab.writable) !== Boolean(live.writable)
         ) {
           nextFloatingPanes.push({
             ...flt,
             tab: {
               ...flt.tab,
+              name: live.name,
+              node_ip: live.node_ip,
+              ...(liveBlockId ? { blockId: liveBlockId } : {}),
               writable: live.writable,
               cwd: liveCwd,
               label: liveLabel,
@@ -2210,6 +2310,7 @@ export const paneStore = {
       const cwd = normalizeProjectPath(s.live_cwd || s.cwd || '~')
       const tab = createTab({
         kind: 'terminal',
+        ...(s.entity_id ? { blockId: s.entity_id } : {}),
         node_ip: s.node_ip,
         name: s.name,
         writable: s.writable,
@@ -3014,6 +3115,56 @@ export const paneStore = {
     } catch {
       /* ignore malformed remote layout payload */
     }
+  },
+
+  // ---- v2.1 SessionView Reconciliation & Zero-Remount Block Config Patch ----
+
+  reconcileSessionView(
+    view: V21SessionView | null | undefined,
+    roster: Roster | null,
+    opts?: { applyFocus?: boolean; prevFocus?: V21FocusSnapshot | null },
+  ): { applied: boolean; matchedBlockIds: string[] } {
+    if (!view || !view.session_id) {
+      return { applied: false, matchedBlockIds: [] }
+    }
+    const res = reconcileSessionViewPure(state, view, roster, {
+      applyFocus: opts?.applyFocus === true,
+      prevFocus: opts?.prevFocus,
+      viewport: viewportBounds(),
+      allocateId: uid,
+    })
+    if (!res.changed) {
+      return { applied: false, matchedBlockIds: res.matchedBlockIds }
+    }
+    const now = Date.now()
+    for (const key of res.addedTerminalKeys) {
+      if (!lastRosterSessionKeys.has(key)) {
+        protectedSessions.set(key, Math.max(protectedSessions.get(key) ?? 0, now + 20_000))
+      }
+    }
+    commit(res.state, { skipSyncActive: true, skipServerSync: true })
+    return { applied: true, matchedBlockIds: res.matchedBlockIds }
+  },
+
+  removeSession(sessionId: string): boolean {
+    if (!sessionId) return false
+    const res = removeSessionFromPaneStatePure(state, sessionId, {
+      viewport: viewportBounds(),
+      allocateId: uid,
+    })
+    if (!res.changed) return false
+    commit(res.state, { skipSyncActive: true, skipServerSync: true })
+    return true
+  },
+
+  patchBlockConfig(
+    blockId: string,
+    panelConfig: Record<string, unknown> | null | undefined,
+  ): boolean {
+    const res = patchBlockConfigPure(state, blockId, panelConfig)
+    if (!res.changed) return false
+    commit(res.state, { skipSyncActive: true, skipServerSync: true })
+    return true
   },
 
   // ---- Authoritative Server Split Tree Broadcast (`{"t":"layout_tree","tree":...}`) ----

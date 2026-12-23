@@ -3,6 +3,7 @@ export type PaneTabKind = 'terminal' | 'browser' | 'files' | 'overview'
 export interface TerminalPaneTab {
   id: string
   kind: 'terminal'
+  blockId?: string
   node_ip: string
   name: string
   label?: string
@@ -19,6 +20,7 @@ export interface TerminalPaneTab {
 export interface BrowserPaneTab {
   id: string
   kind: 'browser'
+  blockId?: string
   url: string
   title?: string
 }
@@ -26,6 +28,7 @@ export interface BrowserPaneTab {
 export interface FilesPaneTab {
   id: string
   kind: 'files'
+  blockId?: string
   node_ip: string
   root: string
   path: string
@@ -83,6 +86,8 @@ export type FloatingCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-
 export interface FloatingPaneItem {
   id: string
   tab: PaneTab
+  v21LayerId?: string
+  v21SessionId?: string
   x: number
   y: number
   w: number
@@ -103,6 +108,8 @@ export interface WorkspaceLayout {
 export interface Workspace {
   id: string
   title?: string
+  v21SessionId?: string
+  v21WindowId?: string
   node_ip: string
   cwd: string
   pinned?: boolean

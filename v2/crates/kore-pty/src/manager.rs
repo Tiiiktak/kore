@@ -142,6 +142,8 @@ impl PtyManager {
             server_env: Mutex::new(ServerEnv {
                 server_url: String::new(),
                 host_id,
+                node_label: String::new(),
+                node_ip: String::new(),
             }),
             blocks: Arc::new(Mutex::new(HashMap::new())),
             global_tx,
@@ -159,6 +161,8 @@ impl PtyManager {
         let server_env = ServerEnv {
             server_url: std::env::var("KORE_SERVER").unwrap_or_default(),
             host_id: host_id.clone(),
+            node_label: String::new(),
+            node_ip: String::new(),
         };
         let (global_tx, _) = broadcast::channel(256);
         let mgr = Arc::new(Self {
@@ -191,6 +195,13 @@ impl PtyManager {
         }
     }
 
+    /// Configure non-secret `KORE_NODE_LABEL` and `KORE_NODE_IP` injected into spawned PTYs.
+    pub fn set_server_node_info(&self, node_label: String, node_ip: String) {
+        let mut env = self.server_env.lock().unwrap_or_else(|e| e.into_inner());
+        env.node_label = node_label;
+        env.node_ip = node_ip;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_block_env(
         &self,
@@ -203,14 +214,21 @@ impl PtyManager {
         explicit_agent: Option<&str>,
         extra: Vec<(String, String)>,
     ) -> Vec<(String, String)> {
-        let (server_url, host_id) = {
+        let (server_url, host_id, node_label, node_ip) = {
             let env = self.server_env.lock().unwrap_or_else(|e| e.into_inner());
-            (env.server_url.clone(), env.host_id.clone())
+            (
+                env.server_url.clone(),
+                env.host_id.clone(),
+                env.node_label.clone(),
+                env.node_ip.clone(),
+            )
         };
         build_injected_env(EnvInjectionContext {
             runtime_dir: &self.runtime_dir,
             server_url: &server_url,
             host_id: &host_id,
+            node_label: (!node_label.is_empty()).then_some(node_label.as_str()),
+            node_ip: (!node_ip.is_empty()).then_some(node_ip.as_str()),
             home_node_id,
             session_id,
             window_id,
@@ -345,17 +363,36 @@ impl PtyManager {
         );
 
         // Automatic idempotent agent readiness & context injection at pane launch
-        // (respects `KORE_AUTO_INJECT`; never clobbers existing user configs).
-        if let Some(home_dir) = env_vars
+        // (runs inside `spawn_blocking` so GPFS/disk I/O never stalls the Tokio runtime;
+        // respects `KORE_AUTO_INJECT`; never clobbers existing user configs).
+        let home_dir_opt = env_vars
             .iter()
             .rev()
             .find(|(k, _)| k == "HOME")
             .map(|(_, v)| PathBuf::from(v))
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        {
-            auto_prepare_agent_on_launch(&command, agent_profile.as_deref(), &home_dir);
-        }
-        let launch_command = if auto_inject_enabled() {
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let claude_hook_active = if let Some(home_dir) = home_dir_opt {
+            let cmd_bg = command.clone();
+            let ag_bg = agent_profile.clone();
+            tokio::task::spawn_blocking(move || {
+                auto_prepare_agent_on_launch(&cmd_bg, ag_bg.as_deref(), &home_dir);
+                let claude_prof =
+                    crate::agent_inject::profile_by_kind(crate::agent_inject::AgentKind::Claude);
+                claude_prof
+                    .hook_path_with_opts(&home_dir, false, true)
+                    .is_some_and(|hp| {
+                        crate::agent_inject::inspect_hook_file(&hp, claude_prof)
+                            == crate::agent_inject::FileInstallState::Current
+                    })
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        // Only fall back to `--append-system-prompt` argv injection for Claude when its
+        // SessionStart hook is not active (prevents double prompt injection + cmdline leak).
+        let launch_command = if auto_inject_enabled() && !claude_hook_active {
             if let Some((_, prompt)) = env_vars.iter().find(|(k, _)| k == "KORE_AGENT_PROMPT") {
                 augment_agent_launch_command(&command, agent_profile.as_deref(), prompt)
             } else {

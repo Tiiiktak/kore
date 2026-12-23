@@ -178,7 +178,10 @@ function FloatingPaneWindow({
   const liveSession = sessionTab
     ? roster?.sessions?.find(
         (s) => s.node_ip === sessionTab.node_ip && s.name === sessionTab.name,
-      )
+      ) ??
+      (sessionTab.blockId
+        ? roster?.sessions?.find((s) => s.entity_id === sessionTab.blockId)
+        : undefined)
     : undefined
   const effectiveProvider = liveSession
     ? effectiveSessionProvider(liveSession)
@@ -325,6 +328,7 @@ function FloatingPaneWindow({
           <BrowserView
             winId={`flt-${item.id}`}
             url={item.tab.url}
+            isFocused={focused}
             onUrlChange={(u) =>
               paneStore.updateFloatingPane(item.id, {
                 tab: { ...item.tab, kind: 'browser', url: u },
@@ -393,7 +397,10 @@ function MinimizedCapsule({ item }: { item: FloatingPaneItem }) {
   const liveSession = sessionTab
     ? roster?.sessions?.find(
         (s) => s.node_ip === sessionTab.node_ip && s.name === sessionTab.name,
-      )
+      ) ??
+      (sessionTab.blockId
+        ? roster?.sessions?.find((s) => s.entity_id === sessionTab.blockId)
+        : undefined)
     : undefined
   const title = tabTitle(item.tab, labels, prefix)
   const program = sessionTab

@@ -65,6 +65,14 @@ struct Cli {
     #[arg(short = 'S', long = "server", global = true, help_heading = "Global options")]
     server: Option<String>,
 
+    /// Target cluster node (label, IP, hostname, host_id, or node_id) routed via local Hub
+    #[arg(short = 'N', long = "node", alias = "host", global = true, help_heading = "Global options")]
+    node: Option<String>,
+
+    /// Single-use 2FA confirmation token for high-blast-radius destructive commands
+    #[arg(long = "confirm", global = true, help_heading = "Global options")]
+    confirm: Option<String>,
+
     /// Act on client CLIENT, given as a label or ID
     #[arg(
         short = 'C',
@@ -75,11 +83,11 @@ struct Cli {
     )]
     client: Option<String>,
 
-    /// [Kore-only] Bearer authentication token (optional over local 0600 UDS)
+    /// [Kore-only] Bearer authentication token (optional over local 0600 UDS; falls back to KORE_TOKEN env)
     #[arg(
         short = 'T',
         long = "token",
-        env = "KORE_TOKEN",
+        hide_env_values = true,
         global = true,
         help_heading = "Global options"
     )]
@@ -192,10 +200,10 @@ enum Command {
         #[arg(long, env = "KORE_RUNTIME_DIR")]
         runtime_dir: Option<PathBuf>,
         /// Outbound relay server URL
-        #[arg(long, env = "KORE_RELAY_URL")]
+        #[arg(long, env = "KORE_RELAY_URL", hide_env_values = true)]
         relay: Option<String>,
         /// Outbound relay authentication token
-        #[arg(long, env = "KORE_RELAY_TOKEN")]
+        #[arg(long, env = "KORE_RELAY_TOKEN", hide_env_values = true)]
         relay_token: Option<String>,
         /// Optional SHA-256 certificate or SPKI fingerprint pin for `wss://` / `relay+tls://` relay
         #[arg(long = "relay-fp", env = "KORE_RELAY_FP")]
@@ -204,7 +212,7 @@ enum Command {
         #[arg(long = "peer")]
         peers: Vec<String>,
         /// Federation cluster join URL
-        #[arg(long = "join", env = "KORE_JOIN_URL")]
+        #[arg(long = "join", env = "KORE_JOIN_URL", hide_env_values = true)]
         join: Option<String>,
     },
     /// [Kore-only] Run the stateless zero-knowledge kore-relay edge server
@@ -213,7 +221,7 @@ enum Command {
         #[arg(long, default_value = "0.0.0.0:8199")]
         bind: SocketAddr,
         /// Enable HTTPS + WSS TLS using an auto-generated ECDSA P-256 cert (or --tls-cert/--tls-key)
-        #[arg(long, env = "KORE_RELAY_TLS")]
+        #[arg(long, env = "KORE_RELAY_TLS", value_parser = clap::builder::BoolishValueParser::new())]
         tls: bool,
         /// Explicit PEM certificate path for TLS
         #[arg(long, env = "KORE_RELAY_TLS_CERT")]
@@ -274,9 +282,6 @@ enum Command {
         /// [Kore-only] Relay host ID to attach through
         #[arg(long)]
         relay_host: Option<String>,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
         /// [Kore-only] Transport override (auto, https, http, ssh, mosh, unix)
         #[arg(long)]
         transport: Option<String>,
@@ -292,15 +297,12 @@ enum Command {
     Wake {
         /// Target block ID or label
         target: String,
-        /// [Kore-only] Target federated cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
-    /// Destroy one or more sessions (alias of `session kill`)
+    /// Close one or more terminal/panel blocks (use `kore session kill` to destroy an entire session)
     Kill {
-        /// Target session IDs or labels
-        #[arg(required = true, value_name = "SESSION")]
-        sessions: Vec<String>,
+        /// Target block IDs or labels
+        #[arg(required = true, value_name = "BLOCK")]
+        blocks: Vec<String>,
     },
     /// Split a pane in the layout tree
     Split(v21_cmds::V21SplitArgs),
@@ -614,6 +616,9 @@ enum SkillAction {
         /// Report what would change without modifying any files
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// Force removal of foreign SKILL.md files not installed by Kore
+        #[arg(long)]
+        force: bool,
         /// Print the result as JSON
         #[arg(long)]
         json: bool,
@@ -1051,6 +1056,8 @@ async fn main() {
 async fn run_main(cli: Cli) -> Result<()> {
     let Cli {
         server,
+        node: global_node,
+        confirm: confirm_tok,
         client: client_target,
         token,
         tls_fp,
@@ -1073,9 +1080,13 @@ async fn run_main(cli: Cli) -> Result<()> {
     let req_timeout = exit::parse_duration_for_flag("--timeout", &timeout)?;
 
     let srv = server.as_deref();
+    let gnode = global_node.as_deref();
     let cli_tgt = client_target.as_deref();
     let tok = token.as_deref();
     let fp = tls_fp.as_deref();
+    let mk_v21 = |c: KoreClient, explicit: bool| {
+        v21_rpc::V21Client::new(c, explicit).with_confirm(confirm_tok.clone())
+    };
 
     match cmd {
         Command::Daemon {
@@ -1298,24 +1309,24 @@ async fn run_main(cli: Cli) -> Result<()> {
         Command::Session { action } => match action {
             None => print_help_and_ok(&["session"]),
             Some(act) => {
-                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 v21_cmds::dispatch_session(&v21, act).await
             }
         },
         Command::Window { action } => match action {
             None => print_help_and_ok(&["window"]),
             Some(act) => {
-                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 v21_cmds::dispatch_window(&v21, act).await
             }
         },
         Command::Block { action } => match action {
             None => print_help_and_ok(&["block"]),
             Some(act) => {
-                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 if let Some(outcome) = v21_cmds::dispatch_block(&v21, act).await? {
                     if outcome.exit_code != 0 {
                         eprintln!("{} {}", format_error_prefix(), outcome.error_message());
@@ -1328,42 +1339,42 @@ async fn run_main(cli: Cli) -> Result<()> {
         Command::Client { action } => match action {
             None => print_help_and_ok(&["client"]),
             Some(act) => {
-                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 v21_cmds::dispatch_client(&v21, act).await
             }
         },
         Command::Actions { json } => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_actions(&v21, json).await
         }
         Command::Do(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_do(&v21, args).await
         }
         Command::New(args) => {
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_session_new(&v21, args).await
         }
         Command::Ls(args) => {
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_session_ls(&v21, args).await
         }
         Command::View(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_view(&v21, args).await
         }
         Command::Run(args) => {
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             let outcome = v21_cmds::cmd_run(&v21, args).await?;
             if outcome.exit_code != 0 {
                 eprintln!("{} {}", format_error_prefix(), outcome.error_message());
@@ -1371,12 +1382,12 @@ async fn run_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Attach { target, relay_host, node, transport } => {
+        Command::Attach { target, relay_host, transport } => {
             let want_mosh = transport
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case("mosh"));
             let cfg = HostsConfig::load_default();
-            let resolved = resolve_target(srv, tok, node.as_deref(), &cfg)?;
+            let resolved = resolve_target(srv, tok, gnode, &cfg)?;
             if let Ok(spec) = kore_proto::endpoint::KoreEndpointSpec::parse_or_host_port(&resolved.server) {
                 if let kore_proto::endpoint::KoreEndpointSpec::Mosh(mosh_spec) = spec {
                     return mosh::run_mosh_attach(&mosh_spec, Some(&target));
@@ -1416,47 +1427,46 @@ async fn run_main(cli: Cli) -> Result<()> {
                 )
                 .into());
             }
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            ws::attach(&c, &target, node.as_deref(), relay_host.as_deref()).await
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            ws::attach(&c, &target, gnode, relay_host.as_deref()).await
         }
         Command::Send(args) => {
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_send(&v21, args).await
         }
         Command::SendKey(args) => {
-            let _ = send_key::encode_keys(&args.keys, None)?;
             if let Some(ref b) = args.block {
-                exit::validate_target(b)?;
+                kore_proto::object_model::check_explicit_cli_target(b).map_err(CliExitError::usage)?;
             }
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_send_key(&v21, args).await
         }
         Command::Capture(args) => {
             if let Some(ref b) = args.block {
-                exit::validate_target(b)?;
+                kore_proto::object_model::check_explicit_cli_target(b).map_err(CliExitError::usage)?;
             }
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_capture(&v21, args).await
         }
-        Command::Wake { target, node } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, node.as_deref(), req_timeout, autostart)?;
-            commands::cmd_wake(&c, &target, node.as_deref(), false).await
+        Command::Wake { target } => {
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            commands::cmd_wake(&c, &target, gnode, false).await
         }
-        Command::Kill { sessions } => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
-            v21_cmds::cmd_session_kill(&v21, &sessions).await
+        Command::Kill { blocks } => {
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
+            v21_cmds::cmd_block_kill(&v21, &blocks, None, None).await
         }
         Command::Split(args) => {
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             let outcome = v21_cmds::cmd_split(&v21, args).await?;
             if outcome.exit_code != 0 {
                 eprintln!("{} {}", format_error_prefix(), outcome.error_message());
@@ -1465,39 +1475,39 @@ async fn run_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Focus(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_focus(&v21, args).await
         }
         Command::Zoom(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_zoom(&v21, args).await
         }
         Command::Move(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_move(&v21, args).await
         }
         Command::Swap(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_swap(&v21, args).await
         }
         Command::Resize(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_resize(&v21, args).await
         }
         Command::Layout { json } => {
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             layout_cmds::cmd_layout(&c, json).await
         }
         Command::Cp(args) => {
             let cfg = HostsConfig::load_default();
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             cp_cmd::cmd_cp(&v21, &cfg, args).await
         }
         Command::Forward { action } => match action {
@@ -1518,16 +1528,16 @@ async fn run_main(cli: Cli) -> Result<()> {
                         let _ = forward_v21::parse_forward_spec(raw)?;
                     }
                 }
-                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 forward_v21::dispatch_forward(&v21, act).await
             }
         },
         Command::Open(args) => {
             if args.is_panel_mode() {
                 let (c, resolved) =
-                    make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                    make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 v21_cmds::cmd_open_panel(&v21, args).await
             } else {
                 if args.targets.is_empty() {
@@ -1536,23 +1546,24 @@ async fn run_main(cli: Cli) -> Result<()> {
                     )
                     .into());
                 }
-                let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                net_cmds::cmd_open(&c, &args.targets, verbose).await
+                let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
+                net_cmds::cmd_open(&v21, &args.targets, args.focus, verbose).await
             }
         }
         Command::Events(args) => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             v21_cmds::cmd_events(&v21, args).await
         }
         Command::Wait(args) => {
             if let Some(ref raw) = args.wait_for {
                 let _ = exit::parse_duration_for_flag("--for", raw)?;
             }
-            exit::validate_target(&args.target)?;
+            kore_proto::object_model::check_explicit_cli_target(&args.target).map_err(CliExitError::usage)?;
             let (c, resolved) =
-                make_client(srv, cli_tgt, tok, fp, args.node.as_deref(), req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
             let outcome = v21_cmds::cmd_wait(&v21, args).await?;
             if outcome.exit_code != 0 {
                 eprintln!("{} {}", format_error_prefix(), outcome.error_message());
@@ -1561,8 +1572,8 @@ async fn run_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Api { action } => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-            let v21 = v21_rpc::V21Client::new(c.clone(), resolved.explicit_server);
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c.clone(), resolved.explicit_server);
             match action {
                 ApiAction::Call { method, args, session } => {
                     let mut body: serde_json::Value = match args.as_deref() {
@@ -1681,21 +1692,27 @@ async fn run_main(cli: Cli) -> Result<()> {
                 server_cmds::cmd_server_start(args, req_timeout)
             }
             Some(server_cmds::ServerAction::Stop(args)) => {
-                // Never autostart just to stop!
-                let client_opt = make_client(srv, cli_tgt, tok, fp, None, req_timeout, false).ok();
-                let v21_opt = client_opt.map(|(c, r)| v21_rpc::V21Client::new(c, r.explicit_server));
-                server_cmds::cmd_server_stop(v21_opt.as_ref(), args).await
+                // Never autostart just to stop; never silently swallow explicit `-S`/`-N` errors!
+                let explicit_srv = srv.map(str::trim).is_some_and(|s| !s.is_empty())
+                    || gnode.map(str::trim).is_some_and(|s| !s.is_empty());
+                let client_opt = if explicit_srv {
+                    Some(make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, false)?)
+                } else {
+                    make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, false).ok()
+                };
+                let v21_opt = client_opt.map(|(c, r)| mk_v21(c, r.explicit_server));
+                server_cmds::cmd_server_stop(v21_opt.as_ref(), explicit_srv, args).await
             }
             Some(server_cmds::ServerAction::Status { json }) => {
                 let (c, resolved) =
-                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, false)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                    make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, false)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 server_cmds::cmd_server_status(&v21, json).await
             }
             Some(server_cmds::ServerAction::Reload { json }) => {
                 let (c, resolved) =
-                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                    make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                let v21 = mk_v21(c, resolved.explicit_server);
                 server_cmds::cmd_server_reload(&v21, json).await
             }
             Some(server_cmds::ServerAction::Logs {
@@ -1708,16 +1725,15 @@ async fn run_main(cli: Cli) -> Result<()> {
                 None => print_help_and_ok(&["server", "pairing"]),
                 Some(act) => {
                     let (c, resolved) =
-                        make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                    let v21 = v21_rpc::V21Client::new(c, resolved.explicit_server);
+                        make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                    let v21 = mk_v21(c, resolved.explicit_server);
                     server_cmds::cmd_server_pairing(&v21, act).await
                 }
             },
             Some(server_cmds::ServerAction::Tailscale { action, json }) => {
                 let client_opt =
-                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, false).ok();
-                let v21_opt =
-                    client_opt.map(|(c, r)| v21_rpc::V21Client::new(c, r.explicit_server));
+                    make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, false).ok();
+                let v21_opt = client_opt.map(|(c, r)| mk_v21(c, r.explicit_server));
                 server_cmds::cmd_server_tailscale(v21_opt.as_ref(), action, json).await
             }
             Some(server_cmds::ServerAction::Apple { action }) => match action {
@@ -1731,8 +1747,8 @@ async fn run_main(cli: Cli) -> Result<()> {
                 let needs_server = matches!(act, config_cmds::ConfigAction::Reload { .. });
                 let v21_opt = if needs_server {
                     let (c, resolved) =
-                        make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                    Some(v21_rpc::V21Client::new(c, resolved.explicit_server))
+                        make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                    Some(mk_v21(c, resolved.explicit_server))
                 } else {
                     None
                 };
@@ -1751,8 +1767,8 @@ async fn run_main(cli: Cli) -> Result<()> {
                 None
             } else {
                 let (c, resolved) =
-                    make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
-                Some(v21_rpc::V21Client::new(c, resolved.explicit_server))
+                    make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+                Some(mk_v21(c, resolved.explicit_server))
             };
             config_cmds::dispatch_keymap(v21_opt.as_ref(), args).await
         }
@@ -1770,18 +1786,18 @@ async fn run_main(cli: Cli) -> Result<()> {
                 Some(raw) => Some(exit::parse_duration(&raw)?.as_secs()),
                 None => None,
             };
-            let (c, _) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             net_cmds::cmd_pair(&c, name, ttl_s, addrs, transport, json).await
         }
         Command::Hosts { json: bare_json, action } => {
             // Rex parity: `hosts` ignores `-S` / `KORE_SERVER` and manages local hosts only.
             match action.unwrap_or(HostsAction::List { json: bare_json }) {
                 HostsAction::List { json } => {
-                    let cfg = HostsConfig::load_default();
-                    hosts_cmds::cmd_hosts_list(&cfg, json)
+                    let cfg = HostsConfig::load_default_strict()?;
+                    hosts_cmds::cmd_hosts_list(&cfg, json).await
                 }
                 HostsAction::Add { label, endpoints, icon, alias, token: host_tok, node_ip, default, json } => {
-                    let mut cfg = HostsConfig::load_default();
+                    let mut cfg = HostsConfig::load_default_strict()?;
                     if label.trim().to_ascii_lowercase().starts_with("kore://pair?") {
                         net_cmds::cmd_hosts_add(
                             &mut cfg,
@@ -1806,25 +1822,25 @@ async fn run_main(cli: Cli) -> Result<()> {
                     }
                 }
                 HostsAction::Edit { label, new_label, endpoints, icon, token: host_tok, node_ip } => {
-                    let mut cfg = HostsConfig::load_default();
+                    let mut cfg = HostsConfig::load_default_strict()?;
                     hosts_cmds::cmd_hosts_edit(&mut cfg, label, new_label, endpoints, icon, host_tok, node_ip)
                 }
                 HostsAction::Remove { label } => {
-                    let mut cfg = HostsConfig::load_default();
+                    let mut cfg = HostsConfig::load_default_strict()?;
                     hosts_cmds::cmd_hosts_remove(&mut cfg, &label)
                 }
                 HostsAction::Check { labels, json } => {
-                    let cfg = HostsConfig::load_default();
+                    let cfg = HostsConfig::load_default_strict()?;
                     hosts_cmds::cmd_hosts_check(&cfg, &labels, req_timeout, json).await
                 }
                 HostsAction::Default { alias } => {
-                    let mut cfg = HostsConfig::load_default();
+                    let mut cfg = HostsConfig::load_default_strict()?;
                     hosts_cmds::cmd_hosts_default(&mut cfg, &alias)
                 }
             }
         }
         Command::Whoami { json } => {
-            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, None, req_timeout, autostart)?;
+            let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             net_cmds::cmd_whoami(&c, &resolved, json).await
         }
         Command::Skill { action } => match action {
@@ -1855,14 +1871,14 @@ async fn run_main(cli: Cli) -> Result<()> {
                     json,
                 )
             }
-            Some(SkillAction::Remove { agents, home, project, dry_run, json }) => {
+            Some(SkillAction::Remove { agents, home, project, dry_run, force, json }) => {
                 let effective_home = if project {
                     std::env::current_dir().ok()
                 } else {
                     home
                 };
                 let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
-                skill::remove_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, false, json)
+                skill::remove_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, force, json)
             }
             Some(SkillAction::Show) => {
                 skill::show_with_opts(false);
@@ -1948,9 +1964,9 @@ async fn run_main(cli: Cli) -> Result<()> {
             let v21_opt = if args.no_daemon_terminal {
                 None
             } else {
-                make_client(srv, cli_tgt, tok, fp, None, req_timeout, false)
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, false)
                     .ok()
-                    .map(|(c, r)| std::sync::Arc::new(v21_rpc::V21Client::new(c, r.explicit_server)))
+                    .map(|(c, r)| std::sync::Arc::new(mk_v21(c, r.explicit_server)))
             };
             let code = acp_cmd::cmd_acp(args, v21_opt).await?;
             if code != 0 {

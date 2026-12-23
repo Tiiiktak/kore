@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kore_proto::object_model::{
-    BlockId, BlockOwner, BlockOwnerChangedPayload, BlockRef, ClientId, DesiredSize, ErrorCode,
-    Event, FocusEntry, FocusHistory, FocusHistoryReverseRequest, FocusPlace, NodeId, OwnMode,
-    PrincipalIdentity, RpcError, SessionEvent, SessionId, UNDO_HOLD_SECS,
+    BlockId, BlockOwner, BlockOwnerChangedPayload, BlockRef, ClientId, ConfirmationChallenge,
+    DesiredSize, ErrorCode, Event, FocusEntry, FocusHistory, FocusHistoryReverseRequest,
+    FocusPlace, NodeId, OwnMode, PrincipalIdentity, RpcError, SessionEvent, SessionId,
+    UNDO_HOLD_SECS,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -167,6 +168,26 @@ pub struct RemoteBlockRoute {
     pub peer_block_id: BlockId,
 }
 
+/// Pending single-use 2FA confirmation entry for high-blast-radius destructive ops.
+#[derive(Debug, Clone)]
+struct PendingConfirmation {
+    principal: PrincipalIdentity,
+    action: String,
+    target_id: String,
+    expires_at: Instant,
+}
+
+/// Short-lived exit status record so fast-exiting `run --wait` commands never lose
+/// their exit code when auto-closed before the CLI polls `block.method("process")`.
+#[derive(Debug, Clone)]
+struct RecentExitEntry {
+    exit_code: i32,
+    recorded_at: Instant,
+}
+
+const CONFIRMATION_TTL_SECS: u64 = 30;
+const RECENT_EXIT_TTL_SECS: u64 = 120;
+
 struct RuntimeStateInner {
     ownership: BTreeMap<BlockId, BlockOwnership>,
     desired_sizes: BTreeMap<BlockId, Vec<DesiredSize>>,
@@ -176,6 +197,8 @@ struct RuntimeStateInner {
     undo_stacks: BTreeMap<ClientId, Vec<UndoStackEntry>>,
     undo_ttl: Duration,
     pending_performs: HashMap<String, PendingPerform>,
+    pending_confirmations: HashMap<String, PendingConfirmation>,
+    recent_exits: HashMap<BlockId, RecentExitEntry>,
     config_generation: u64,
 }
 
@@ -207,9 +230,123 @@ impl RuntimeState {
                 undo_stacks: BTreeMap::new(),
                 undo_ttl,
                 pending_performs: HashMap::new(),
+                pending_confirmations: HashMap::new(),
+                recent_exits: HashMap::new(),
                 config_generation: 1,
             })),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2FA Blast-Radius Confirmation Challenges & Fast-Exit Status Cache
+    // -----------------------------------------------------------------------
+
+    /// Issue a single-use 30-second confirmation token bound to `(principal, action, target_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_confirmation(
+        &self,
+        principal: &PrincipalIdentity,
+        action: &str,
+        target_id: &str,
+        target_label: String,
+        block_count: usize,
+        active_agents: Vec<String>,
+        affected_blocks: Vec<String>,
+        summary: String,
+    ) -> ConfirmationChallenge {
+        let now = Instant::now();
+        let token = format!("cfm_{}", uuid::Uuid::new_v4().simple());
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending_confirmations.retain(|_, v| v.expires_at > now);
+        if g.pending_confirmations.len() >= 256 {
+            if let Some(oldest) = g
+                .pending_confirmations
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                g.pending_confirmations.remove(&oldest);
+            }
+        }
+        g.pending_confirmations.insert(
+            token.clone(),
+            PendingConfirmation {
+                principal: principal.clone(),
+                action: action.to_string(),
+                target_id: target_id.to_string(),
+                expires_at: now + Duration::from_secs(CONFIRMATION_TTL_SECS),
+            },
+        );
+        ConfirmationChallenge {
+            token,
+            action: action.to_string(),
+            target_id: target_id.to_string(),
+            target_label,
+            block_count,
+            active_agents,
+            affected_blocks,
+            summary,
+            expires_in_secs: CONFIRMATION_TTL_SECS,
+        }
+    }
+
+    /// Consume a confirmation token if it is unexpired and bound to the exact
+    /// `(principal, action, target_id)`.
+    pub fn consume_confirmation(
+        &self,
+        token: &str,
+        principal: &PrincipalIdentity,
+        action: &str,
+        target_id: &str,
+    ) -> bool {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending_confirmations.retain(|_, v| v.expires_at > now);
+        let matches = g.pending_confirmations.get(tok).is_some_and(|e| {
+            &e.principal == principal && e.action == action && e.target_id == target_id
+        });
+        if matches {
+            g.pending_confirmations.remove(tok);
+        }
+        matches
+    }
+
+    pub fn record_recent_exit(&self, block_id: BlockId, exit_code: i32) {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(RECENT_EXIT_TTL_SECS);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.recent_exits
+            .retain(|_, v| now.duration_since(v.recorded_at) <= ttl);
+        if g.recent_exits.len() >= 512 {
+            if let Some(oldest) = g
+                .recent_exits
+                .iter()
+                .min_by_key(|(_, v)| v.recorded_at)
+                .map(|(k, _)| k.clone())
+            {
+                g.recent_exits.remove(&oldest);
+            }
+        }
+        g.recent_exits.insert(
+            block_id,
+            RecentExitEntry {
+                exit_code,
+                recorded_at: now,
+            },
+        );
+    }
+
+    pub fn get_recent_exit(&self, block_id: &BlockId) -> Option<i32> {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(RECENT_EXIT_TTL_SECS);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.recent_exits
+            .retain(|_, v| now.duration_since(v.recorded_at) <= ttl);
+        g.recent_exits.get(block_id).map(|e| e.exit_code)
     }
 
     // -----------------------------------------------------------------------

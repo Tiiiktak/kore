@@ -5,6 +5,7 @@
 //! `shift+g` types uppercase `G`) as well as legacy tmux key aliases (`C-c`, `M-x`, `BSpace`).
 
 use anyhow::Result;
+#[cfg(test)]
 use serde_json::{json, Value};
 
 use crate::exit::{go_quote, CliExitError};
@@ -52,6 +53,7 @@ pub struct KeyMods {
 }
 
 impl KeyMods {
+    #[cfg(test)]
     fn to_vec(self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.shift {
@@ -543,6 +545,7 @@ pub fn parse_rex_key(raw: &str) -> Result<ParsedKey> {
 
 /// Validate and encode a sequence of Rex keys with an optional `--action`.
 /// Returns `(vt_bytes, structured_key_events)`.
+#[cfg(test)]
 pub fn encode_keys(keys: &[String], action: Option<KeyAction>) -> Result<(Vec<u8>, Vec<Value>)> {
     let mut parsed = Vec::with_capacity(keys.len());
     for raw in keys {

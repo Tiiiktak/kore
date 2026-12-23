@@ -14,8 +14,9 @@ use crate::ssh_tunnel::SshTunnelGuard;
 
 const DEFAULT_REQ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Typed HTTP error preserving status code and optional machine-readable API
-/// error code (e.g. `"ambiguous"`, `"not_found"`) for 5-level CLI exit classification.
+/// Typed HTTP error preserving status code, optional machine-readable API
+/// error code (e.g. `"ambiguous"`, `"not_found"`), and optional 2FA
+/// confirmation challenge for high-blast-radius destructive operations.
 #[derive(Debug)]
 pub struct HttpStatusError {
     pub status: u16,
@@ -23,6 +24,7 @@ pub struct HttpStatusError {
     pub path: String,
     pub message: String,
     pub code: Option<String>,
+    pub confirmation: Option<kore_proto::object_model::ConfirmationChallenge>,
 }
 
 impl HttpStatusError {
@@ -49,7 +51,16 @@ impl HttpStatusError {
             path: path.into(),
             message: message.into(),
             code,
+            confirmation: None,
         }
+    }
+
+    pub fn with_confirmation(
+        mut self,
+        confirmation: Option<kore_proto::object_model::ConfirmationChallenge>,
+    ) -> Self {
+        self.confirmation = confirmation;
+        self
     }
 }
 
@@ -191,6 +202,17 @@ impl KoreClient {
 
     /// Execute a raw JSON API call over either local UDS (`unix://`) or HTTP(S).
     pub async fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.api_with_confirm(method, path, body, None).await
+    }
+
+    /// Execute a JSON API call with an optional single-use `X-Kore-Confirm` 2FA token.
+    pub async fn api_with_confirm(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        confirm_token: Option<&str>,
+    ) -> Result<Value> {
         let norm_path = if path.starts_with('/') {
             path.to_string()
         } else {
@@ -202,19 +224,23 @@ impl KoreClient {
             )
             .into());
         }
+        let node_hdr = self.default_node.as_deref();
         let (status, bytes) = if let Some(sock) = self.uds_path() {
             uds_http_request(
                 sock,
                 method,
                 &norm_path,
-                &self.token,
+                "",
+                node_hdr,
+                confirm_token,
                 body,
                 self.timeout,
                 self.autostart,
             )
             .await?
         } else {
-            self.tcp_http_request(method, &norm_path, body).await?
+            self.tcp_http_request(method, &norm_path, node_hdr, confirm_token, body)
+                .await?
         };
 
         let parsed: Value = if bytes.is_empty() {
@@ -235,7 +261,13 @@ impl KoreClient {
                 .as_str()
                 .or_else(|| parsed["code"].as_str())
                 .map(String::from);
-            return Err(HttpStatusError::with_code(status, method, norm_path, msg, code).into());
+            let confirmation = parsed
+                .get("error")
+                .and_then(|e| e.get("confirmation"))
+                .and_then(|c| serde_json::from_value(c.clone()).ok());
+            return Err(HttpStatusError::with_code(status, method, norm_path, msg, code)
+                .with_confirmation(confirmation)
+                .into());
         }
         if parsed.get("ok") == Some(&Value::Bool(false)) {
             let msg = parsed["error"]["message"]
@@ -258,14 +290,22 @@ impl KoreClient {
         &self,
         method: &str,
         path: &str,
+        node_hdr: Option<&str>,
+        confirm_token: Option<&str>,
         body: Option<&Value>,
     ) -> Result<(u16, Vec<u8>)> {
         let m = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .with_context(|| format!("invalid HTTP method '{method}'"))?;
         let url = format!("{}{}", self.base_url, path);
-        let mut rb = self.http.request(m, &url);
+        let mut rb = self.http.request(m, &url).timeout(self.timeout);
         if !self.token.is_empty() {
             rb = rb.bearer_auth(&self.token);
+        }
+        if let Some(n) = node_hdr.filter(|s| !s.is_empty()) {
+            rb = rb.header("X-Kore-Node", n);
+        }
+        if let Some(tok) = confirm_token.filter(|s| !s.is_empty()) {
+            rb = rb.header("X-Kore-Confirm", tok);
         }
         if let Some(b) = body {
             rb = rb.json(b);
@@ -510,50 +550,6 @@ impl KoreClient {
     pub async fn layout_tree(&self) -> Result<Value> {
         self.api("GET", "/api/v2/layout/tree", None).await
     }
-
-    pub async fn layout_split(&self, mut body: Value, node_ip: Option<&str>) -> Result<Value> {
-        if let Some(n) = self.effective_node(node_ip) {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("node_ip".into(), json!(n));
-            }
-        }
-        self.api("POST", "/api/v2/layout/split", Some(&body)).await
-    }
-
-    pub async fn layout_focus(&self, target: &str) -> Result<Value> {
-        crate::exit::validate_target(target)?;
-        self.api("POST", "/api/v2/layout/focus", Some(&json!({ "target": target })))
-            .await
-    }
-
-    pub async fn layout_zoom(&self, block_id: Option<&str>) -> Result<Value> {
-        if let Some(id) = block_id {
-            crate::exit::validate_target(id)?;
-        }
-        let body = block_id.map_or_else(|| json!({}), |id| json!({ "block_id": id }));
-        self.api("POST", "/api/v2/layout/zoom", Some(&body)).await
-    }
-
-    pub async fn layout_move(&self, block_id: &str, target_block_id: &str, dir: &str) -> Result<Value> {
-        crate::exit::validate_target(block_id)?;
-        crate::exit::validate_target(target_block_id)?;
-        let body = json!({ "block_id": block_id, "target_block_id": target_block_id, "dir": dir });
-        self.api("POST", "/api/v2/layout/move", Some(&body)).await
-    }
-
-    pub async fn layout_swap(&self, block_a: &str, block_b: &str) -> Result<Value> {
-        crate::exit::validate_target(block_a)?;
-        crate::exit::validate_target(block_b)?;
-        let body = json!({ "block_a": block_a, "block_b": block_b });
-        self.api("POST", "/api/v2/layout/swap", Some(&body)).await
-    }
-
-    pub async fn layout_resize(&self, body: Value) -> Result<Value> {
-        if let Some(id) = body.get("block_id").and_then(Value::as_str) {
-            crate::exit::validate_target(id)?;
-        }
-        self.api("POST", "/api/v2/layout/resize", Some(&body)).await
-    }
 }
 
 /// Percent-encode a query parameter value per RFC 3986 unreserved set.
@@ -572,16 +568,43 @@ pub fn pct_encode(input: &str) -> String {
     out
 }
 
+fn reject_http_header_injection(field: &str, val: &str) -> Result<()> {
+    if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(crate::exit::CliExitError::usage(format!(
+            "invalid control character in HTTP {field}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Minimal HTTP/1.1 client over `tokio::net::UnixStream` (zero extra crates).
+#[allow(clippy::too_many_arguments)]
 async fn uds_http_request(
     sock_path: &str,
     method: &str,
     path: &str,
     token: &str,
+    node_hdr: Option<&str>,
+    confirm_token: Option<&str>,
     body: Option<&Value>,
     timeout: Duration,
     autostart: bool,
 ) -> Result<(u16, Vec<u8>)> {
+    // Validate HTTP request-line tokens strictly (no CR/LF/NUL/spaces/tabs/control chars).
+    if method.is_empty() || method.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(crate::exit::CliExitError::usage("invalid HTTP method").into());
+    }
+    if path.is_empty() || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(crate::exit::CliExitError::usage("invalid HTTP request path").into());
+    }
+    reject_http_header_injection("token", token)?;
+    if let Some(n) = node_hdr {
+        reject_http_header_injection("X-Kore-Node", n)?;
+    }
+    if let Some(c) = confirm_token {
+        reject_http_header_injection("X-Kore-Confirm", c)?;
+    }
     let payload = match body {
         Some(v) => serde_json::to_vec(v)?,
         None => Vec::new(),
@@ -594,6 +617,12 @@ async fn uds_http_request(
     ));
     if !token.is_empty() {
         req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(n) = node_hdr.filter(|s| !s.is_empty()) {
+        req.push_str(&format!("X-Kore-Node: {n}\r\n"));
+    }
+    if let Some(c) = confirm_token.filter(|s| !s.is_empty()) {
+        req.push_str(&format!("X-Kore-Confirm: {c}\r\n"));
     }
     if body.is_some() {
         req.push_str(&format!(

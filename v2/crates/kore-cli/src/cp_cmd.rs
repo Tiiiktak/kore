@@ -34,9 +34,6 @@ pub struct CpArgs {
     /// Resolve relative remote paths against BLOCK's working directory
     #[arg(short = 'b', long = "block")]
     pub block: Option<String>,
-    /// [Kore-only] Target cluster node IP
-    #[arg(long)]
-    pub node: Option<String>,
     /// `SOURCE... DEST` (exactly one side must be remote, `:path` or `HOSTLABEL:path`)
     #[arg(required = true, num_args = 2..)]
     pub paths: Vec<String>,
@@ -246,13 +243,13 @@ async fn resolve_remote_base_dir(
     args: &CpArgs,
     node: Option<&str>,
 ) -> Result<(String, String)> {
-    let roots = fs_roots(v21.raw_client(), node).await.unwrap_or_default();
+    let roots = fs_roots(v21.raw_client(), node).await?;
     let remote_home = roots
         .iter()
         .find(|(lbl, _)| lbl == "~")
         .or_else(|| roots.first())
         .map(|(_, p)| p.clone())
-        .unwrap_or_else(|| "/tmp".into());
+        .ok_or_else(|| CliExitError::runtime("remote server returned no filesystem roots"))?;
 
     // Prefer explicit `-b/--block` (or inherited `KORE_BLOCK`) cwd for relative paths.
     let block_cwd = if args.block.is_some() || v21.target_context().block_id.is_some() {
@@ -476,13 +473,16 @@ async fn download_single_file(
         return Err(e);
     }
     drop(file);
-    fs::rename(&tmp_path, local_dst).with_context(|| {
-        format!(
-            "move staged file {} -> {}",
-            tmp_path.display(),
-            local_dst.display()
-        )
-    })?;
+    if let Err(e) = fs::rename(&tmp_path, local_dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "move staged file {} -> {}",
+                tmp_path.display(),
+                local_dst.display()
+            )
+        });
+    }
     if progress {
         eprintln!(
             "downloaded {remote_path} -> {} ({offset} bytes)",
@@ -501,18 +501,23 @@ async fn download_remote_dir(
 ) -> Result<()> {
     fs::create_dir_all(local_dir)
         .with_context(|| format!("create local dir {}", local_dir.display()))?;
+    let mut visited = std::collections::HashSet::new();
     let mut queue: Vec<(String, PathBuf)> = vec![(remote_dir.to_string(), local_dir.to_path_buf())];
     while let Some((rdir, ldir)) = queue.pop() {
-        fs::create_dir_all(&ldir)?;
         let Some((resolved_rdir, entries)) = fs_list(client, &rdir, node).await? else {
             return Err(CliExitError::runtime(format!(
                 "not found: stat {rdir}: no such file or directory"
             ))
             .into());
         };
+        if !visited.insert(resolved_rdir.clone()) {
+            continue;
+        }
+        fs::create_dir_all(&ldir)?;
         for ent in entries {
+            let child_local = kore_proto::fs_sec::safe_join_relative(&ldir, &ent.name)
+                .map_err(|e| CliExitError::runtime(format!("unsafe remote entry {:?}: {e}", ent.name)))?;
             let child_remote = join_remote(&resolved_rdir, &ent.name);
-            let child_local = ldir.join(&ent.name);
             if ent.kind == "dir" {
                 queue.push((child_remote, child_local));
             } else {
@@ -551,27 +556,42 @@ pub async fn cmd_cp(
         .into());
     }
 
-    // If a HOSTLABEL:path was used, build a client targeting that host alias.
+    // Reject conflicting host labels across multiple remote sources (e.g. `hostA:f1 hostB:f2`).
+    let mut distinct_labels: Vec<String> = Vec::new();
+    for spec in src_remotes.iter().flatten() {
+        if let Some(ref lbl) = spec.host_label {
+            if !distinct_labels.iter().any(|d| d.eq_ignore_ascii_case(lbl)) {
+                distinct_labels.push(lbl.clone());
+            }
+        }
+    }
+    if distinct_labels.len() > 1 {
+        return Err(CliExitError::usage(format!(
+            "cannot copy from multiple hosts in one command ({})",
+            distinct_labels.join(", ")
+        ))
+        .into());
+    }
+
+    // If a HOSTLABEL:path was used, build a client targeting that host alias while
+    // preserving TLS fingerprint pinning and primary endpoint selection.
     let host_label_opt = dst_remote
         .as_ref()
         .and_then(|r| r.host_label.clone())
-        .or_else(|| {
-            src_remotes
-                .iter()
-                .flatten()
-                .find_map(|r| r.host_label.clone())
-        });
+        .or_else(|| distinct_labels.first().cloned());
+    let global_node = v21.raw_client().default_node.clone();
     let effective_client: KoreClient = if let Some(ref lbl) = host_label_opt {
         let entry = hosts
             .find(lbl)
             .ok_or_else(|| CliExitError::runtime(format!("no host has that label: {lbl:?}")))?;
-        KoreClient::with_options(
-            entry.url.clone(),
+        KoreClient::with_transport(
+            entry.primary_endpoint(),
             entry.token.clone(),
-            args.node
+            global_node
                 .clone()
                 .or_else(|| (!entry.node_ip.is_empty()).then(|| entry.node_ip.clone())),
             v21.raw_client().client_target.clone(),
+            entry.tls_fingerprint.as_deref(),
             v21.raw_client().timeout,
             v21.raw_client().autostart,
         )?
@@ -583,7 +603,7 @@ pub async fn cmd_cp(
     } else {
         v21.clone()
     };
-    let node = args.node.as_deref();
+    let node = global_node.as_deref();
     let (remote_home, rel_base) = resolve_remote_base_dir(&eff_v21, &args, node).await?;
 
     if let Some(dst_spec) = dst_remote {
@@ -649,11 +669,15 @@ pub async fn cmd_cp(
                 ))
                 .into());
             };
-            let mut matched: Vec<(String, bool)> = entries
-                .into_iter()
-                .filter(|e| glob_match(pat, &e.name))
-                .map(|e| (join_remote(&parent_resolved, &e.name), e.kind == "dir"))
-                .collect();
+            let mut matched: Vec<(String, bool)> = Vec::new();
+            for e in entries {
+                if !glob_match(pat, &e.name) {
+                    continue;
+                }
+                kore_proto::fs_sec::safe_join_relative(Path::new("."), &e.name)
+                    .map_err(|err| CliExitError::runtime(format!("unsafe remote entry {:?}: {err}", e.name)))?;
+                matched.push((join_remote(&parent_resolved, &e.name), e.kind == "dir"));
+            }
             matched.sort_by(|a, b| a.0.cmp(&b.0));
             if matched.is_empty() {
                 return Err(CliExitError::runtime(format!(
@@ -685,7 +709,8 @@ pub async fn cmd_cp(
     for (remote_src, is_dir) in expanded_sources {
         let (_, base_name) = remote_parent_and_name(&remote_src);
         let target_local = if dst_as_dir {
-            local_dst.join(base_name)
+            kore_proto::fs_sec::safe_join_relative(&local_dst, base_name)
+                .map_err(|e| CliExitError::runtime(format!("unsafe remote filename {base_name:?}: {e}")))?
         } else {
             local_dst.clone()
         };

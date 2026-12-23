@@ -96,12 +96,120 @@ pub fn format_hosts_list_human(cfg: &HostsConfig) -> String {
     out
 }
 
-pub fn cmd_hosts_list(cfg: &HostsConfig, json_out: bool) -> Result<()> {
+/// Probe live cluster peers from the local Hub UDS daemon (best-effort, <=250ms).
+async fn probe_local_cluster_peers() -> Vec<HostsListEntry> {
+    let Some(sock) = discover_local_uds() else {
+        return Vec::new();
+    };
+    let Ok(client) = KoreClient::with_transport(
+        format!("unix://{}", sock.display()),
+        String::new(),
+        None,
+        None,
+        None,
+        Duration::from_millis(250),
+        false,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(resp) = client.api("GET", "/api/v2/peers", None).await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let Some(peers) = resp["peers"].as_array() else {
+        return out;
+    };
+    for p in peers {
+        let label = p["label"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| p["hostname"].as_str().filter(|s| !s.trim().is_empty()))
+            .or_else(|| p["node_ip"].as_str())
+            .unwrap_or("")
+            .to_string();
+        if label.is_empty() {
+            continue;
+        }
+        let ep = p["base_url"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| p["node_ip"].as_str().map(ToString::to_string))
+            .unwrap_or_default();
+        let entry = HostEntry {
+            id: p["host_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("cluster:{label}")),
+            alias: label,
+            url: ep.clone(),
+            endpoints: if ep.is_empty() { Vec::new() } else { vec![ep] },
+            node_ip: p["node_ip"].as_str().unwrap_or("").to_string(),
+            added_from: "cluster".to_string(),
+            updated_at: now_rfc3339(),
+            ..Default::default()
+        };
+        out.push(HostsListEntry {
+            host: entry.to_sanitized(),
+            from: "cluster".to_string(),
+            held: p["online"].as_bool().unwrap_or(false),
+        });
+    }
+    out
+}
+
+pub async fn cmd_hosts_list(cfg: &HostsConfig, json_out: bool) -> Result<()> {
+    let cluster_peers = probe_local_cluster_peers().await;
     if json_out {
-        let out = build_hosts_list_output(cfg);
+        let mut out = build_hosts_list_output(cfg);
+        let existing: std::collections::HashSet<String> = out
+            .hosts
+            .iter()
+            .map(|h| h.host.label.to_ascii_lowercase())
+            .collect();
+        for cp in cluster_peers {
+            if !existing.contains(&cp.host.label.to_ascii_lowercase()) {
+                out.hosts.push(cp);
+            }
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
-        println!("{}", format_hosts_list_human(cfg));
+        if cfg.hosts.is_empty() && cluster_peers.is_empty() {
+            println!("{}", format_hosts_list_human(cfg));
+            return Ok(());
+        }
+        let mut rows: Vec<(String, String, String)> = cfg
+            .hosts
+            .iter()
+            .map(|h| {
+                (
+                    h.alias.clone(),
+                    h.effective_endpoints().join(", "),
+                    "stored".to_string(),
+                )
+            })
+            .collect();
+        let existing: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|r| r.0.to_ascii_lowercase())
+            .collect();
+        for cp in cluster_peers {
+            if !existing.contains(&cp.host.label.to_ascii_lowercase()) {
+                let status = if cp.held { "cluster (online)" } else { "cluster (offline)" };
+                rows.push((
+                    cp.host.label,
+                    cp.host.endpoints.join(", "),
+                    status.to_string(),
+                ));
+            }
+        }
+        let w_label = rows.iter().map(|r| r.0.len()).max().unwrap_or(0).max("LABEL".len());
+        let w_ep = rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max("ENDPOINTS".len());
+        println!("{:<w_label$}  {:<w_ep$}  SOURCE", "LABEL", "ENDPOINTS");
+        for (lbl, eps, src) in rows {
+            println!("{lbl:<w_label$}  {eps:<w_ep$}  {src}");
+        }
     }
     Ok(())
 }

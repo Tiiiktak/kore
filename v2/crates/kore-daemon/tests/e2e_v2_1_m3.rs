@@ -1030,16 +1030,30 @@ async fn e2e_m3_undo_close_and_server_limits() {
     let (_, r_v) = ws_call(&mut sink, &mut stream, "v-u1", "session.view", json!({ "session_id": sid1 })).await;
     assert_eq!(r_v["payload"]["windows"][0]["layers"][0]["layout"]["split"]["split_id"], split_id);
 
-    // Undoable window close -> undo restores window with same ID!
+    // Undoable window close on multi-block window triggers 2FA confirmation challenge;
+    // re-issuing with `confirm_token` succeeds and undo restores window with same ID!
+    let (_, r_cw_req) = ws_call(
+        &mut sink,
+        &mut stream,
+        "cw-undo-req",
+        "session.close_window",
+        json!({ "session_id": sid1, "window_id": wid1, "undoable": true }),
+    )
+    .await;
+    assert_eq!(r_cw_req["error"]["code"], "refused");
+    let cw_tok = r_cw_req["error"]["confirmation"]["token"]
+        .as_str()
+        .expect("2FA confirmation.token on multi-block close_window")
+        .to_string();
     let (_, r_cw) = ws_call(
         &mut sink,
         &mut stream,
         "cw-undo",
         "session.close_window",
-        json!({ "session_id": sid1, "window_id": wid1, "undoable": true }),
+        json!({ "session_id": sid1, "window_id": wid1, "undoable": true, "confirm_token": cw_tok }),
     )
     .await;
-    assert!(r_cw["error"].is_null());
+    assert!(r_cw["error"].is_null(), "r_cw={r_cw}");
     let (_, r_undo2) = ws_call(&mut sink, &mut stream, "u2", "client.undo_close", json!({})).await;
     assert_eq!(r_undo2["payload"]["window_id"], wid1);
 
@@ -1049,16 +1063,30 @@ async fn e2e_m3_undo_close_and_server_limits() {
     let (_, r_s3) = ws_call(&mut sink, &mut stream, "s3", "session.create", json!({ "label": "gamma" })).await;
     assert_eq!(r_s3["error"]["code"], "conflict");
 
-    // Undoable session.destroy of alpha (index 0) -> undo restores alpha at index 0 (`session_created` + `session_moved`)!
+    // Undoable session.destroy of multi-block alpha triggers 2FA challenge;
+    // re-issuing with `confirm_token` succeeds and undo restores alpha at index 0!
+    let (_, r_sd_req) = ws_call(
+        &mut sink,
+        &mut stream,
+        "sd-undo-req",
+        "session.destroy",
+        json!({ "session_id": sid1, "undoable": true }),
+    )
+    .await;
+    assert_eq!(r_sd_req["error"]["code"], "refused");
+    let sd_tok = r_sd_req["error"]["confirmation"]["token"]
+        .as_str()
+        .expect("2FA confirmation.token on multi-block session.destroy")
+        .to_string();
     let (_, r_sd) = ws_call(
         &mut sink,
         &mut stream,
         "sd-undo",
         "session.destroy",
-        json!({ "session_id": sid1, "undoable": true }),
+        json!({ "session_id": sid1, "undoable": true, "confirm_token": sd_tok }),
     )
     .await;
-    assert!(r_sd["error"].is_null());
+    assert!(r_sd["error"].is_null(), "r_sd={r_sd}");
     let (ev_u3, r_undo3) = ws_call(&mut sink, &mut stream, "u3", "client.undo_close", json!({})).await;
     assert_eq!(r_undo3["payload"]["session_id"], sid1);
     let u3_types: Vec<&str> = ev_u3
@@ -1131,6 +1159,9 @@ async fn e2e_m3_targets_perform_block_event_hosts_and_server_ops() {
     assert_eq!(res["results"][1]["status"], "resolved");
     assert_eq!(res["results"][2]["status"], "not_found");
 
+    // Universal Invariant I2: full block ID with kinds=["session"] MUST NOT silently escalate
+    // into its owning session!
+    let _ = sid;
     let res_b2s: Value = http
         .post(format!("{base}/api/v2/call/target.resolve"))
         .bearer_auth(token)
@@ -1141,8 +1172,14 @@ async fn e2e_m3_targets_perform_block_event_hosts_and_server_ops() {
         .json()
         .await
         .unwrap();
-    assert_eq!(res_b2s["results"][0]["status"], "resolved");
-    assert_eq!(res_b2s["results"][0]["target"]["session_id"], sid);
+    assert_eq!(res_b2s["results"][0]["status"], "not_found");
+    assert!(
+        res_b2s["results"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot be resolved as a session target"),
+        "res_b2s={res_b2s}"
+    );
 
     // Control char in query -> 400 bad_request
     let r_ctrl = http
@@ -1173,7 +1210,7 @@ async fn e2e_m3_targets_perform_block_event_hosts_and_server_ops() {
         ws_connect_and_hello(addr, token, "app", "desktop-app", "inst-be").await;
     let app_cid = w_app["client"]["id"].as_str().unwrap().to_string();
     let (_, _) = ws_call(&mut sink, &mut stream, "at", "session.attach", json!({ "session_id": sid })).await;
-    let paste_cmd = format!("echo LINE >> {}\r", marker.display());
+    let paste_cmd = format!("echo LINE >> {}; ", marker.display());
     let (_, r_be1) = ws_call(
         &mut sink,
         &mut stream,
@@ -1183,7 +1220,7 @@ async fn e2e_m3_targets_perform_block_event_hosts_and_server_ops() {
     )
     .await;
     assert!(r_be1["error"].is_null(), "block.event failed: {r_be1}");
-    // Replay exact same client_seq=55 -> deduped, must execute ONLY ONCE!
+    // Replay exact same client_seq=55 -> deduped, must paste ONLY ONCE!
     let (_, r_be2) = ws_call(
         &mut sink,
         &mut stream,
@@ -1193,7 +1230,23 @@ async fn e2e_m3_targets_perform_block_event_hosts_and_server_ops() {
     )
     .await;
     assert!(r_be2["error"].is_null());
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Send dedicated Enter key (required when shell enables bracketed paste mode).
+    let (_, r_be3) = ws_call(
+        &mut sink,
+        &mut stream,
+        "be3",
+        "block.event",
+        json!({ "session_id": sid, "block_id": b1, "event": { "type": "key", "payload": { "key": "Enter", "action": "press" } }, "client_seq": 56 }),
+    )
+    .await;
+    assert!(r_be3["error"].is_null(), "block.event Enter failed: {r_be3}");
+    for _ in 0..40 {
+        if std::fs::read_to_string(&marker).is_ok_and(|s| !s.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let contents = std::fs::read_to_string(&marker).unwrap_or_default();
     assert_eq!(contents.lines().count(), 1, "block.event client_seq must execute once, got: {contents:?}");
 

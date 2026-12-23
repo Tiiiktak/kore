@@ -155,21 +155,32 @@ pub enum RpcOrigin {
         conn_id: u64,
         dedup_key: InputDedupKey,
         request_id: String,
+        confirm_token: Option<String>,
     },
     /// Over HTTP `POST /api/v2/call/:method` or a read-only `GET` alias
     /// (transient `kind: cli` `attach_all` principal).
     Rest,
+    /// Over HTTP with an explicit `X-Kore-Confirm: <token>` 2FA header.
+    RestConfirmed(String),
 }
 
 impl RpcOrigin {
     pub fn is_rest(&self) -> bool {
-        matches!(self, RpcOrigin::Rest)
+        matches!(self, RpcOrigin::Rest | RpcOrigin::RestConfirmed(_))
+    }
+
+    pub fn confirm_token(&self) -> Option<&str> {
+        match self {
+            RpcOrigin::RestConfirmed(tok) => Some(tok.as_str()),
+            RpcOrigin::Ws { confirm_token, .. } => confirm_token.as_deref(),
+            RpcOrigin::Rest => None,
+        }
     }
 
     pub fn ws_client_id(&self) -> Option<&ClientId> {
         match self {
             RpcOrigin::Ws { client_id, .. } => Some(client_id),
-            RpcOrigin::Rest => None,
+            RpcOrigin::Rest | RpcOrigin::RestConfirmed(_) => None,
         }
     }
 
@@ -270,7 +281,11 @@ async fn api_rpc_call(
     };
     if matches!(
         method.as_str(),
-        "session.destroy" | "session.close_window" | "block.close" | "server.stop"
+        "session.destroy"
+            | "session.close_window"
+            | "session.close_layer"
+            | "block.close"
+            | "server.stop"
     ) {
         let remote_addr = remote
             .map(|c| c.0.to_string())
@@ -283,11 +298,23 @@ async fn api_rpc_call(
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
+        let peer_cmd = peer_pid.and_then(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .map(|raw| {
+                    raw.split(|&b| b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+        });
         tracing::warn!(
             method = %method,
             remote_addr = %remote_addr,
             is_uds = is_uds.0,
             peer_pid = ?peer_pid,
+            peer_cmd = ?peer_cmd,
             principal = ?auth.principal,
             user_agent = %ua,
             x_forwarded_for = %xff,
@@ -295,7 +322,64 @@ async fn api_rpc_call(
             "audit destructive REST RPC"
         );
     }
-    let res = dispatch_rpc(&st, &auth, &RpcOrigin::Rest, &method, payload.as_ref()).await;
+    let confirm_hdr = headers
+        .get("x-kore-confirm")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    // Universal Invariant I4: transparent Hub -> Peer RPC proxy via `X-Kore-Node`
+    // header or `?node_ip=` query parameter (using Hub's stored peer token).
+    let node_hdr = headers
+        .get("x-kore-node")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| q.node_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(node_q) = node_hdr {
+        // Security (Confused-Deputy Prevention): Hub->Peer proxying authenticates to the
+        // peer using Hub's Owner `peer.token`, so ONLY Owner callers may proxy RPCs across
+        // cluster nodes (Share links and PairedClients are strictly denied).
+        if !Access::Owner.allows(auth.caller) {
+            return rpc_http_response(Err(RpcError::new(
+                ErrorCode::Refused,
+                "cross-node RPC proxying requires owner credentials",
+            )));
+        }
+        match st.cluster.resolve_peer(
+            node_q,
+            &st.self_ip,
+            &st.label,
+            &st.identity.host_id.0,
+            &st.identity.node_id.0,
+        ) {
+            crate::cluster::PeerMatch::Local => {}
+            crate::cluster::PeerMatch::Remote(peer) => {
+                let (code, val) = st
+                    .cluster
+                    .proxy_rpc(&peer, &method, payload.as_ref(), confirm_hdr.as_deref())
+                    .await;
+                return (code, Json(val)).into_response();
+            }
+            crate::cluster::PeerMatch::NotFound => {
+                return rpc_http_response(Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("unknown remote node: {node_q}"),
+                )));
+            }
+            crate::cluster::PeerMatch::Ambiguous(cands) => {
+                return rpc_http_response(Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    format!("ambiguous remote node {node_q:?}; matches: {}", cands.join(", ")),
+                )));
+            }
+        }
+    }
+    let origin = match confirm_hdr {
+        Some(tok) => RpcOrigin::RestConfirmed(tok),
+        None => RpcOrigin::Rest,
+    };
+    let res = dispatch_rpc(&st, &auth, &origin, &method, payload.as_ref()).await;
     rpc_http_response(res)
 }
 
@@ -424,13 +508,28 @@ pub async fn dispatch_ws_request(
     method: &str,
     payload: Option<&Value>,
 ) {
+    // Allow WS clients (e.g. Web Workbench) to supply an optional `confirm_token`
+    // field on destructive RPC payloads without breaking `deny_unknown_fields` parsers.
+    let (confirm_token, cleaned_owned): (Option<String>, Option<Value>) = match payload {
+        Some(Value::Object(map)) if map.contains_key("confirm_token") => {
+            let mut cloned = map.clone();
+            let tok = cloned
+                .remove("confirm_token")
+                .and_then(|v| v.as_str().map(str::trim).map(ToString::to_string))
+                .filter(|s| !s.is_empty());
+            (tok, Some(Value::Object(cloned)))
+        }
+        _ => (None, None),
+    };
+    let effective_payload = cleaned_owned.as_ref().or(payload);
     let origin = RpcOrigin::Ws {
         client_id: client_id.clone(),
         conn_id,
         dedup_key: dedup_key.clone(),
         request_id,
+        confirm_token,
     };
-    let _ = dispatch_rpc(st, auth, &origin, method, payload).await;
+    let _ = dispatch_rpc(st, auth, &origin, method, effective_payload).await;
 }
 
 /// Look up whether a method is ordered (Ordering Rule 6). Unknown methods return `false`.
@@ -488,7 +587,7 @@ fn check_session_and_attach(
         }
     }
     match origin {
-        RpcOrigin::Rest => {
+        RpcOrigin::Rest | RpcOrigin::RestConfirmed(_) => {
             if attach == Attach::Joined {
                 return Err(RpcError::new(
                     ErrorCode::BadRequest,
@@ -740,10 +839,24 @@ async fn forward_rpc_to_peer(
     method: &str,
     payload: &Value,
 ) -> Result<Value, RpcError> {
+    forward_rpc_to_peer_with_confirm(st, base_url, token, method, payload, None).await
+}
+
+async fn forward_rpc_to_peer_with_confirm(
+    st: &DaemonState,
+    base_url: &str,
+    token: &str,
+    method: &str,
+    payload: &Value,
+    confirm_token: Option<&str>,
+) -> Result<Value, RpcError> {
     let url = format!("{}/api/v2/call/{method}", base_url.trim_end_matches('/'));
     let mut rb = st.cluster.http().post(&url).json(payload);
     if !token.is_empty() {
         rb = rb.bearer_auth(token);
+    }
+    if let Some(ct) = confirm_token.filter(|s| !s.trim().is_empty()) {
+        rb = rb.header("X-Kore-Confirm", ct.trim());
     }
     let resp = rb.send().await.map_err(|e| {
         RpcError::new(
@@ -768,6 +881,13 @@ async fn forward_rpc_to_peer(
             .and_then(Value::as_str)
             .unwrap_or("remote peer error")
             .to_string();
+        if let Some(ch_val) = err_obj.get("confirmation") {
+            if let Ok(ch) = serde_json::from_value::<kore_proto::object_model::ConfirmationChallenge>(
+                ch_val.clone(),
+            ) {
+                return Err(RpcError::confirmation_required(msg, ch));
+            }
+        }
         return Err(RpcError::new(parse_reply_error_code(code_str), msg));
     }
     Err(RpcError::new(
@@ -1111,22 +1231,44 @@ fn parse_pty_opts_from_prepared(
     }
 }
 
+/// Close a federated remote block on its peer after Hub-side authorization/2FA has
+/// already succeeded. If the peer's own 2FA guard challenges (e.g. active agent),
+/// immediately confirms using the peer-issued single-use token so the remote PTY
+/// is cleanly torn down and never leaked as an orphan.
+async fn close_remote_block_on_peer(st: &DaemonState, route: &RemoteBlockRoute) {
+    let body = json!({
+        "session_id": route.peer_session_id,
+        "block_id": route.peer_block_id,
+    });
+    if let Err(err) = forward_rpc_to_peer(
+        st,
+        &route.peer_base_url,
+        &route.peer_token,
+        "block.close",
+        &body,
+    )
+    .await
+    {
+        if let Some(ch) = err.confirmation {
+            let _ = forward_rpc_to_peer_with_confirm(
+                st,
+                &route.peer_base_url,
+                &route.peer_token,
+                "block.close",
+                &body,
+                Some(&ch.token),
+            )
+            .await;
+        }
+    }
+}
+
 fn cleanup_remote_spawned(st: &DaemonState, routes: &[(BlockId, RemoteBlockRoute)]) {
     for (_, route) in routes {
         let st_c = st.clone();
         let route_c = route.clone();
         tokio::spawn(async move {
-            let _ = forward_rpc_to_peer(
-                &st_c,
-                &route_c.peer_base_url,
-                &route_c.peer_token,
-                "block.close",
-                &json!({
-                    "session_id": route_c.peer_session_id,
-                    "block_id": route_c.peer_block_id,
-                }),
-            )
-            .await;
+            close_remote_block_on_peer(&st_c, &route_c).await;
         });
     }
 }
@@ -1136,17 +1278,7 @@ fn cleanup_killed_ptys(st: &DaemonState, block_ids: &[BlockId]) {
         if let Some(route) = st.runtime.remove_remote_block(bid) {
             let st_c = st.clone();
             tokio::spawn(async move {
-                let _ = forward_rpc_to_peer(
-                    &st_c,
-                    &route.peer_base_url,
-                    &route.peer_token,
-                    "block.close",
-                    &json!({
-                        "session_id": route.peer_session_id,
-                        "block_id": route.peer_block_id,
-                    }),
-                )
-                .await;
+                close_remote_block_on_peer(&st_c, &route).await;
             });
         }
         let _ = st.pty.kill_block(bid.as_str());
@@ -1311,26 +1443,35 @@ fn parse_mod_flags(p: &serde_json::Map<String, Value>) -> (bool, bool, bool, boo
         .or_else(|| p.get("super"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut apply_mod = |part: &str| match part.trim().to_ascii_lowercase().as_str() {
+        "shift" => shift = true,
+        "alt" | "opt" | "option" => alt = true,
+        "ctrl" | "control" => ctrl = true,
+        "super" | "meta" | "cmd" | "command" => meta = true,
+        _ => {}
+    };
     if let Some(mods) = p.get("mods").and_then(Value::as_str) {
-        for part in mods.split('+').map(str::trim) {
-            match part.to_ascii_lowercase().as_str() {
-                "shift" => shift = true,
-                "alt" | "opt" | "option" => alt = true,
-                "ctrl" | "control" => ctrl = true,
-                "super" | "meta" | "cmd" | "command" => meta = true,
-                _ => {}
-            }
+        for part in mods.split('+') {
+            apply_mod(part);
+        }
+    } else if let Some(mods) = p.get("mods").and_then(Value::as_array) {
+        for part in mods.iter().filter_map(Value::as_str) {
+            apply_mod(part);
         }
     }
     (shift, alt, ctrl, meta)
 }
 
-fn encode_key_with_mods(p: &serde_json::Map<String, Value>) -> Result<Vec<u8>, RpcError> {
+fn encode_key_with_mods(
+    p: &serde_json::Map<String, Value>,
+    vt_mode_bits: u32,
+) -> Result<Vec<u8>, RpcError> {
     if let Some(data) = p.get("data").and_then(Value::as_str) {
         return Ok(data.as_bytes().to_vec());
     }
     let (shift, alt, ctrl, meta) = parse_mod_flags(p);
     let has_mod = shift || alt || ctrl || meta;
+    let app_cursor = (vt_mode_bits & mode_bits::APP_CURSOR_KEYS) != 0;
     let xterm_mod = 1u8
         + u8::from(shift)
         + if alt { 2 } else { 0 }
@@ -1357,6 +1498,8 @@ fn encode_key_with_mods(p: &serde_json::Map<String, Value>) -> Result<Vec<u8>, R
     let csi_letter = |ch: char| -> Vec<u8> {
         if has_mod {
             format!("\x1b[1;{xterm_mod}{ch}").into_bytes()
+        } else if app_cursor && matches!(ch, 'A' | 'B' | 'C' | 'D' | 'H' | 'F') {
+            format!("\x1bO{ch}").into_bytes()
         } else {
             format!("\x1b[{ch}").into_bytes()
         }
@@ -1509,7 +1652,7 @@ fn encode_block_input_event(ev: &InputEvent, vt_mode_bits: u32) -> Result<Vec<u8
             if p.get("action").and_then(Value::as_str) == Some("release") {
                 return Ok(Vec::new());
             }
-            encode_key_with_mods(p)
+            encode_key_with_mods(p, vt_mode_bits)
         }
         "focus" => {
             let action = ev
@@ -2105,6 +2248,23 @@ async fn handle_terminal_method(
     let (is_local, blk_entity) = match pre {
         Ok(v) => v,
         Err(e) => {
+            if method_name == "process" && e.code == ErrorCode::NotFound {
+                if let Some(code) = st.runtime.get_recent_exit(&block_id) {
+                    let ok = to_json(TerminalProcessResult {
+                        foreground: None,
+                        child: None,
+                        ancestors: Vec::new(),
+                        home: std::env::var("HOME").ok(),
+                        last_exit: Some(kore_proto::object_model::LastExit {
+                            exit_code: code,
+                            error: None,
+                        }),
+                    });
+                    st.model_store
+                        .read_locked(|_| origin.send_ws_response(st, ok.clone()));
+                    return ok;
+                }
+            }
             st.model_store
                 .read_locked(|_| origin.send_ws_response(st, Err(e.clone())));
             return Err(e);
@@ -3125,9 +3285,13 @@ async fn dispatch_control_method(
     // -----------------------------------------------------------------------
     match name {
         "session.destroy" => {
-            let protect_default = std::env::var("KORE_PROTECT_DEFAULT_SESSION")
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false);
+            // Universal Invariant I3: blast-radius guard is ON by default (opt-out only via
+            // KORE_PROTECT_DEFAULT_SESSION=0). Destroying `default` with live blocks, or
+            // permanently destroying a multi-block / active-agent session, requires a valid
+            // single-use 2FA `X-Kore-Confirm` token.
+            let guard_enabled = std::env::var("KORE_PROTECT_DEFAULT_SESSION")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
             let ws_cid = origin.ws_client_id().map(|c| c.0.clone());
             let mut kill_after = Vec::new();
             let res = st.model_store.mutate_and_commit(
@@ -3141,36 +3305,95 @@ async fn dispatch_control_method(
                         .find(|s| s.session_id == req.session_id)
                         .map(|s| s.label.clone())
                         .unwrap_or_default();
-                    let block_count = store
+                    let sess_blocks: Vec<&BlockEntity> = store
                         .blocks
                         .iter()
                         .filter(|b| b.session_id == req.session_id)
-                        .count();
+                        .collect();
+                    let block_count = sess_blocks.len();
+                    let mut active_agents = Vec::new();
+                    let mut affected_blocks = Vec::new();
+                    for b in &sess_blocks {
+                        if affected_blocks.len() < 16 {
+                            affected_blocks.push(format!("{} ({})", b.label, b.block_id.0));
+                        }
+                        if let Some(pty_blk) = st.pty.get_block(b.block_id.as_str()) {
+                            if let Some(ag) = pty_blk.agent.as_ref() {
+                                if !ag.provider.is_empty() && ag.provider != "shell" {
+                                    active_agents.push(format!(
+                                        "{}:{}",
+                                        ag.provider,
+                                        if !ag.title.is_empty() {
+                                            ag.title.as_str()
+                                        } else {
+                                            b.label.as_str()
+                                        }
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let allow_undo = req.undoable.unwrap_or(false)
+                        && is_ws_attached_to_session(st, origin, &req.session_id);
                     tracing::warn!(
                         session_id = %req.session_id.0,
                         label = %target_label,
                         block_count,
+                        active_agent_count = active_agents.len(),
                         undoable = ?req.undoable,
+                        allow_undo,
                         ws_client_id = ?ws_cid,
                         principal = ?auth.principal,
-                        protect_default,
+                        guard_enabled,
                         "audit session.destroy dispatch"
                     );
-                    if protect_default && target_label == "default" && block_count > 0 {
-                        tracing::warn!(
-                            session_id = %req.session_id.0,
-                            block_count,
-                            ws_client_id = ?ws_cid,
-                            principal = ?auth.principal,
-                            "BLOCKED session.destroy on protected default session with live blocks"
-                        );
-                        return Err(RpcError::new(
-                            ErrorCode::Refused,
-                            "refused: default session is protected while blocks are running",
-                        ));
+                    let needs_confirm = guard_enabled
+                        && ((target_label == "default" && block_count > 0)
+                            || block_count > 1
+                            || !active_agents.is_empty());
+                    if needs_confirm {
+                        let confirmed = origin.confirm_token().is_some_and(|tok| {
+                            st.runtime.consume_confirmation(
+                                tok,
+                                &auth.identity,
+                                "session.destroy",
+                                req.session_id.as_str(),
+                            )
+                        });
+                        if !confirmed {
+                            let summary = format!(
+                                "Destroying session {target_label:?} ({}) will terminate {block_count} block(s){}",
+                                req.session_id.0,
+                                if active_agents.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" including {} active agent(s)", active_agents.len())
+                                }
+                            );
+                            let challenge = st.runtime.issue_confirmation(
+                                &auth.identity,
+                                "session.destroy",
+                                req.session_id.as_str(),
+                                target_label.clone(),
+                                block_count,
+                                active_agents,
+                                affected_blocks,
+                                summary.clone(),
+                            );
+                            tracing::warn!(
+                                session_id = %req.session_id.0,
+                                block_count,
+                                token = %challenge.token,
+                                ws_client_id = ?ws_cid,
+                                principal = ?auth.principal,
+                                "BLOCKED session.destroy pending 2FA confirmation"
+                            );
+                            return Err(RpcError::confirmation_required(
+                                format!("confirmation required: {summary}"),
+                                challenge,
+                            ));
+                        }
                     }
-                    let allow_undo = req.undoable.unwrap_or(false)
-                        && is_ws_attached_to_session(st, origin, &req.session_id);
                     let (op, held) = op_session_destroy(store, &req.session_id, allow_undo)?;
                     Ok((req.session_id, op, held))
                 },
@@ -3238,6 +3461,9 @@ async fn dispatch_control_method(
         }
 
         "session.close_window" => {
+            let guard_enabled = std::env::var("KORE_PROTECT_DEFAULT_SESSION")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
             let mut kill_after = Vec::new();
             let res = st.model_store.mutate_and_commit(
                 StoreChange::SyncRevision,
@@ -3246,6 +3472,70 @@ async fn dispatch_control_method(
                     check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
                     let allow_undo = req.undoable.unwrap_or(false)
                         && is_ws_attached_to_session(st, origin, &req.session_id);
+                    if guard_enabled {
+                        if let Some(sess) = store.sessions.iter().find(|s| s.session_id == req.session_id) {
+                            let target_wid = req.window_id.as_ref().or(sess.active_window_id.as_ref());
+                            if let Some(win) = target_wid
+                                .and_then(|wid| sess.windows.iter().find(|w| &w.window_id == wid))
+                            {
+                                let bids = win.block_ids();
+                                let mut active_agents = Vec::new();
+                                let mut affected_blocks = Vec::new();
+                                for bid in &bids {
+                                    if let Some(b) = store.block(bid) {
+                                        if affected_blocks.len() < 16 {
+                                            affected_blocks.push(format!("{} ({})", b.label, b.block_id.0));
+                                        }
+                                        if let Some(pty_blk) = st.pty.get_block(b.block_id.as_str()) {
+                                            if let Some(ag) = pty_blk.agent.as_ref() {
+                                                if !ag.provider.is_empty() && ag.provider != "shell" {
+                                                    active_agents.push(format!("{}:{}", ag.provider, b.label));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Do not let WS `undoable: true` bypass 2FA for multi-block or active-agent windows.
+                                if bids.len() > 1 || !active_agents.is_empty() {
+                                    let confirmed = origin.confirm_token().is_some_and(|tok| {
+                                        st.runtime.consume_confirmation(
+                                            tok,
+                                            &auth.identity,
+                                            "session.close_window",
+                                            win.window_id.as_str(),
+                                        )
+                                    });
+                                    if !confirmed {
+                                        let summary = format!(
+                                            "Closing window {:?} ({}) will terminate {} block(s){}",
+                                            win.label,
+                                            win.window_id.0,
+                                            bids.len(),
+                                            if active_agents.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" including {} active agent(s)", active_agents.len())
+                                            }
+                                        );
+                                        let challenge = st.runtime.issue_confirmation(
+                                            &auth.identity,
+                                            "session.close_window",
+                                            win.window_id.as_str(),
+                                            win.label.clone(),
+                                            bids.len(),
+                                            active_agents,
+                                            affected_blocks,
+                                            summary.clone(),
+                                        );
+                                        return Err(RpcError::confirmation_required(
+                                            format!("confirmation required: {summary}"),
+                                            challenge,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     op_close_window(store, &req, allow_undo)
                 },
                 |_store, (op, held)| {
@@ -3625,11 +3915,90 @@ async fn dispatch_control_method(
 
         "session.close_layer" => {
             let mut kill_after = Vec::new();
+            let guard_enabled = !matches!(
+                std::env::var("KORE_PROTECT_DEFAULT_SESSION")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "no" | "NO")
+            );
             let res = st.model_store.mutate_and_commit(
                 StoreChange::SyncRevision,
                 |store| {
                     let req: LayerRequest = parse_payload(payload)?;
                     check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
+                    if guard_enabled {
+                        if let Some(sess) = store
+                            .sessions
+                            .iter()
+                            .find(|s| s.session_id == req.session_id)
+                        {
+                            if let Some(layer) = sess
+                                .windows
+                                .iter()
+                                .flat_map(|w| w.layers.iter())
+                                .find(|l| l.layer_id == req.layer_id && l.kind != kore_proto::object_model::LayerKind::Tiled)
+                            {
+                                let bids = layer
+                                    .root
+                                    .as_ref()
+                                    .map(|r| r.block_ids())
+                                    .unwrap_or_default();
+                                let mut active_agents = Vec::new();
+                                let mut affected_blocks = Vec::new();
+                                for bid in &bids {
+                                    if let Some(b) = store.block(bid) {
+                                        if affected_blocks.len() < 16 {
+                                            affected_blocks.push(format!("{} ({})", b.label, b.block_id.0));
+                                        }
+                                        if let Some(pty_blk) = st.pty.get_block(b.block_id.as_str()) {
+                                            if let Some(ag) = pty_blk.agent.as_ref() {
+                                                if !ag.provider.is_empty() && ag.provider != "shell" {
+                                                    active_agents.push(format!("{}:{}", ag.provider, b.label));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if bids.len() > 1 || !active_agents.is_empty() {
+                                    let confirmed = origin.confirm_token().is_some_and(|tok| {
+                                        st.runtime.consume_confirmation(
+                                            tok,
+                                            &auth.identity,
+                                            "session.close_layer",
+                                            layer.layer_id.as_str(),
+                                        )
+                                    });
+                                    if !confirmed {
+                                        let summary = format!(
+                                            "Closing floating layer {} will terminate {} block(s){}",
+                                            layer.layer_id.0,
+                                            bids.len(),
+                                            if active_agents.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" including {} active agent(s)", active_agents.len())
+                                            }
+                                        );
+                                        let challenge = st.runtime.issue_confirmation(
+                                            &auth.identity,
+                                            "session.close_layer",
+                                            layer.layer_id.as_str(),
+                                            layer.layer_id.0.clone(),
+                                            bids.len(),
+                                            active_agents,
+                                            affected_blocks,
+                                            summary.clone(),
+                                        );
+                                        return Err(RpcError::confirmation_required(
+                                            format!("confirmation required: {summary}"),
+                                            challenge,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     op_close_layer(store, &req)
                 },
                 |_store, op| {
@@ -3677,6 +4046,9 @@ async fn dispatch_control_method(
         }
 
         "block.close" => {
+            let guard_enabled = std::env::var("KORE_PROTECT_DEFAULT_SESSION")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true);
             let mut kill_after = Vec::new();
             let res = st.model_store.mutate_and_commit(
                 StoreChange::SyncRevision,
@@ -3685,6 +4057,72 @@ async fn dispatch_control_method(
                     check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
                     let allow_undo = req.undoable.unwrap_or(false)
                         && is_ws_attached_to_session(st, origin, &req.session_id);
+                    // Do not let WS `undoable: true` bypass 2FA when targeting an active agent.
+                    if guard_enabled {
+                        let resolved_bid = req.block_id.clone().or_else(|| {
+                            let wid = req.window_id.as_ref()?;
+                            store
+                                .sessions
+                                .iter()
+                                .find(|s| s.session_id == req.session_id)?
+                                .windows
+                                .iter()
+                                .find(|w| &w.window_id == wid)?
+                                .focused_block_id
+                                .clone()
+                        });
+                        if let Some(ref bid) = resolved_bid {
+                            if let Some(pty_blk) = st.pty.get_block(bid.as_str()) {
+                                if !pty_blk.ephemeral {
+                                    if let Some(ag) = pty_blk.agent.as_ref() {
+                                        if !ag.provider.is_empty() && ag.provider != "shell" {
+                                            let confirmed = origin.confirm_token().is_some_and(|tok| {
+                                                st.runtime.consume_confirmation(
+                                                    tok,
+                                                    &auth.identity,
+                                                    "block.close",
+                                                    bid.as_str(),
+                                                )
+                                            });
+                                            if !confirmed {
+                                                let lbl = store
+                                                    .block(bid)
+                                                    .map(|b| b.label.clone())
+                                                    .unwrap_or_else(|| bid.0.clone());
+                                                let agent_desc = format!(
+                                                    "{}:{}",
+                                                    ag.provider,
+                                                    if !ag.title.is_empty() {
+                                                        ag.title.as_str()
+                                                    } else {
+                                                        lbl.as_str()
+                                                    }
+                                                );
+                                                let summary = format!(
+                                                    "Closing block {lbl:?} ({}) will terminate active agent {agent_desc}",
+                                                    bid.0
+                                                );
+                                                let challenge = st.runtime.issue_confirmation(
+                                                    &auth.identity,
+                                                    "block.close",
+                                                    bid.as_str(),
+                                                    lbl.clone(),
+                                                    1,
+                                                    vec![agent_desc],
+                                                    vec![format!("{lbl} ({})", bid.0)],
+                                                    summary.clone(),
+                                                );
+                                                return Err(RpcError::confirmation_required(
+                                                    format!("confirmation required: {summary}"),
+                                                    challenge,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     op_block_close(store, &req, allow_undo)
                 },
                 |_store, (op, held, _was_detached)| {
@@ -5139,7 +5577,8 @@ async fn handle_client_key(
                     .await;
                 }
             } else if blk.last_exit.is_none() {
-                if let Ok(bytes) = encode_key_with_mods(&key_obj) {
+                let vt_modes = st.pty.terminal_modes(blk.block_id.as_str()).unwrap_or(0);
+                if let Ok(bytes) = encode_key_with_mods(&key_obj, vt_modes) {
                     if !bytes.is_empty() {
                         let _ = st.pty.write_input(blk.block_id.as_str(), Bytes::from(bytes));
                     }

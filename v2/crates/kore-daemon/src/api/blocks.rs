@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::{check_auth, parse_bool_q, pct_q, resolve_remote_peer, TokenQ, PREFIX};
+use crate::api::{check_auth, parse_bool_q, pct_q, resolve_remote_peer_owner, TokenQ, PREFIX};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::share_store::unix_now;
 use crate::state_store::UndoCloseRecord;
@@ -104,7 +104,7 @@ async fn api_get_block(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let path = format!("/api/v2/blocks/{}", pct_q(&id));
             return st.cluster.proxy_get(&peer, &path).await;
@@ -211,7 +211,7 @@ async fn api_list_blocks(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => return st.cluster.proxy_get(&peer, "/api/v2/blocks").await,
         Err(e) => return e,
         Ok(None) => {}
@@ -227,7 +227,7 @@ async fn api_create_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => {
             let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks", &body).await;
             st.notify_roster();
@@ -308,6 +308,89 @@ async fn api_create_block(
     }
 }
 
+/// Active-agent 2FA confirmation guard for legacy REST block kill/delete endpoints
+/// (`DELETE /api/v2/blocks/:id` and `POST /api/v2/blocks/kill`). Prevents bypassing
+/// the v2.1 `block.close` confirmation challenge via v2.0 REST endpoints.
+fn check_rest_block_kill_2fa(
+    st: &DaemonState,
+    block_id: &str,
+    headers: &HeaderMap,
+    is_uds: IsLocalUds,
+    q_token: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let guard_enabled = std::env::var("KORE_PROTECT_DEFAULT_SESSION")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    if !guard_enabled {
+        return Ok(());
+    }
+    let Some(pty_blk) = st.pty.get_block(block_id) else {
+        return Ok(());
+    };
+    if pty_blk.ephemeral {
+        return Ok(());
+    }
+    let Some(ag) = pty_blk.agent.as_ref() else {
+        return Ok(());
+    };
+    if ag.provider.is_empty() || ag.provider == "shell" {
+        return Ok(());
+    }
+    let auth = match crate::auth::authenticate_request(st, headers, is_uds, None, q_token) {
+        Ok(a) => a,
+        Err(_) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "unauthorized" })),
+            ))
+        }
+    };
+    let confirm_tok = headers
+        .get("x-kore-confirm")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let confirmed = confirm_tok.is_some_and(|tok| {
+        st.runtime
+            .consume_confirmation(tok, &auth.identity, "block.close", block_id)
+    });
+    if confirmed {
+        return Ok(());
+    }
+    let lbl = if !pty_blk.custom_title.is_empty() {
+        pty_blk.custom_title.clone()
+    } else {
+        pty_blk.name.clone()
+    };
+    let agent_desc = format!(
+        "{}:{}",
+        ag.provider,
+        if !ag.title.is_empty() {
+            ag.title.as_str()
+        } else {
+            lbl.as_str()
+        }
+    );
+    let summary = format!(
+        "Closing block {lbl:?} ({block_id}) will terminate active agent {agent_desc}"
+    );
+    let challenge = st.runtime.issue_confirmation(
+        &auth.identity,
+        "block.close",
+        block_id,
+        lbl.clone(),
+        1,
+        vec![agent_desc],
+        vec![format!("{lbl} ({block_id})")],
+        summary.clone(),
+    );
+    let err = kore_proto::object_model::RpcError::confirmation_required(
+        format!("confirmation required: {summary}"),
+        challenge,
+    );
+    Err((StatusCode::CONFLICT, Json(json!({ "ok": false, "error": err }))))
+}
+
 async fn api_delete_block(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
@@ -332,11 +415,12 @@ async fn api_delete_block(
         user_agent = %ua,
         "audit DELETE /api/v2/blocks/:id"
     );
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match crate::api::resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
+            let confirm_hdr = headers.get("x-kore-confirm").and_then(|v| v.to_str().ok());
             let (status, Json(resp)) = st
                 .cluster
-                .proxy_delete(&peer, &format!("/api/v2/blocks/{}", pct_q(&id)))
+                .proxy_delete_with_confirm(&peer, &format!("/api/v2/blocks/{}", pct_q(&id)), confirm_hdr)
                 .await;
             if status.is_success() && resp["ok"] == true {
                 st.layout_remove_leaf(&id);
@@ -352,6 +436,9 @@ async fn api_delete_block(
         Ok(b) => b,
         Err(e) => return e,
     };
+    if let Err(e) = check_rest_block_kill_2fa(&st, &resolved, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
     let sess_name = st.pty.get_block(&resolved).map(|b| full_session_name(&b.name));
     match st.pty.kill_block_and_wait(&resolved).await {
         Ok(()) => {
@@ -398,9 +485,13 @@ async fn api_kill_block(
         user_agent = %ua,
         "audit POST /api/v2/blocks/kill"
     );
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match crate::api::resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => {
-            let (status, Json(resp)) = st.cluster.proxy_post(&peer, "/api/v2/blocks/kill", &body).await;
+            let confirm_hdr = headers.get("x-kore-confirm").and_then(|v| v.to_str().ok());
+            let (status, Json(resp)) = st
+                .cluster
+                .proxy_post_with_confirm(&peer, "/api/v2/blocks/kill", &body, confirm_hdr)
+                .await;
             if status.is_success() && resp["ok"] == true {
                 if let Some(bid) = resp["block_id"]
                     .as_str()
@@ -424,6 +515,9 @@ async fn api_kill_block(
         Ok(b) => b,
         Err(e) => return e,
     };
+    if let Err(e) = check_rest_block_kill_2fa(&st, &bid, &headers, is_uds, q.token.as_deref()) {
+        return e;
+    }
     let skip_undo = body["skip_undo"].as_bool().unwrap_or(false);
     let now = unix_now();
     let undo_rec = if skip_undo {
@@ -478,7 +572,7 @@ async fn api_wake_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => {
             let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/wake", &body).await;
             st.notify_roster();
@@ -515,7 +609,7 @@ async fn api_promote_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => {
             let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/promote", &body).await;
             st.notify_roster();
@@ -561,7 +655,7 @@ async fn api_set_title(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => {
             let resp = st.cluster.proxy_post(&peer, "/api/v2/blocks/title", &body).await;
             st.notify_roster();
@@ -594,7 +688,7 @@ async fn api_input_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/blocks/input", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -641,7 +735,7 @@ async fn api_resize_block(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/blocks/resize", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -724,7 +818,7 @@ async fn api_capture_block(
         None if explicit_format => None,
         None => Some(200),
     };
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let mut qs = format!(
                 "/api/v2/blocks/capture?name={}&screen={}&trim={}&unwrap={}",
@@ -782,7 +876,7 @@ async fn api_block_program_status(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let path = format!("/api/v2/blocks/{}/program-status", pct_q(&id));
             return st.cluster.proxy_get(&peer, &path).await;
@@ -819,7 +913,7 @@ async fn api_block_program_resume(
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let path = format!("/api/v2/blocks/{}/program-resume", pct_q(&id));
             return st.cluster.proxy_get(&peer, &path).await;

@@ -92,10 +92,12 @@ function shortHostLabel(u: string): string {
 export function BrowserView({
   winId: _winId,
   url: initial,
+  isFocused,
   onUrlChange,
 }: {
   winId: string
   url?: string
+  isFocused?: boolean
   onUrlChange?: (url: string) => void
 }) {
   const frameRef = useRef<HTMLIFrameElement>(null)
@@ -688,7 +690,7 @@ export function BrowserView({
                       navigate(value)
                     }
                   }}
-                  autoFocus
+                  autoFocus={Boolean(isFocused)}
                   spellCheck={false}
                   autoComplete="off"
                   aria-label="输入端口或完整 URL"

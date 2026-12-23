@@ -14,7 +14,7 @@ use kore_proto::pairing::{PairClaimRequest, PairSessionCreateRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{check_auth, check_master_auth, resolve_remote_peer, TokenQ};
+use crate::api::{check_auth, check_master_auth, resolve_remote_peer_owner, TokenQ};
 use crate::pairing::ClaimError;
 use crate::server::{DaemonState, IsLocalUds};
 use crate::sysinfo;
@@ -54,7 +54,7 @@ async fn api_tunnels_list(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => return st.cluster.proxy_get(&peer, "/api/v2/tunnels").await,
         Err(e) => return e,
         Ok(None) => {}
@@ -72,7 +72,7 @@ async fn api_tunnels_post(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/tunnels", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -150,7 +150,7 @@ async fn api_tunnels_delete(
             Json(json!({ "ok": false, "code": "bad_request", "error": "missing tunnel id" })),
         );
     }
-    match resolve_remote_peer(&st, node_ip) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), node_ip) {
         Ok(Some(peer)) => {
             return st
                 .cluster
@@ -187,7 +187,7 @@ async fn api_tunnels_delete_by_id(
             Json(json!({ "ok": false, "code": "bad_request", "error": "missing tunnel id" })),
         );
     }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             return st
                 .cluster
@@ -538,6 +538,32 @@ async fn api_pair_create(
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "master token or local UDS required to create pairing session" })),
         );
+    }
+    let req_node = headers
+        .get("x-kore-node")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(q.node_ip.as_deref());
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), req_node) {
+        Ok(Some(peer)) => {
+            let fwd_body: Value = if body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "ok": false, "code": "bad_request", "error": format!("invalid json: {e}") })),
+                        );
+                    }
+                }
+            };
+            return st.cluster.proxy_post(&peer, "/api/v2/pair", &fwd_body).await;
+        }
+        Err(e) => return e,
+        Ok(None) => {}
     }
     let req: PairSessionCreateRequest = if body.is_empty() {
         PairSessionCreateRequest::default()

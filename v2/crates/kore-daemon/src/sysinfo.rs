@@ -412,26 +412,38 @@ fn read_gpus() -> Vec<GpuMetric> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn map_socket_inodes() -> HashMap<u64, (u32, String)> {
+fn map_socket_inodes(needed: &std::collections::HashSet<u64>) -> HashMap<u64, (u32, String)> {
     let mut out = HashMap::new();
+    if needed.is_empty() {
+        return out;
+    }
     let Ok(procs) = fs::read_dir("/proc") else { return out };
-    for ent in procs.flatten().take(1500) {
+    for ent in procs.flatten() {
+        if out.len() >= needed.len() {
+            break;
+        }
         let fname = ent.file_name();
         let Ok(pid) = fname.to_string_lossy().parse::<u32>() else { continue };
         let fd_dir = ent.path().join("fd");
         let Ok(fds) = fs::read_dir(&fd_dir) else { continue };
         let mut comm: Option<String> = None;
-        for f in fds.flatten().take(256) {
+        for f in fds.flatten().take(512) {
             if let Ok(link) = fs::read_link(f.path()) {
                 let s = link.to_string_lossy();
                 if let Some(rest) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
                     if let Ok(ino) = rest.parse::<u64>() {
+                        if !needed.contains(&ino) {
+                            continue;
+                        }
                         let name = comm.get_or_insert_with(|| {
                             fs::read_to_string(ent.path().join("comm"))
                                 .map(|c| c.trim().to_string())
                                 .unwrap_or_else(|_| "proc".into())
                         });
                         out.insert(ino, (pid, name.clone()));
+                        if out.len() >= needed.len() {
+                            return out;
+                        }
                     }
                 }
             }
@@ -448,8 +460,8 @@ pub fn list_listening_ports() -> Vec<PortInfo> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let inode_map = map_socket_inodes();
-        let mut by_port: HashMap<u16, PortInfo> = HashMap::new();
+        let mut raw_entries: Vec<(u16, String, u64)> = Vec::new();
+        let mut needed_inodes: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
             let Ok(txt) = fs::read_to_string(path) else { continue };
             for line in txt.lines().skip(1) {
@@ -460,23 +472,31 @@ pub fn list_listening_ports() -> Vec<PortInfo> {
                 let Some((ip_hex, port_hex)) = cols[1].split_once(':') else { continue };
                 let Ok(port) = u16::from_str_radix(port_hex, 16) else { continue };
                 let inode = cols[9].parse::<u64>().unwrap_or(0);
-                let (pid, process) = inode_map
-                    .get(&inode)
-                    .map(|(p, c)| (Some(*p), c.clone()))
-                    .unwrap_or((None, "listen".into()));
                 let host = if ip_hex == "0100007F" || ip_hex.ends_with("01000000") {
                     "127.0.0.1".to_string()
                 } else {
                     "0.0.0.0".to_string()
                 };
-                by_port.entry(port).or_insert(PortInfo {
-                    port,
-                    bind: host.clone(),
-                    host,
-                    process,
-                    pid,
-                });
+                if inode > 0 {
+                    needed_inodes.insert(inode);
+                }
+                raw_entries.push((port, host, inode));
             }
+        }
+        let inode_map = map_socket_inodes(&needed_inodes);
+        let mut by_port: HashMap<u16, PortInfo> = HashMap::new();
+        for (port, host, inode) in raw_entries {
+            let (pid, process) = inode_map
+                .get(&inode)
+                .map(|(p, c)| (Some(*p), c.clone()))
+                .unwrap_or((None, "listen".into()));
+            by_port.entry(port).or_insert(PortInfo {
+                port,
+                bind: host.clone(),
+                host,
+                process,
+                pid,
+            });
         }
         let mut out: Vec<_> = by_port.into_values().collect();
         out.sort_by_key(|p| p.port);

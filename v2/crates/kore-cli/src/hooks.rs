@@ -9,11 +9,11 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 use kore_daemon::agent_inject::{
-    build_hook_event_osc, inspect_agent_integrations, install_agent_integrations,
-    uninstall_agent_integrations, IntegrationReport,
+    build_hook_event_osc, build_kore_context_prompt_enriched, IntegrationReport,
 };
 use kore_daemon::osc7577::{read_process_cmdline, read_process_ppid};
 use serde_json::{json, Value};
@@ -48,21 +48,48 @@ fn print_hooks_report(report: &IntegrationReport, json_out: bool, is_status: boo
 
 pub fn status(agent: Option<&str>, home: Option<&Path>, json_out: bool) -> Result<()> {
     let h = resolve_home(home);
-    let report = inspect_agent_integrations(&h, agent, false, true)?;
+    let opts = kore_daemon::agent_inject::InstallOpts {
+        project: false,
+        force: false,
+        include_skills: false,
+        include_hooks: true,
+        session_naming: false,
+        use_env_override: home.is_none(),
+    };
+    let report =
+        kore_daemon::agent_inject::inspect_agent_integrations_opts(&h, agent, opts)?;
     print_hooks_report(&report, json_out, true);
     Ok(())
 }
 
 pub fn install(agent: Option<&str>, home: Option<&Path>, json_out: bool) -> Result<()> {
     let h = resolve_home(home);
-    let report = install_agent_integrations(&h, agent, false, false, true)?;
+    let opts = kore_daemon::agent_inject::InstallOpts {
+        project: false,
+        force: false,
+        include_skills: false,
+        include_hooks: true,
+        session_naming: false,
+        use_env_override: home.is_none(),
+    };
+    let report =
+        kore_daemon::agent_inject::install_agent_integrations_opts(&h, agent, opts)?;
     print_hooks_report(&report, json_out, false);
     Ok(())
 }
 
 pub fn uninstall(agent: Option<&str>, home: Option<&Path>, json_out: bool) -> Result<()> {
     let h = resolve_home(home);
-    let report = uninstall_agent_integrations(&h, agent, false, false, true)?;
+    let opts = kore_daemon::agent_inject::InstallOpts {
+        project: false,
+        force: false,
+        include_skills: false,
+        include_hooks: true,
+        session_naming: false,
+        use_env_override: home.is_none(),
+    };
+    let report =
+        kore_daemon::agent_inject::uninstall_agent_integrations_opts(&h, agent, opts)?;
     print_hooks_report(&report, json_out, false);
     Ok(())
 }
@@ -233,6 +260,84 @@ fn read_optional_stdin_json() -> Option<Value> {
     serde_json::from_str::<Value>(trimmed).ok()
 }
 
+/// Detect whether the current hook invocation is inside a non-interactive / subagent
+/// execution (`claude -p`/`--print`, `codex exec`, `agy remote-control serve`,
+/// `language_server`, or explicit subagent stdin payload) where terminal OSC / prompt
+/// injection must be suppressed.
+fn should_suppress_hook(payload: Option<&Value>) -> bool {
+    if let Some(v) = payload {
+        if v.get("is_subagent").and_then(Value::as_bool) == Some(true)
+            || v.get("isSubagent").and_then(Value::as_bool) == Some(true)
+            || v.get("subagent").and_then(Value::as_bool) == Some(true)
+        {
+            return true;
+        }
+        if v.get("parent_conversation_id")
+            .or_else(|| v.get("parentConversationId"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    let mut pid = unsafe { libc::getppid() } as u32;
+    for _ in 0..8 {
+        if pid <= 1 {
+            break;
+        }
+        if let Some(argv) = read_process_cmdline(pid) {
+            if is_suppressed_ancestor_argv(&argv) {
+                return true;
+            }
+        }
+        let Some(ppid) = read_process_ppid(pid) else {
+            break;
+        };
+        if ppid <= 1 || ppid == pid {
+            break;
+        }
+        pid = ppid;
+    }
+    false
+}
+
+fn is_suppressed_ancestor_argv(argv: &[String]) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+    let prog = cmdline_effective_program(argv).unwrap_or_default();
+    if prog.contains("language_server") {
+        return true;
+    }
+    let flags_before_dd = argv.iter().skip(1).take_while(|a| a.as_str() != "--");
+    if prog == "claude" && flags_before_dd.clone().any(|a| a == "-p" || a == "--print") {
+        return true;
+    }
+    if (prog == "codex" || prog.starts_with("ducx"))
+        && flags_before_dd.clone().any(|a| a == "exec")
+    {
+        return true;
+    }
+    if matches!(prog.as_str(), "agy" | "antigravity") {
+        if flags_before_dd.clone().any(|a| a == "-p" || a == "--print") {
+            return true;
+        }
+        if argv
+            .windows(2)
+            .any(|w| w[0] == "remote-control" && w[1] == "serve")
+        {
+            return true;
+        }
+        if argv
+            .get(1)
+            .is_some_and(|a| matches!(a.as_str(), "serve" | "daemon"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn write_osc_bytes(osc: &str, emit_stdout: bool) {
     if osc.is_empty() {
         return;
@@ -243,74 +348,172 @@ fn write_osc_bytes(osc: &str, emit_stdout: bool) {
         let _ = out.flush();
         return;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        // Ignore SIGTTOU so a backgrounded hook process never suspends on `/dev/tty`.
+        unsafe {
+            libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        }
+        if let Ok(tty) = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open("/dev/tty")
+        {
+            // Single atomic write for short OSC payloads (<512B); if partial, retry briefly
+            // (up to 5ms) so we never leave an unterminated OSC sequence in the terminal.
+            let bytes = osc.as_bytes();
+            let fd = tty.as_raw_fd();
+            let mut off = 0usize;
+            for _ in 0..5 {
+                let n = unsafe {
+                    libc::write(
+                        fd,
+                        bytes[off..].as_ptr().cast::<libc::c_void>(),
+                        bytes.len() - off,
+                    )
+                };
+                if n > 0 {
+                    off += n as usize;
+                    if off >= bytes.len() {
+                        break;
+                    }
+                } else {
+                    if off == 0 {
+                        break; // Buffer full on first byte: drop cleanly without partial OSC.
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
     if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
         let _ = tty.write_all(osc.as_bytes());
         let _ = tty.flush();
     }
 }
 
-fn build_session_start_text(
-    server: &str,
-    host: &str,
-    session: &str,
-    window: &str,
-    block: &str,
-    pane_known: bool,
-) -> String {
-    let mut lines = vec!["You're running in a Kore terminal.".to_string()];
-    if !server.trim().is_empty() {
-        lines.push(format!("KORE_SERVER={}", server.trim()));
+/// Fast (shared 150ms hard deadline), zero-Tokio blocking HTTP/1.0 UDS GET probe for
+/// `session-start` metadata (`GET /api/v2/host` and `GET /api/v2/peers`).
+/// Uses HTTP/1.0 so responses are never chunked, validates `200`, and fails open cleanly.
+#[cfg(unix)]
+fn blocking_uds_get_json(
+    sock_path: &str,
+    http_path: &str,
+    deadline: std::time::Instant,
+) -> Option<Value> {
+    use std::os::unix::net::UnixStream;
+    let rem = deadline.checked_duration_since(std::time::Instant::now())?;
+    if rem.is_zero() {
+        return None;
     }
-    if !host.trim().is_empty() {
-        lines.push(format!("KORE_HOST={}", host.trim()));
-    }
-    if !session.trim().is_empty() {
-        lines.push(format!("KORE_SESSION={}", session.trim()));
-    }
-    if !window.trim().is_empty() {
-        lines.push(format!("KORE_WINDOW={}", window.trim()));
-    }
-    if pane_known {
-        lines.push(format!("KORE_BLOCK={block}"));
-    }
-    lines.push(String::new());
-    if pane_known {
-        lines.push(
-            "KORE_BLOCK identifies your terminal pane. Run `kore whoami --json` for full \
-             host/session info, or pass `-S HOST` / `--node IP` to work on other machines."
-                .to_string(),
-        );
-    } else {
-        lines.push(
-            "Note: running inside a shared background agent process; do not rely on $KORE_BLOCK \
-             or `kore whoami` to locate your pane. Pass explicit block IDs from `kore ls`."
-                .to_string(),
-        );
-    }
-    lines.push(
-        "Use `kore` to manage sessions/windows/blocks, run commands (`kore run --wait -- <cmd>`), \
-         inspect output (`kore capture -b`), send keys (`kore send-key -b`), arrange splits \
-         (`kore split/focus/zoom/move/swap/resize`), copy files (`kore cp`), and forward ports (`kore forward`)."
-            .to_string(),
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let _ = stream.set_read_timeout(Some(rem));
+    let _ = stream.set_write_timeout(Some(rem));
+    let req = format!(
+        "GET {http_path} HTTP/1.0\r\nHost: localhost\r\nAccept: application/json\r\n\r\n"
     );
-    lines.push("The kore skill (/kore) has full examples; or run `kore skill show`.".to_string());
-    lines.join("\n")
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let _ = stream.take(64 * 1024).read_to_end(&mut buf);
+    let sep = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&buf[..sep]).ok()?;
+    if !head.starts_with("HTTP/1.0 200") && !head.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&buf[sep + 4..]).ok()
+}
+
+fn probe_live_node_and_peers(server: &str) -> (Option<String>, Option<String>, Vec<String>) {
+    let mut label = std::env::var("KORE_NODE_LABEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut ip = std::env::var("KORE_NODE_IP")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut peers = Vec::new();
+
+    #[cfg(unix)]
+    if let Some(sock) = server.trim().strip_prefix("unix://") {
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        let Some(h) = blocking_uds_get_json(sock, "/api/v2/host", deadline) else {
+            return (label, ip, peers);
+        };
+        let obj = if h.get("host").is_some() { &h["host"] } else { &h };
+        if label.is_none() {
+            label = obj["label"]
+                .as_str()
+                .or_else(|| obj["hostname"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+        }
+        if ip.is_none() {
+            ip = obj["node_ip"]
+                .as_str()
+                .or_else(|| h["node_ip"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+        }
+        if let Some(p) = blocking_uds_get_json(sock, "/api/v2/peers", deadline) {
+            if let Some(arr) = p["peers"].as_array() {
+                for item in arr {
+                    if item["online"].as_bool() == Some(false) {
+                        continue;
+                    }
+                    if let Some(lbl) = item["label"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| item["node_ip"].as_str().filter(|s| !s.trim().is_empty()))
+                    {
+                        peers.push(lbl.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (label, ip, peers)
 }
 
 /// Format `SessionStart` hook stdout payload:
-/// - For Codex (`agent == "codex"`): emits Codex-compatible JSON `hookSpecificOutput`.
-/// - For Claude Code & other agents: emits concise plain-text context.
-pub(crate) fn format_session_start_output(
+/// - For Antigravity (`agent == "agy"`): strict protojson `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}`.
+/// - For Codex (`agent == "codex"`): Codex JSON `hookSpecificOutput`.
+/// - For Claude Code & other agents: concise plain-text context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_session_start_output_enriched(
     eff_agent: &str,
     server: &str,
     host: &str,
+    node_label: Option<&str>,
+    node_ip: Option<&str>,
+    online_peers: &[String],
     session: &str,
     window: &str,
     block: &str,
     pane_known: bool,
 ) -> String {
-    let ctx = build_session_start_text(server, host, session, window, block, pane_known);
-    if eff_agent.eq_ignore_ascii_case("codex") {
+    let ctx = build_kore_context_prompt_enriched(
+        server,
+        host,
+        node_label,
+        node_ip,
+        online_peers,
+        session,
+        (!window.trim().is_empty()).then_some(window),
+        block,
+        pane_known,
+    );
+    if eff_agent.eq_ignore_ascii_case("agy") {
+        json!({
+            "injectSteps": [{
+                "systemMessage": {
+                    "systemMessage": ctx
+                }
+            }]
+        })
+        .to_string()
+    } else if eff_agent.eq_ignore_ascii_case("codex") {
         json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -323,20 +526,37 @@ pub(crate) fn format_session_start_output(
     }
 }
 
-/// Hidden `kore __internal session-start` entrypoint invoked by agent `SessionStart` hooks.
-/// Emits 0 bytes outside Kore; emits Codex-compatible JSON when `agent=codex` (or `KORE_AGENT=codex`);
-/// warns when running under a shared background process host.
-pub fn session_start(agent: Option<&str>) {
-    let block = std::env::var("KORE_BLOCK").unwrap_or_default();
-    let block = block.trim();
-    if block.is_empty() {
-        return;
+#[cfg(test)]
+pub(crate) fn format_session_start_output(
+    eff_agent: &str,
+    server: &str,
+    host: &str,
+    session: &str,
+    window: &str,
+    block: &str,
+    pane_known: bool,
+) -> String {
+    format_session_start_output_enriched(
+        eff_agent, server, host, None, None, &[], session, window, block, pane_known,
+    )
+}
+
+fn emit_agy_hook_stdout(event: &str) {
+    match event.trim().to_ascii_lowercase().as_str() {
+        "pre-tool-use" | "pre_tool_use" | "stop" | "turn-complete" | "done" => {
+            println!("{{\"decision\":\"allow\"}}");
+        }
+        _ => {
+            println!("{{}}");
+        }
     }
-    let server = std::env::var("KORE_SERVER").unwrap_or_default();
-    let host = std::env::var("KORE_HOST").unwrap_or_default();
-    let session = std::env::var("KORE_SESSION").unwrap_or_default();
-    let window = std::env::var("KORE_WINDOW").unwrap_or_default();
-    let pane_known = !detect_shared_background_host();
+}
+
+/// Hidden `kore __internal session-start` entrypoint invoked by agent `SessionStart` hooks.
+/// Emits `{}` for AGY or 0 bytes for other agents outside Kore / when suppressed;
+/// emits strict AGY protojson `injectSteps` for `agy`, Codex JSON for `codex`, and concise
+/// plain text for `claude`/others.
+pub fn session_start(agent: Option<&str>) {
     let eff_agent = agent
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -347,8 +567,24 @@ pub fn session_start(agent: Option<&str>) {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| "generic".into());
+    let is_agy = eff_agent.eq_ignore_ascii_case("agy");
 
-    if let Some(payload) = read_optional_stdin_json() {
+    let payload = read_optional_stdin_json();
+    let block = std::env::var("KORE_BLOCK").unwrap_or_default();
+    let block = block.trim();
+    if block.is_empty() || should_suppress_hook(payload.as_ref()) {
+        if is_agy {
+            println!("{{}}");
+        }
+        return;
+    }
+    let server = std::env::var("KORE_SERVER").unwrap_or_default();
+    let host = std::env::var("KORE_HOST").unwrap_or_default();
+    let session = std::env::var("KORE_SESSION").unwrap_or_default();
+    let window = std::env::var("KORE_WINDOW").unwrap_or_default();
+    let pane_known = !detect_shared_background_host();
+
+    if let Some(ref payload) = payload {
         let osc_tok = std::env::var("KORE_OSC7577_TOKEN")
             .ok()
             .filter(|s| !s.is_empty())
@@ -360,7 +596,7 @@ pub fn session_start(agent: Option<&str>) {
         let osc = build_hook_event_osc(
             &eff_agent,
             "session-start",
-            Some(&payload),
+            Some(payload),
             osc_tok.as_deref(),
             reporting_pid,
             cwd.as_deref(),
@@ -368,8 +604,18 @@ pub fn session_start(agent: Option<&str>) {
         write_osc_bytes(&osc, false);
     }
 
-    let out = format_session_start_output(
-        &eff_agent, &server, &host, &session, &window, block, pane_known,
+    let (node_label, node_ip, online_peers) = probe_live_node_and_peers(&server);
+    let out = format_session_start_output_enriched(
+        &eff_agent,
+        &server,
+        &host,
+        node_label.as_deref(),
+        node_ip.as_deref(),
+        &online_peers,
+        &session,
+        &window,
+        block,
+        pane_known,
     );
     println!("{out}");
 }
@@ -378,13 +624,25 @@ pub fn session_start(agent: Option<&str>) {
 /// and `kore hooks run <event> --agent <agent>`.
 ///
 /// Emits OSC 7501 Activity + signed OSC 7577 resume records + OSC 777 notifications
-/// directly to `/dev/tty` (or stdout when `emit_stdout` is true). Silent outside Kore.
+/// directly to `/dev/tty` (non-blocking, `SIGTTOU`-safe), and emits strict protojson
+/// on stdout when invoked by `agy`. Silent outside Kore (except AGY protojson).
 pub fn hook_event(agent: Option<&str>, event: &str, emit_stdout: bool) {
+    let eff_agent = agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| std::env::var("KORE_AGENT").ok())
+        .unwrap_or_else(|| "generic".into());
+    let is_agy = eff_agent.eq_ignore_ascii_case("agy");
+
+    let payload = read_optional_stdin_json();
     let block = std::env::var("KORE_BLOCK").unwrap_or_default();
-    if block.trim().is_empty() && !emit_stdout {
+    if !emit_stdout && (block.trim().is_empty() || should_suppress_hook(payload.as_ref())) {
+        if is_agy {
+            emit_agy_hook_stdout(event);
+        }
         return;
     }
-    let payload = read_optional_stdin_json();
     let osc_tok = std::env::var("KORE_OSC7577_TOKEN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -392,12 +650,6 @@ pub fn hook_event(agent: Option<&str>, event: &str, emit_stdout: bool) {
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(ToString::to_string));
-    let eff_agent = agent
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| std::env::var("KORE_AGENT").ok())
-        .unwrap_or_else(|| "generic".into());
     let reporting_pid = resolve_reporting_agent_pid(&eff_agent);
     let osc = build_hook_event_osc(
         &eff_agent,
@@ -408,6 +660,9 @@ pub fn hook_event(agent: Option<&str>, event: &str, emit_stdout: bool) {
         cwd.as_deref(),
     );
     write_osc_bytes(&osc, emit_stdout);
+    if is_agy && !emit_stdout {
+        emit_agy_hook_stdout(event);
+    }
 }
 
 #[cfg(test)]
@@ -470,8 +725,14 @@ mod tests {
         let claude_path = claude.hook_path(&dir).unwrap();
         let codex_path = codex.hook_path(&dir).unwrap();
         let gemini_path = gemini.hook_path(&dir).unwrap();
-        assert!(agy.hook_path(&dir).is_none());
-        assert_eq!(agy.skill_path(&dir), Some(dir.join(".agents/skills/kore/SKILL.md")));
+        assert_eq!(
+            agy.hook_path(&dir),
+            Some(dir.join(".gemini/config/hooks.json"))
+        );
+        assert_eq!(
+            agy.skill_path(&dir),
+            Some(dir.join(".gemini/config/skills/kore/SKILL.md"))
+        );
 
         assert!(install_hook_file(&codex_path, codex, false).unwrap().starts_with("skipped"));
         assert_eq!(install_hook_file(&claude_path, claude, true).unwrap(), "installed");
@@ -499,7 +760,25 @@ mod tests {
     }
 
     #[test]
-    fn session_start_output_emits_codex_json_and_claude_plaintext() {
+    fn session_start_output_emits_agy_protojson_codex_json_and_claude_plaintext() {
+        let agy_out = format_session_start_output(
+            "agy",
+            "unix:///tmp/kore/daemon.sock",
+            "h1",
+            "session:s1",
+            "window:w1",
+            "block:b1",
+            true,
+        );
+        let agy_parsed: Value = serde_json::from_str(&agy_out).expect("agy must emit valid protojson");
+        let agy_ctx = agy_parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(agy_ctx.starts_with("[Kore Runtime]"));
+        assert!(agy_ctx.contains("<kore_runtime_metadata untrusted=\"true\">"));
+        assert!(agy_ctx.contains("KORE_BLOCK=block:b1"));
+        assert!(!agy_ctx.contains("kore run --wait"), "prompt must have zero CLI examples");
+
         let codex_out = format_session_start_output(
             "codex",
             "unix:///tmp/kore/daemon.sock",
@@ -515,7 +794,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(ctx.contains("KORE_BLOCK=block:b1"));
-        assert!(ctx.contains("kore run --wait"));
+        assert!(ctx.contains("<kore_runtime_metadata untrusted=\"true\">"));
 
         let claude_out = format_session_start_output(
             "claude",
@@ -526,7 +805,7 @@ mod tests {
             "block:b1",
             true,
         );
-        assert!(claude_out.starts_with("You're running in a Kore terminal."));
+        assert!(claude_out.starts_with("[Kore Runtime]"));
         assert!(claude_out.contains("KORE_BLOCK=block:b1"));
     }
 
@@ -578,7 +857,7 @@ mod tests {
             format!(
                 "#!/usr/bin/env python3\nimport os, subprocess, time\n\
                  p = subprocess.Popen(['/bin/sh', '-c', 'sleep 30'])\n\
-                 open({:?}, 'w').write(str(p.pid))\n\
+                 open({:?}, 'w').write(f'{{p.pid}} {{os.getpid()}}')\n\
                  time.sleep(30)\n",
                 ready_file.to_string_lossy()
             ),
@@ -594,20 +873,25 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn fake claude agent script");
-        let agent_pid = agent_proc.id();
 
-        // Wait up to 3s for the child hook shell PID to be written.
+        // Wait up to 3s for both child hook shell PID and actual Python interpreter PID
+        // (note: `/usr/bin/env python3` may exec or wrap a child `python3.x.real`).
         let mut child_hook_pid = 0u32;
+        let mut agent_pid = 0u32;
         for _ in 0..60 {
             if let Ok(txt) = fs::read_to_string(&ready_file) {
-                if let Ok(p) = txt.trim().parse::<u32>() {
-                    child_hook_pid = p;
-                    break;
+                let mut parts = txt.split_whitespace();
+                if let (Some(c), Some(a)) = (parts.next(), parts.next()) {
+                    if let (Ok(cp), Ok(ap)) = (c.parse::<u32>(), a.parse::<u32>()) {
+                        child_hook_pid = cp;
+                        agent_pid = ap;
+                        break;
+                    }
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(child_hook_pid > 1, "child hook process did not start");
+        assert!(child_hook_pid > 1 && agent_pid > 1, "child hook process did not start");
 
         // Starting from the child hook process (`sh`), walking ancestors via real OS
         // `read_process_ppid` + `read_process_cmdline` resolves the parent `claude` PID!

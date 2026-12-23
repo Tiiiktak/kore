@@ -109,10 +109,10 @@ pub struct ServerRunArgs {
     #[arg(long = "config", value_name = "PATH")]
     pub config: Option<PathBuf>,
     /// Outbound relay server URL
-    #[arg(long, env = "KORE_RELAY_URL")]
+    #[arg(long, env = "KORE_RELAY_URL", hide_env_values = true)]
     pub relay: Option<String>,
     /// Outbound relay authentication token
-    #[arg(long, env = "KORE_RELAY_TOKEN")]
+    #[arg(long, env = "KORE_RELAY_TOKEN", hide_env_values = true)]
     pub relay_token: Option<String>,
     /// Optional SHA-256 TLS fingerprint pin for relay
     #[arg(long = "relay-fp", env = "KORE_RELAY_FP")]
@@ -121,7 +121,7 @@ pub struct ServerRunArgs {
     #[arg(long = "peer")]
     pub peers: Vec<String>,
     /// Federation cluster join URL
-    #[arg(long = "join", env = "KORE_JOIN_URL")]
+    #[arg(long = "join", env = "KORE_JOIN_URL", hide_env_values = true)]
     pub join: Option<String>,
 }
 
@@ -453,15 +453,30 @@ pub fn cmd_server_start(args: ServerStartArgs, timeout: Duration) -> Result<()> 
     }
 }
 
-pub async fn cmd_server_stop(v21: Option<&V21Client>, args: ServerStopArgs) -> Result<()> {
+pub async fn cmd_server_stop(
+    v21: Option<&V21Client>,
+    explicit_server: bool,
+    args: ServerStopArgs,
+) -> Result<()> {
     let rdir = args.state_dir.unwrap_or_else(default_runtime_dir);
     let Some(v21) = v21 else {
+        if explicit_server {
+            return Err(CliExitError::unreachable("cannot connect to specified Kore server").into());
+        }
         if args.discard {
             discard_saved_state(&rdir)?;
         }
         println!("Server is not running.");
         return Ok(());
     };
+    if args.discard
+        && (v21.raw_client().uds_path().is_none() || v21.raw_client().default_node.is_some())
+    {
+        return Err(CliExitError::usage(
+            "refusing --discard against a remote server or cluster node (it only applies to local state)",
+        )
+        .into());
+    }
     let payload = if args.if_idle {
         json!({ "if_idle": true })
     } else {
@@ -842,6 +857,13 @@ pub async fn cmd_server_tailscale(
         Some(_) => (bare_json, true),
     };
 
+    if is_mutating {
+        return Err(CliExitError::runtime(
+            "embedded Tailscale tsnet control is not supported in Kore; use ssh://, https:// (--tls), mosh://, or kore-relay",
+        )
+        .into());
+    }
+
     if json_out {
         print_json_pretty(&json!({
             "tailscale": ts_status,
@@ -852,7 +874,7 @@ pub async fn cmd_server_tailscale(
 
     let state = ts_status["state"].as_str().unwrap_or("disabled");
     println!("tailscale: {state}");
-    if is_mutating || state == "disabled" {
+    if state == "disabled" {
         println!(
             "Note: embedded Tailscale tsnet is disabled in Kore. Connect via ssh://, https:// (--tls), mosh://, or kore-relay (or expose Kore over your host's existing Tailscale IP)."
         );

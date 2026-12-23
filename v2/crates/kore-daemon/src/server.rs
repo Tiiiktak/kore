@@ -532,6 +532,11 @@ impl DaemonState {
         let node_id = self.identity.node_id.clone();
         let created_at_ms = blk.created_at.saturating_mul(1000);
         let ephemeral_opts = blk.ephemeral.then(|| serde_json::json!({ "ephemeral": true }));
+        let mut created_window_ev: Option<(
+            kore_proto::object_model::SessionId,
+            kore_proto::object_model::WindowId,
+            u64,
+        )> = None;
         ms.mutate_sync(StoreChange::SyncRevision, |s| {
             let sess_idx = s
                 .sessions
@@ -572,15 +577,79 @@ impl DaemonState {
                     last_exit: None,
                 });
                 if let Some(sess) = s.sessions.iter_mut().find(|sess| sess.session_id == sid) {
-                    if !sess.detached_block_ids.contains(&bid) {
+                    if !blk.ephemeral && sess.windows.len() < self.limits.max_windows.max(64) as usize {
+                        // Place non-ephemeral REST-created terminals into their own tiled
+                        // window in the object model so `kore view`, `kore split`, `kore focus`,
+                        // `kore zoom`, and `kore resize` work identically for Web and CLI panes.
+                        let wid = kore_proto::object_model::WindowId::from_uuid(
+                            crate::identity::mint_uuid_v7(),
+                        );
+                        let lid = kore_proto::object_model::LayerId::from_uuid(
+                            crate::identity::mint_uuid_v7(),
+                        );
+                        let wlabel = if !blk.custom_title.is_empty() {
+                            blk.custom_title.clone()
+                        } else if !blk.name.is_empty() {
+                            blk.name.clone()
+                        } else {
+                            "main".into()
+                        };
+                        sess.windows.push(kore_proto::object_model::WindowEntity {
+                            window_id: wid.clone(),
+                            label: wlabel,
+                            layers: vec![kore_proto::object_model::LayerEntity {
+                                layer_id: lid.clone(),
+                                kind: kore_proto::object_model::LayerKind::Tiled,
+                                state: None,
+                                bounds: [0.0, 0.0, 1.0, 1.0],
+                                root: Some(kore_proto::object_model::TreeNode::Block {
+                                    block_id: bid.clone(),
+                                }),
+                                last_focused_block_id: Some(bid.clone()),
+                            }],
+                            focused_block_id: Some(bid.clone()),
+                            zoomed_block_id: None,
+                            tiled_zoomed_block_id: None,
+                            layer_focus_order: vec![lid],
+                        });
+                        if sess.active_window_id.is_none() {
+                            sess.active_window_id = Some(wid.clone());
+                        }
+                        sess.revision = sess.revision.saturating_add(1);
+                        created_window_ev = Some((sid.clone(), wid, sess.revision));
+                    } else if !sess.detached_block_ids.contains(&bid) {
                         sess.detached_block_ids.push(bid.clone());
                         sess.detached_block_ids.sort();
+                        sess.revision = sess.revision.saturating_add(1);
                     }
-                    sess.revision = sess.revision.saturating_add(1);
                 }
             }
             Ok(())
         })?;
+        if let Some((sid, wid, rev)) = created_window_ev {
+            use kore_proto::object_model::{
+                Event, RevisionPayload, SessionEvent, SessionEventEnvelope, WindowLabelPayload,
+            };
+            self.event_bus.publish(
+                Event::SessionEvent(SessionEventEnvelope {
+                    session_id: sid.clone(),
+                    event: SessionEvent::WindowCreated(WindowLabelPayload {
+                        window_id: wid,
+                        label: String::new(),
+                    }),
+                }),
+                None,
+                None,
+            );
+            self.event_bus.publish(
+                Event::SessionEvent(SessionEventEnvelope {
+                    session_id: sid,
+                    event: SessionEvent::SessionViewChanged(RevisionPayload { revision: rev }),
+                }),
+                None,
+                None,
+            );
+        }
         ms.set_local_pty(
             bid,
             Some(LocalPty::Live {
@@ -1183,10 +1252,11 @@ impl DaemonState {
                                 }
                             }
                         }
+                        let bid = BlockId::new(&block_id);
+                        st.runtime.record_recent_exit(bid.clone(), last_exit.exit_code);
                         if let Ok(payload) = serde_json::to_value(&last_exit) {
                             st.publish_terminal_block_event(&block_id, "child_exited", payload);
                         }
-                        let bid = BlockId::new(&block_id);
                         let blk_info = st.model_store.snapshot().block(&bid).cloned();
                         if let Some(blk_entity) = blk_info {
                             let exit_policy = blk_entity
@@ -1402,6 +1472,7 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         format!("unix://{}", sock_path.display()),
         boot.identity.node_id.0.clone(),
     );
+    pty.set_server_node_info(cfg.label.clone(), self_ip.clone());
 
     let mut state = DaemonState::new_with_peers(
         cfg.host_id.clone(),

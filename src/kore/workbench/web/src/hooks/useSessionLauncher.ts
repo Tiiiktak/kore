@@ -30,6 +30,7 @@ interface StartResp {
   error?: string
   block?: {
     id?: string
+    entity_id?: string
     name?: string
     cwd?: string
     ephemeral?: boolean
@@ -232,6 +233,8 @@ export function useSessionLauncher() {
           return { ok: false, error: '服务端未返回会话标识' }
         }
 
+        const resolvedBlockId =
+          res.block?.entity_id || res.block?.id || res.entity_id || res.id || undefined
         const fullName =
           prefix && rawReturnedName.startsWith(prefix) ? rawReturnedName : prefix + rawReturnedName
         const effectiveRuntime = res.runtime || runtime
@@ -259,6 +262,7 @@ export function useSessionLauncher() {
           paneStore.setMainMode('workbench')
           const tabSpec = {
             kind: 'terminal' as const,
+            ...(resolvedBlockId ? { blockId: resolvedBlockId } : {}),
             node_ip: resolvedNodeIp,
             name: fullName,
             writable: true,

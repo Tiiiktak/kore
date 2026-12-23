@@ -77,25 +77,54 @@ pub fn check_master_auth(
     }
 }
 
-/// Resolve an optional `node_ip` to local (`Ok(None)`), a known remote peer
-/// (`Ok(Some(peer))`), or an explicit 404 error when a non-local `node_ip` is
-/// unknown (preventing accidental silent fallback to local execution).
-pub fn resolve_remote_peer(
+/// Resolve an optional node query (`node_ip`, `label`, `hostname`, `host_id`, or `node_id`)
+/// to local (`Ok(None)`), a known remote peer (`Ok(Some(peer))`), or an explicit 404/409
+/// error (preventing accidental silent fallback to local execution).
+fn resolve_remote_peer_inner(
     st: &DaemonState,
-    node_ip: Option<&str>,
+    node_query: Option<&str>,
 ) -> Result<Option<PeerEntry>, (StatusCode, Json<Value>)> {
-    let Some(nip) = node_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(q) = node_query.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if nip == st.self_ip {
-        return Ok(None);
-    }
-    st.cluster.get_peer(nip).map(Some).ok_or_else(|| {
-        (
+    match st.cluster.resolve_peer(
+        q,
+        &st.self_ip,
+        &st.label,
+        &st.identity.host_id.0,
+        &st.identity.node_id.0,
+    ) {
+        crate::cluster::PeerMatch::Local => Ok(None),
+        crate::cluster::PeerMatch::Remote(peer) => Ok(Some(peer)),
+        crate::cluster::PeerMatch::NotFound => Err((
             StatusCode::NOT_FOUND,
-            Json(json!({ "ok": false, "error": format!("unknown remote node: {nip}") })),
-        )
-    })
+            Json(json!({ "ok": false, "code": "not_found", "error": format!("unknown remote node: {q}") })),
+        )),
+        crate::cluster::PeerMatch::Ambiguous(cands) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "ambiguous",
+                "error": format!("ambiguous remote node {q:?}; matches: {}", cands.join(", "))
+            })),
+        )),
+    }
+}
+
+/// Owner-guarded remote peer resolution (sole public REST peer proxy gate; prevents
+/// paired/share callers from escalating privileges via Hub's master `peer.token`).
+pub fn resolve_remote_peer_owner(
+    st: &DaemonState,
+    headers: &HeaderMap,
+    is_uds: IsLocalUds,
+    q_token: Option<&str>,
+    node_query: Option<&str>,
+) -> Result<Option<PeerEntry>, (StatusCode, Json<Value>)> {
+    let peer = resolve_remote_peer_inner(st, node_query)?;
+    if peer.is_some() {
+        check_master_auth(st, headers, is_uds, q_token)?;
+    }
+    Ok(peer)
 }
 
 pub fn parse_bool_q(raw: Option<&str>) -> bool {

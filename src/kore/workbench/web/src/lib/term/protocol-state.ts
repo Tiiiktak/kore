@@ -18,6 +18,8 @@ export interface ControlHelloOptions {
   label?: string
   reconnectToken?: string
   lastEventSeq?: number
+  features?: string[]
+  vtAbi?: string
 }
 
 /**
@@ -42,6 +44,17 @@ export function buildControlHelloFrame(opts: ControlHelloOptions): Record<string
     if (typeof opts.lastEventSeq === 'number' && opts.lastEventSeq > 0) {
       frame.last_seq = Math.floor(opts.lastEventSeq)
     }
+  }
+  if (Array.isArray(opts.features) && opts.features.length > 0) {
+    const cleanFeatures = Array.from(
+      new Set(opts.features.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)),
+    )
+    if (cleanFeatures.length > 0) {
+      frame.features = cleanFeatures
+    }
+  }
+  if (typeof opts.vtAbi === 'string' && opts.vtAbi.trim().length > 0) {
+    frame.vt_abi = opts.vtAbi.trim()
   }
   return frame
 }
@@ -83,7 +96,10 @@ export function classifyControlEvent(f: Record<string, unknown>): {
     outerType === 'block_exited' ||
     (outerType === 'session_event' &&
       innerType !== 'client_connected' &&
-      innerType !== 'client_disconnected')
+      innerType !== 'client_disconnected' &&
+      innerType !== 'client_connection_changed' &&
+      innerType !== 'block_config_changed' &&
+      innerType !== 'active_window_changed')
 
   return { outerType, innerType, shouldRefreshRoster }
 }

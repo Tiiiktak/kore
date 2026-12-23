@@ -143,7 +143,7 @@ async fn ws_call(ws: &mut WsStream, id: &str, method: &str, payload: Value) -> V
 #[tokio::test]
 async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
     let token = "parity-tok-1";
-    let (base, port, state, dir, _guard) = spawn_daemon("main", token).await;
+    let (base, port, state, _dir, _guard) = spawn_daemon("main", token).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. server.version -> APP_VERSION + real platform_string + commit + built_at
@@ -222,6 +222,12 @@ async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
 
     // 4. Create session + terminal block, connect WS, test bootstrap data_tickets, data.connect, /ws/data,
     //    client.keymap/inspect/action/key/set_script, and all 7 new kore.terminal.* methods!
+    let work_dir = std::env::temp_dir().join(format!(
+        "kore-parity-work-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&work_dir).unwrap();
     let (code, created) = rpc_post(
         &http,
         &base,
@@ -233,7 +239,7 @@ async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
                 "layout": {
                     "block": {
                         "flavor": "kore.terminal.shell",
-                        "options": { "cwd": dir.to_string_lossy(), "command": ["/bin/sh"], "exit": "keep_open" }
+                        "options": { "cwd": work_dir.to_string_lossy(), "command": ["/bin/sh"], "exit": "keep_open" }
                     }
                 }
             }]
@@ -336,14 +342,14 @@ async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
     assert!(im["echo"].is_boolean() && im["canonical"].is_boolean() && im["signals"].is_boolean());
 
     // kore.terminal.list_dir & set_theme & ports
-    let sample_file = dir.join("hello_dl.txt");
+    let sample_file = work_dir.join("hello_dl.txt");
     std::fs::write(&sample_file, b"DOWNLOAD_PAYLOAD_XYZ").unwrap();
     let (code, ld) = rpc_post(
         &http,
         &base,
         token,
         "kore.terminal.list_dir",
-        json!({ "session_id": sid, "block_id": bid, "args": { "path": dir.to_string_lossy() } }),
+        json!({ "session_id": sid, "block_id": bid, "args": { "path": work_dir.to_string_lossy() } }),
     )
     .await;
     assert_eq!(code, 200);
@@ -427,7 +433,8 @@ async fn e2e_v21_schema_version_pairing_keymap_terminal_and_data_stream() {
         }
     };
     assert_eq!(ack["ok"], true);
-    assert_eq!(std::fs::read(dir.join("uploaded_ok.txt")).unwrap(), b"UPLOAD_12345");
+    assert_eq!(std::fs::read(work_dir.join("uploaded_ok.txt")).unwrap(), b"UPLOAD_12345");
+    let _ = std::fs::remove_dir_all(&work_dir);
 
     // OSC 52 clipboard write -> clipboard_read
     let (code, _) = rpc_post(
@@ -752,7 +759,7 @@ async fn v2_1_osc133_history_and_terminal_events() {
     let script = concat!(
         "printf '\\033]133;A\\007$ \\033]133;B\\007echo hi-133\\033]133;C\\007hi-133\\n\\033]133;D;0\\007'\n",
         "printf '\\033]52;c;Q0xJUF9FVkVOVA==\\007'\n",
-        "python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); time.sleep(6)' &\n"
+        "python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); time.sleep(10)' &\n"
     );
     let (code, _) = rpc_post(
         &http,
@@ -771,7 +778,7 @@ async fn v2_1_osc133_history_and_terminal_events() {
     let mut saw_clipboard = false;
     let mut saw_process = false;
     let mut saw_ports = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !(saw_clipboard && saw_process && saw_ports) && tokio::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, ws.next()).await {

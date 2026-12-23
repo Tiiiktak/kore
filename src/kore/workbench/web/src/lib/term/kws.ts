@@ -10,7 +10,15 @@
 // - Passive any-frame liveness + visibility-safe heartbeat + mobile wake recovery
 import { getToken, safeHttpUrl } from '@/lib/api'
 import { BASE } from '@/lib/base'
-import type { WsClientActionFrame, WsClientActionReplyFrame } from '@/lib/contracts.generated'
+import {
+  buildClientReplyFrame,
+  normalizeClientPromptRequest,
+  parseV21EventFrame,
+  type V21BootstrapPayload,
+  type V21ClientPerformPayload,
+  type V21ClientPromptRequest,
+  type V21ClientReplyFrame,
+} from '@/lib/v21-layout-bridge'
 import {
   FTYPE_PING,
   FTYPE_TERM_INPUT,
@@ -66,6 +74,7 @@ export interface KwsHandlers {
 export interface KwsControlHandlers {
   getAfterSeq?: () => number
   onFrame?: (frame: any) => void
+  onBootstrap?: (payload: V21BootstrapPayload) => void
   _up?: () => void
   _down?: () => void
 }
@@ -80,15 +89,41 @@ export interface ClientCapabilitiesMeta {
   focused_group_id?: string
 }
 
+export interface ClientActionMeta {
+  call_id: string
+  origin?: string
+  session_id?: string
+  block_id?: string
+  requested_by?: string
+  timeout_ms?: number
+}
+
 export interface ClientActionExecResult {
   ok: boolean
   result?: unknown
   error?: string
+  code?: string
 }
 
 export type ClientActionHandler = (
-  frame: WsClientActionFrame,
+  action: string,
+  args: Record<string, unknown>,
+  meta: ClientActionMeta,
 ) => Promise<ClientActionExecResult> | ClientActionExecResult
+
+export interface ClientPromptReply {
+  accepted: boolean
+  choice?: unknown
+  value?: unknown
+  error?: string
+  code?: string
+}
+
+export type ClientPromptHandler = (
+  prompt: V21ClientPromptRequest,
+) => Promise<ClientPromptReply> | ClientPromptReply
+
+export type ClientPromptEndedHandler = (callId: string, reason: string) => void
 
 export interface KwsV2Api {
   clientId(): string
@@ -98,6 +133,8 @@ export interface KwsV2Api {
   announceClientCaps(): boolean
   setClientMetaProvider(provider: () => ClientCapabilitiesMeta): () => void
   setClientActionHandler(handler: ClientActionHandler): () => void
+  setClientPromptHandler(handler: ClientPromptHandler): () => void
+  setClientPromptEndedHandler(handler: ClientPromptEndedHandler): () => void
   sendTermInput(
     id: string,
     nodeIp: string,
@@ -143,7 +180,6 @@ const CONTROL_FRAMES = new Set([
   'layout_sync',
   'layout_tree',
   'open_url',
-  'client_action',
 ])
 
 function generateInstanceId(): string {
@@ -186,9 +222,12 @@ function makeKws() {
   let browserListenersWired = false
   let clientMetaProvider: (() => ClientCapabilitiesMeta) | null = null
   let clientActionHandler: ClientActionHandler | null = null
+  let clientPromptHandler: ClientPromptHandler | null = null
+  let clientPromptEndedHandler: ClientPromptEndedHandler | null = null
   let capsDebounceTimer: ReturnType<typeof setTimeout> | null = null
   let lastFocusedSubId: string | null = null
-  const pendingActionReplies: Array<{ frame: WsClientActionReplyFrame; expiresAt: number }> = []
+  const pendingActionReplies: Array<{ frame: V21ClientReplyFrame; expiresAt: number }> = []
+  const activePromptCalls = new Set<string>()
   const notifiedControlSubs = new Set<string>()
 
   const subs = new Map<string, KwsHandlers>()
@@ -241,13 +280,13 @@ function makeKws() {
     return true
   }
 
-  function enqueueOrSendActionReply(reply: WsClientActionReplyFrame): void {
-    if (rawsend(reply)) return
+  function enqueueOrSendActionReply(reply: V21ClientReplyFrame): void {
+    if (connected && helloReady && rawsend(reply)) return
     const now = Date.now()
     for (let i = pendingActionReplies.length - 1; i >= 0; i--) {
       if (
         pendingActionReplies[i].expiresAt <= now ||
-        pendingActionReplies[i].frame.call_id === reply.call_id
+        pendingActionReplies[i].frame.payload.call_id === reply.payload.call_id
       ) {
         pendingActionReplies.splice(i, 1)
       }
@@ -266,7 +305,7 @@ function makeKws() {
 
   function flushPendingActionReplies(): void {
     if (pendingActionReplies.length === 0) return
-    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return
+    if (!ws || !connected || !helloReady || ws.readyState !== WebSocket.OPEN) return
     const now = Date.now()
     while (pendingActionReplies.length > 0) {
       const head = pendingActionReplies[0]
@@ -289,47 +328,143 @@ function makeKws() {
     }
   }
 
-  function handleIncomingClientAction(frame: WsClientActionFrame) {
-    const callId = typeof frame.call_id === 'string' ? frame.call_id.trim() : ''
+  function handleIncomingClientPerform(req: V21ClientPerformPayload) {
+    const callId = req.call_id.trim()
     if (!callId) return
+    // Converge `client.perform("ui.prompt")` onto the same `<ClientPromptDialog />`
+    // path as `client_prompt_requested` so CLI 2FA confirmations open in-app seamlessly.
+    if (req.action === 'ui.prompt') {
+      const promptReq = normalizeClientPromptRequest(callId, req.args, {
+        sessionId: req.session_id,
+        timeoutMs: req.timeout_ms,
+        now: Date.now(),
+      })
+      handleIncomingClientPrompt(promptReq)
+      return
+    }
     let replied = false
     const sendReply = (res: ClientActionExecResult) => {
       if (replied) return
       replied = true
-      const ok = Boolean(res?.ok)
-      const errText =
-        res?.error !== undefined && res.error !== null && String(res.error)
-          ? String(res.error)
-          : !ok
-            ? 'client_action failed'
-            : undefined
-      const reply: WsClientActionReplyFrame = {
-        t: 'client_action_reply',
-        call_id: callId,
-        ok,
-        ...(res?.result !== undefined ? { result: res.result } : {}),
-        ...(errText ? { error: errText } : {}),
+      const reqId = `reply_${nextReqNum++}`
+      if (res?.ok) {
+        enqueueOrSendActionReply(
+          buildClientReplyFrame(reqId, callId, {
+            ok: true,
+            result: res.result !== undefined ? res.result : { ok: true },
+          }),
+        )
+      } else {
+        enqueueOrSendActionReply(
+          buildClientReplyFrame(reqId, callId, {
+            ok: false,
+            code: res?.code || 'internal',
+            message:
+              res?.error !== undefined && res.error !== null && String(res.error)
+                ? String(res.error)
+                : 'client action failed',
+          }),
+        )
       }
-      enqueueOrSendActionReply(reply)
     }
+
     const handler = clientActionHandler
     if (!handler) {
-      sendReply({ ok: false, error: 'Browser client_action dispatcher not initialized' })
+      sendReply({
+        ok: false,
+        code: 'not_supported',
+        error: 'Browser client action handler not initialized',
+      })
+      return
+    }
+    const meta: ClientActionMeta = {
+      call_id: callId,
+      origin: req.origin,
+      session_id: req.session_id,
+      block_id: req.block_id,
+      requested_by: req.requested_by,
+      timeout_ms: req.timeout_ms,
+    }
+    try {
+      Promise.resolve()
+        .then(() => handler(req.action, req.args, meta))
+        .then(
+          (res) =>
+            sendReply(
+              res && typeof res === 'object' ? res : { ok: true, result: res },
+            ),
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err || 'client action failed')
+            sendReply({ ok: false, code: 'internal', error: msg })
+          },
+        )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || 'client action failed')
+      sendReply({ ok: false, code: 'internal', error: msg })
+    }
+  }
+
+  function handleIncomingClientPrompt(req: V21ClientPromptRequest) {
+    const callId = req.call_id.trim()
+    if (!callId) return
+    const effectiveTimeoutMs =
+      typeof req.timeout_ms === 'number' && req.timeout_ms > 0 ? req.timeout_ms : 28_000
+    const stampedReq: V21ClientPromptRequest =
+      typeof req.deadlineAt === 'number' && Number.isFinite(req.deadlineAt)
+        ? req
+        : {
+            ...req,
+            timeout_ms: req.timeout_ms ?? effectiveTimeoutMs,
+            deadlineAt: Date.now() + effectiveTimeoutMs,
+          }
+    activePromptCalls.add(callId)
+    const sendReply = (res: ClientPromptReply) => {
+      if (!activePromptCalls.delete(callId)) return
+      const reqId = `reply_${nextReqNum++}`
+      if (res?.error) {
+        enqueueOrSendActionReply(
+          buildClientReplyFrame(reqId, callId, {
+            ok: false,
+            code: res.code || 'internal',
+            message: res.error,
+          }),
+        )
+        return
+      }
+      const payloadResult: Record<string, unknown> = {
+        accepted: Boolean(res?.accepted),
+      }
+      if (res?.choice !== undefined) payloadResult.choice = res.choice
+      if (res?.value !== undefined) payloadResult.value = res.value
+      enqueueOrSendActionReply(
+        buildClientReplyFrame(reqId, callId, {
+          ok: true,
+          result: payloadResult,
+        }),
+      )
+    }
+
+    const handler = clientPromptHandler
+    if (!handler) {
+      sendReply({ accepted: false })
       return
     }
     try {
       Promise.resolve()
-        .then(() => handler(frame))
+        .then(() => handler(stampedReq))
         .then(
-          (res) => sendReply(res && typeof res === 'object' ? res : { ok: true, result: res }),
+          (res) =>
+            sendReply(
+              res && typeof res === 'object' ? res : { accepted: Boolean(res) },
+            ),
           (err) => {
-            const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
-            sendReply({ ok: false, error: msg })
+            const msg = err instanceof Error ? err.message : String(err || 'client prompt failed')
+            sendReply({ accepted: false, code: 'internal', error: msg })
           },
         )
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || 'client_action failed')
-      sendReply({ ok: false, error: msg })
+      const msg = err instanceof Error ? err.message : String(err || 'client prompt failed')
+      sendReply({ accepted: false, code: 'internal', error: msg })
     }
   }
 
@@ -640,6 +775,25 @@ function makeKws() {
     })
   }
 
+  function clearActivePromptsOnDisconnect(): void {
+    if (activePromptCalls.size === 0) return
+    const droppedPromptIds = Array.from(activePromptCalls)
+    activePromptCalls.clear()
+    const droppedSet = new Set(droppedPromptIds)
+    for (let i = pendingActionReplies.length - 1; i >= 0; i--) {
+      if (droppedSet.has(pendingActionReplies[i].frame.payload.call_id)) {
+        pendingActionReplies.splice(i, 1)
+      }
+    }
+    for (const callId of droppedPromptIds) {
+      try {
+        clientPromptEndedHandler?.(callId, 'disconnected')
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   function handleDropped(sock: WebSocket, reason?: string, closeCode?: number) {
     if (ws !== sock) return
     const wasOpen = connected
@@ -653,6 +807,7 @@ function makeKws() {
     clearCapsDebounce()
     clearConnectTimeout()
     clearHeartbeat()
+    clearActivePromptsOnDisconnect()
     if (!wasOpen) consecutiveFailures += 1
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     const why = offline ? 'No internet connection' : reason
@@ -731,13 +886,18 @@ function makeKws() {
       })
 
       // Mandatory v2.1 ControlHello MUST be the very first frame (strict deny_unknown_fields).
+      const meta = clientMetaProvider?.()
+      const advertisedFeatures = Array.from(
+        new Set(['app.open', 'ui.prompt', ...(meta?.client_actions ?? [])]),
+      )
       rawsend(
         buildControlHelloFrame({
           instanceId,
           version: '0.8.2',
-          label: 'Kore Web',
+          label: meta?.label || 'Kore Web',
           reconnectToken: reconnectToken || undefined,
           lastEventSeq,
+          features: advertisedFeatures,
         }),
       )
     }
@@ -838,14 +998,34 @@ function makeKws() {
         }
       }
 
-      if (m.t === 'event' && typeof m.seq === 'number' && m.seq > lastEventSeq) {
-        lastEventSeq = m.seq
+      if (m.t === 'response' && typeof m.id === 'string' && m.id.startsWith('boot_')) {
+        if (!m.error && m.payload && typeof m.payload === 'object') {
+          for (const [, ch] of controlSubs) {
+            try {
+              ch.onBootstrap?.(m.payload as V21BootstrapPayload)
+            } catch {
+              /* ignore */
+            }
+          }
+        }
       }
 
-      if (m.t === 'client_action') {
-        const targetId = typeof m.target_client_id === 'string' ? m.target_client_id.trim() : ''
-        if (!targetId || (Boolean(currentClientId) && targetId === currentClientId)) {
-          handleIncomingClientAction(m as WsClientActionFrame)
+      if (m.t === 'event') {
+        if (typeof m.seq === 'number' && m.seq > lastEventSeq) {
+          lastEventSeq = m.seq
+        }
+        const parsed = parseV21EventFrame(m)
+        if (parsed?.kind === 'client_perform_requested') {
+          handleIncomingClientPerform(parsed.data)
+        } else if (parsed?.kind === 'client_prompt_requested') {
+          handleIncomingClientPrompt(parsed.data)
+        } else if (parsed?.kind === 'client_prompt_ended') {
+          activePromptCalls.delete(parsed.data.call_id)
+          try {
+            clientPromptEndedHandler?.(parsed.data.call_id, parsed.data.reason)
+          } catch {
+            /* ignore */
+          }
         }
       }
 
@@ -1024,6 +1204,20 @@ function makeKws() {
       }
     },
 
+    setClientPromptHandler(handler: ClientPromptHandler): () => void {
+      clientPromptHandler = handler
+      return () => {
+        if (clientPromptHandler === handler) clientPromptHandler = null
+      }
+    },
+
+    setClientPromptEndedHandler(handler: ClientPromptEndedHandler): () => void {
+      clientPromptEndedHandler = handler
+      return () => {
+        if (clientPromptEndedHandler === handler) clientPromptEndedHandler = null
+      }
+    },
+
     sendTermInput(
       id: string,
       _nodeIp: string,
@@ -1140,6 +1334,7 @@ function makeKws() {
         clearCapsDebounce()
         clearConnectTimeout()
         clearHeartbeat()
+        clearActivePromptsOnDisconnect()
         try {
           old.close(4001, 'manual reconnect')
         } catch {

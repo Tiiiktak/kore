@@ -57,6 +57,7 @@ impl RemoteBridge {
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         ws_url: String,
+        peer_token: String,
         self_node_id: String,
         client_id: String,
         local_id: String,
@@ -79,6 +80,7 @@ impl RemoteBridge {
         };
         let task = tokio::spawn(run_remote_bridge(
             ws_url,
+            peer_token,
             self_node_id,
             client_id,
             node_ip,
@@ -211,6 +213,7 @@ struct BridgeProfile {
 #[allow(clippy::too_many_arguments)]
 async fn run_remote_bridge(
     ws_url: String,
+    peer_token: String,
     self_node_id: String,
     client_id: String,
     node_ip: String,
@@ -227,6 +230,11 @@ async fn run_remote_bridge(
             .as_str()
             .into_client_request()
             .map_err(|e| format!("invalid remote ws url {ws_url}: {e}"))?;
+        if !peer_token.is_empty() {
+            if let Ok(hv) = format!("Bearer {peer_token}").parse() {
+                req.headers_mut().insert("authorization", hv);
+            }
+        }
         if !self_node_id.is_empty() {
             if let Ok(hv) = self_node_id.parse() {
                 req.headers_mut().insert("x-kore-node-id", hv);

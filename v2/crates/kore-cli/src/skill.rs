@@ -210,9 +210,10 @@ mod tests {
         ));
         setup_with_opts(Some("all"), Some(&dir), false, false, false, true, true).unwrap();
 
-        // Shared universal skill for codex/opencode/pi/agy + dedicated claude & gemini skills
+        // Shared universal skill for codex/opencode/pi + dedicated claude, agy & gemini skills
         assert!(dir.join(".agents/skills/kore/SKILL.md").exists());
         assert!(dir.join(".claude/skills/kore/SKILL.md").exists());
+        assert!(dir.join(".gemini/config/skills/kore/SKILL.md").exists());
         assert!(dir.join(".gemini/skills/kore/SKILL.md").exists());
         let stub = fs::read_to_string(dir.join(".agents/skills/kore/SKILL.md")).unwrap();
         assert!(stub.contains("--feature-session-naming=true"));
@@ -227,7 +228,7 @@ mod tests {
         assert_eq!(st.hooks.len(), 6);
         assert!(st.skills.iter().all(|s| s.status == "current"), "{:?}", st.skills);
         let supported_hooks: Vec<_> = st.hooks.iter().filter(|h| h.status != "unsupported").collect();
-        assert_eq!(supported_hooks.len(), 3);
+        assert_eq!(supported_hooks.len(), 4);
         assert!(supported_hooks.iter().all(|h| h.status == "current"));
 
         remove(Some("all"), Some(&dir), false, true).unwrap();

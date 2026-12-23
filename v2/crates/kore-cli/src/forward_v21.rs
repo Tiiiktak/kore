@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 use crate::client::KoreClient;
 use crate::exit::CliExitError;
-use crate::v21_rpc::{format_id, format_table, print_json_pretty, validate_cli_target, V21Client};
+use crate::v21_rpc::{format_id, format_table, print_json_pretty, V21Client};
 use crate::ws::{connect_data_ws, WsSink, WsStream};
 
 const TUNNEL_CREATOR: &str = "com.superlogical.tunnel";
@@ -38,9 +38,6 @@ pub enum ForwardAction {
         /// Keep tunnel blocks in session SESSION
         #[arg(short = 's', long = "session")]
         session: Option<String>,
-        /// [Kore-only] Target cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
     /// List active port forwards
     #[command(visible_alias = "list")]
@@ -67,9 +64,6 @@ pub enum ForwardAction {
             action = ArgAction::Set
         )]
         short: bool,
-        /// [Kore-only] Target cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
     /// Close active port forwards by ID, `--orphaned`, or `--all`
     Close {
@@ -84,9 +78,6 @@ pub enum ForwardAction {
         /// Close every active forward
         #[arg(long)]
         all: bool,
-        /// [Kore-only] Target cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
     /// Forward a remote URL, `[host:]port`, or terminal block locally and open it
     Open {
@@ -104,9 +95,6 @@ pub enum ForwardAction {
         /// Print the rewritten URL without opening a browser
         #[arg(long = "url-only")]
         url_only: bool,
-        /// [Kore-only] Target cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
     /// Share a local URL or `[host:]port` on the server
     Share {
@@ -121,9 +109,6 @@ pub enum ForwardAction {
         /// Keep forward in session SESSION
         #[arg(short = 's', long = "session")]
         session: Option<String>,
-        /// [Kore-only] Target cluster node IP
-        #[arg(long)]
-        node: Option<String>,
     },
     /// [Kore-only] Legacy daemon TCP tunnel add
     #[command(hide = true)]
@@ -131,16 +116,12 @@ pub enum ForwardAction {
         listen_port: u16,
         target: String,
         #[arg(long)]
-        node: Option<String>,
-        #[arg(long)]
         json: bool,
     },
     /// [Kore-only] Legacy daemon TCP tunnel remove
     #[command(hide = true)]
     Rm {
         id: String,
-        #[arg(long)]
-        node: Option<String>,
     },
 }
 
@@ -305,9 +286,9 @@ pub fn parse_open_or_share_target(raw: &str) -> Option<ParsedTargetUrl> {
             suffix: String::new(),
         });
     }
-    // 2. URL with scheme (`http://127.0.0.1:8080/hello`)
+    // 2. URL with scheme (`http://127.0.0.1:8080/hello`, RFC 3986: starts with ASCII alphabetic)
     if let Some((scheme, rest)) = trimmed.split_once("://") {
-        if scheme.is_empty()
+        if !scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             || !scheme
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
@@ -388,91 +369,51 @@ fn format_rewritten_url(parsed: &ParsedTargetUrl, bind_host: &str, bound_port: u
 // ---------------------------------------------------------------------------
 
 pub async fn dispatch_forward(v21: &V21Client, action: ForwardAction) -> Result<()> {
+    let node = v21.raw_client().default_node.as_deref();
     match action {
         ForwardAction::New {
             local,
             remote,
             session,
-            node,
-        } => cmd_forward_new(v21, &local, &remote, session.as_deref(), node.as_deref()).await,
+        } => cmd_forward_new(v21, &local, &remote, session.as_deref(), node).await,
         ForwardAction::Ls {
             session,
             all,
             json,
             quiet,
             short,
-            node,
-        } => cmd_forward_ls(v21, session.as_deref(), all, json, quiet, short, node.as_deref()).await,
+        } => cmd_forward_ls(v21, session.as_deref(), all, json, quiet, short, node).await,
         ForwardAction::Close {
             forwards,
             session,
             orphaned,
             all,
-            node,
-        } => {
-            cmd_forward_close(
-                v21,
-                &forwards,
-                session.as_deref(),
-                orphaned,
-                all,
-                node.as_deref(),
-            )
-            .await
-        }
+        } => cmd_forward_close(v21, &forwards, session.as_deref(), orphaned, all, node).await,
         ForwardAction::Open {
             target,
             bind,
             port,
             session,
             url_only,
-            node,
         } => {
-            cmd_forward_open(
-                v21,
-                &target,
-                &bind,
-                port,
-                session.as_deref(),
-                url_only,
-                node.as_deref(),
-            )
-            .await
+            cmd_forward_open(v21, &target, &bind, port, session.as_deref(), url_only, node).await
         }
         ForwardAction::Share {
             target,
             bind,
             port,
             session,
-            node,
-        } => {
-            cmd_forward_share(
-                v21,
-                &target,
-                &bind,
-                port,
-                session.as_deref(),
-                node.as_deref(),
-            )
-            .await
-        }
+        } => cmd_forward_share(v21, &target, &bind, port, session.as_deref(), node).await,
         ForwardAction::Add {
             listen_port,
             target,
-            node,
             json,
         } => {
-            crate::forward_cmds::cmd_forward_add(
-                v21.raw_client(),
-                listen_port,
-                &target,
-                node.as_deref(),
-                json,
-            )
-            .await
+            crate::forward_cmds::cmd_forward_add(v21.raw_client(), listen_port, &target, node, json)
+                .await
         }
-        ForwardAction::Rm { id, node } => {
-            crate::forward_cmds::cmd_forward_rm(v21.raw_client(), &id, node.as_deref(), false).await
+        ForwardAction::Rm { id } => {
+            crate::forward_cmds::cmd_forward_rm(v21.raw_client(), &id, node, false).await
         }
     }
 }
@@ -925,15 +866,17 @@ async fn cmd_forward_new(
                             break;
                         }
                     }
-                    Err(_) => {
-                        // Session destroyed while forwarding -> Rex exit 3
+                    Err(err) => {
                         for h in proxy_handles {
                             h.abort();
                         }
                         for sock in cleanup_local_sockets {
                             let _ = std::fs::remove_file(sock);
                         }
-                        return Err(CliExitError::not_found("session was destroyed").into());
+                        if crate::exit::classify_error(&err) == crate::exit::EXIT_NOT_FOUND {
+                            return Err(CliExitError::not_found("session was destroyed").into());
+                        }
+                        return Err(err);
                     }
                 }
             }
@@ -966,7 +909,7 @@ async fn cmd_forward_new(
 async fn collect_tunnel_forwards(
     v21: &V21Client,
     session: Option<&str>,
-    all_sessions: bool,
+    _all_sessions: bool,
     node: Option<&str>,
 ) -> Result<Vec<(String, String, String, String, String, String, u64, bool)>> {
     // Returns tuples: (session_id, block_id, state, direction, listen, connect, conns, is_legacy)
@@ -974,70 +917,62 @@ async fn collect_tunnel_forwards(
     let sids: Vec<SessionId> = if let Some(sq) = session {
         let st = v21.resolve_session(Some(sq)).await?;
         st.session_id.into_iter().collect()
-    } else if all_sessions {
-        v21.call::<Empty, SessionListResponse>("session.list", &Empty {})
-            .await
-            .map(|r| r.sessions.into_iter().map(|s| s.session_id).collect())
-            .unwrap_or_default()
     } else {
-        v21.call::<Empty, SessionListResponse>("session.list", &Empty {})
-            .await
-            .map(|r| r.sessions.into_iter().map(|s| s.session_id).collect())
-            .unwrap_or_default()
+        // Propagate daemon / auth / connectivity errors rather than returning empty list!
+        let list: SessionListResponse = v21.call("session.list", &Empty {}).await?;
+        list.sessions.into_iter().map(|s| s.session_id).collect()
     };
 
     for sid in sids {
-        if let Ok(list) = v21
-            .call::<SessionRequest, ListBlocksResponse>(
+        let list: ListBlocksResponse = v21
+            .call(
                 "session.list_blocks",
                 &SessionRequest {
                     session_id: sid.clone(),
                 },
             )
-            .await
-        {
-            for b in list.blocks {
-                if b.creator_name != TUNNEL_CREATOR {
-                    continue;
-                }
-                let info = v21
-                    .call_raw(
-                        "block.method",
-                        Some(&serde_json::to_value(&BlockMethodRequest {
-                            session_id: sid.clone(),
-                            block_id: b.block_id.clone(),
-                            method: "info".into(),
-                            args: None,
-                            client_seq: None,
-                        })?),
-                        CliCommand::BlockCall,
-                    )
-                    .await
-                    .unwrap_or_else(|_| json!({}));
-                let direction = info["direction"]
-                    .as_str()
-                    .unwrap_or(if b.flavor == TUNNEL_LISTEN_FLAVOR {
-                        "remote"
-                    } else {
-                        "local"
-                    })
-                    .to_string();
-                let listen = info["listen"].as_str().unwrap_or("-").to_string();
-                let connect = info["connect"].as_str().unwrap_or("-").to_string();
-                let conns = info["connections"].as_u64().unwrap_or(0);
-                let active = info["active"].as_bool().unwrap_or(true);
-                let state = if active { "active" } else { "orphaned" }.to_string();
-                out.push((
-                    sid.0.clone(),
-                    b.block_id.0,
-                    state,
-                    direction,
-                    listen,
-                    connect,
-                    conns,
-                    false,
-                ));
+            .await?;
+        for b in list.blocks {
+            if b.creator_name != TUNNEL_CREATOR {
+                continue;
             }
+            let info = v21
+                .call_raw(
+                    "block.method",
+                    Some(&serde_json::to_value(&BlockMethodRequest {
+                        session_id: sid.clone(),
+                        block_id: b.block_id.clone(),
+                        method: "info".into(),
+                        args: None,
+                        client_seq: None,
+                    })?),
+                    CliCommand::BlockCall,
+                )
+                .await
+                .unwrap_or_else(|_| json!({}));
+            let direction = info["direction"]
+                .as_str()
+                .unwrap_or(if b.flavor == TUNNEL_LISTEN_FLAVOR {
+                    "remote"
+                } else {
+                    "local"
+                })
+                .to_string();
+            let listen = info["listen"].as_str().unwrap_or("-").to_string();
+            let connect = info["connect"].as_str().unwrap_or("-").to_string();
+            let conns = info["connections"].as_u64().unwrap_or(0);
+            let active = info["active"].as_bool().unwrap_or(true);
+            let state = if active { "active" } else { "orphaned" }.to_string();
+            out.push((
+                sid.0.clone(),
+                b.block_id.0,
+                state,
+                direction,
+                listen,
+                connect,
+                conns,
+                false,
+            ));
         }
     }
 
@@ -1146,7 +1081,7 @@ async fn cmd_forward_close(
         );
     }
     for f in forwards {
-        validate_cli_target(f)?;
+        kore_proto::object_model::check_explicit_cli_target(f).map_err(CliExitError::usage)?;
     }
     let entries = collect_tunnel_forwards(v21, session, session.is_none(), node).await?;
 
@@ -1163,13 +1098,14 @@ async fn cmd_forward_close(
         }
     } else {
         // Resolve every forward ID before closing any (Rex exit 3 on unknown forward).
+        // Require either an exact full ID match or a suffix of at least 4 characters.
         for q in forwards {
             let q_low = q.to_ascii_lowercase();
             let matches: Vec<&(String, String, String, String, String, String, u64, bool)> =
                 entries
                     .iter()
                     .filter(|(_, id, _, _, _, _, _, _)| {
-                        id == q || id.to_ascii_lowercase().ends_with(&q_low)
+                        id == q || (q_low.len() >= 4 && id.to_ascii_lowercase().ends_with(&q_low))
                     })
                     .collect();
             match matches.as_slice() {
@@ -1218,11 +1154,11 @@ async fn cmd_forward_open(
     port: u16,
     session: Option<&str>,
     url_only: bool,
-    _node: Option<&str>,
+    node: Option<&str>,
 ) -> Result<()> {
     let Some(parsed) = parse_open_or_share_target(target) else {
         // Resolve as terminal block (Rex: unknown block -> exit 3).
-        let _bt = v21.resolve_block(session, None, Some(target)).await?;
+        let _bt = v21.resolve_block_opt_explicit(session, None, Some(target)).await?;
         return Err(CliExitError::runtime(
             "inspecting listening ports of a terminal block requires v2.1 M4 (`kore.terminal.ports`)",
         )
@@ -1234,6 +1170,7 @@ async fn cmd_forward_open(
         .await
         .map_err(|e| CliExitError::runtime(format!("bind {bind_host}:{port}: {e}")))?;
     let bound_port = listener.local_addr()?.port();
+    let actual_listen = listener.local_addr()?.to_string();
     let rewritten = format_rewritten_url(&parsed, &bind_host, bound_port, false);
 
     // Arm interrupt handlers BEFORE printing the URL so callers signalling immediately
@@ -1241,10 +1178,48 @@ async fn cmd_forward_open(
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
-    let handle = spawn_tcp_proxy(
-        listener,
-        format!("{}:{}", parsed.target_host, parsed.target_port),
-    );
+    let raw = v21.raw_client();
+    let is_remote = node.is_some()
+        || (!raw.base_url.starts_with("unix://")
+            && !raw.base_url.starts_with("http://127.0.0.1:")
+            && !raw.base_url.starts_with("http://localhost:"));
+
+    let mut tunnel_cleanup: Option<(SessionId, BlockId)> = None;
+    let handle = if is_remote {
+        let sess = v21.resolve_session(session).await?;
+        let sid = sess
+            .session_id
+            .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        let opts = json!({
+            "direction": "local",
+            "listen": actual_listen,
+            "connect": format!("{}:{}", parsed.target_host, parsed.target_port),
+            "connect_host": parsed.target_host,
+            "connect_port": parsed.target_port,
+        });
+        let resp: NewBlockResponse = v21
+            .call(
+                "session.new_block",
+                &NewBlockRequest {
+                    session_id: sid.clone(),
+                    flavor: TUNNEL_DIAL_FLAVOR.to_string(),
+                    label: Some(format!("L:{actual_listen}")),
+                    options: Some(opts),
+                    panel_config: None,
+                    host: None,
+                    idempotency_key: None,
+                },
+            )
+            .await?;
+        let bid = resp.block_id;
+        tunnel_cleanup = Some((sid.clone(), bid.clone()));
+        spawn_local_tcp_tunnel_proxy(listener, raw.clone(), sid, bid)
+    } else {
+        spawn_tcp_proxy(
+            listener,
+            format!("{}:{}", parsed.target_host, parsed.target_port),
+        )
+    };
 
     println!("{rewritten}");
     let _ = io::stdout().flush();
@@ -1255,6 +1230,20 @@ async fn cmd_forward_open(
 
     wait_for_armed_interrupt(&mut sigint, &mut sigterm).await;
     handle.abort();
+    if let Some((sid, bid)) = tunnel_cleanup {
+        let _ = v21
+            .call::<BlockCloseRequest, Value>(
+                "block.close",
+                &BlockCloseRequest {
+                    session_id: sid,
+                    block_id: Some(bid),
+                    window_id: None,
+                    keep_last: None,
+                    undoable: Some(false),
+                },
+            )
+            .await;
+    }
     Ok(())
 }
 
@@ -1349,15 +1338,30 @@ async fn wait_for_armed_interrupt(
 }
 
 fn launch_browser(url: &str) {
+    // Universal Invariant I7: NEVER pass URLs into `/bin/sh -c` (prevents shell
+    // command injection via query/fragment characters). Spawn browser directly via argv.
+    if url.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return;
+    }
     if let Ok(browser_env) = std::env::var("BROWSER") {
         for entry in browser_env.split(':').map(str::trim).filter(|s| !s.is_empty()) {
-            let cmd = if entry.contains("%s") {
-                entry.replace("%s", url)
-            } else {
-                format!("{entry} '{url}'")
-            };
-            if std::process::Command::new("/bin/sh")
-                .args(["-c", &cmd])
+            let mut parts = entry.split_whitespace();
+            let Some(prog) = parts.next() else { continue };
+            let mut args: Vec<String> = Vec::new();
+            let mut substituted = false;
+            for tok in parts {
+                if tok.contains("%s") {
+                    args.push(tok.replace("%s", url));
+                    substituted = true;
+                } else {
+                    args.push(tok.to_string());
+                }
+            }
+            if !substituted {
+                args.push(url.to_string());
+            }
+            if std::process::Command::new(prog)
+                .args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

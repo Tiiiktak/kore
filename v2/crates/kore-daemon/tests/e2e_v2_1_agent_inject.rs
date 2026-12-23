@@ -1000,9 +1000,11 @@ fn e2e_agent_skill_and_hook_install_status_uninstall_idempotency() {
 
     // 1. Install across all core agents (`--agent all`: claude, codex, opencode, pi, agy, gemini) without --force
     let r1 = install_agent_integrations(&home, Some("all"), false, true, true).unwrap();
-    // Shared skill (.agents/skills/kore/SKILL.md) deduplicated once + claude + gemini = 3 skill paths
-    assert_eq!(r1.skills.len(), 3, "expected 3 deduplicated skill paths: {:?}", r1.skills);
-    assert_eq!(r1.hooks.len(), 3, "expected 3 hook-supporting agents installed: {:?}", r1.hooks);
+    // Shared skill (.agents/skills/kore/SKILL.md) deduplicated once + claude + agy (.gemini/config/skills) + gemini = 4 skill paths
+    assert_eq!(r1.skills.len(), 4, "expected 4 deduplicated skill paths: {:?}", r1.skills);
+    assert_eq!(r1.hooks.len(), 4, "expected 4 hook-supporting agents installed: {:?}", r1.hooks);
+    assert!(home.join(".gemini/config/skills/kore/SKILL.md").exists());
+    assert!(home.join(".gemini/config/hooks.json").exists());
     for h in r1.hooks.iter().filter(|h| h.status != "unsupported") {
         assert_eq!(h.status, "installed", "unexpected hook status: {h:?}");
     }

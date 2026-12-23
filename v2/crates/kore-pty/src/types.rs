@@ -181,6 +181,8 @@ pub(crate) struct ResizeLease {
 pub(crate) struct ServerEnv {
     pub(crate) server_url: String,
     pub(crate) host_id: String,
+    pub(crate) node_label: String,
+    pub(crate) node_ip: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

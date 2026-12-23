@@ -282,6 +282,7 @@ const RowCtx = createContext<RowActions | null>(null)
 export function FilesView({
   nodeIp,
   root,
+  path,
   selectedFile,
   mobile = false,
 }: {
@@ -293,7 +294,7 @@ export function FilesView({
   selectedFile?: string
   mobile?: boolean
 }) {
-  const base = noTrail(root)
+  const base = noTrail(path || root)
   const [tree, setTree] = useState<FNode[]>([])
   const [err, setErr] = useState('')
   const [loadingRoot, setLoadingRoot] = useState(true)
@@ -496,6 +497,25 @@ export function FilesView({
   useEffect(() => {
     openFileRef.current = openFile
   })
+
+  const prevNodeIpRef = useRef(nodeIp)
+  const prevBaseRef = useRef(base)
+  const prevSelectedPropRef = useRef(selectedFile)
+  useEffect(() => {
+    const nodeIpChanged = prevNodeIpRef.current !== nodeIp
+    const baseChanged = prevBaseRef.current !== base
+    const selectedCleared = Boolean(prevSelectedPropRef.current) && !selectedFile
+    prevNodeIpRef.current = nodeIp
+    prevBaseRef.current = base
+    prevSelectedPropRef.current = selectedFile
+    if (((nodeIpChanged || baseChanged) && !selectedFile) || selectedCleared) {
+      setSel(null)
+      setPreview(null)
+      setImg(null)
+      setEditing(false)
+      setDraft('')
+    }
+  }, [nodeIp, base, selectedFile])
 
   useEffect(() => {
     if (!selectedFile) return

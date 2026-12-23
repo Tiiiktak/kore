@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -177,6 +177,156 @@ pub fn verify_owned_executable(path: &Path) -> io::Result<()> {
         let _ = path;
         Ok(())
     }
+}
+
+/// Atomically write `content` to `path` with explicit Unix `mode` (e.g. `0o600`
+/// for secret files or `0o644` for config files):
+/// - If `path` is a symlink (e.g. GPFS-backed `~/.gemini/config/hooks.json`),
+///   follows the symlink to its real target so the symlink itself is preserved.
+/// - Creates a unique sibling temp file with `O_CREAT | O_EXCL` at exact `mode`
+///   (never a `0644` exposure window for `0600` files, safe under concurrent
+///   multi-node GPFS writers), calls `sync_data()`, then atomically `rename`s.
+pub fn atomic_write_private(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
+    // Follow up to 8 symlink hops so GPFS/dshok-hot symlinks (even dangling multi-hop
+    // chains) are preserved rather than replaced by a regular file.
+    let mut real_target = path.to_path_buf();
+    for _ in 0..8 {
+        match fs::symlink_metadata(&real_target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(canon) = fs::canonicalize(&real_target) {
+                    real_target = canon;
+                    break;
+                }
+                let link = fs::read_link(&real_target)?;
+                real_target = if link.is_absolute() {
+                    link
+                } else {
+                    real_target
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            _ => break,
+        }
+    }
+    let parent = real_target.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        if (mode & 0o077) == 0 {
+            ensure_private_dir(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let fname = real_target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("kore");
+    let pid = std::process::id();
+    let host_tag: String = fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(16)
+                .collect()
+        })
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or_else(|| "host".into());
+    let mut last_err = None;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    for attempt in 0..8u32 {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let tmp = parent.join(format!(
+            ".{fname}.kore-{host_tag}-{pid}-{nanos:x}-{seq}-{attempt}.tmp"
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(mode);
+        }
+        match opts.open(&tmp) {
+            Ok(mut f) => {
+                #[cfg(unix)]
+                {
+                    if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = f.write_all(content).and_then(|_| f.sync_data()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                drop(f);
+                if let Err(e) = fs::rename(&tmp, &real_target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(ErrorKind::AlreadyExists, "temp file collision")))
+}
+
+/// Safely join an untrusted relative path/entry name onto `base`, rejecting
+/// empty names, NUL bytes, absolute roots, Windows prefixes, `.`, and `..`
+/// components so remote directory listings (`kore cp -r`) can never traverse
+/// outside `base`.
+pub fn safe_join_relative(base: &Path, untrusted_rel: &str) -> io::Result<PathBuf> {
+    if untrusted_rel.is_empty() || untrusted_rel.contains('\0') {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing invalid relative path {untrusted_rel:?}"),
+        ));
+    }
+    if untrusted_rel.starts_with('/') || untrusted_rel.starts_with('\\') {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing absolute path entry {untrusted_rel:?}"),
+        ));
+    }
+    let mut out = base.to_path_buf();
+    let mut pushed = 0usize;
+    for comp in Path::new(untrusted_rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s == "." || s == ".." || s.contains('\\') || s.contains('\0') {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("refusing unsafe path segment {s:?}"),
+                    ));
+                }
+                out.push(seg);
+                pushed += 1;
+            }
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir | Component::CurDir => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("refusing traversal path {untrusted_rel:?}"),
+                ));
+            }
+        }
+    }
+    if pushed == 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing empty relative path {untrusted_rel:?}"),
+        ));
+    }
+    Ok(out)
 }
 
 /// Atomically create a new `0600` private file (`O_CREAT | O_EXCL`), failing if

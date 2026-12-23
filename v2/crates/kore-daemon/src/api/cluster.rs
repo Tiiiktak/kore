@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 pub use crate::api::roster::{
     block_to_session_json, build_cluster_roster_json, build_local_roster_json,
 };
-use crate::api::{check_auth, check_master_auth, resolve_remote_peer, TokenQ};
+use crate::api::{check_auth, check_master_auth, resolve_remote_peer_owner, TokenQ};
 use crate::cluster::{ClusterRegistry, PeerEntry};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::share_store::unix_now;
@@ -45,13 +45,18 @@ async fn api_host(
     let mut val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), json!(true));
+        obj.insert("node_ip".into(), json!(st.self_ip.as_str()));
         obj.insert("node_id".into(), json!(st.identity.node_id.0.as_str()));
         obj.insert("v2_1_host_id".into(), json!(st.identity.host_id.0.as_str()));
         obj.insert(
             "foreign_ptys".into(),
             json!(st.model_store.foreign_blocks().len()),
         );
-        obj.insert("host".into(), serde_json::to_value(&info).unwrap_or_default());
+        let mut host_obj = serde_json::to_value(&info).unwrap_or_default();
+        if let Some(hm) = host_obj.as_object_mut() {
+            hm.insert("node_ip".into(), json!(st.self_ip.as_str()));
+        }
+        obj.insert("host".into(), host_obj);
     }
     (StatusCode::OK, Json(val))
 }
@@ -241,7 +246,21 @@ async fn api_peers_list(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    (StatusCode::OK, Json(json!({ "ok": true, "peers": st.cluster.list_peers() })))
+    let now = crate::state_store::unix_now();
+    let peers: Vec<Value> = st
+        .cluster
+        .list_peers()
+        .into_iter()
+        .map(|p| {
+            let online = p.online(now);
+            let mut v = serde_json::to_value(&p).unwrap_or_else(|_| json!({}));
+            if let Some(m) = v.as_object_mut() {
+                m.insert("online".into(), json!(online));
+            }
+            v
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({ "ok": true, "peers": peers })))
 }
 
 async fn api_peers_register(
@@ -372,7 +391,7 @@ async fn api_ports(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) {
         return e;
     }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => return st.cluster.proxy_get(&peer, "/api/v2/ports").await,
         Err(e) => return e,
         Ok(None) => {}

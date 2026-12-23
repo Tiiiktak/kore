@@ -15,7 +15,9 @@ use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{check_auth, parse_bool_q, pct_q, resolve_remote_peer, TokenQ};
+use crate::api::{
+    check_auth, parse_bool_q, pct_q, resolve_remote_peer_owner, TokenQ,
+};
 use crate::fs_api::{self, MAX_UPLOAD_OFFSET};
 use crate::server::{DaemonState, IsLocalUds};
 use crate::share_store::unix_now;
@@ -90,7 +92,7 @@ async fn api_fs_roots(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let cwd_pick = parse_bool_q(q.cwd.as_deref());
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let qs = if cwd_pick { "?cwd=1" } else { "" };
             return st.cluster.proxy_get(&peer, &format!("/api/v2/fs/roots{qs}")).await;
@@ -114,7 +116,7 @@ async fn api_fs_list(
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let hidden = parse_bool_q(q.hidden.as_deref());
     let cwd_pick = parse_bool_q(q.cwd.as_deref());
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let qs = format!(
                 "/api/v2/fs/list?path={}{}{}",
@@ -152,7 +154,7 @@ async fn api_fs_read(
     Query(q): Query<FsQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let tail_qs = q.tail.map(|t| format!("&tail={t}")).unwrap_or_default();
             return st.cluster.proxy_get(&peer, &format!("/api/v2/fs/read?path={}{tail_qs}", pct_q(&q.path))).await;
@@ -189,7 +191,7 @@ async fn api_fs_readb(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let len = q.len.unwrap_or(65_536);
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let qs = format!("/api/v2/fs/readb?path={}&offset={}&len={len}", pct_q(&q.path), q.offset);
             return st.cluster.proxy_get(&peer, &qs).await;
@@ -224,7 +226,7 @@ async fn api_fs_search(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let limit = q.limit.unwrap_or(30);
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let qs = format!("/api/v2/fs/search?root={}&q={}&limit={limit}", pct_q(&q.root), pct_q(&q.q));
             return st.cluster.proxy_get(&peer, &qs).await;
@@ -257,7 +259,7 @@ async fn api_fs_mkdir(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/fs/mkdir", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -293,7 +295,7 @@ async fn api_fs_write(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/fs/write", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -351,7 +353,7 @@ async fn api_fs_rename(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/fs/rename", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -393,7 +395,7 @@ async fn api_fs_delete(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/fs/delete", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -425,7 +427,7 @@ async fn api_fs_upload(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
-    match resolve_remote_peer(&st, body["node_ip"].as_str()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), body["node_ip"].as_str()) {
         Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/fs/upload", &body).await,
         Err(e) => return e,
         Ok(None) => {}
@@ -489,7 +491,7 @@ async fn api_upload_file(
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
     let ct = headers.get(axum::http::header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-    match resolve_remote_peer(&st, q.node_ip.as_deref()) {
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let qs = format!(
                 "/api/v2/upload?filename={}{}{}",
@@ -510,7 +512,7 @@ async fn api_upload_file(
 
     let (filename, mut cwd, raw_bytes, sess_name) = if ct.contains("application/json") {
         let Ok(v) = serde_json::from_slice::<Value>(&body) else { return bad_req("invalid json"); };
-        match resolve_remote_peer(&st, v["node_ip"].as_str()) {
+        match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), v["node_ip"].as_str()) {
             Ok(Some(peer)) => return st.cluster.proxy_post(&peer, "/api/v2/upload", &v).await,
             Err(e) => return e,
             Ok(None) => {}

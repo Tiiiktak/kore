@@ -236,31 +236,17 @@ pub async fn spawn_shim(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Isolate spawned PTY child from daemon secrets, transport config, and parent mux vars.
-    for k in [
-        "TMUX",
-        "TMUX_PANE",
-        "KORE_PTY_SHIM",
-        "KORE_TOKEN",
-        "KORE_RELAY_TOKEN",
-        "KORE_RELAY_URL",
-        "KORE_JOIN_URL",
-        "KORE_ALLOW_ROOT",
-        "KORE_ALLOW_PLAINTEXT",
-        "KORE_HOST_ID",
-        "KORE_LABEL",
-        "KORE_BIND",
-        "KORE_RUNTIME_DIR",
-    ] {
-        cmd.env_remove(k);
-    }
-    // Defense-in-depth: strip any other KORE_TOKEN* / KORE_RELAY_* / KORE_JOIN_* / KORE_ALLOW_* env var.
+    // Isolate spawned PTY child completely from daemon secrets, transport config,
+    // and any inherited parent mux / Kore / Rex / OSC7577 environment variables
+    // (Universal Invariant I7), then apply only the explicit zero-token whitelist.
     for (k, _) in std::env::vars_os() {
         if let Some(ks) = k.to_str() {
-            if ks.starts_with("KORE_TOKEN")
-                || ks.starts_with("KORE_RELAY_")
-                || ks.starts_with("KORE_JOIN_")
-                || ks.starts_with("KORE_ALLOW_")
+            if ks == "TMUX"
+                || ks == "TMUX_PANE"
+                || ks.starts_with("TMUX_")
+                || ks.starts_with("KORE_")
+                || ks.starts_with("REX_")
+                || ks.starts_with("OSC7577_")
             {
                 cmd.env_remove(&k);
             }

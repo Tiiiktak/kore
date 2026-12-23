@@ -761,7 +761,7 @@ impl SessionCtx {
         let prefer_ghostsnp = self.client_supports_ghostsnp
             && v["snapshot_format"].as_str() == Some("ghostsnp");
         let mut remote_requested = !node_ip.is_empty() && node_ip != self.st.self_ip;
-        let mut federated_ws_url: Option<String> = None;
+        let mut federated_ws: Option<(String, String)> = None;
 
         if name.is_empty() {
             self.send_err(&id, "missing block name", Some(ErrorCode::BadRequest));
@@ -784,11 +784,7 @@ impl SessionCtx {
                 } else {
                     format!("ws://{base}")
                 };
-                federated_ws_url = Some(if route.peer_token.is_empty() {
-                    format!("{ws_base}/ws")
-                } else {
-                    format!("{ws_base}/ws?token={}", crate::api::pct_q(&route.peer_token))
-                });
+                federated_ws = Some((format!("{ws_base}/ws"), route.peer_token.clone()));
             }
         }
 
@@ -819,18 +815,35 @@ impl SessionCtx {
         }
 
         if remote_requested {
-            let ws_url = if let Some(u) = federated_ws_url {
-                u
+            let (ws_url, peer_token) = if let Some(pair) = federated_ws {
+                pair
             } else {
-                let Some(peer) = self.st.cluster.get_peer(&node_ip) else {
-                    self.send_err(
-                        &id,
-                        format!("unknown remote node: {node_ip}"),
-                        Some(ErrorCode::NotFound),
-                    );
-                    return;
+                let peer = match self.st.cluster.resolve_peer(
+                    &node_ip,
+                    &self.st.self_ip,
+                    &self.st.label,
+                    &self.st.identity.host_id.0,
+                    &self.st.identity.node_id.0,
+                ) {
+                    crate::cluster::PeerMatch::Remote(p) => p,
+                    crate::cluster::PeerMatch::Ambiguous(cands) => {
+                        self.send_err(
+                            &id,
+                            format!("ambiguous remote node {node_ip:?}: {}", cands.join(", ")),
+                            Some(ErrorCode::BadRequest),
+                        );
+                        return;
+                    }
+                    _ => {
+                        self.send_err(
+                            &id,
+                            format!("unknown remote node: {node_ip}"),
+                            Some(ErrorCode::NotFound),
+                        );
+                        return;
+                    }
                 };
-                peer.ws_v2_url()
+                (peer.ws_v2_url(), peer.token)
             };
             if self.focused.load(Ordering::Relaxed) == 0 {
                 self.focused.store(sub_id, Ordering::Relaxed);
@@ -838,6 +851,7 @@ impl SessionCtx {
             }
             let bridge = RemoteBridge::spawn(
                 ws_url,
+                peer_token,
                 self.st.identity.node_id.0.clone(),
                 self.dedup_key.forwarded_instance_id(),
                 id.clone(),

@@ -80,11 +80,33 @@ impl ChannelSpec {
 
 fn is_local_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://127.")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("http://10.")
-        || lower.contains(".baidu-int.com")
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host == "localhost"
+        || host == "::1"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.ends_with(".baidu-int.com")
+    {
+        return true;
+    }
+    if let Some(after_172) = host.strip_prefix("172.") {
+        if let Some(octet) = after_172.split('.').next().and_then(|s| s.parse::<u8>().ok()) {
+            if (16..=31).contains(&octet) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl NotifyDispatcher {

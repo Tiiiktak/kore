@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { SessionSidebar } from '@/components/shell/SessionSidebar'
 import { ActivityModeDrawer } from '@/components/shell/ActivityModeDrawer'
 import { BusyCloseDialog } from '@/components/shell/BusyCloseDialog'
+import { ClientPromptDialog } from '@/components/shell/ClientPromptDialog'
 import { FloatingPanesLayer } from '@/components/shell/FloatingPanesLayer'
 import { HostManagerModal, type HostManagerTab } from '@/components/shell/HostManagerModal'
 import {
@@ -55,10 +56,12 @@ import {
   type OpenUrlNotice,
 } from '@/lib/runtime/client-runtime'
 import { effectiveState, seenStore, useSeenVersion } from '@/lib/seen'
+import { kws, type ClientPromptReply } from '@/lib/term/kws'
 import { undoableForSecsGet, useAutoTitleMode } from '@/lib/term/settings'
 import { sendToFocusedTerminal } from '@/lib/term/terminal'
 import { openLaunch, openSettings, setUi, useUi } from '@/lib/ui'
 import { cn } from '@/lib/utils'
+import { parseAppOpenArgs, type V21ClientPromptRequest } from '@/lib/v21-layout-bridge'
 
 function isTerminalTarget(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('.xterm'))
@@ -285,6 +288,10 @@ function Shell() {
       }
     | null
   >(null)
+  const [pendingClientPrompts, setPendingClientPrompts] = useState<V21ClientPromptRequest[]>([])
+  const pendingPromptResolversRef = useRef(
+    new Map<string, (reply: ClientPromptReply) => void>(),
+  )
   const [altHeld, setAltHeld] = useState(false)
   const [hoverChromeOpen, setHoverChromeOpen] = useState(false)
   const [peekChrome, setPeekChrome] = useState(false)
@@ -341,7 +348,8 @@ function Shell() {
     Number(ui.settingsOpen) +
     Number(ui.launchOpen) +
     Number(Boolean(ui.rename)) +
-    Number(runtime.uiPrompts.length > 0)
+    Number(runtime.uiPrompts.length > 0) +
+    Number(pendingClientPrompts.length > 0)
   const prevOverlayCountRef = useRef(openOverlayCount)
   useEffect(() => {
     const prev = prevOverlayCountRef.current
@@ -350,6 +358,107 @@ function Shell() {
       restoreActiveTerminalFocus()
     }
   }, [openOverlayCount])
+
+  const resolveClientPrompt = useCallback((callId: string, reply: ClientPromptReply) => {
+    const resolver = pendingPromptResolversRef.current.get(callId)
+    pendingPromptResolversRef.current.delete(callId)
+    setPendingClientPrompts((prev) => prev.filter((p) => p.call_id !== callId))
+    resolver?.(reply)
+  }, [])
+
+  // Auto-expire ANY queued `ui.prompt` whose receipt-time `deadlineAt <= Date.now()` (even behind index 0)
+  useEffect(() => {
+    if (pendingClientPrompts.length === 0) return
+    const sweepExpired = () => {
+      const now = Date.now()
+      const expiredIds: string[] = []
+      for (const p of pendingClientPrompts) {
+        if (typeof p.deadlineAt === 'number' && p.deadlineAt <= now) {
+          expiredIds.push(p.call_id)
+        }
+      }
+      for (const id of expiredIds) {
+        resolveClientPrompt(id, { accepted: false })
+      }
+    }
+    sweepExpired()
+    const timer = setInterval(sweepExpired, 500)
+    return () => clearInterval(timer)
+  }, [pendingClientPrompts, resolveClientPrompt])
+
+  // v2.1 WS Client Action (`app.open`) & Client Prompt (`client_prompt_requested`) bridge
+  useEffect(() => {
+    const resolvers = pendingPromptResolversRef.current
+    const offAction = kws.setClientActionHandler((action, args) => {
+      if (action === 'app.open') {
+        const curRoster = rosterRef.current
+        const selfNodeIp =
+          curRoster?.nodes?.find((n) => n.self)?.node_ip ||
+          curRoster?.nodes?.[0]?.node_ip ||
+          '127.0.0.1'
+        const parsed = parseAppOpenArgs(args, selfNodeIp)
+        if (parsed.kind === 'external') {
+          window.open(parsed.url, '_blank', 'noopener,noreferrer')
+          return { ok: true, result: { ok: true, opened: parsed.url, external: true } }
+        }
+        if (parsed.kind === 'browser') {
+          const tabId = paneStore.openBrowser(parsed.url, {
+            split: parsed.split,
+            focus: parsed.focus,
+          })
+          return { ok: true, result: { ok: true, opened: parsed.url, kind: 'browser', tab_id: tabId } }
+        }
+        if (parsed.kind === 'files') {
+          const tabId = paneStore.openFiles(
+            {
+              node_ip: parsed.node_ip,
+              root: parsed.root,
+              path: parsed.path,
+              selectedFile: parsed.selectedFile,
+            },
+            { split: parsed.split, focus: parsed.focus },
+          )
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              opened: parsed.selectedFile || parsed.path,
+              kind: 'files',
+              tab_id: tabId,
+            },
+          }
+        }
+        return { ok: false, code: 'bad_request', error: parsed.message }
+      }
+      return { ok: false, code: 'not_supported', error: `Unsupported client action: ${action}` }
+    })
+
+    const offPrompt = kws.setClientPromptHandler(
+      (prompt) =>
+        new Promise<ClientPromptReply>((resolve) => {
+          resolvers.set(prompt.call_id, resolve)
+          setPendingClientPrompts((prev) => [
+            ...prev.filter((p) => p.call_id !== prompt.call_id),
+            prompt,
+          ])
+        }),
+    )
+
+    const offPromptEnded = kws.setClientPromptEndedHandler((callId) => {
+      resolvers.delete(callId)
+      setPendingClientPrompts((prev) => prev.filter((p) => p.call_id !== callId))
+    })
+
+    return () => {
+      offAction()
+      offPrompt()
+      offPromptEnded()
+      for (const [, resolve] of resolvers) {
+        resolve({ accepted: false })
+      }
+      resolvers.clear()
+    }
+  }, [])
 
   useEffect(() => {
     const onRestore = () => restoreActiveTerminalFocus()
@@ -497,6 +606,7 @@ function Shell() {
       node_ip: nodeIp,
       name,
       writable: live ? live.writable : true,
+      blockId: live?.entity_id,
       label: live ? sessName(live, labels, prefix) : name,
       node: nodeNameOf(nodeIp, nodes, labels),
       provider: live ? effectiveSessionProvider(live) : undefined,
@@ -1157,6 +1267,7 @@ function Shell() {
       node_ip: hit.node_ip,
       name: hit.name,
       writable: hit.writable,
+      blockId: hit.entity_id,
       label: labels.sessions[sessKey(hit)]?.name || sessName(hit, labels, prefix),
       node: nodeNameOf(hit.node_ip, nodes, labels),
       provider: effectiveSessionProvider(hit),
@@ -1184,6 +1295,7 @@ function Shell() {
       node_ip: p.session.node_ip,
       name: p.session.name,
       writable: p.session.writable,
+      blockId: p.session.entity_id,
       label:
         p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name ||
         sessName(p.session, p.labels, p.prefix),
@@ -1257,6 +1369,10 @@ function Shell() {
         open={hostManagerOpen}
         onOpenChange={setHostManagerOpen}
         initialTab={hostManagerTab}
+      />
+      <ClientPromptDialog
+        prompt={pendingClientPrompts[0] ?? null}
+        onResolve={resolveClientPrompt}
       />
       <BusyCloseDialog
         open={Boolean(busyCloseState)}

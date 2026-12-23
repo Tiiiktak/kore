@@ -140,7 +140,7 @@ impl Drop for IsolatedDaemon {
                 .map(String::from)
                 .collect();
             if !ids.is_empty() {
-                let mut args = vec!["--autostart=false", "kill"];
+                let mut args = vec!["--autostart=false", "session", "kill"];
                 let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
                 args.extend(refs);
                 let _ = self.cmd(&args);
@@ -182,12 +182,14 @@ fn kill_stragglers(root: &Path) {
 fn e2e_v21_sessions_windows_blocks_float_and_layout() {
     let d = IsolatedDaemon::start("layout");
 
-    // 1. Fresh daemon starts with seeded `default` session; after killing it,
-    //    empty `kore ls` prints header row alone (human) and `{"sessions": []}` (--json).
+    // 1. Fresh daemon starts with seeded `default` session; `kore kill <session_id>`
+    //    MUST NOT destroy sessions (blocks only, exit 3); `kore session kill <sid>` destroys it.
     let init_ls = d.run_json(&["ls", "--json"]);
     for s in init_ls["sessions"].as_array().unwrap() {
         let sid = s["session_id"].as_str().unwrap();
-        assert_eq!(d.run_ok(&["kill", sid]), "");
+        let refused = d.cmd(&["kill", sid]);
+        assert_eq!(refused.status.code(), Some(3), "kore kill must refuse session IDs");
+        assert_eq!(d.run_ok(&["session", "kill", sid]), "");
     }
     assert_eq!(d.run_ok(&["ls"]), "LABEL  ID\n");
     let empty_ls = d.run_json(&["ls", "--json"]);
@@ -256,8 +258,8 @@ fn e2e_v21_sessions_windows_blocks_float_and_layout() {
     let nf_err = d.cmd(&["session", "inspect", "does-not-exist"]);
     assert_eq!(nf_err.status.code(), Some(3));
 
-    // Atomic kill: valid + invalid session destroys NEITHER (exit 3).
-    let atomic_kill = d.cmd(&["kill", "beta", "nonexistent-session"]);
+    // Atomic session kill: valid + invalid session destroys NEITHER (exit 3).
+    let atomic_kill = d.cmd(&["session", "kill", "beta", "nonexistent-session"]);
     assert_eq!(atomic_kill.status.code(), Some(3));
     assert!(d.run_ok(&["ls", "-q"]).contains(&s2_id));
 
@@ -267,7 +269,7 @@ fn e2e_v21_sessions_windows_blocks_float_and_layout() {
     let amb = d.cmd(&["session", "inspect", "dup-label"]);
     assert_eq!(amb.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&amb.stderr).contains("is ambiguous"));
-    assert_eq!(d.run_ok(&["kill", &dup1, &dup2]), "");
+    assert_eq!(d.run_ok(&["session", "kill", &dup1, &dup2]), "");
 
     // 7. Window lifecycle: `new`, `ls`, `inspect`, `rename`, `focus`, `move` (reorder + transfer), `close`.
     let w2_json = d.run_json(&["window", "new", "-s", "alpha-renamed", "tab2", "--json"]);

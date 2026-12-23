@@ -593,9 +593,14 @@ pub async fn dispatch_config(v21: Option<&V21Client>, action: ConfigAction) -> R
                 fs::create_dir_all(parent)
                     .map_err(|e| CliExitError::runtime(format!("create {}: {e}", parent.display())))?;
             }
-            let existing = fs::read_to_string(&p).unwrap_or_default();
+            let existing = if p.exists() {
+                fs::read_to_string(&p)
+                    .map_err(|e| CliExitError::runtime(format!("read {}: {e}", p.display())))?
+            } else {
+                String::new()
+            };
             let updated = set_toml_key_in_str(&existing, &sec, &k, &value);
-            fs::write(&p, &updated)
+            kore_proto::fs_sec::atomic_write_private(&p, updated.as_bytes(), 0o600)
                 .map_err(|e| CliExitError::runtime(format!("write {}: {e}", p.display())))?;
             if json {
                 print_json_pretty(&json!({
@@ -1169,14 +1174,20 @@ pub fn dispatch_terminfo(action: TerminfoAction) -> Result<()> {
                             fs::create_dir_all(parent)?;
                         }
                         let include_line = format!("Include {}", guard_path.display());
-                        let existing = fs::read_to_string(&ssh_cfg).unwrap_or_default();
+                        let existing = if ssh_cfg.exists() {
+                            fs::read_to_string(&ssh_cfg).map_err(|e| {
+                                CliExitError::runtime(format!("read {}: {e}", ssh_cfg.display()))
+                            })?
+                        } else {
+                            String::new()
+                        };
                         if !existing.contains(&include_line) {
                             let next = if existing.is_empty() {
                                 format!("{include_line}\n")
                             } else {
                                 format!("{include_line}\n\n{existing}")
                             };
-                            fs::write(&ssh_cfg, next)?;
+                            kore_proto::fs_sec::atomic_write_private(&ssh_cfg, next.as_bytes(), 0o600)?;
                         }
                     }
                     installed_guard = true;
@@ -1232,7 +1243,7 @@ pub fn dispatch_terminfo(action: TerminfoAction) -> Result<()> {
                         if !next.is_empty() {
                             next.push('\n');
                         }
-                        let _ = fs::write(&ssh_cfg, next);
+                        kore_proto::fs_sec::atomic_write_private(&ssh_cfg, next.as_bytes(), 0o600)?;
                     }
                 }
             }
@@ -1270,7 +1281,16 @@ pub fn dispatch_terminfo(action: TerminfoAction) -> Result<()> {
                     continue;
                 }
                 let mut child = Command::new("ssh")
-                    .args(["-T", "-o", "BatchMode=yes", "--", dest, "tic -x -"])
+                    .args([
+                        "-T",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=10",
+                        "--",
+                        dest,
+                        "tic -x -",
+                    ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())

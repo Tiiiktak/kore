@@ -1,14 +1,9 @@
-#![allow(dead_code)]
-//! File transfer (`cp`), browser/file open (`open`), `whoami`, and `api` command handlers.
+//! Browser/file open (`open`), `hosts add`, `pair`, `whoami`, and `api` command handlers.
 
-use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::fs;
+use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::client::{HttpStatusError, KoreClient};
@@ -16,396 +11,6 @@ use crate::exit::{go_quote, CliExitError};
 use crate::hosts::{HostEntry, HostEntryPublic, HostsConfig, ResolvedTarget};
 use kore_proto::endpoint::{normalize_tls_fingerprint, KoreEndpointSpec};
 use kore_proto::pairing::{KorePairingUri, PairClaimRequest, PairClaimResponse};
-
-const READ_CHUNK_SIZE: usize = 65_536;
-const UPLOAD_CHUNK_SIZE: usize = 262_144;
-
-/// Parsed `cp` path operand: either local or remote (`:path` or `HOSTLABEL:path`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CpOperand {
-    Local(String),
-    Remote {
-        host_label: Option<String>,
-        path: String,
-    },
-}
-
-/// Parse a `cp` operand using Rex's rules:
-/// - `:path` -> remote on default/`-S` server
-/// - `LABEL:path` where `LABEL` matches a known host in `cfg` (case-insensitive) -> remote on `LABEL`
-/// - anything else -> local path
-pub fn parse_cp_operand(raw: &str, cfg: &HostsConfig) -> CpOperand {
-    if let Some(rest) = raw.strip_prefix(':') {
-        return CpOperand::Remote {
-            host_label: None,
-            path: rest.to_string(),
-        };
-    }
-    if let Some((prefix, rest)) = raw.split_once(':') {
-        if !prefix.is_empty() && !prefix.contains('/') && !prefix.contains('\\') {
-            if let Some(entry) = cfg.find(prefix) {
-                return CpOperand::Remote {
-                    host_label: Some(entry.alias.clone()),
-                    path: rest.to_string(),
-                };
-            }
-        }
-    }
-    CpOperand::Local(raw.to_string())
-}
-
-async fn upload_single_file(
-    client: &KoreClient,
-    local: &Path,
-    remote: &str,
-    node: Option<&str>,
-    progress: bool,
-) -> Result<()> {
-    let mut file = File::open(local).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            anyhow::Error::from(CliExitError::runtime(format!(
-                "stat {}: no such file or directory",
-                local.display()
-            )))
-        } else {
-            anyhow::Error::from(CliExitError::runtime(format!(
-                "open {}: {e}",
-                local.display()
-            )))
-        }
-    })?;
-    let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
-    let mut offset: u64 = 0;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            if offset == 0 {
-                client.fs_upload(remote, "", 0, false, node).await?;
-            }
-            break;
-        }
-        let b64 = B64.encode(&buf[..n]);
-        client.fs_upload(remote, &b64, offset, offset > 0, node).await?;
-        offset += n as u64;
-    }
-    if progress {
-        eprintln!("{} -> :{remote} ({offset} bytes)", local.display());
-    }
-    Ok(())
-}
-
-async fn upload_dir_recursive(
-    client: &KoreClient,
-    local_dir: &Path,
-    remote_dir: &str,
-    node: Option<&str>,
-    progress: bool,
-) -> Result<()> {
-    let mut stack: Vec<(PathBuf, String)> = vec![(local_dir.to_path_buf(), remote_dir.to_string())];
-    while let Some((cur_local, cur_remote)) = stack.pop() {
-        client.fs_mkdir(&cur_remote, node).await?;
-        for entry in fs::read_dir(&cur_local)
-            .with_context(|| format!("read directory {}", cur_local.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            let next_remote = format!("{}/{}", cur_remote.trim_end_matches('/'), name);
-            let meta = fs::metadata(&path)?;
-            if meta.is_dir() {
-                stack.push((path, next_remote));
-            } else if meta.is_file() {
-                upload_single_file(client, &path, &next_remote, node, progress).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn download_single_file(
-    client: &KoreClient,
-    remote: &str,
-    local_path: &Path,
-    node: Option<&str>,
-    progress: bool,
-) -> Result<()> {
-    let mut offset: u64 = 0;
-    let mut file: Option<File> = None;
-    loop {
-        let resp = match client.fs_readb(remote, offset, READ_CHUNK_SIZE, node).await {
-            Ok(v) => v,
-            Err(err) => {
-                if let Some(he) = err.downcast_ref::<HttpStatusError>() {
-                    if he.status == 404 || he.status == 400 {
-                        return Err(CliExitError::runtime(format!(
-                            "not found: stat {remote}: no such file or directory"
-                        ))
-                        .into());
-                    }
-                }
-                return Err(err);
-            }
-        };
-        if file.is_none() {
-            if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent)?;
-            }
-            file = Some(
-                File::create(local_path)
-                    .with_context(|| format!("create local file {}", local_path.display()))?,
-            );
-        }
-        let b64 = resp["data"].as_str().unwrap_or("");
-        let chunk = B64.decode(b64).context("decode base64 chunk from fs/readb")?;
-        if !chunk.is_empty() {
-            file.as_mut().unwrap().write_all(&chunk)?;
-            offset += chunk.len() as u64;
-        }
-        if resp["eof"].as_bool().unwrap_or(false) || chunk.is_empty() {
-            break;
-        }
-    }
-    if let Some(mut f) = file {
-        f.flush()?;
-    }
-    if progress {
-        eprintln!(":{remote} -> {} ({offset} bytes)", local_path.display());
-    }
-    Ok(())
-}
-
-async fn download_dir_recursive(
-    client: &KoreClient,
-    remote_dir: &str,
-    local_dir: &Path,
-    node: Option<&str>,
-    progress: bool,
-) -> Result<()> {
-    let mut stack: Vec<(String, PathBuf)> = vec![(remote_dir.to_string(), local_dir.to_path_buf())];
-    while let Some((cur_remote, cur_local)) = stack.pop() {
-        fs::create_dir_all(&cur_local)?;
-        let resp = client.fs_list(&cur_remote, node).await?;
-        let entries = resp["entries"].as_array().cloned().unwrap_or_default();
-        for ent in entries {
-            let name = ent["name"].as_str().unwrap_or("");
-            if name.is_empty() || name == "." || name == ".." {
-                continue;
-            }
-            let is_dir = ent["is_dir"].as_bool().unwrap_or(false)
-                || ent["kind"].as_str() == Some("dir");
-            let next_remote = format!("{}/{}", cur_remote.trim_end_matches('/'), name);
-            let next_local = cur_local.join(name);
-            if is_dir {
-                stack.push((next_remote, next_local));
-            } else {
-                download_single_file(client, &next_remote, &next_local, node, progress).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn client_for_host_entry(
-    entry: &HostEntry,
-    token_override: Option<&str>,
-    node_override: Option<&str>,
-    timeout: Duration,
-    autostart: bool,
-) -> Result<KoreClient> {
-    let tok = token_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| entry.token.clone());
-    let node = node_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            let n = entry.node_ip.trim();
-            if n.is_empty() { None } else { Some(n.to_string()) }
-        });
-    KoreClient::with_transport(
-        entry.primary_endpoint(),
-        tok,
-        node,
-        None,
-        entry.tls_fingerprint.as_deref(),
-        timeout,
-        autostart,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn cmd_cp(
-    default_client: &KoreClient,
-    args: &[String],
-    recursive: bool,
-    progress: bool,
-    session: Option<&str>,
-    node: Option<&str>,
-    cfg: &HostsConfig,
-    token_override: Option<&str>,
-    timeout: Duration,
-    autostart: bool,
-) -> Result<()> {
-    if args.len() < 2 {
-        return Err(CliExitError::usage(format!(
-            "requires at least 2 arg(s), only received {}",
-            args.len()
-        ))
-        .into());
-    }
-    if let Some(s) = session {
-        crate::exit::validate_target(s)?;
-    }
-
-    let sources_raw = &args[..args.len() - 1];
-    let dest_raw = &args[args.len() - 1];
-    let src_ops: Vec<CpOperand> = sources_raw.iter().map(|s| parse_cp_operand(s, cfg)).collect();
-    let dst_op = parse_cp_operand(dest_raw, cfg);
-
-    let all_src_remote = src_ops.iter().all(|o| matches!(o, CpOperand::Remote { .. }));
-    let any_src_remote = src_ops.iter().any(|o| matches!(o, CpOperand::Remote { .. }));
-    let dst_remote = matches!(dst_op, CpOperand::Remote { .. });
-
-    if any_src_remote != all_src_remote || all_src_remote == dst_remote {
-        return Err(CliExitError::usage(
-            "exactly one side (SOURCE... or DEST) must be remote (:path or LABEL:path)",
-        )
-        .into());
-    }
-
-    // Resolve optional HOSTLABEL:path client
-    let mut remote_label: Option<String> = None;
-    for op in src_ops.iter().chain(std::iter::once(&dst_op)) {
-        if let CpOperand::Remote {
-            host_label: Some(lbl),
-            ..
-        } = op
-        {
-            if let Some(ref prev) = remote_label {
-                if !prev.eq_ignore_ascii_case(lbl) {
-                    return Err(CliExitError::usage(
-                        "cannot copy between different remote hosts in one command",
-                    )
-                    .into());
-                }
-            } else {
-                remote_label = Some(lbl.clone());
-            }
-        }
-    }
-    let label_client = match remote_label.as_deref().and_then(|l| cfg.find(l)) {
-        Some(entry) => Some(client_for_host_entry(
-            entry,
-            token_override,
-            node,
-            timeout,
-            autostart,
-        )?),
-        None => None,
-    };
-    let client = label_client.as_ref().unwrap_or(default_client);
-
-    if all_src_remote {
-        let CpOperand::Local(dst_local) = dst_op else {
-            unreachable!();
-        };
-        let dst_path = Path::new(&dst_local);
-        if src_ops.len() > 1 && !dst_path.is_dir() {
-            return Err(CliExitError::usage(format!(
-                "destination {dst_local} must be a directory when copying multiple sources"
-            ))
-            .into());
-        }
-        for op in src_ops {
-            let CpOperand::Remote { path: remote, .. } = op else {
-                unreachable!();
-            };
-            let is_remote_dir = client.fs_list(&remote, node).await.is_ok();
-            if is_remote_dir {
-                if !recursive {
-                    return Err(CliExitError::usage(format!(
-                        "{remote}: is a directory; copying one needs recursion"
-                    ))
-                    .into());
-                }
-                let target_dir = if dst_path.is_dir() {
-                    let fname = Path::new(&remote)
-                        .file_name()
-                        .ok_or_else(|| anyhow!("cannot infer directory name from '{remote}'"))?;
-                    dst_path.join(fname)
-                } else {
-                    dst_path.to_path_buf()
-                };
-                download_dir_recursive(client, &remote, &target_dir, node, progress).await?;
-            } else {
-                let target_file = if dst_path.is_dir() || dst_local.ends_with('/') {
-                    let fname = Path::new(&remote)
-                        .file_name()
-                        .ok_or_else(|| anyhow!("cannot infer filename from remote path '{remote}'"))?;
-                    dst_path.join(fname)
-                } else {
-                    dst_path.to_path_buf()
-                };
-                download_single_file(client, &remote, &target_file, node, progress).await?;
-            }
-        }
-    } else {
-        let CpOperand::Remote {
-            path: remote_dest, ..
-        } = dst_op
-        else {
-            unreachable!();
-        };
-        // Pre-validate every local source before transferring anything.
-        let mut local_sources: Vec<(PathBuf, bool)> = Vec::with_capacity(src_ops.len());
-        for op in src_ops {
-            let CpOperand::Local(src_str) = op else {
-                unreachable!();
-            };
-            let p = Path::new(&src_str);
-            let meta = fs::metadata(p).map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    anyhow::Error::from(CliExitError::runtime(format!(
-                        "stat {src_str}: no such file or directory"
-                    )))
-                } else {
-                    anyhow::Error::from(CliExitError::runtime(format!("stat {src_str}: {e}")))
-                }
-            })?;
-            if meta.is_dir() && !recursive {
-                return Err(CliExitError::usage(format!(
-                    "{src_str}: is a directory; copying one needs recursion"
-                ))
-                .into());
-            }
-            local_sources.push((p.to_path_buf(), meta.is_dir()));
-        }
-
-        let remote_is_dir =
-            remote_dest.ends_with('/') || client.fs_list(&remote_dest, node).await.is_ok();
-        let multi = local_sources.len() > 1;
-        for (local_path, is_dir) in local_sources {
-            let target_remote = if multi || remote_is_dir {
-                let fname = local_path
-                    .file_name()
-                    .ok_or_else(|| anyhow!("cannot infer filename from {}", local_path.display()))?
-                    .to_string_lossy();
-                format!("{}/{}", remote_dest.trim_end_matches('/'), fname)
-            } else {
-                remote_dest.clone()
-            };
-            if is_dir {
-                upload_dir_recursive(client, &local_path, &target_remote, node, progress).await?;
-            } else {
-                upload_single_file(client, &local_path, &target_remote, node, progress).await?;
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Return true if `s` starts with an RFC 3986 URI scheme (`https:`, `mailto:`, etc.).
 pub fn has_url_scheme(s: &str) -> bool {
@@ -421,28 +26,49 @@ pub fn has_url_scheme(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// Rex-parity `kore open URL|FILE...`: validates all paths/URLs first, supports multiple
-/// targets, emits Rex's exact no-app-client exit-3 message, and stays silent on stdout.
-pub async fn cmd_open(client: &KoreClient, targets: &[String], verbose: u8) -> Result<()> {
+enum OpenTarget {
+    Url(String),
+    Dir { url: String, path: String },
+    File { url: String, parent: String, selected: String },
+}
+
+/// Rex/Kore `kore open URL|FILE|DIR...`: validates all paths/URLs first, supports
+/// URLs (opens BrowserView in Workbench), files AND directories (opens FilesView in Workbench),
+/// respects `-C` / `KORE_CLIENT` via `v21.resolve_client(None)`, emits Rex's exact no-app-client
+/// exit-3 message, and stays silent on stdout.
+pub async fn cmd_open(
+    v21: &crate::v21_rpc::V21Client,
+    targets: &[String],
+    focus_override: Option<bool>,
+    verbose: u8,
+) -> Result<()> {
     if targets.is_empty() {
         return Err(CliExitError::usage("requires at least 1 arg(s), only received 0").into());
     }
     // Pre-validate every argument before opening anything (Rex agent guide).
-    let mut resolved_targets: Vec<String> = Vec::with_capacity(targets.len());
+    let mut resolved_targets: Vec<OpenTarget> = Vec::with_capacity(targets.len());
     for raw in targets {
         let p = Path::new(raw);
         if let Ok(meta) = fs::metadata(p) {
-            if meta.is_dir() {
-                return Err(CliExitError::usage(format!(
-                    "cannot open directory {}",
-                    go_quote(raw)
-                ))
-                .into());
-            }
             let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            resolved_targets.push(format!("file://{}", abs.display()));
+            let abs_str = abs.display().to_string();
+            let url = format!("file://{abs_str}");
+            if meta.is_dir() {
+                resolved_targets.push(OpenTarget::Dir { url, path: abs_str });
+            } else {
+                let parent = abs
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                resolved_targets.push(OpenTarget::File {
+                    url,
+                    parent,
+                    selected: abs_str,
+                });
+            }
         } else if has_url_scheme(raw) {
-            resolved_targets.push(raw.clone());
+            resolved_targets.push(OpenTarget::Url(raw.clone()));
         } else {
             return Err(CliExitError::runtime(format!(
                 "stat {raw}: no such file or directory"
@@ -451,28 +77,83 @@ pub async fn cmd_open(client: &KoreClient, targets: &[String], verbose: u8) -> R
         }
     }
 
-    // Rex: with no app client connected, `open` fails before sending anything.
-    // v2.1 lists clients over `client.list` (`GET /api/v2/clients`) and dispatches `client.perform`.
-    let list = client.api("GET", "/api/v2/clients", None).await?;
-    let target_client_id = list["clients"].as_array().and_then(|cs| {
-        cs.iter()
-            .find(|c| {
-                c["info"]["kind"].as_str() == Some("app")
-                    && c["connection_state"].as_str().unwrap_or("connected") == "connected"
-            })
-            .and_then(|c| c["client_id"].as_str())
-            .map(ToString::to_string)
-    });
-    let Some(app_client_id) = target_client_id else {
-        return Err(CliExitError::not_found(
-            "client target default not found: no app client is connected",
-        )
-        .into());
+    // Resolve target app client via v2.1 `target.resolve([Client])` (honors `-C` / `KORE_CLIENT`).
+    let app_client_id = match v21.resolve_client(None).await {
+        Ok(ct) => match ct.client_id {
+            Some(cid) => cid.0,
+            None => {
+                return Err(CliExitError::not_found(
+                    "client target default not found: no app client is connected",
+                )
+                .into());
+            }
+        },
+        Err(err) => {
+            let msg_lc = err.to_string().to_ascii_lowercase();
+            if crate::exit::classify_error(&err) == crate::exit::EXIT_NOT_FOUND
+                && !msg_lc.contains("ambiguous")
+            {
+                return Err(CliExitError::not_found(
+                    "client target default not found: no app client is connected",
+                )
+                .into());
+            }
+            return Err(err);
+        }
     };
+    let focus = focus_override.unwrap_or_else(|| {
+        std::env::var("KORE_BLOCK")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+    });
     for item in &resolved_targets {
-        let _ = client.open_url(&app_client_id, item).await?;
+        let (args, display_label) = match item {
+            OpenTarget::Url(u) => (
+                json!({
+                    "url": u,
+                    "is_dir": false,
+                    "is_file": false,
+                    "focus": focus,
+                }),
+                u.as_str(),
+            ),
+            OpenTarget::Dir { url, path } => (
+                json!({
+                    "url": url,
+                    "path": path,
+                    "is_dir": true,
+                    "is_file": false,
+                    "focus": focus,
+                }),
+                path.as_str(),
+            ),
+            OpenTarget::File {
+                url,
+                parent,
+                selected,
+            } => (
+                json!({
+                    "url": url,
+                    "path": parent,
+                    "selected_file": selected,
+                    "is_dir": false,
+                    "is_file": true,
+                    "focus": focus,
+                }),
+                selected.as_str(),
+            ),
+        };
+        let req = json!({
+            "client_id": app_client_id,
+            "action": "app.open",
+            "args": args,
+        });
+        let _ = v21
+            .call_raw("client.perform", Some(&req), kore_proto::object_model::CliCommand::Api)
+            .await?;
         if verbose > 0 {
-            eprintln!("opened {item}");
+            eprintln!("opened {display_label}");
         }
     }
     Ok(())
@@ -848,17 +529,19 @@ pub async fn cmd_whoami(
             } else {
                 &resp
             };
-            let bid = b["id"].as_str().unwrap_or(blk_id).to_string();
+            let bid = b["id"]
+                .as_str()
+                .or_else(|| b["block_id"].as_str())
+                .unwrap_or(blk_id)
+                .to_string();
             let sid = b["session_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&bid)
-                .to_string();
+                .map(ToString::to_string);
             let wid = b["window_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&sid)
-                .to_string();
+                .map(ToString::to_string);
             (sid, wid, bid)
         }),
         None => None,
@@ -880,8 +563,12 @@ pub async fn cmd_whoami(
             "tailscale": tailscale,
         });
         if let Some((sid, wid, bid)) = live_location {
-            obj["session_id"] = json!(sid);
-            obj["window_id"] = json!(wid);
+            if let Some(s) = sid {
+                obj["session_id"] = json!(s);
+            }
+            if let Some(w) = wid {
+                obj["window_id"] = json!(w);
+            }
             obj["block_id"] = json!(bid);
         }
         println!("{}", serde_json::to_string_pretty(&obj)?);
@@ -909,52 +596,13 @@ pub async fn cmd_whoami(
     println!("sessions: {session_count}");
     println!("tailscale: {ts_state}");
     if let Some((sid, wid, bid)) = live_location {
-        println!("session: {sid}");
-        println!("window: {wid}");
+        println!("session: {}", sid.as_deref().unwrap_or("-"));
+        println!("window: {}", wid.as_deref().unwrap_or("-"));
         println!("block: {bid}");
     } else {
         println!("session: -");
         println!("window: -");
         println!("block: -");
-    }
-    Ok(())
-}
-
-pub async fn cmd_api_call(
-    client: &KoreClient,
-    method: &str,
-    args_json: Option<&str>,
-    session: Option<&str>,
-) -> Result<()> {
-    if let Some(s) = session {
-        crate::exit::validate_target(s)?;
-    }
-    let raw_text: Option<String> = match args_json {
-        Some("-") => {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
-            Some(buf)
-        }
-        Some(arg) if arg.starts_with('@') => {
-            let file_path = &arg[1..];
-            let content = fs::read_to_string(file_path)
-                .map_err(|e| CliExitError::runtime(format!("read {file_path}: {e}")))?;
-            Some(content)
-        }
-        Some(raw) => Some(raw.to_string()),
-        None => None,
-    };
-    let body: Value = match raw_text.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
-            .map_err(|_| CliExitError::usage("invalid JSON in argument"))?,
-        _ => json!({}),
-    };
-    let path = format!("/api/v2/call/{}", crate::client::pct_encode(method));
-    let resp = client.api("POST", &path, Some(&body)).await?;
-    if io::stdout().is_terminal() {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
-    } else {
-        println!("{}", serde_json::to_string(&resp)?);
     }
     Ok(())
 }
@@ -1195,42 +843,6 @@ pub async fn cmd_api_describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cp_operand_parses_colon_host_label_and_local_paths() {
-        let mut cfg = HostsConfig::default();
-        cfg.hosts.push(HostEntry {
-            id: "host:1".into(),
-            alias: "devbox".into(),
-            url: "http://127.0.0.1:8198".into(),
-            endpoints: vec!["http://127.0.0.1:8198".into()],
-            icon: None,
-            added_from: "local".into(),
-            updated_at: "2026-01-01T00:00:00Z".into(),
-            token: String::new(),
-            node_ip: String::new(),
-            default: false,
-            ..Default::default()
-        });
-
-        assert_eq!(
-            parse_cp_operand(":/tmp/a.txt", &cfg),
-            CpOperand::Remote { host_label: None, path: "/tmp/a.txt".into() }
-        );
-        assert_eq!(
-            parse_cp_operand("DEVBOX:foo/bar.txt", &cfg),
-            CpOperand::Remote { host_label: Some("devbox".into()), path: "foo/bar.txt".into() }
-        );
-        // Unknown label prefix is treated as a local path (matching Rex §A.11)
-        assert_eq!(
-            parse_cp_operand("unknownhost:foo.txt", &cfg),
-            CpOperand::Local("unknownhost:foo.txt".into())
-        );
-        assert_eq!(
-            parse_cp_operand("./local/file.txt", &cfg),
-            CpOperand::Local("./local/file.txt".into())
-        );
-    }
 
     #[test]
     fn url_scheme_detection() {

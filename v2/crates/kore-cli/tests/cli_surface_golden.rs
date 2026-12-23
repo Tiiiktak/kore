@@ -267,7 +267,7 @@ fn golden_p1_10_p1_11_p1_12_p1_14_p2_22_offline_surface() {
             &["forward", "new", "-L", "not-a-spec"],
             r#"Error: forward "not-a-spec": want [bind_address:]port:host:hostport, [bind_address:]port:socket, socket:host:hostport or socket:socket"#,
         ),
-        (&["skill", "remove", "--force"], "Error: unknown flag: --force"),
+        (&["skill", "remove", "--bogus-flag"], "Error: unknown flag: --bogus-flag"),
     ];
     for (argv, expected_first_line) in cases {
         let (rc, out, err) = s_out(&env.cmd().args(*argv).output().unwrap());
@@ -514,7 +514,7 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     let (rc, _, err) = s_out(&env.cmd().args(["kill", "zz-missing"]).output().unwrap());
     assert_eq!(rc, 3);
     assert!(
-        err.trim().starts_with(r#"Error: session target "zz-missing" not found"#),
+        err.trim().starts_with(r#"Error: block target "zz-missing" not found"#),
         "unexpected kill err: {err}"
     );
 
@@ -529,17 +529,18 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     );
     assert!(!err.contains("; matches:"), "ambiguous error still has '; matches:':\n{err}");
 
-    // P1-18: kill atomic pre-resolution + silent stdout
+    // P1-18 + v0.8.2 safety: `kore kill` kills blocks ONLY (never sessions) with atomic pre-resolution;
+    // `kore session kill` handles sessions with atomic pre-resolution + silent stdout.
     let (rc, out, err) = s_out(
         &env.cmd()
-            .args(["kill", "keyblk", "zz-does-not-exist"])
+            .args(["kill", &key_blk_id, "zz-does-not-exist"])
             .output()
             .unwrap(),
     );
     assert_eq!(rc, 3);
     assert!(out.is_empty());
     assert!(
-        err.trim().starts_with(r#"Error: session target "zz-does-not-exist" not found"#),
+        err.trim().starts_with(r#"Error: block target "zz-does-not-exist" not found"#),
         "unexpected kill multi err: {err}"
     );
     // keyblk MUST still be alive because kill resolves all before destroying any!
@@ -551,9 +552,27 @@ fn golden_live_daemon_send_key_capture_kill_open_cp_forward_whoami_and_targets()
     );
     assert_eq!(rc, 0, "atomic kill destroyed keyblk even though second target failed!");
 
-    let (rc, out, err) = s_out(&env.cmd().args(["kill", &key_sess_id, &cap_sess_id]).output().unwrap());
-    assert_eq!(rc, 0, "kill multi failed: stderr={err}");
-    assert!(out.is_empty(), "kill must be silent on stdout: {out:?}");
+    let (rc, out, err) = s_out(
+        &env.cmd()
+            .args(["session", "kill", "keyblk", "zz-does-not-exist"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 3);
+    assert!(out.is_empty());
+    assert!(
+        err.trim().starts_with(r#"Error: session target "zz-does-not-exist" not found"#),
+        "unexpected session kill multi err: {err}"
+    );
+
+    let (rc, out, err) = s_out(
+        &env.cmd()
+            .args(["session", "kill", &key_sess_id, &cap_sess_id])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(rc, 0, "session kill multi failed: stderr={err}");
+    assert!(out.is_empty(), "session kill must be silent on stdout: {out:?}");
 
     // P1-18: open with no app client -> exit 3 exact Rex wording
     let (rc, out, err) = s_out(
@@ -889,14 +908,11 @@ fn golden_all_34_rex_commands_help_polish_and_six_new_commands() {
             }
         });
 
-        let fwd_local_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let fwd_remote_port = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let l_local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l_remote = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fwd_local_port = l_local.local_addr().unwrap().port();
+        let fwd_remote_port = l_remote.local_addr().unwrap().port();
+        drop((l_local, l_remote));
         let fwd_local_sock = env.root.join("fwd-local.sock");
 
         let mut fwd_child = env
@@ -987,10 +1003,10 @@ fn golden_all_34_rex_commands_help_polish_and_six_new_commands() {
     assert_eq!(rc, 0, "ls -q failed: stderr={err}");
     let sids: Vec<String> = ls_q.lines().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
     if !sids.is_empty() {
-        let mut kill_args = vec!["kill".to_string()];
+        let mut kill_args = vec!["session".to_string(), "kill".to_string()];
         kill_args.extend(sids);
         let (rc, _, err) = s_out(&env.cmd().args(&kill_args).output().unwrap());
-        assert_eq!(rc, 0, "kill all sessions failed: stderr={err}");
+        assert_eq!(rc, 0, "session kill all sessions failed: stderr={err}");
     }
 
     let (rc, _, err) = s_out(&env.cmd().args(["server", "stop", "--if-idle"]).output().unwrap());

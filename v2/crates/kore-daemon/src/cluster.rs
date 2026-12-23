@@ -45,7 +45,7 @@ impl PeerEntry {
         } else {
             format!("ws://{base}")
         };
-        format!("{ws_base}/ws?token={}", pct_encode_q(&self.token))
+        format!("{ws_base}/ws")
     }
 }
 
@@ -59,6 +59,14 @@ fn pct_encode_q(s: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone)]
+pub enum PeerMatch {
+    Local,
+    Remote(PeerEntry),
+    NotFound,
+    Ambiguous(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -122,6 +130,121 @@ impl ClusterRegistry {
 
     pub fn get_peer(&self, node_ip: &str) -> Option<PeerEntry> {
         self.peers.lock().unwrap().get(node_ip).cloned()
+    }
+
+    /// Unified peer resolution matching `node_ip`, `label`, `hostname`, `host_id`,
+    /// `node_id`, or `base_url` (case-insensitive) while also recognizing local node
+    /// aliases (`self_ip`, `self_label`, `self_host_id`, `self_node_id`, `"local"`,
+    /// `"self"`). Prevents v2.0 REST / v2.1 RPC / WS drift when callers pass `-N <label>`.
+    pub fn resolve_peer(
+        &self,
+        raw_query: &str,
+        self_ip: &str,
+        self_label: &str,
+        self_host_id: &str,
+        self_node_id: &str,
+    ) -> PeerMatch {
+        let q = raw_query.trim();
+        if q.is_empty() {
+            return PeerMatch::Local;
+        }
+        let ql = q.to_ascii_lowercase();
+        let is_self = ql == "local"
+            || ql == "self"
+            || ql == "localhost"
+            || ql == "127.0.0.1"
+            || (!self_ip.is_empty() && ql == self_ip.to_ascii_lowercase())
+            || (!self_label.is_empty() && q.eq_ignore_ascii_case(self_label))
+            || (!self_host_id.is_empty() && ql == self_host_id.to_ascii_lowercase())
+            || (!self_node_id.is_empty() && ql == self_node_id.to_ascii_lowercase());
+        if is_self {
+            return PeerMatch::Local;
+        }
+        let g = self.peers.lock().unwrap();
+        if let Some(exact) = g.get(q) {
+            return PeerMatch::Remote(exact.clone());
+        }
+        let mut matches: Vec<PeerEntry> = g
+            .values()
+            .filter(|p| {
+                p.node_ip.eq_ignore_ascii_case(q)
+                    || p.label.eq_ignore_ascii_case(q)
+                    || p.hostname.eq_ignore_ascii_case(q)
+                    || p.base_url.trim_end_matches('/').eq_ignore_ascii_case(q.trim_end_matches('/'))
+                    || p.host_id.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(q))
+                    || p.node_id.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q))
+            })
+            .cloned()
+            .collect();
+        match matches.len() {
+            0 => PeerMatch::NotFound,
+            1 => PeerMatch::Remote(matches.remove(0)),
+            _ => {
+                matches.sort_by(|a, b| a.node_ip.cmp(&b.node_ip));
+                PeerMatch::Ambiguous(
+                    matches
+                        .into_iter()
+                        .map(|p| format!("{} ({})", p.label, p.node_ip))
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    /// Transparently forward a v2.1 RPC call (`/api/v2/call/:method`) from Hub to
+    /// a remote peer node using the Hub's stored peer bearer token (so child shells
+    /// never need remote credentials). Never forwards `X-Kore-Node` to prevent loops.
+    pub async fn proxy_rpc(
+        &self,
+        peer: &PeerEntry,
+        method: &str,
+        payload: Option<&Value>,
+        confirm_token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let url = format!(
+            "{}/api/v2/call/{}",
+            peer.base_url.trim_end_matches('/'),
+            pct_encode_q(method)
+        );
+        let mut rb = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(30));
+        if !peer.token.is_empty() {
+            rb = rb.bearer_auth(&peer.token);
+        }
+        if let Some(tok) = confirm_token.filter(|s| !s.is_empty()) {
+            rb = rb.header("X-Kore-Confirm", tok);
+        }
+        if let Some(body) = payload {
+            rb = rb.json(body);
+        }
+        match rb.send().await {
+            Ok(resp) => {
+                let code = StatusCode::from_u16(resp.status().as_u16())
+                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                let val = resp.json::<Value>().await.unwrap_or_else(|e| {
+                    json!({
+                        "error": {
+                            "code": "internal",
+                            "message": format!("peer {} rpc decode error: {e}", peer.label),
+                            "status": 502,
+                        }
+                    })
+                });
+                (code, val)
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                json!({
+                    "error": {
+                        "code": "host_unreachable",
+                        "message": format!("peer {} ({}) unreachable: {e}", peer.label, peer.node_ip),
+                        "status": 502,
+                    }
+                }),
+            ),
+        }
     }
 
     pub fn list_peers(&self) -> Vec<PeerEntry> {
@@ -220,6 +343,16 @@ impl ClusterRegistry {
         path_and_query: &str,
         body: &Value,
     ) -> (StatusCode, Json<Value>) {
+        self.proxy_post_with_confirm(peer, path_and_query, body, None).await
+    }
+
+    pub async fn proxy_post_with_confirm(
+        &self,
+        peer: &PeerEntry,
+        path_and_query: &str,
+        body: &Value,
+        confirm_token: Option<&str>,
+    ) -> (StatusCode, Json<Value>) {
         let stripped = strip_node_ip_from_path(path_and_query);
         let url = format!("{}{}", peer.base_url, stripped);
         let mut forwarded_body = body.clone();
@@ -229,6 +362,9 @@ impl ClusterRegistry {
         let mut rb = self.http.post(&url).json(&forwarded_body);
         if !peer.token.is_empty() {
             rb = rb.bearer_auth(&peer.token);
+        }
+        if let Some(tok) = confirm_token.filter(|s| !s.trim().is_empty()) {
+            rb = rb.header("X-Kore-Confirm", tok.trim());
         }
         match rb.send().await {
             Ok(resp) => {
@@ -249,11 +385,23 @@ impl ClusterRegistry {
 
     /// Forward a DELETE request transparently to a remote peer node.
     pub async fn proxy_delete(&self, peer: &PeerEntry, path_and_query: &str) -> (StatusCode, Json<Value>) {
+        self.proxy_delete_with_confirm(peer, path_and_query, None).await
+    }
+
+    pub async fn proxy_delete_with_confirm(
+        &self,
+        peer: &PeerEntry,
+        path_and_query: &str,
+        confirm_token: Option<&str>,
+    ) -> (StatusCode, Json<Value>) {
         let stripped = strip_node_ip_from_path(path_and_query);
         let url = format!("{}{}", peer.base_url, stripped);
         let mut rb = self.http.delete(&url);
         if !peer.token.is_empty() {
             rb = rb.bearer_auth(&peer.token);
+        }
+        if let Some(tok) = confirm_token.filter(|s| !s.trim().is_empty()) {
+            rb = rb.header("X-Kore-Confirm", tok.trim());
         }
         match rb.send().await {
             Ok(resp) => {

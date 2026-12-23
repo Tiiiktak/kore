@@ -168,7 +168,11 @@ impl AcpTerminalManager {
         list.get("sessions")
             .and_then(Value::as_array)
             .and_then(|arr| arr.first())
-            .and_then(|s| s.get("id").and_then(Value::as_str))
+            .and_then(|s| {
+                s.get("session_id")
+                    .or_else(|| s.get("id"))
+                    .and_then(Value::as_str)
+            })
             .map(ToString::to_string)
     }
 
@@ -262,7 +266,7 @@ impl AcpTerminalManager {
                 }
                 let req_payload = json!({
                     "session_id": sid,
-                    "creator": "com.superlogical.terminal",
+                    "flavor": kore_proto::object_model::TERMINAL_SHELL_FLAVOR,
                     "options": options,
                 });
                 if let Ok(resp) = v21
@@ -371,13 +375,14 @@ impl AcpTerminalManager {
                     "session_id": session_id,
                     "block_id": block_id,
                     "method": "format",
-                    "args": { "format": "plain" },
+                    "args": { "format": "text" },
                 });
                 let fmt = v21
                     .call_raw("block.method", Some(&fmt_payload), CliCommand::BlockCall)
                     .await?;
                 let mut text = fmt
-                    .get("text")
+                    .get("content")
+                    .or_else(|| fmt.get("text"))
                     .or_else(|| fmt.get("output"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
@@ -406,7 +411,12 @@ impl AcpTerminalManager {
                     .ok();
                 let exit_status = proc_info
                     .as_ref()
-                    .and_then(|p| p.get("exit_code").and_then(Value::as_i64))
+                    .and_then(|p| {
+                        p.get("last_exit")
+                            .and_then(|le| le.get("exit_code"))
+                            .or_else(|| p.get("exit_code"))
+                            .and_then(Value::as_i64)
+                    })
                     .map(|code| json!({ "exitCode": code }));
                 let mut resp = json!({
                     "output": text,
@@ -763,6 +773,13 @@ where
 
     drop(agent_tx);
     client_reader_task.abort();
+    // Clean up any leaked ACP terminal handles before exiting.
+    let leftover_ids: Vec<String> = term_mgr.handles.keys().cloned().collect();
+    for tid in leftover_ids {
+        let _ = term_mgr
+            .release_terminal(&json!({ "terminalId": tid }))
+            .await;
+    }
     let _ = writer_task.await;
     let status = child.wait().await?;
     Ok(status.code().unwrap_or(0))

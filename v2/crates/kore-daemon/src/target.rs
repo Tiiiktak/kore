@@ -54,6 +54,12 @@ fn validate_kinds_and_scope(
     }
     if let Some(sc) = scope {
         if let Some(ref s) = sc.session {
+            if s.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "scope.session cannot be empty",
+                ));
+            }
             if has_control_char(s) {
                 return Err(RpcError::new(
                     ErrorCode::BadRequest,
@@ -62,6 +68,12 @@ fn validate_kinds_and_scope(
             }
         }
         if let Some(ref w) = sc.window {
+            if w.trim().is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "scope.window cannot be empty",
+                ));
+            }
             if has_control_char(w) {
                 return Err(RpcError::new(
                     ErrorCode::BadRequest,
@@ -328,15 +340,14 @@ fn resolve_session_query(
             return finalize_matches(q, m, "session not found");
         }
         if q.starts_with("block:") {
-            let m: Vec<TargetRef> = store
-                .blocks
-                .iter()
-                .find(|b| b.block_id.as_str() == q)
-                .and_then(|b| store.sessions.iter().find(|s| s.session_id == b.session_id))
-                .map(session_ref)
-                .into_iter()
-                .collect();
-            return finalize_matches(q, m, "session not found for block");
+            // Universal Invariant I2: NEVER silently escalate a `block:` ID into its
+            // owning session — prevents `kore session kill block:...` from wiping all
+            // windows in the session.
+            return finalize_matches(
+                q,
+                Vec::new(),
+                "block ID cannot be resolved as a session target; use 'kore block close <id>'",
+            );
         }
         return finalize_matches(q, Vec::new(), "session not found");
     }
@@ -504,11 +515,18 @@ pub fn resolve_targets(
     req: &TargetResolveRequest,
 ) -> Result<TargetResolveResponse, RpcError> {
     validate_kinds_and_scope(&req.kinds, req.scope.as_ref())?;
+    let allow_implicit_default = req.allow_implicit_default.unwrap_or(true);
     for q in &req.queries {
         if has_control_char(q) {
             return Err(RpcError::new(
                 ErrorCode::BadRequest,
                 "target query contains a control character",
+            ));
+        }
+        if !allow_implicit_default && q.trim().is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "target query cannot be empty",
             ));
         }
     }
@@ -630,11 +648,12 @@ pub fn resolve_targets(
                 }
             }
             if wants_session && !wants_block && q.starts_with("block:") {
-                if let Some(b) = store.blocks.iter().find(|b| b.block_id.as_str() == q) {
-                    if let Some(s) = store.sessions.iter().find(|s| s.session_id == b.session_id) {
-                        m.push(session_ref(s));
-                    }
-                }
+                results.push(finalize_matches(
+                    q,
+                    Vec::new(),
+                    "block ID cannot be resolved as a session target; use 'kore block close <id>'",
+                ));
+                continue;
             }
             if wants_window && q.starts_with("window:") {
                 if let Some(s) = scoped_sess {
@@ -644,12 +663,30 @@ pub fn resolve_targets(
                         }
                     }
                 }
+                if m.is_empty() && req.scope.is_none() {
+                    for s in &store.sessions {
+                        for (i, w) in s.windows.iter().enumerate() {
+                            if w.window_id.as_str() == q {
+                                m.push(window_ref(s, w, i + 1));
+                            }
+                        }
+                    }
+                }
             }
             if wants_block && q.starts_with("block:") {
                 if let Some(s) = scoped_sess {
                     for b in blocks_in_scope(s) {
                         if b.block_id.as_str() == q {
                             m.push(block_ref(s, b));
+                        }
+                    }
+                }
+                if m.is_empty() && req.scope.is_none() {
+                    for b in &store.blocks {
+                        if b.block_id.as_str() == q {
+                            if let Some(s) = store.sessions.iter().find(|s| s.session_id == b.session_id) {
+                                m.push(block_ref(s, b));
+                            }
                         }
                     }
                 }

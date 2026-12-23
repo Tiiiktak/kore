@@ -124,6 +124,7 @@ function SplitPaneLanding({ groupId }: { groupId: string }) {
         node_ip: s.node_ip,
         name: s.name,
         writable: s.writable,
+        blockId: s.entity_id,
         label: sessName(s, labels, prefix),
         node: nodeName(s.node_ip, nodes, labels),
         provider: effectiveSessionProvider(s),
@@ -304,25 +305,23 @@ function RetainedTabBody({
     group.activeTabId ? [group.activeTabId] : [],
   )
 
-  useEffect(() => {
-    setVisitedIds((prev) => {
-      const liveSet = new Set(group.tabIds)
-      const filtered = prev.filter((id) => liveSet.has(id))
-      if (group.activeTabId && liveSet.has(group.activeTabId) && !filtered.includes(group.activeTabId)) {
-        filtered.push(group.activeTabId)
-      }
-      if (filtered.length === prev.length && filtered.every((id, i) => id === prev[i])) {
-        return prev
-      }
-      return filtered
-    })
-  }, [group.tabIds, group.activeTabId])
+  const liveSet = new Set(group.tabIds)
+  const nextVisited = visitedIds.filter((id) => liveSet.has(id))
+  if (group.activeTabId && liveSet.has(group.activeTabId) && !nextVisited.includes(group.activeTabId)) {
+    nextVisited.push(group.activeTabId)
+  }
+  if (
+    nextVisited.length !== visitedIds.length ||
+    nextVisited.some((id, i) => id !== visitedIds[i])
+  ) {
+    setVisitedIds(nextVisited)
+  }
 
   if (group.tabIds.length === 0) {
     return <SplitPaneLanding groupId={group.id} />
   }
 
-  const mountedSet = new Set(visitedIds)
+  const mountedSet = new Set(nextVisited)
   if (group.activeTabId) mountedSet.add(group.activeTabId)
 
   const handleOverviewOpen = (p: OpenPayload) => {
@@ -331,6 +330,7 @@ function RetainedTabBody({
         node_ip: p.session.node_ip,
         name: p.session.name,
         writable: p.session.writable,
+        blockId: p.session.entity_id,
         label: p.labels.sessions[p.session.node_ip + '/' + p.session.name]?.name,
         node: nodeName(p.session.node_ip, p.nodes, p.labels),
         provider: effectiveSessionProvider(p.session),
@@ -351,9 +351,13 @@ function RetainedTabBody({
 
         let content: React.ReactNode = null
         if (tab.kind === 'terminal') {
-          const session = roster?.sessions?.find(
-            (s) => s.node_ip === tab.node_ip && s.name === tab.name,
-          )
+          const session =
+            roster?.sessions?.find(
+              (s) => s.node_ip === tab.node_ip && s.name === tab.name,
+            ) ??
+            (tab.blockId
+              ? roster?.sessions?.find((s) => s.entity_id === tab.blockId)
+              : undefined)
           const writable = session ? session.writable : tab.writable
           const reloadKey = reloadKeys[tab.id] || 0
 
@@ -389,6 +393,7 @@ function RetainedTabBody({
             <BrowserView
               winId={tab.id}
               url={tab.url}
+              isFocused={effectiveFocused && isActive}
               onUrlChange={(u) => paneStore.updateTab(tab.id, { url: u })}
             />
           )

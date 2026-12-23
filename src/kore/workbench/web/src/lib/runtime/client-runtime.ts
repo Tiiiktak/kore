@@ -38,6 +38,16 @@ import {
 } from '@/lib/contracts.generated'
 import { kws } from '@/lib/term/kws'
 import { classifyControlEvent } from '@/lib/term/protocol-state'
+import { paneStore } from '@/lib/pane/store'
+import {
+  collectStaleSessionIds,
+  computeShouldApplyFocus,
+  extractFocusSnapshot,
+  parseV21EventFrame,
+  type V21BootstrapPayload,
+  type V21FocusSnapshot,
+  type V21SessionView,
+} from '@/lib/v21-layout-bridge'
 import type { Roster } from '@/lib/types'
 
 const ALL_RUNTIME_MODES: RuntimeMode[] = [
@@ -470,6 +480,148 @@ function scheduleEventRosterRefresh(): void {
   }, 120)
 }
 
+// v2.1 SessionView revision + focus tracking for reactive polymorphic reconciliation
+const lastSessionRev = new Map<string, number>()
+const lastServerFocus = new Map<string, V21FocusSnapshot>()
+const pendingSessionViewRev = new Map<string, number>()
+const fetchingSessionViews = new Set<string>()
+const bootstrapNeededSessions = new Set<string>()
+
+function applySessionViewSnapshot(
+  view: V21SessionView | null | undefined,
+  opts?: { isBootstrap?: boolean },
+): void {
+  if (!view || typeof view.session_id !== 'string' || !view.session_id) return
+  const sid = view.session_id
+  const rev = typeof view.revision === 'number' && Number.isFinite(view.revision) ? view.revision : 0
+  const prevRev = lastSessionRev.get(sid) ?? -1
+  if (!opts?.isBootstrap && rev <= prevRev) return
+
+  const prevFocus = lastServerFocus.get(sid)
+  const applyFocus = opts?.isBootstrap ? false : computeShouldApplyFocus(prevFocus, view)
+
+  if (opts?.isBootstrap) {
+    lastSessionRev.set(sid, rev)
+    pendingSessionViewRev.delete(sid)
+  } else {
+    lastSessionRev.set(sid, Math.max(prevRev, rev))
+  }
+  lastServerFocus.set(sid, extractFocusSnapshot(view))
+
+  const res = paneStore.reconcileSessionView(view, state.roster, {
+    applyFocus,
+    prevFocus: opts?.isBootstrap ? null : prevFocus,
+  })
+  if (res.applied && applyFocus && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('kore:restore-terminal-focus'))
+  }
+}
+
+async function fetchAndReconcileSessionView(
+  sessionId: string,
+  targetRev?: number,
+  opts?: { isBootstrap?: boolean },
+): Promise<void> {
+  if (!sessionId) return
+  if (opts?.isBootstrap) {
+    lastSessionRev.delete(sessionId)
+  }
+  if (typeof targetRev === 'number' && Number.isFinite(targetRev)) {
+    const prevTarget = pendingSessionViewRev.get(sessionId) ?? -1
+    if (targetRev > prevTarget) pendingSessionViewRev.set(sessionId, targetRev)
+  }
+  if (fetchingSessionViews.has(sessionId)) {
+    if (opts?.isBootstrap) {
+      bootstrapNeededSessions.add(sessionId)
+    }
+    return
+  }
+  fetchingSessionViews.add(sessionId)
+  try {
+    // Loop once more if a newer revision or bootstrap request arrived while our HTTP GET was in flight.
+    let needBootstrap = opts?.isBootstrap === true
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) {
+        if (bootstrapNeededSessions.delete(sessionId)) {
+          needBootstrap = true
+        } else {
+          needBootstrap = false
+          const wantRev = pendingSessionViewRev.get(sessionId) ?? -1
+          const currentRev = lastSessionRev.get(sessionId) ?? -1
+          if (wantRev <= currentRev) break
+        }
+      } else {
+        bootstrapNeededSessions.delete(sessionId)
+      }
+      const view = await apiGet<V21SessionView>(
+        `/api/v2/sessions/${encodeURIComponent(sessionId)}/view`,
+      )
+      applySessionViewSnapshot(view, {
+        isBootstrap: needBootstrap,
+      })
+      if (bootstrapNeededSessions.has(sessionId)) continue
+      const latestWant = pendingSessionViewRev.get(sessionId) ?? -1
+      if (latestWant <= (lastSessionRev.get(sessionId) ?? -1)) break
+    }
+  } catch {
+    /* ignore transient view fetch failures (next event or reconnect will resync) */
+  } finally {
+    fetchingSessionViews.delete(sessionId)
+    if (bootstrapNeededSessions.delete(sessionId)) {
+      void fetchAndReconcileSessionView(sessionId, undefined, { isBootstrap: true })
+    }
+  }
+}
+
+function handleBootstrapPayload(payload: V21BootstrapPayload): void {
+  if (!payload || typeof payload !== 'object') return
+  const views: V21SessionView[] = []
+  if (payload.selected_session?.view) {
+    views.push(payload.selected_session.view)
+  }
+  if (Array.isArray(payload.attached_sessions)) {
+    for (const att of payload.attached_sessions) {
+      if (att?.view) views.push(att.view)
+    }
+  }
+  const seen = new Set<string>()
+  for (const view of views) {
+    if (!view.session_id || seen.has(view.session_id)) continue
+    seen.add(view.session_id)
+    bootstrapNeededSessions.delete(view.session_id)
+    applySessionViewSnapshot(view, { isBootstrap: true })
+  }
+  const extraSessions = payload.attach_all?.sessions
+  if (Array.isArray(extraSessions)) {
+    for (const entry of extraSessions) {
+      const sid = typeof entry?.session_id === 'string' ? entry.session_id.trim() : ''
+      if (!sid || seen.has(sid)) continue
+      seen.add(sid)
+      lastSessionRev.delete(sid)
+      void fetchAndReconcileSessionView(sid, undefined, { isBootstrap: true })
+    }
+
+    // Include any attached session_id without an inline view before pruning offline-destroyed sessions
+    if (payload.selected_session?.session?.session_id) {
+      seen.add(payload.selected_session.session.session_id)
+    }
+    if (Array.isArray(payload.attached_sessions)) {
+      for (const att of payload.attached_sessions) {
+        if (att?.session?.session_id) seen.add(att.session.session_id)
+      }
+    }
+
+    const staleSids = collectStaleSessionIds(paneStore.get(), seen, lastSessionRev.keys())
+    for (const staleSid of staleSids) {
+      paneStore.removeSession(staleSid)
+      lastSessionRev.delete(staleSid)
+      lastServerFocus.delete(staleSid)
+      pendingSessionViewRev.delete(staleSid)
+      bootstrapNeededSessions.delete(staleSid)
+    }
+  }
+}
+
 function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknown>) {
   if (!rawFrame || typeof rawFrame !== 'object') return
   const f = rawFrame as Record<string, unknown>
@@ -507,6 +659,49 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
 
     case 'event': {
       if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
+      const parsed = parseV21EventFrame(f)
+      if (parsed?.kind === 'session_created') {
+        void fetchAndReconcileSessionView(parsed.session_id)
+        scheduleEventRosterRefresh()
+        return
+      }
+      if (parsed?.kind === 'session_destroyed') {
+        const sid = parsed.session_id
+        paneStore.removeSession(sid)
+        lastSessionRev.delete(sid)
+        lastServerFocus.delete(sid)
+        pendingSessionViewRev.delete(sid)
+        bootstrapNeededSessions.delete(sid)
+        scheduleEventRosterRefresh()
+        return
+      }
+      if (parsed?.kind === 'session_event') {
+        const { sessionId, eventType, eventPayload } = parsed
+        if (eventType === 'block_config_changed') {
+          const blockId =
+            typeof eventPayload.block_id === 'string' ? eventPayload.block_id : ''
+          const panelConfig =
+            eventPayload.panel_config &&
+            typeof eventPayload.panel_config === 'object' &&
+            !Array.isArray(eventPayload.panel_config)
+              ? (eventPayload.panel_config as Record<string, unknown>)
+              : {}
+          if (blockId) {
+            paneStore.patchBlockConfig(blockId, panelConfig)
+          }
+          return
+        }
+        if (eventType === 'session_view_changed') {
+          const rev =
+            typeof eventPayload.revision === 'number' && Number.isFinite(eventPayload.revision)
+              ? eventPayload.revision
+              : 0
+          const prevRev = lastSessionRev.get(sessionId) ?? -1
+          if (rev > prevRev) {
+            void fetchAndReconcileSessionView(sessionId, rev)
+          }
+        }
+      }
       if (classifyControlEvent(f).shouldRefreshRoster) {
         scheduleEventRosterRefresh()
       }
@@ -794,12 +989,15 @@ function ensureStarted(pollMs = 6_000) {
   void seedRexV3StateHttp()
   kws.subControl('client-runtime', {
     getAfterSeq: () => state.brokerSeq,
+    onBootstrap: handleBootstrapPayload,
     onFrame: (m) => handleControlFrame(m as ControlServerFrame | Record<string, unknown>),
     _up: () => {
       updateState({ connected: true, transport: 'ws' })
       scheduleEventRosterRefresh()
     },
     _down: () => {
+      pendingSessionViewRev.clear()
+      bootstrapNeededSessions.clear()
       updateState({ connected: false, transport: 'polling' })
     },
   })
@@ -824,6 +1022,9 @@ export const clientRuntime = {
   },
   refresh(force = true): Promise<void> {
     return fetchRosterHttp(force)
+  },
+  refreshSessionView(sessionId: string): Promise<void> {
+    return fetchAndReconcileSessionView(sessionId)
   },
   refreshCapabilities(): Promise<void> {
     return fetchCapabilitiesHttp()

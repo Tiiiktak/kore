@@ -12,11 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use kore_proto::object_model::{
-    check_cli_target, cli_exit_code_for_status, short_id, CliCommand, CliFailure, ClientFrame,
-    ClientKind, ClientSelfInfo, ConnectFailure, ControlHello, ControlWelcome, ErrorCode,
-    EventFrame, Platform, RequestFrame, ResolveResult, ResolveStatus, RpcError, ServerFrame,
-    TargetContext, TargetKind, TargetRef, TargetResolveRequest, TargetResolveResponse, TargetScope,
-    KORE_API_MIN_REVISION, KORE_API_REVISION,
+    check_cli_target, check_explicit_cli_target, cli_exit_code_for_status, short_id, CliCommand,
+    CliFailure, ClientFrame, ClientKind, ClientSelfInfo, ConfirmationChallenge, ConnectFailure,
+    ControlHello, ControlWelcome, ErrorCode, EventFrame, Platform, RequestFrame, ResolveResult,
+    ResolveStatus, RpcError, ServerFrame, TargetContext, TargetKind, TargetRef,
+    TargetResolveRequest, TargetResolveResponse, TargetScope, KORE_API_MIN_REVISION,
+    KORE_API_REVISION,
 };
 use kore_proto::APP_VERSION;
 use serde::de::DeserializeOwned;
@@ -33,6 +34,7 @@ use crate::ws::{connect_ws, WsSink, WsStream};
 pub struct V21Client {
     client: KoreClient,
     explicit_server: bool,
+    confirm_token: Option<String>,
 }
 
 impl V21Client {
@@ -40,7 +42,13 @@ impl V21Client {
         Self {
             client,
             explicit_server,
+            confirm_token: None,
         }
+    }
+
+    pub fn with_confirm(mut self, confirm_token: Option<String>) -> Self {
+        self.confirm_token = confirm_token.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn raw_client(&self) -> &KoreClient {
@@ -48,16 +56,18 @@ impl V21Client {
     }
 
     /// Build `TargetContext` from environment (`KORE_BLOCK`/`KORE_SESSION`/`KORE_CLIENT`,
-    /// falling back to `REX_*`), dropping local pane/session context when `-S` was passed.
+    /// falling back to `REX_*`), dropping local pane/session context when `-S` or `-N/--node`
+    /// targets another server/node so local IDs never leak into remote resolution.
     pub fn target_context(&self) -> TargetContext {
-        let block_id = if self.explicit_server {
+        let remote_scoped = self.explicit_server || self.client.default_node.is_some();
+        let block_id = if remote_scoped {
             None
         } else {
             env_nonempty("KORE_BLOCK")
                 .or_else(|| env_nonempty("REX_BLOCK"))
                 .map(kore_proto::object_model::BlockId::new)
         };
-        let session_id = if self.explicit_server {
+        let session_id = if remote_scoped {
             None
         } else {
             env_nonempty("KORE_SESSION")
@@ -99,13 +109,159 @@ impl V21Client {
         payload: Option<&Value>,
         cmd: CliCommand,
     ) -> Result<Value> {
+        self.call_raw_with_confirm(method, payload, cmd, None).await
+    }
+
+    /// Invoke a v2.1 control RPC carrying an optional single-use `X-Kore-Confirm` token.
+    pub async fn call_raw_with_confirm(
+        &self,
+        method: &str,
+        payload: Option<&Value>,
+        cmd: CliCommand,
+        confirm_token: Option<&str>,
+    ) -> Result<Value> {
         let path = format!("/api/v2/call/{}", pct_encode(method));
         let empty = json!({});
         let body = payload.unwrap_or(&empty);
-        match self.client.api("POST", &path, Some(body)).await {
+        match self
+            .client
+            .api_with_confirm("POST", &path, Some(body), confirm_token)
+            .await
+        {
             Ok(v) => Ok(v),
             Err(err) => Err(map_rest_rpc_error(err, cmd)),
         }
+    }
+
+    /// Invoke a high-blast-radius destructive RPC with automatic 2FA confirmation:
+    /// - If `confirm_token` is supplied, sends it immediately;
+    /// - If the daemon returns `confirmation_required(challenge)`:
+    ///   - In an interactive human TTY (and not inside an Agent `$KORE_BLOCK`), prompts
+    ///     for exact confirmation on stderr/stdin and retries with `X-Kore-Confirm`;
+    ///   - In non-interactive / Agent shells, routes a `ui.prompt` confirmation dialog
+    ///     to the connected Web/App client (30s timeout) so the human approves in UI;
+    ///     if rejected or no UI client is connected, refuses cleanly with exit 2 and
+    ///     prints the full impact summary + token.
+    pub async fn call_destructive_2fa<Req, Resp>(
+        &self,
+        method: &str,
+        req: &Req,
+        explicit_confirm: Option<&str>,
+    ) -> Result<Resp>
+    where
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    {
+        let payload = serde_json::to_value(req)?;
+        let path = format!("/api/v2/call/{}", pct_encode(method));
+        let eff_confirm = explicit_confirm.or(self.confirm_token.as_deref());
+        match self
+            .client
+            .api_with_confirm("POST", &path, Some(&payload), eff_confirm)
+            .await
+        {
+            Ok(v) => serde_json::from_value(v)
+                .map_err(|e| CliExitError::runtime(format!("decode {method} response: {e}")).into()),
+            Err(err) => {
+                let challenge: Option<ConfirmationChallenge> = err
+                    .downcast_ref::<HttpStatusError>()
+                    .and_then(|h| h.confirmation.clone());
+                let Some(ch) = challenge else {
+                    return Err(map_rest_rpc_error(err, CliCommand::Api));
+                };
+                let approved = self.obtain_2fa_approval(&ch).await?;
+                if !approved {
+                    return Err(CliExitError::usage(format!(
+                        "aborted: {} (to confirm explicitly, re-run with --confirm {})",
+                        ch.summary, ch.token
+                    ))
+                    .into());
+                }
+                let val = self
+                    .call_raw_with_confirm(method, Some(&payload), CliCommand::Api, Some(&ch.token))
+                    .await?;
+                serde_json::from_value(val).map_err(|e| {
+                    CliExitError::runtime(format!("decode {method} response: {e}")).into()
+                })
+            }
+        }
+    }
+
+    async fn obtain_2fa_approval(&self, ch: &ConfirmationChallenge) -> Result<bool> {
+        let in_agent_pane = env_nonempty("KORE_BLOCK").is_some();
+        if !in_agent_pane && io::stdin().is_terminal() && io::stderr().is_terminal() {
+            eprintln!("WARNING: {}", ch.summary);
+            if !ch.active_agents.is_empty() {
+                eprintln!("  Active agents: {}", ch.active_agents.join(", "));
+            }
+            if !ch.affected_blocks.is_empty() {
+                eprintln!("  Affected blocks:");
+                for b in &ch.affected_blocks {
+                    eprintln!("    - {b}");
+                }
+            }
+            let expected = if !ch.target_label.is_empty() {
+                ch.target_label.as_str()
+            } else {
+                "yes"
+            };
+            eprint!("Type \"{expected}\" (or \"yes\") to confirm: ");
+            let _ = io::Write::flush(&mut io::stderr());
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            let ans = line.trim();
+            return Ok(ans.eq_ignore_ascii_case("yes") || ans == expected);
+        }
+
+        // Non-interactive / Agent pane: route a live `ui.prompt` to the Hub's connected
+        // Workbench Web/App client (clearing `default_node` so `-N <peer>` still reaches
+        // the user's Hub browser, and bumping HTTP timeout to >=35s so the 28s modal never
+        // gets truncated by CLI's 10s default `--timeout`).
+        let mut hub_raw = self.client.clone();
+        hub_raw.default_node = None;
+        hub_raw.timeout = hub_raw.timeout.max(Duration::from_secs(35));
+        let hub_v21 = V21Client::new(hub_raw, false);
+        if let Ok(client_ref) = hub_v21.resolve_client(None).await {
+            if let Some(cid) = client_ref.client_id {
+                let prompt_req = json!({
+                    "client_id": cid.0,
+                    "action": "ui.prompt",
+                    "args": {
+                        "kind": "destructive",
+                        "title": format!("Confirm {}", ch.action),
+                        "message": ch.summary,
+                        "target_id": ch.target_id,
+                        "target_label": ch.target_label,
+                        "block_count": ch.block_count,
+                        "active_agents": ch.active_agents,
+                        "affected_blocks": ch.affected_blocks,
+                        "confirm_token": ch.token,
+                    },
+                    "timeout_ms": 28_000,
+                });
+                if let Ok(resp) = hub_v21
+                    .call_raw("client.perform", Some(&prompt_req), CliCommand::Api)
+                    .await
+                {
+                    let accepted = resp
+                        .get("result")
+                        .and_then(|r| r.get("accepted"))
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    return Ok(accepted);
+                }
+            }
+        }
+
+        eprintln!("BLOCKED (2FA confirmation required): {}", ch.summary);
+        if !ch.active_agents.is_empty() {
+            eprintln!("  Active agents: {}", ch.active_agents.join(", "));
+        }
+        eprintln!(
+            "  Re-run with `--confirm {}` within {}s to authorize.",
+            ch.token, ch.expires_in_secs
+        );
+        Ok(false)
     }
 
     /// Open a streaming `/ws` `kore.control.v2` control connection and complete
@@ -123,15 +279,45 @@ impl V21Client {
         queries: Vec<String>,
         scope: Option<TargetScope>,
     ) -> Result<Vec<TargetRef>> {
+        self.resolve_targets_mode(kinds, queries, scope, true).await
+    }
+
+    /// Strict explicit-only resolution (Universal Invariant I1): rejects empty or
+    /// whitespace-only target queries AND sets `allow_implicit_default = Some(false)`
+    /// so destructive / mutating commands can NEVER silently fall back to `default`
+    /// session / active window / focused block.
+    pub async fn resolve_targets_explicit(
+        &self,
+        kinds: Vec<TargetKind>,
+        queries: Vec<String>,
+        scope: Option<TargetScope>,
+    ) -> Result<Vec<TargetRef>> {
+        self.resolve_targets_mode(kinds, queries, scope, false).await
+    }
+
+    async fn resolve_targets_mode(
+        &self,
+        kinds: Vec<TargetKind>,
+        queries: Vec<String>,
+        scope: Option<TargetScope>,
+        allow_implicit_default: bool,
+    ) -> Result<Vec<TargetRef>> {
+        if !allow_implicit_default && queries.is_empty() {
+            return Err(CliExitError::usage("target cannot be empty").into());
+        }
         for q in &queries {
-            validate_cli_target(q)?;
+            if allow_implicit_default {
+                validate_cli_target(q)?;
+            } else {
+                check_explicit_cli_target(q).map_err(CliExitError::usage)?;
+            }
         }
         if let Some(ref sc) = scope {
             if let Some(ref s) = sc.session {
-                validate_cli_target(s)?;
+                check_explicit_cli_target(s).map_err(CliExitError::usage)?;
             }
             if let Some(ref w) = sc.window {
-                validate_cli_target(w)?;
+                check_explicit_cli_target(w).map_err(CliExitError::usage)?;
             }
         }
         let ctx = self.target_context();
@@ -140,6 +326,7 @@ impl V21Client {
             queries,
             context: Some(ctx),
             scope,
+            allow_implicit_default: if allow_implicit_default { None } else { Some(false) },
         };
         let resp: TargetResolveResponse = self.call("target.resolve", &req).await?;
         let mut out = Vec::with_capacity(resp.results.len());
@@ -162,18 +349,66 @@ impl V21Client {
         Ok(out)
     }
 
-    pub async fn resolve_session(&self, query: Option<&str>) -> Result<TargetRef> {
-        let q = query.unwrap_or("").to_string();
-        let mut res = self
-            .resolve_targets(vec![TargetKind::Session], vec![q], None)
-            .await?;
-        res.pop()
-            .ok_or_else(|| CliExitError::not_found("session target not found").into())
+    pub async fn resolve_sessions_explicit(&self, queries: &[String]) -> Result<Vec<TargetRef>> {
+        self.resolve_targets_explicit(vec![TargetKind::Session], queries.to_vec(), None)
+            .await
     }
 
-    pub async fn resolve_sessions(&self, queries: &[String]) -> Result<Vec<TargetRef>> {
-        self.resolve_targets(vec![TargetKind::Session], queries.to_vec(), None)
+    pub async fn resolve_windows_explicit(
+        &self,
+        session: Option<&str>,
+        queries: &[String],
+    ) -> Result<Vec<TargetRef>> {
+        let scope = make_scope_strict(session, None)?;
+        self.resolve_targets_explicit(vec![TargetKind::Window], queries.to_vec(), scope)
             .await
+    }
+
+    pub async fn resolve_blocks_explicit(
+        &self,
+        session: Option<&str>,
+        window: Option<&str>,
+        queries: &[String],
+    ) -> Result<Vec<TargetRef>> {
+        let scope = make_scope_strict(session, window)?;
+        self.resolve_targets_explicit(vec![TargetKind::Block], queries.to_vec(), scope)
+            .await
+    }
+
+    pub async fn resolve_block_opt_explicit(
+        &self,
+        session: Option<&str>,
+        window: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<TargetRef> {
+        let scope = make_scope_strict(session, window)?;
+        match query {
+            Some(q) => {
+                let mut res = self
+                    .resolve_targets_explicit(vec![TargetKind::Block], vec![q.to_string()], scope)
+                    .await?;
+                res.pop()
+                    .ok_or_else(|| CliExitError::not_found("block target not found").into())
+            }
+            None => self.resolve_block(session, window, None).await,
+        }
+    }
+
+    pub async fn resolve_session(&self, query: Option<&str>) -> Result<TargetRef> {
+        // Universal Invariant I1: an explicitly passed `Some("")` or whitespace string
+        // MUST reject with exit 2 instead of silently falling back to `default`!
+        let mut res = match query {
+            Some(q) => {
+                self.resolve_targets_explicit(vec![TargetKind::Session], vec![q.to_string()], None)
+                    .await?
+            }
+            None => {
+                self.resolve_targets(vec![TargetKind::Session], vec![String::new()], None)
+                    .await?
+            }
+        };
+        res.pop()
+            .ok_or_else(|| CliExitError::not_found("session target not found").into())
     }
 
     pub async fn resolve_window(
@@ -181,23 +416,19 @@ impl V21Client {
         session: Option<&str>,
         query: Option<&str>,
     ) -> Result<TargetRef> {
-        let scope = make_scope(session, None);
-        let q = query.unwrap_or("").to_string();
-        let mut res = self
-            .resolve_targets(vec![TargetKind::Window], vec![q], scope)
-            .await?;
+        let scope = make_scope_strict(session, None)?;
+        let mut res = match query {
+            Some(q) => {
+                self.resolve_targets_explicit(vec![TargetKind::Window], vec![q.to_string()], scope)
+                    .await?
+            }
+            None => {
+                self.resolve_targets(vec![TargetKind::Window], vec![String::new()], scope)
+                    .await?
+            }
+        };
         res.pop()
             .ok_or_else(|| CliExitError::not_found("window target not found").into())
-    }
-
-    pub async fn resolve_windows(
-        &self,
-        session: Option<&str>,
-        queries: &[String],
-    ) -> Result<Vec<TargetRef>> {
-        let scope = make_scope(session, None);
-        self.resolve_targets(vec![TargetKind::Window], queries.to_vec(), scope)
-            .await
     }
 
     pub async fn resolve_block(
@@ -206,24 +437,19 @@ impl V21Client {
         window: Option<&str>,
         query: Option<&str>,
     ) -> Result<TargetRef> {
-        let scope = make_scope(session, window);
-        let q = query.unwrap_or("").to_string();
-        let mut res = self
-            .resolve_targets(vec![TargetKind::Block], vec![q], scope)
-            .await?;
+        let scope = make_scope_strict(session, window)?;
+        let mut res = match query {
+            Some(q) => {
+                self.resolve_targets_explicit(vec![TargetKind::Block], vec![q.to_string()], scope)
+                    .await?
+            }
+            None => {
+                self.resolve_targets(vec![TargetKind::Block], vec![String::new()], scope)
+                    .await?
+            }
+        };
         res.pop()
             .ok_or_else(|| CliExitError::not_found("block target not found").into())
-    }
-
-    pub async fn resolve_blocks(
-        &self,
-        session: Option<&str>,
-        window: Option<&str>,
-        queries: &[String],
-    ) -> Result<Vec<TargetRef>> {
-        let scope = make_scope(session, window);
-        self.resolve_targets(vec![TargetKind::Block], queries.to_vec(), scope)
-            .await
     }
 
     pub async fn resolve_focus_target(
@@ -238,9 +464,9 @@ impl V21Client {
         } else {
             vec![TargetKind::Block, TargetKind::Window]
         };
-        let scope = make_scope(session, window);
+        let scope = make_scope_strict(session, window)?;
         let mut res = self
-            .resolve_targets(kinds, vec![query.to_string()], scope)
+            .resolve_targets_explicit(kinds, vec![query.to_string()], scope)
             .await?;
         res.pop()
             .ok_or_else(|| CliExitError::not_found("block or window target not found").into())
@@ -262,19 +488,25 @@ impl V21Client {
         } else {
             vec![TargetKind::Block, TargetKind::Window, TargetKind::Session]
         };
-        let scope = make_scope(session, window);
+        let scope = make_scope_strict(session, window)?;
         let mut res = self
-            .resolve_targets(kinds, vec![query.to_string()], scope)
+            .resolve_targets_explicit(kinds, vec![query.to_string()], scope)
             .await?;
         res.pop()
             .ok_or_else(|| CliExitError::not_found("target not found").into())
     }
 
     pub async fn resolve_client(&self, query: Option<&str>) -> Result<TargetRef> {
-        let q = query.unwrap_or("").to_string();
-        let mut res = self
-            .resolve_targets(vec![TargetKind::Client], vec![q], None)
-            .await?;
+        let mut res = match query {
+            Some(q) => {
+                self.resolve_targets_explicit(vec![TargetKind::Client], vec![q.to_string()], None)
+                    .await?
+            }
+            None => {
+                self.resolve_targets(vec![TargetKind::Client], vec![String::new()], None)
+                    .await?
+            }
+        };
         res.pop()
             .ok_or_else(|| CliExitError::not_found("client target not found").into())
     }
@@ -562,16 +794,19 @@ pub fn is_not_supported_error(err: &anyhow::Error) -> bool {
     msg.contains("code=not_supported")
 }
 
-fn make_scope(session: Option<&str>, window: Option<&str>) -> Option<TargetScope> {
-    let s = session.map(String::from);
-    let w = window.map(String::from);
-    if s.is_none() && w.is_none() {
-        None
+fn make_scope_strict(session: Option<&str>, window: Option<&str>) -> Result<Option<TargetScope>> {
+    if let Some(s) = session {
+        check_explicit_cli_target(s).map_err(CliExitError::usage)?;
+    }
+    if let Some(w) = window {
+        check_explicit_cli_target(w).map_err(CliExitError::usage)?;
+    }
+    let session = session.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let window = window.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if session.is_none() && window.is_none() {
+        Ok(None)
     } else {
-        Some(TargetScope {
-            session: s,
-            window: w,
-        })
+        Ok(Some(TargetScope { session, window }))
     }
 }
 

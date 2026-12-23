@@ -220,6 +220,6 @@ fn cli_polymorphic_panels_open_split_set_config_view_and_skill() {
     let (rc, skill_out, err) = d.run(&["__internal", "skill"]);
     assert_eq!(rc, 0, "__internal skill failed: stderr={err}");
     assert!(skill_out.contains("Host Node"));
-    assert!(skill_out.contains("session.set_block_config"));
+    assert!(skill_out.contains("block set-config"));
     assert!(skill_out.contains("--flavor"));
 }

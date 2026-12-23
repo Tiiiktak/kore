@@ -62,7 +62,12 @@ impl WsStream {
 
 /// Connect to unified `/ws` (or relay `/ws/client/{host_id}`) over TCP or local UDS.
 /// Connection-phase timeouts and HTTP 401/403 handshake rejections always exit 4.
+/// Security: carries Bearer token in `Authorization` header (never in URL query string,
+/// and never over local UDS which authenticates via `SO_PEERCRED`).
 pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result<(WsSink, WsStream)> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+
     if let Some(sock_path) = client.uds_path() {
         if relay_host.is_some() {
             return Err(crate::exit::CliExitError::usage(
@@ -70,11 +75,7 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
             )
             .into());
         }
-        let url = if client.token.is_empty() {
-            "ws://localhost/ws".to_string()
-        } else {
-            format!("ws://localhost/ws?token={}", pct_encode(&client.token))
-        };
+        let url = "ws://localhost/ws";
         let (ws, _) = tokio::time::timeout(client.timeout, async {
             let stream = UnixStream::connect(sock_path).await.map_err(|e| {
                 let msg = if e.kind() == std::io::ErrorKind::NotFound && !client.autostart {
@@ -100,7 +101,7 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
                     .into());
                 }
             }
-            client_async(url.as_str(), stream)
+            client_async(url, stream)
                 .await
                 .map_err(|e| anyhow::Error::from(crate::exit::CliExitError::unreachable(format!(
                     "WS handshake over UDS {sock_path}: {e}"
@@ -129,15 +130,20 @@ pub async fn connect_ws(client: &KoreClient, relay_host: Option<&str>) -> Result
             .replacen("http://", "ws://", 1);
         format!("{ws_base}/ws")
     };
-    let ws_url = if client.token.is_empty() {
-        ws_target.clone()
-    } else {
-        format!("{ws_target}?token={}", pct_encode(&client.token))
-    };
+    let mut req = ws_target
+        .as_str()
+        .into_client_request()
+        .map_err(|e| crate::exit::CliExitError::runtime(format!("build WS request: {e}")))?;
+    if !client.token.is_empty() {
+        let hv = HeaderValue::from_str(&format!("Bearer {}", client.token))
+            .map_err(|e| crate::exit::CliExitError::usage(format!("invalid bearer token: {e}")))?;
+        req.headers_mut()
+            .insert(HeaderName::from_static("authorization"), hv);
+    }
     let ws_connector = crate::tls_client::build_ws_connector(client.tls_pin)?;
     let (ws, _) = tokio::time::timeout(
         client.timeout,
-        connect_async_tls_with_config(ws_url.as_str(), None, false, ws_connector),
+        connect_async_tls_with_config(req, None, false, ws_connector),
     )
     .await
     .map_err(|_| {
@@ -378,6 +384,7 @@ pub async fn attach(
     let mut sigwinch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let mut seq: u64 = 1;
     let mut stdout = io::stdout();
+    let mut server_err: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -437,9 +444,8 @@ pub async fn attach(
                     Some(Ok(WsMsg::Text(txt))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                             if v["t"] == "err" {
-                                let msg = v["error"].as_str().unwrap_or("server error");
-                                let _ = write!(stdout, "\r\n[kore error: {msg}]\r\n");
-                                let _ = stdout.flush();
+                                let msg = v["error"].as_str().unwrap_or("server error").to_string();
+                                server_err = Some(msg);
                                 break;
                             }
                         }
@@ -453,7 +459,11 @@ pub async fn attach(
 
     stop.store(true, Ordering::Relaxed);
     let _ = sink.send_json(&json!({ "t": "unsub", "id": target })).await;
-    let _ = write!(stdout, "\x1b[0m\x1b[?25h\r\n[kore detached]\r\n");
+    drop(_raw_guard);
+    if let Some(msg) = server_err {
+        return Err(crate::exit::CliExitError::runtime(msg).into());
+    }
+    let _ = write!(stdout, "\r\n[kore detached]\r\n");
     let _ = stdout.flush();
     Ok(())
 }
@@ -507,57 +517,6 @@ pub fn format_event_human(raw: &str) -> String {
                 format!("{other} id={id}")
             } else {
                 other.to_string()
-            }
-        }
-    }
-}
-
-/// Stream live WS v2.1 control events (`session.attach_all`) until Ctrl-C.
-pub async fn stream_events(client: &KoreClient, json_mode: bool) -> Result<()> {
-    let (mut sink, mut stream) = connect_ws(client, None).await?;
-    let _welcome = cli_ws_handshake(&mut sink, &mut stream).await?;
-    sink.send_json(&json!({
-        "t": "request",
-        "id": "events-attach",
-        "method": "session.attach_all",
-        "payload": { "event_scope": "all" }
-    }))
-    .await?;
-
-    let mut stdout = io::stdout();
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                return Err(crate::exit::CliExitError::interrupted("interrupted").into());
-            }
-            next = stream.next() => {
-                match next {
-                    Some(Ok(WsMsg::Text(txt))) => {
-                        if json_mode {
-                            writeln!(stdout, "{txt}")?;
-                        } else {
-                            writeln!(stdout, "{}", format_event_human(&txt))?;
-                        }
-                        stdout.flush()?;
-                    }
-                    Some(Ok(WsMsg::Binary(raw))) => {
-                        if let Ok(frame) = BinaryFrame::decode(&raw) {
-                            if frame.ftype == FrameType::TermEvent {
-                                let payload = String::from_utf8_lossy(&frame.payload);
-                                if json_mode {
-                                    writeln!(stdout, "{payload}")?;
-                                } else {
-                                    writeln!(stdout, "{}", format_event_human(&payload))?;
-                                }
-                                stdout.flush()?;
-                            }
-                        }
-                    }
-                    Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {
-                        return Err(crate::exit::CliExitError::unreachable("server connection closed").into());
-                    }
-                    _ => {}
-                }
             }
         }
     }
@@ -661,7 +620,7 @@ pub async fn wait_block_on_conn(
                 .into());
             }
             _ = poll_tick.tick() => {
-                match poll_block_state_v21(v21, session_id, block_id).await {
+                match poll_block_state_v21(v21, session_id, block_id).await? {
                     PollBlockState::Running => {}
                     PollBlockState::Exited(raw_code) => {
                         return Ok(WaitResult::from_raw(raw_code));
@@ -703,14 +662,67 @@ pub async fn wait_block_on_conn(
     }
 }
 
+/// Wait until a v2.1 terminal block exits using pure REST polling (`block.method("process")`
+/// + `session.describe_block`), used automatically when `-N/--node <peer>` proxies through
+/// the local Hub (where the Hub's `/ws` does not host the remote peer's session).
+pub async fn wait_block_rest_poll(
+    v21: &crate::v21_rpc::V21Client,
+    session_id: &kore_proto::object_model::SessionId,
+    block_id: &kore_proto::object_model::BlockId,
+    timeout: Option<Duration>,
+) -> Result<WaitResult> {
+    let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(200));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let timeout_fut = async {
+            if let Some(dl) = deadline {
+                tokio::time::sleep_until(dl).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(crate::exit::CliExitError::interrupted(
+                    format!("interrupted while waiting for '{}'", block_id)
+                ).into());
+            }
+            _ = timeout_fut => {
+                return Err(crate::exit::CliExitError::runtime(format!(
+                    "wait timed out after {:?}: context deadline exceeded",
+                    timeout.unwrap_or_default()
+                ))
+                .into());
+            }
+            _ = poll_tick.tick() => {
+                match poll_block_state_v21(v21, session_id, block_id).await? {
+                    PollBlockState::Running => {}
+                    PollBlockState::Exited(raw_code) => {
+                        return Ok(WaitResult::from_raw(raw_code));
+                    }
+                    PollBlockState::Missing => {
+                        return Ok(WaitResult::from_raw(None));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Wait until a v2.1 terminal block exits using the v2.1 control WS event stream
-/// (`session.attach` + `BlockEvent("child_exited")` / `BlockClosed`) with v2.1 RPC poll fallback.
+/// (`session.attach` + `BlockEvent("child_exited")` / `BlockClosed`) with v2.1 RPC poll fallback,
+/// or pure REST polling when targeting a cluster peer via `-N/--node`.
 pub async fn wait_block_v21(
     v21: &crate::v21_rpc::V21Client,
     session_id: &kore_proto::object_model::SessionId,
     block_id: &kore_proto::object_model::BlockId,
     timeout: Option<Duration>,
 ) -> Result<WaitResult> {
+    if v21.raw_client().default_node.is_some() {
+        return wait_block_rest_poll(v21, session_id, block_id, timeout).await;
+    }
     use kore_proto::object_model::{SessionAttachResponse, SessionRequest};
     let mut conn = v21.ws_connect().await?;
     let _attach: SessionAttachResponse = conn
@@ -734,7 +746,7 @@ async fn poll_block_state_v21(
     v21: &crate::v21_rpc::V21Client,
     session_id: &kore_proto::object_model::SessionId,
     block_id: &kore_proto::object_model::BlockId,
-) -> PollBlockState {
+) -> Result<PollBlockState> {
     use kore_proto::object_model::{BlockMethodRequest, BlockRequest};
     let proc_req = BlockMethodRequest {
         session_id: session_id.clone(),
@@ -757,29 +769,37 @@ async fn poll_block_state_v21(
                 .and_then(|le| le.get("exit_code"))
                 .and_then(Value::as_i64)
             {
-                PollBlockState::Exited(Some(code as i32))
+                Ok(PollBlockState::Exited(Some(code as i32)))
             } else {
-                PollBlockState::Running
+                Ok(PollBlockState::Running)
             }
         }
-        Err(_) => {
+        Err(err) => {
+            let exit_code = crate::exit::classify_error(&err);
+            if exit_code == crate::exit::EXIT_UNREACHABLE {
+                return Err(err);
+            }
             // Confirm via `session.describe_block` whether the block still exists (e.g. non-terminal block).
             let desc_req = BlockRequest {
                 session_id: session_id.clone(),
                 block_id: block_id.clone(),
             };
-            if v21
+            match v21
                 .call_raw(
                     "session.describe_block",
                     Some(&serde_json::to_value(&desc_req).unwrap_or_default()),
                     kore_proto::object_model::CliCommand::Api,
                 )
                 .await
-                .is_ok()
             {
-                PollBlockState::Running
-            } else {
-                PollBlockState::Missing
+                Ok(_) => Ok(PollBlockState::Running),
+                Err(derr) => {
+                    if crate::exit::classify_error(&derr) == crate::exit::EXIT_NOT_FOUND {
+                        Ok(PollBlockState::Missing)
+                    } else {
+                        Err(derr)
+                    }
+                }
             }
         }
     }
@@ -816,6 +836,11 @@ impl RawModeGuard {
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        // Restore terminal modes (alt-screen, bracketed paste, app cursor keys, cursor visibility)
+        // in addition to termios so detached shells are never left in broken terminal state.
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[?1049l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h");
+        let _ = stdout.flush();
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
         }

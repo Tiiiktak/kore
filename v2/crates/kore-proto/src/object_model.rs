@@ -3618,6 +3618,12 @@ pub struct TargetResolveRequest {
     pub context: Option<TargetContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<TargetScope>,
+    /// When explicitly `Some(false)` (used by destructive / mutating CLI paths),
+    /// empty or whitespace-only target queries are rejected with `bad_request`
+    /// instead of silently falling back to the default session / active window /
+    /// focused block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_implicit_default: Option<bool>,
 }
 
 /// A session, window, block, or client that a query named.
@@ -5663,17 +5669,73 @@ pub fn cli_exit_code_for_rest(status: u16, body: &[u8]) -> i32 {
     }
 }
 
+/// Validate an explicit target argument that must be non-empty, non-whitespace,
+/// and free of ASCII/Unicode control characters (Universal Invariant I1).
+pub fn check_explicit_cli_target(query: &str) -> Result<(), String> {
+    if query.trim().is_empty() {
+        return Err("target cannot be empty".to_string());
+    }
+    check_cli_target(query)
+}
+
+/// Structured 2FA confirmation challenge returned by the daemon when a
+/// high-blast-radius destructive action (`session.destroy` on `default` or
+/// multi-block sessions, `session.close_window` with multiple blocks/agents,
+/// `block.close` on a running Agent pane) requires explicit confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationChallenge {
+    /// Single-use short-lived token to pass back via `X-Kore-Confirm: <token>`.
+    pub token: String,
+    /// Action name (e.g. `session.destroy`, `session.close_window`, `block.close`).
+    pub action: String,
+    /// Target entity ID (`session:...`, `window:...`, `block:...`).
+    pub target_id: String,
+    /// Human-readable label of the target.
+    pub target_label: String,
+    /// Number of live blocks affected.
+    pub block_count: usize,
+    /// Active AI agent providers/processes currently running in affected blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_agents: Vec<String>,
+    /// Affected block labels/IDs (capped for display).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_blocks: Vec<String>,
+    /// Human-readable impact summary.
+    pub summary: String,
+    /// Seconds until `token` expires.
+    pub expires_in_secs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[error("{code:?}: {message}")]
 pub struct RpcError {
     pub code: ErrorCode,
     pub message: String,
     pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ConfirmationChallenge>,
 }
 
 impl RpcError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), status: code.http_status() }
+        Self {
+            code,
+            message: message.into(),
+            status: code.http_status(),
+            confirmation: None,
+        }
+    }
+
+    pub fn confirmation_required(
+        message: impl Into<String>,
+        challenge: ConfirmationChallenge,
+    ) -> Self {
+        Self {
+            code: ErrorCode::Refused,
+            message: message.into(),
+            status: ErrorCode::Refused.http_status(),
+            confirmation: Some(challenge),
+        }
     }
 }
 
