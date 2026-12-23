@@ -102,21 +102,27 @@ export interface ViewportSnapshot {
   mode_bits: number
   seq: number
   scrollback_lines: number
+  scrollback_base_line?: number
+  scrollback_epoch?: number
   title: string
   cwd: string
   viewport_ansi: string
   scrollback_ansi: string
+  restore_ansi?: string
 }
 
 export interface ScrollbackChunk {
   start_line: number
   total_lines: number
+  base_line?: number
+  epoch?: number
   lines: string[]
 }
 
 export interface ScrollbackRequest {
   before_line: number | null
   count: number
+  epoch?: number
 }
 
 export interface TermResumeAck {
@@ -124,6 +130,8 @@ export interface TermResumeAck {
   cols?: number
   rows?: number
   seq?: number
+  delta_bytes?: number
+  boot_id?: string
 }
 
 export interface TermResizeFrame {

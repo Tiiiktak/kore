@@ -634,6 +634,8 @@ export function createKoreTerminal(
   // True lazy scrollback pagination state (`FTYPE_TERM_SCROLLBACK_REQ (0x07)` -> `0x06`)
   let lazySbGen = -1
   let lazySbNextBefore: number | null = null
+  let lazySbBaseLine = 0
+  let lazySbEpoch: number | undefined = undefined
   let lazySbFetchedLines = 0
   let lazySbCommittedPages = 0
   let lazySbPages: string[][] = []
@@ -1346,12 +1348,17 @@ export function createKoreTerminal(
       if (latestKey === geomAsked) return
       geomAsked = latestKey
       borrowed = true
-      const sentWs = kws.ownBlock(s.node_ip, s.name, 'take', {
-        cols: latestBox.cols,
-        rows: latestBox.rows,
-        pixel_w: Math.round(host.clientWidth),
-        pixel_h: Math.round(host.clientHeight),
-      })
+      const activeSubId = stream?.subId || kws.subNumFor(id)
+      const sentWs =
+        activeSubId > 0
+          ? kws.sendTermResize(activeSubId, {
+              cols: latestBox.cols,
+              rows: latestBox.rows,
+              pixel_w: Math.round(host.clientWidth),
+              pixel_h: Math.round(host.clientHeight),
+              lease: 'take',
+            })
+          : false
       trackTelemetry('term_resize', {
         session: s.name,
         via: sentWs ? 'ws' : 'http',
@@ -1402,7 +1409,15 @@ export function createKoreTerminal(
     geomAsked = ''
     if (borrowed) {
       borrowed = false
-      const sentWs = kws.ownBlock(s.node_ip, s.name, 'disown')
+      const activeSubId = stream?.subId || kws.subNumFor(id)
+      const sentWs =
+        activeSubId > 0
+          ? kws.sendTermResize(activeSubId, {
+              cols: Math.max(COLS_MIN, term.cols),
+              rows: Math.max(ROWS_MIN, term.rows),
+              lease: 'disown',
+            })
+          : false
       if (!sentWs) {
         void kBlockResize({
           node_ip: s.node_ip,
@@ -1533,6 +1548,9 @@ export function createKoreTerminal(
     vp += '\x1b[0m\x1b[2J\x1b[H'
     vp += snap.viewport_ansi || ''
     vp += '\x1b[0m'
+    if (snap.restore_ansi) {
+      vp += snap.restore_ansi
+    }
     vp += autoWrap ? '\x1b[?7h' : '\x1b[?7l'
     if (bracketed) vp += '\x1b[?2004h'
     if (appCursor) vp += '\x1b[?1h'
@@ -1564,7 +1582,7 @@ export function createKoreTerminal(
     }
     const count = Math.min(LAZY_SB_CHUNK_SIZE, remaining)
     lazySbInFlight = true
-    const sent = kws.requestScrollback(activeSubId, lazySbNextBefore, count)
+    const sent = kws.requestScrollback(activeSubId, lazySbNextBefore, count, lazySbEpoch)
     if (!sent) {
       cancelLazyScrollback()
     }
@@ -1646,13 +1664,27 @@ export function createKoreTerminal(
       lazySbPages = []
       return
     }
+    if (
+      typeof chunk.epoch === 'number' &&
+      chunk.epoch > 0 &&
+      typeof lazySbEpoch === 'number' &&
+      lazySbEpoch > 0 &&
+      chunk.epoch !== lazySbEpoch
+    ) {
+      // Daemon scrollback epoch rotated mid-pagination: discard stale pages cleanly
+      cancelLazyScrollback()
+      return
+    }
+    if (typeof chunk.base_line === 'number' && chunk.base_line >= 0) {
+      lazySbBaseLine = chunk.base_line
+    }
 
-    // Chunks walk backward toward line 0 -> unshift to maintain oldest-first ordering
+    // Chunks walk backward toward base_line -> unshift to maintain oldest-first ordering
     lazySbPages.unshift(chunk.lines)
     lazySbFetchedLines += chunk.lines.length
     lazySbNextBefore = chunk.start_line
 
-    const hasMore = chunk.start_line > 0 && lazySbFetchedLines < LAZY_SB_MAX_LINES
+    const hasMore = chunk.start_line > lazySbBaseLine && lazySbFetchedLines < LAZY_SB_MAX_LINES
 
     // Commit immediately on first page (recent 250 lines available in ~10ms) and on final page
     if (lazySbCommittedPages === 0 || !hasMore) {
@@ -1758,10 +1790,15 @@ export function createKoreTerminal(
       emitCursorMetric(true)
       notifyMobileState()
 
-      // True lazy scrollback pagination (250-line chunks walking back to line 0, capped at 2,000 lines)
+      // True lazy scrollback pagination (250-line chunks walking back to base_line, capped at 2,000 lines)
       if (!inAlt && snap.scrollback_lines > 0 && !snap.scrollback_ansi) {
         lazySbGen = myGen
-        lazySbNextBefore = null
+        lazySbBaseLine = typeof snap.scrollback_base_line === 'number' ? Math.max(0, snap.scrollback_base_line) : 0
+        lazySbEpoch = typeof snap.scrollback_epoch === 'number' && snap.scrollback_epoch > 0 ? snap.scrollback_epoch : undefined
+        lazySbNextBefore =
+          lazySbEpoch !== undefined
+            ? lazySbBaseLine + snap.scrollback_lines
+            : null
         lazySbFetchedLines = 0
         lazySbCommittedPages = 0
         lazySbPages = []
@@ -2134,7 +2171,13 @@ export function createKoreTerminal(
       case FTYPE_TERM_RESUME_ACK: {
         const info = decodeUtf8Json<TermResumeAck>(frame.payload)
         const ackSeq = Math.max(frame.seq, info?.seq || 0)
-        if (ackSeq > lastSeq) lastSeq = ackSeq
+        // Only advance lastSeq immediately when there is no trailing TERM_DATA delta frame
+        // (delta_bytes === 0). When delta_bytes > 0, the immediately following TERM_DATA
+        // frame carries head_seq and advances lastSeq upon delivery.
+        const deltaBytes = typeof info?.delta_bytes === 'number' ? info.delta_bytes : 0
+        if (deltaBytes === 0 && ackSeq > lastSeq) {
+          lastSeq = ackSeq
+        }
         pendingGapReset = false
         errRetries = 0
         noteFirstFrame('bytes', frame.payload.byteLength)
@@ -2222,11 +2265,30 @@ export function createKoreTerminal(
       pane: s.pane,
       wantScrollback: false,
       getSinceSeq: () => lastSeq,
+      onHelloReady: (restarted) => {
+        if (restarted) {
+          lastSeq = 0
+          got = 0
+          pendingGapReset = true
+          cancelLazyScrollback()
+        }
+        // Reset inflight input items so pending keystrokes are replayed with the same client_seq
+        for (const it of inputQueue) it.inflight = false
+      },
       onBinaryFrame: handleBinaryFrame,
       geom,
       term_input_ack: (ack) => {
         const cseq = Number(ack.client_seq)
         if (cseq > 0) {
+          if (ack.ok === false && ack.error === 'in_flight') {
+            // Backpressure / in-flight retry per PROTOCOL_V2 §2.1.1: preserve exact order & retry
+            const hit = inputQueue.find((it) => it.clientSeq === cseq)
+            if (hit) hit.inflight = false
+            setTimeout(() => {
+              if (!disposed) pumpInput()
+            }, 40)
+            return
+          }
           inputQueue = inputQueue.filter((it) => it.clientSeq !== cseq)
           emitQueued()
           if (ack.ok === false && ack.error) {

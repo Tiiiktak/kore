@@ -27,6 +27,7 @@ import {
 import { Hint } from '@/components/Hint'
 import { ShortcutsDialog } from '@/components/ShortcutsDialog'
 import { SettingsDialog } from '@/components/SettingsMenu'
+import { TokenGateOverlay } from '@/components/TokenGateOverlay'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useVisualViewport } from '@/hooks/useVisualViewport'
 import { activityStore, useActivityRosterObserver, type BusyCloseItem } from '@/lib/activity'
@@ -1978,6 +1979,7 @@ export default function App() {
   return (
     <RosterProvider>
       <Shell />
+      <TokenGateOverlay />
     </RosterProvider>
   )
 }

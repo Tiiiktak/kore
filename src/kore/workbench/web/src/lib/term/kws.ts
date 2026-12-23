@@ -8,7 +8,7 @@
 //   `ui_prompt`, `open_url`, `term_input_ack`, `geom`, `err`, `focus`, `sub`, `unsub`,
 //   `term_pause`, `term_resume`, `own_block`, `resize`, `roster_sub`, `ping`/`pong`)
 // - Passive any-frame liveness + visibility-safe heartbeat + mobile wake recovery
-import { safeHttpUrl, TOKEN } from '@/lib/api'
+import { getToken, safeHttpUrl } from '@/lib/api'
 import { BASE } from '@/lib/base'
 import type { WsClientActionFrame, WsClientActionReplyFrame } from '@/lib/contracts.generated'
 import {
@@ -48,6 +48,7 @@ export interface KwsHandlers {
   end?: (m: any) => void
   term_input_ack?: (m: any) => void
   onBinaryFrame?: (frame: DecodedBinaryFrame) => void
+  onHelloReady?: (restarted: boolean) => void
   getSinceSeq?: () => number
   wantScrollback?: boolean
   _down?: (reason?: string) => void
@@ -104,7 +105,7 @@ export interface KwsV2Api {
     opts?: { window?: number; pane?: number; clientSeq?: number },
   ): number
   focusTerm(id: string): boolean
-  requestScrollback(subId: number, beforeLine: number | null, count?: number): boolean
+  requestScrollback(subId: number, beforeLine: number | null, count?: number, epoch?: number): boolean
   sendTermResize(subId: number, payload: TermResizeFrame): boolean
   resizeTerm(id: string, cols: number, rows: number): boolean
   ownBlock(
@@ -123,6 +124,8 @@ export interface KwsV2Api {
 const CONTROL_FRAMES = new Set([
   'hello',
   'welcome',
+  'event',
+  'response',
   'roster',
   'roster_snapshot',
   'roster_update',
@@ -142,9 +145,18 @@ const CONTROL_FRAMES = new Set([
   'client_action',
 ])
 
+function generateInstanceId(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+      : Math.random().toString(36).slice(2, 16)
+  return `web_${rand}`
+}
+
 function makeKws() {
   let ws: WebSocket | null = null
   let connected = false
+  let helloReady = false
   let transportState: WsTransportState = 'idle'
   let everOpened = false
   let consecutiveFailures = 0
@@ -163,12 +175,16 @@ function makeKws() {
 
   let negotiatedProto = PROTOCOL_VERSION
   let currentClientId = ''
+  const instanceId = generateInstanceId()
+  let reconnectToken = ''
+  let lastBootId = ''
+  let lastEventSeq = 0
+  let nextReqNum = 1
   let nextSubId = 1
   let nextClientSeq = 1
   let browserListenersWired = false
   let clientMetaProvider: (() => ClientCapabilitiesMeta) | null = null
   let clientActionHandler: ClientActionHandler | null = null
-  let lastSentCapsJson = ''
   let capsDebounceTimer: ReturnType<typeof setTimeout> | null = null
   let lastFocusedSubId: string | null = null
   const pendingActionReplies: Array<{ frame: WsClientActionReplyFrame; expiresAt: number }> = []
@@ -208,34 +224,10 @@ function makeKws() {
     }
   }
 
-  function buildClientMetaPayload(): Record<string, unknown> {
-    let meta: ClientCapabilitiesMeta = {}
-    if (clientMetaProvider) {
-      try {
-        meta = clientMetaProvider() || {}
-      } catch {
-        meta = {}
-      }
-    }
-    const actions = Array.isArray(meta.client_actions) ? meta.client_actions : []
-    return {
-      kind: meta.kind || 'browser',
-      ...(meta.label ? { label: meta.label } : {}),
-      client_actions: actions,
-      actions,
-      ...(meta.active_workspace_id ? { active_workspace_id: meta.active_workspace_id } : {}),
-      ...(meta.focused_group_id ? { focused_group_id: meta.focused_group_id } : {}),
-    }
-  }
-
   function sendClientCapsIfChanged(): boolean {
-    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return false
-    const payload = buildClientMetaPayload()
-    const serialized = JSON.stringify(payload)
-    if (serialized === lastSentCapsJson) return true
-    const ok = rawsend({ t: 'client_caps', ...payload })
-    if (ok) lastSentCapsJson = serialized
-    return ok
+    // Removed in v2.1 control protocol (capabilities are advertised in ControlHello).
+    void clientMetaProvider
+    return false
   }
 
   function scheduleClientCaps(): boolean {
@@ -363,10 +355,11 @@ function makeKws() {
     }
   }
 
-  // Native Unified WS v2 endpoint: `/ws?token=...` (no legacy `?proto=3` hack!)
+  // Native Unified WS v2.1 endpoint: `/ws?token=...`
   const wsUrl = () => {
     const params = new URLSearchParams()
-    if (TOKEN) params.set('token', TOKEN)
+    const tok = getToken()
+    if (tok) params.set('token', tok)
     const qs = params.toString()
     return (
       (location.protocol === 'https:' ? 'wss:' : 'ws:') +
@@ -654,9 +647,9 @@ function makeKws() {
       wasOpen && openedAt > 0 ? now - openedAt : connectStartedAt > 0 ? now - connectStartedAt : 0
     ws = null
     connected = false
+    helloReady = false
     notifiedControlSubs.clear()
     clearCapsDebounce()
-    lastSentCapsJson = ''
     clearConnectTimeout()
     clearHeartbeat()
     if (!wasOpen) consecutiveFailures += 1
@@ -724,8 +717,8 @@ function makeKws() {
       clearConnectTimeout()
       clearCapsDebounce()
       notifiedControlSubs.clear()
-      lastSentCapsJson = ''
       connected = true
+      helloReady = false
       openedAt = Date.now()
       everOpened = true
       consecutiveFailures = 0
@@ -735,26 +728,26 @@ function makeKws() {
       trackTelemetry('ws_open', {
         handshake_ms: connectStartedAt > 0 ? openedAt - connectStartedAt : 0,
       })
-      startHeartbeat()
 
-      flushPendingActionReplies()
-      sendClientCapsIfChanged()
-
-      for (const [id, h] of subs) {
-        sendSubFrame(id, h)
-        if (pausedSubs.has(id)) {
-          rawsend({ t: 'term_pause', id })
-        }
-        h._up?.()
+      // Mandatory v2.1 ControlHello MUST be the very first frame (strict deny_unknown_fields).
+      const helloFrame: Record<string, unknown> = {
+        t: 'hello',
+        api_revision: 1,
+        api_min_revision: 1,
+        client: {
+          kind: 'app',
+          platform: 'web',
+          name: 'kore-web',
+          version: '0.8.2',
+          label: 'Kore Web',
+          instance_id: instanceId,
+        },
       }
-      if (lastFocusedSubId && subs.has(lastFocusedSubId)) {
-        rawsend({ t: 'focus', id: lastFocusedSubId })
+      if (reconnectToken) {
+        helloFrame.reconnect_token = reconnectToken
+        if (lastEventSeq > 0) helloFrame.last_seq = lastEventSeq
       }
-
-      if (controlSubs.size > 0) {
-        rawsend({ t: 'roster_sub' })
-        for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
-      }
+      rawsend(helloFrame)
     }
 
     sock.onmessage = (ev) => {
@@ -799,11 +792,62 @@ function makeKws() {
       if (m.t === 'hello' || m.t === 'welcome') {
         if (typeof m.proto === 'number') negotiatedProto = m.proto
         else if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
-        if (typeof m.client_id === 'string' && m.client_id) {
-          currentClientId = m.client_id
+        const cid =
+          (typeof m.client?.id === 'string' && m.client.id) ||
+          (typeof m.client_id === 'string' && m.client_id) ||
+          ''
+        if (cid) {
+          currentClientId = cid
           setTelemetryClientId(currentClientId)
         }
-        flushPendingActionReplies()
+        if (typeof m.client?.reconnect_token === 'string' && m.client.reconnect_token) {
+          reconnectToken = m.client.reconnect_token
+        }
+        const incomingBootId = typeof m.boot_id === 'string' ? m.boot_id : ''
+        const restarted = Boolean(lastBootId && incomingBootId && incomingBootId !== lastBootId)
+        if (incomingBootId) lastBootId = incomingBootId
+        if (restarted) {
+          lastEventSeq = 0
+        } else if (typeof m.client?.next_seq === 'number' && m.client.next_seq > 1) {
+          lastEventSeq = Math.max(lastEventSeq, m.client.next_seq - 1)
+        }
+
+        if (!helloReady) {
+          helloReady = true
+          startHeartbeat()
+          flushPendingActionReplies()
+
+          // Flush terminal subscriptions only AFTER ControlWelcome completes
+          for (const [id, h] of subs) {
+            try {
+              h.onHelloReady?.(restarted)
+            } catch {
+              /* ignore */
+            }
+            sendSubFrame(id, h)
+            if (pausedSubs.has(id)) {
+              rawsend({ t: 'term_pause', id })
+            }
+            h._up?.()
+          }
+          if (lastFocusedSubId && subs.has(lastFocusedSubId)) {
+            rawsend({ t: 'focus', id: lastFocusedSubId })
+          }
+
+          if (controlSubs.size > 0) {
+            rawsend({
+              t: 'request',
+              id: `boot_${nextReqNum++}`,
+              method: 'session.bootstrap',
+              payload: { event_scope: 'all' },
+            })
+            for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
+          }
+        }
+      }
+
+      if (m.t === 'event' && typeof m.seq === 'number' && m.seq > lastEventSeq) {
+        lastEventSeq = m.seq
       }
 
       if (m.t === 'client_action') {
@@ -899,7 +943,6 @@ function makeKws() {
     clearCapsDebounce()
     clearHeartbeat()
     notifiedControlSubs.clear()
-    lastSentCapsJson = ''
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
@@ -908,6 +951,7 @@ function makeKws() {
       const sock = ws
       ws = null
       connected = false
+      helloReady = false
       try {
         sock.close(1000, 'idle')
       } catch {
@@ -929,7 +973,7 @@ function makeKws() {
   }
 
   function sendBinary(ftype: number, subId: number, seq: number, payload: Uint8Array): boolean {
-    if (ws && connected && ws.readyState === WebSocket.OPEN) {
+    if (ws && connected && helloReady && ws.readyState === WebSocket.OPEN) {
       try {
         const frame = packFrame(ftype, subId, seq, payload)
         ws.send(frame)
@@ -952,7 +996,7 @@ function makeKws() {
     subControl(id: string, handlers: KwsControlHandlers): void
     unsubControl(id: string): void
   } = {
-    connected: () => connected,
+    connected: () => connected && helloReady,
     transportState: () => transportState,
     onTransportChange(fn: WsTransportListener): () => void {
       transportListeners.add(fn)
@@ -996,7 +1040,7 @@ function makeKws() {
       opts?: { window?: number; pane?: number; clientSeq?: number },
     ): number {
       const clientSeq = opts?.clientSeq && opts.clientSeq > 0 ? opts.clientSeq : nextClientSeq++
-      if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return 0
+      if (!ws || !connected || !helloReady || ws.readyState !== WebSocket.OPEN) return 0
 
       const subId = idToSubNum.get(id) ?? 0
       if (subId > 0) {
@@ -1016,62 +1060,54 @@ function makeKws() {
     focusTerm(id: string): boolean {
       if (!subs.has(id)) return false
       lastFocusedSubId = id
-      return rawsend({ t: 'focus', id })
+      return helloReady ? rawsend({ t: 'focus', id }) : false
     },
 
-    requestScrollback(subId: number, beforeLine: number | null, count = 250): boolean {
-      if (subId <= 0) return false
+    requestScrollback(subId: number, beforeLine: number | null, count = 250, epoch?: number): boolean {
+      if (subId <= 0 || !helloReady) return false
       const clamped = Math.max(1, Math.min(2000, Math.floor(count)))
       return sendBinary(
         FTYPE_TERM_SCROLLBACK_REQ,
         subId,
         0,
-        encodeJsonPayload({ before_line: beforeLine, count: clamped }),
+        encodeJsonPayload({
+          before_line: beforeLine,
+          count: clamped,
+          ...(typeof epoch === 'number' && epoch > 0 ? { epoch } : {}),
+        }),
       )
     },
 
     sendTermResize(subId: number, payload: TermResizeFrame): boolean {
-      if (subId <= 0) return false
+      if (subId <= 0 || !helloReady) return false
       return sendBinary(FTYPE_TERM_RESIZE, subId, 0, encodeJsonPayload(payload))
     },
 
     resizeTerm(id: string, cols: number, rows: number): boolean {
-      if (!subs.has(id)) return false
+      if (!subs.has(id) || !helloReady) return false
       return rawsend({ t: 'resize', id, cols, rows })
     },
 
     ownBlock(
-      nodeIp: string,
-      name: string,
-      action: 'take' | 'request' | 'disown',
-      dims?: { cols: number; rows: number; pixel_w?: number; pixel_h?: number },
+      _nodeIp: string,
+      _name: string,
+      _action: 'take' | 'request' | 'disown',
+      _dims?: { cols: number; rows: number; pixel_w?: number; pixel_h?: number },
     ): boolean {
-      return rawsend({
-        t: 'own_block',
-        node_ip: nodeIp,
-        name,
-        action,
-        ...(dims
-          ? {
-              cols: dims.cols,
-              rows: dims.rows,
-              ...(dims.pixel_w ? { pixel_w: dims.pixel_w } : {}),
-              ...(dims.pixel_h ? { pixel_h: dims.pixel_h } : {}),
-            }
-          : {}),
-      })
+      // Removed text frame in v2.1; callers use binary `sendTermResize` or HTTP `/api/v2/blocks/resize`.
+      return false
     },
 
     pauseTerm(id: string): boolean {
       if (!subs.has(id)) return false
       pausedSubs.add(id)
-      return rawsend({ t: 'term_pause', id })
+      return helloReady ? rawsend({ t: 'term_pause', id }) : false
     },
 
     resumeTerm(id: string, sinceSeq?: number): boolean {
       pausedSubs.delete(id)
       const h = subs.get(id)
-      if (!h) return false
+      if (!h || !helloReady) return false
       const seq =
         typeof sinceSeq === 'number'
           ? Math.max(0, Math.floor(sinceSeq))
@@ -1107,9 +1143,9 @@ function makeKws() {
         const old = ws
         ws = null
         connected = false
+        helloReady = false
         notifiedControlSubs.clear()
         clearCapsDebounce()
-        lastSentCapsJson = ''
         clearConnectTimeout()
         clearHeartbeat()
         try {
@@ -1129,7 +1165,7 @@ function makeKws() {
       subs.set(id, handlers)
       const subId = allocSubNum(id)
       connect()
-      if (connected) {
+      if (connected && helloReady) {
         sendSubFrame(id, handlers)
       }
       return subId
@@ -1138,7 +1174,7 @@ function makeKws() {
     unsub(id: string) {
       pausedSubs.delete(id)
       if (lastFocusedSubId === id) lastFocusedSubId = null
-      if (subs.delete(id)) {
+      if (subs.delete(id) && helloReady) {
         rawsend({ t: 'unsub', id })
       }
       releaseSubNum(id)
@@ -1150,19 +1186,22 @@ function makeKws() {
       notifiedControlSubs.delete(id)
       controlSubs.set(id, handlers)
       connect()
-      if (connected && wasEmpty) {
-        rawsend({ t: 'roster_sub' })
+      if (connected && helloReady && wasEmpty) {
+        rawsend({
+          t: 'request',
+          id: `boot_${nextReqNum++}`,
+          method: 'session.bootstrap',
+          payload: { event_scope: 'all' },
+        })
         notifyControlSubUp(id, handlers)
-      } else if (connected) {
+      } else if (connected && helloReady) {
         notifyControlSubUp(id, handlers)
       }
     },
 
     unsubControl(id: string) {
       notifiedControlSubs.delete(id)
-      if (controlSubs.delete(id) && controlSubs.size === 0) {
-        rawsend({ t: 'roster_unsub' })
-      }
+      controlSubs.delete(id)
       closeIfIdle()
     },
   }

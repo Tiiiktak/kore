@@ -4,7 +4,6 @@
 // Bearer-authenticated `fetch(..., { keepalive: true })` so flushes work even when
 // WebSockets are blocked or the page is transitioning to background/unload.
 import { TOKEN } from '@/lib/api'
-import { withBase } from '@/lib/base'
 import {
   getMobileDisplayModeSnapshot,
   isCoarseTouchDevice,
@@ -21,16 +20,12 @@ const TAB_ID_KEY = 'kore.telemetry.tabId'
 const FLUSH_INTERVAL_MS = 5_000
 const FLUSH_BATCH_SIZE = 12
 const MAX_QUEUE_SIZE = 100
-const MIN_FLUSH_GAP_MS = 1_500
 
 let tabId = ''
-let clientIdRef = ''
 let initialized = false
 let envSnapshot: Record<string, unknown> | null = null
 let queue: TelemetryEvent[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
-let lastFlushAt = 0
-let inflight = false
 
 function getOrCreateTabId(): string {
   if (tabId) return tabId
@@ -125,9 +120,7 @@ export function collectClientEnv(): Record<string, unknown> {
   }
 }
 
-export function setTelemetryClientId(cid: string): void {
-  if (cid) clientIdRef = cid
-}
+export function setTelemetryClientId(_cid: string): void {}
 
 export function trackTelemetry(type: string, data?: Record<string, unknown>): void {
   if (typeof window === 'undefined' || !TOKEN) return
@@ -151,57 +144,10 @@ export function trackTelemetry(type: string, data?: Record<string, unknown>): vo
   }
 }
 
-export async function flushTelemetry(urgent = false): Promise<void> {
-  if (typeof window === 'undefined' || !TOKEN || queue.length === 0) return
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return
-  const now = Date.now()
-  if (!urgent && (inflight || now - lastFlushAt < MIN_FLUSH_GAP_MS)) {
-    if (!flushTimer) {
-      flushTimer = setTimeout(() => {
-        flushTimer = null
-        void flushTelemetry(false)
-      }, FLUSH_INTERVAL_MS)
-    }
-    return
-  }
-  if (flushTimer) {
-    clearTimeout(flushTimer)
-    flushTimer = null
-  }
-  const batch = queue.splice(0, 40)
-  lastFlushAt = now
-  const payload: Record<string, unknown> = {
-    tab_id: getOrCreateTabId(),
-    ...(clientIdRef ? { client_id: clientIdRef } : {}),
-    events: batch,
-  }
-  if (batch.some((e) => e.type === 'client_boot') && envSnapshot) {
-    payload.env = envSnapshot
-  }
-  const body = JSON.stringify(payload)
-  const url = withBase('/api/v2/telemetry')
-  inflight = true
-  try {
-    await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${TOKEN}`,
-        'Content-Type': 'application/json',
-      },
-      body,
-      keepalive: true,
-    })
-  } catch {
-    // Non-fatal: never disturb user session or requeue infinitely on offline errors
-  } finally {
-    inflight = false
-    if (queue.length > 0 && !flushTimer) {
-      flushTimer = setTimeout(() => {
-        flushTimer = null
-        void flushTelemetry(false)
-      }, FLUSH_INTERVAL_MS)
-    }
-  }
+export async function flushTelemetry(_urgent = false): Promise<void> {
+  // Rust kore-daemon v0.8.2 does not expose /api/v2/telemetry; keep client telemetry local/no-op
+  // so browser devtools remain free of 404 console noise.
+  queue.length = 0
 }
 
 export function initClientTelemetry(): void {

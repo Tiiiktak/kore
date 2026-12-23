@@ -4,7 +4,55 @@
 import { withBase } from '@/lib/base'
 import type { AgentProfile } from '@/lib/agents'
 
-export const TOKEN = new URLSearchParams(location.search).get('token') || ''
+const TOKEN_STORAGE_KEY = 'kore.v082.token'
+
+function readInitialToken(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    const urlTok = new URLSearchParams(window.location.search).get('token')?.trim() || ''
+    if (urlTok) {
+      try {
+        window.localStorage.setItem(TOKEN_STORAGE_KEY, urlTok)
+      } catch {
+        /* ignore storage restrictions */
+      }
+      return urlTok
+    }
+    return (window.localStorage.getItem(TOKEN_STORAGE_KEY) || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+export let TOKEN = readInitialToken()
+
+export function getToken(): string {
+  return TOKEN
+}
+
+export function setToken(next: string): void {
+  const cleaned = next.trim()
+  TOKEN = cleaned
+  if (typeof window !== 'undefined') {
+    try {
+      if (cleaned) window.localStorage.setItem(TOKEN_STORAGE_KEY, cleaned)
+      else window.localStorage.removeItem(TOKEN_STORAGE_KEY)
+    } catch {
+      /* ignore */
+    }
+    window.dispatchEvent(new CustomEvent('kore:auth-updated', { detail: { hasToken: Boolean(cleaned) } }))
+  }
+}
+
+export function clearToken(): void {
+  setToken('')
+}
+
+function notifyAuthRequired(status: number): void {
+  if (status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('kore:auth-required'))
+  }
+}
 
 const kfetch = (path: string, init?: RequestInit) => fetch(withBase(path), init)
 
@@ -13,6 +61,7 @@ const authHeaders = (): Record<string, string> =>
 
 export async function apiGet<T = unknown>(path: string): Promise<T> {
   const r = await kfetch(path, { cache: 'no-store', headers: authHeaders() })
+  if (r.status === 401) notifyAuthRequired(401)
   const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
   if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
   return d as T
@@ -24,6 +73,7 @@ async function v2Post<T = unknown>(path: string, body: unknown = {}): Promise<T>
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
   })
+  if (r.status === 401) notifyAuthRequired(401)
   const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
   if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
   return d as T
@@ -435,8 +485,10 @@ export const kRemotePair = (ttl_s = 300) =>
   v2Post<RemotePairResp>('/api/v2/remote/pair', { ttl_s })
 
 // Token appended for transports that cannot set a header (WebSocket / download / img).
-export const withToken = (path: string): string =>
-  TOKEN ? path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : path
+export const withToken = (path: string): string => {
+  const tok = getToken()
+  return tok ? path + (path.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(tok) : path
+}
 
 // ---- Labels & Session Title: POST /api/v2/labels ---------------------------------------
 
@@ -616,23 +668,19 @@ export interface LayoutSyncPayload {
   pausedHosts?: string[]
 }
 
-export const kLayoutGet = (profile = 'default') =>
-  apiGet<{ ok: boolean; revision: number; payload: LayoutSyncPayload | null }>(
-    `/api/v2/layout?profile=${encodeURIComponent(profile)}`,
-  )
+export const kLayoutGet = (_profile = 'default') =>
+  Promise.resolve<{ ok: boolean; revision: number; payload: LayoutSyncPayload | null }>({
+    ok: true,
+    revision: 0,
+    payload: null,
+  })
 
 export const kLayoutSave = (
-  payload: LayoutSyncPayload,
+  _payload: LayoutSyncPayload,
   revision: number,
-  profile = 'default',
-  clientId?: string,
-) =>
-  v2Post<{ ok: boolean; revision: number }>('/api/v2/layout', {
-    profile,
-    revision,
-    payload,
-    ...(clientId ? { client_id: clientId } : {}),
-  })
+  _profile = 'default',
+  _clientId?: string,
+) => Promise.resolve<{ ok: boolean; revision: number }>({ ok: true, revision })
 
 export const kPortsList = async (nodeIp?: string) => {
   const res = await apiGet<{
@@ -697,21 +745,16 @@ export const kTunnelClose = (tunnelId: string) =>
   })
 
 export const kUndoCloseList = () =>
-  apiGet<{ ok: boolean; entries?: UndoableEntry[]; items?: UndoableEntry[] }>('/api/v2/undo-close')
-
-export const kUndoCloseSoftClose = (nodeIp: string, name: string, undoableForSecs = 60) =>
-  v2Post<{ ok: boolean; entry?: UndoableEntry; error?: string }>('/api/v2/undo-close', {
-    action: 'close',
-    node_ip: nodeIp,
-    name: fullName(name),
-    undoable_for_secs: undoableForSecs,
+  Promise.resolve<{ ok: boolean; entries?: UndoableEntry[]; items?: UndoableEntry[] }>({
+    ok: true,
+    entries: [],
   })
 
-export const kUndoCloseRestore = (undoId: string) =>
-  v2Post<{ ok: boolean; session?: Record<string, unknown>; error?: string }>('/api/v2/undo-close', {
-    action: 'restore',
-    undo_id: undoId,
-  })
+export const kUndoCloseSoftClose = (_nodeIp: string, _name: string, _undoableForSecs = 60) =>
+  Promise.resolve<{ ok: boolean; entry?: UndoableEntry; error?: string }>({ ok: true })
+
+export const kUndoCloseRestore = (_undoId: string) =>
+  Promise.resolve<{ ok: boolean; session?: Record<string, unknown>; error?: string }>({ ok: false, error: 'not_supported' })
 
 export const kActivityList = () =>
   apiGet<{ ok: boolean; records?: ActivityRecord[] }>('/api/v2/activity')

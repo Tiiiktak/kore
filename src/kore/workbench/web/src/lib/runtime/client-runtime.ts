@@ -15,7 +15,6 @@ import { useSyncExternalStore } from 'react'
 import {
   apiGet,
   kActivityList,
-  kLayoutGet,
   kTunnelsList,
   kUndoCloseList,
   safeHttpUrl,
@@ -463,24 +462,11 @@ function dispatchLayoutSyncEvent(
 }
 
 async function seedRexV3StateHttp(): Promise<void> {
-  // Gracefully hydrate v3 endpoints (silently ignored on v2 servers)
+  // Hydrate endpoints supported by Rust kore-daemon v0.8.2 without noisy 404s.
   void kActivityList()
     .then((res) => {
       if (res.ok && Array.isArray(res.records)) {
         activityStore.ingestBulk(res.records, false)
-      }
-    })
-    .catch(() => {})
-
-  void kUndoCloseList()
-    .then((res) => {
-      const list = Array.isArray(res.entries)
-        ? res.entries
-        : Array.isArray(res.items)
-          ? res.items
-          : null
-      if (res.ok && list) {
-        updateState({ undoableEntries: list })
       }
     })
     .catch(() => {})
@@ -492,14 +478,15 @@ async function seedRexV3StateHttp(): Promise<void> {
       }
     })
     .catch(() => {})
+}
 
-  void kLayoutGet('default')
-    .then((res) => {
-      if (res.ok && res.payload) {
-        dispatchLayoutSyncEvent(res.payload, res.revision || 1)
-      }
-    })
-    .catch(() => {})
+let eventRosterRefreshTimer: ReturnType<typeof setTimeout> | null = null
+function scheduleEventRosterRefresh(): void {
+  if (eventRosterRefreshTimer) return
+  eventRosterRefreshTimer = setTimeout(() => {
+    eventRosterRefreshTimer = null
+    void fetchRosterHttp(false)
+  }, 120)
 }
 
 function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknown>) {
@@ -533,6 +520,26 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
         transport: 'ws',
         protocolVersion: pv,
       })
+      scheduleEventRosterRefresh()
+      return
+    }
+
+    case 'event': {
+      if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
+      const evName = typeof f.event === 'string' ? f.event : ''
+      if (
+        evName === 'session_created' ||
+        evName === 'session_destroyed' ||
+        evName === 'session_renamed' ||
+        evName === 'block_created' ||
+        evName === 'block_closed' ||
+        evName === 'block_exited' ||
+        evName === 'block_event' ||
+        evName === 'hosts_changed' ||
+        evName === 'layout_changed'
+      ) {
+        scheduleEventRosterRefresh()
+      }
       return
     }
 
@@ -812,15 +819,15 @@ function stopFallbackPoll() {
 function ensureStarted(pollMs = 6_000) {
   if (started) return
   started = true
-  // Seed immediately via fast HTTP read + subscribe to WS push stream
+  // Seed immediately via fast HTTP read + subscribe to v2.1 WS event stream
   void fetchRosterHttp(false)
-  void fetchCapabilitiesHttp()
   void seedRexV3StateHttp()
   kws.subControl('client-runtime', {
     getAfterSeq: () => state.brokerSeq,
     onFrame: (m) => handleControlFrame(m as ControlServerFrame | Record<string, unknown>),
     _up: () => {
       updateState({ connected: true, transport: 'ws' })
+      scheduleEventRosterRefresh()
     },
     _down: () => {
       updateState({ connected: false, transport: 'polling' })
