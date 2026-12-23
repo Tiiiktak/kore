@@ -77,9 +77,12 @@ impl ShimMetaBin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShimStoredMeta {
+    #[serde(alias = "block_id")]
     pub id: String,
     pub name: String,
+    #[serde(alias = "entity_id", default)]
     pub session_id: String,
+    #[serde(default)]
     pub cwd: String,
     #[serde(default)]
     pub command: Vec<String>,
@@ -426,4 +429,22 @@ pub fn encode_resize(size: PaneSize) -> [u8; 8] {
     pl[4..6].copy_from_slice(&size.pixel_w.to_le_bytes());
     pl[6..8].copy_from_slice(&size.pixel_h.to_le_bytes());
     pl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShimStoredMeta;
+
+    #[test]
+    fn parses_v081_shim_meta_json_via_serde_aliases() {
+        let raw = r#"{"name":"kore-t-f4ae887e","entity_id":"session:a309d3ea150a45c2a3a4","block_id":"block:a1082a8ea1be455893f1","block_type":"terminal","provider":"agy","cwd":"/tmp","role":"","default_view":"terminal","cols":120,"rows":36,"pixel_w":960,"pixel_h":576,"ephemeral":false}"#;
+        let meta: ShimStoredMeta = serde_json::from_str(raw).expect("v0.8.1 meta-json must parse");
+        assert_eq!(meta.id, "block:a1082a8ea1be455893f1");
+        assert_eq!(meta.session_id, "session:a309d3ea150a45c2a3a4");
+        assert_eq!(meta.name, "kore-t-f4ae887e");
+        assert_eq!(meta.provider, "agy");
+        assert_eq!(meta.cwd, "/tmp");
+        assert!(!meta.ephemeral);
+        assert!(meta.home_node_id.is_none());
+    }
 }
