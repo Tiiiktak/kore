@@ -539,13 +539,9 @@ async fn api_pair_create(
             Json(json!({ "ok": false, "error": "master token or local UDS required to create pairing session" })),
         );
     }
-    let req_node = headers
-        .get("x-kore-node")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(q.node_ip.as_deref());
-    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), req_node) {
+    let req_node = crate::api::decode_node_header(&headers)
+        .or_else(|| q.node_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    match resolve_remote_peer_owner(&st, &headers, is_uds, q.token.as_deref(), req_node.as_deref()) {
         Ok(Some(peer)) => {
             let fwd_body: Value = if body.is_empty() {
                 json!({})

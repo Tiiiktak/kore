@@ -134,6 +134,41 @@ pub fn parse_bool_q(raw: Option<&str>) -> bool {
     )
 }
 
+/// Decode `X-Kore-Node` header supporting both RFC 3986 percent-encoded UTF-8
+/// (required by HTTP/1.1 & hyper for non-ASCII CJK node labels) and raw UTF-8 bytes.
+pub fn decode_node_header(headers: &HeaderMap) -> Option<String> {
+    let val = headers.get("x-kore-node")?;
+    let raw = std::str::from_utf8(val.as_bytes()).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = if raw.contains('%') {
+        pct_decode_utf8(raw).unwrap_or_else(|| raw.to_string())
+    } else {
+        raw.to_string()
+    };
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn pct_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub fn pct_q(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

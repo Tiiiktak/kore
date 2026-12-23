@@ -302,7 +302,9 @@ impl KoreClient {
             rb = rb.bearer_auth(&self.token);
         }
         if let Some(n) = node_hdr.filter(|s| !s.is_empty()) {
-            rb = rb.header("X-Kore-Node", n);
+            // Percent-encode `X-Kore-Node` so non-ASCII UTF-8 node labels (e.g. CJK)
+            // remain valid pure-ASCII HTTP header values across reqwest/hyper/proxies.
+            rb = rb.header("X-Kore-Node", pct_encode(n));
         }
         if let Some(tok) = confirm_token.filter(|s| !s.is_empty()) {
             rb = rb.header("X-Kore-Confirm", tok);
@@ -619,7 +621,7 @@ async fn uds_http_request(
         req.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
     if let Some(n) = node_hdr.filter(|s| !s.is_empty()) {
-        req.push_str(&format!("X-Kore-Node: {n}\r\n"));
+        req.push_str(&format!("X-Kore-Node: {}\r\n", pct_encode(n)));
     }
     if let Some(c) = confirm_token.filter(|s| !s.is_empty()) {
         req.push_str(&format!("X-Kore-Confirm: {c}\r\n"));

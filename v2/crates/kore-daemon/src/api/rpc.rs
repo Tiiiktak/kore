@@ -329,14 +329,10 @@ async fn api_rpc_call(
         .filter(|s| !s.is_empty())
         .map(String::from);
     // Universal Invariant I4: transparent Hub -> Peer RPC proxy via `X-Kore-Node`
-    // header or `?node_ip=` query parameter (using Hub's stored peer token).
-    let node_hdr = headers
-        .get("x-kore-node")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| q.node_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-    if let Some(node_q) = node_hdr {
+    // header (percent-encoded UTF-8 or raw UTF-8) or `?node_ip=` query parameter.
+    let node_hdr: Option<String> = crate::api::decode_node_header(&headers)
+        .or_else(|| q.node_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    if let Some(ref node_q) = node_hdr {
         // Security (Confused-Deputy Prevention): Hub->Peer proxying authenticates to the
         // peer using Hub's Owner `peer.token`, so ONLY Owner callers may proxy RPCs across
         // cluster nodes (Share links and PairedClients are strictly denied).
