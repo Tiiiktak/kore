@@ -526,17 +526,34 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
 
     case 'event': {
       if (seqNum) updateState({ brokerSeq: Math.max(state.brokerSeq, seqNum) })
-      const evName = typeof f.event === 'string' ? f.event : ''
+      const outer =
+        f.payload && typeof f.payload === 'object' ? (f.payload as Record<string, unknown>) : null
+      const outerType =
+        typeof outer?.type === 'string'
+          ? outer.type
+          : typeof f.event === 'string'
+            ? f.event
+            : ''
+      const inner =
+        outer?.payload && typeof outer.payload === 'object'
+          ? (outer.payload as Record<string, unknown>)
+          : null
+      const innerEv =
+        inner?.event && typeof inner.event === 'object'
+          ? (inner.event as Record<string, unknown>)
+          : null
+      const innerType = typeof innerEv?.type === 'string' ? innerEv.type : ''
       if (
-        evName === 'session_created' ||
-        evName === 'session_destroyed' ||
-        evName === 'session_renamed' ||
-        evName === 'block_created' ||
-        evName === 'block_closed' ||
-        evName === 'block_exited' ||
-        evName === 'block_event' ||
-        evName === 'hosts_changed' ||
-        evName === 'layout_changed'
+        outerType === 'session_created' ||
+        outerType === 'session_destroyed' ||
+        outerType === 'session_moved' ||
+        outerType === 'hosts_changed' ||
+        outerType === 'block_created' ||
+        outerType === 'block_closed' ||
+        outerType === 'block_exited' ||
+        (outerType === 'session_event' &&
+          innerType !== 'client_connected' &&
+          innerType !== 'client_disconnected')
       ) {
         scheduleEventRosterRefresh()
       }

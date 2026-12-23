@@ -25,6 +25,11 @@ function readInitialToken(): string {
 }
 
 export let TOKEN = readInitialToken()
+let authRequired = false
+
+export function isAuthRequired(): boolean {
+  return authRequired
+}
 
 export function getToken(): string {
   return TOKEN
@@ -33,6 +38,7 @@ export function getToken(): string {
 export function setToken(next: string): void {
   const cleaned = next.trim()
   TOKEN = cleaned
+  if (cleaned) authRequired = false
   if (typeof window !== 'undefined') {
     try {
       if (cleaned) window.localStorage.setItem(TOKEN_STORAGE_KEY, cleaned)
@@ -49,8 +55,13 @@ export function clearToken(): void {
 }
 
 function notifyAuthRequired(status: number): void {
-  if (status === 401 && typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('kore:auth-required'))
+  if (status === 401) {
+    authRequired = true
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:auth-required'))
+    }
+  } else if (status >= 200 && status < 300) {
+    authRequired = false
   }
 }
 
@@ -61,7 +72,7 @@ const authHeaders = (): Record<string, string> =>
 
 export async function apiGet<T = unknown>(path: string): Promise<T> {
   const r = await kfetch(path, { cache: 'no-store', headers: authHeaders() })
-  if (r.status === 401) notifyAuthRequired(401)
+  notifyAuthRequired(r.status)
   const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
   if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
   return d as T
@@ -73,7 +84,7 @@ async function v2Post<T = unknown>(path: string, body: unknown = {}): Promise<T>
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(body),
   })
-  if (r.status === 401) notifyAuthRequired(401)
+  notifyAuthRequired(r.status)
   const d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }))
   if (!r.ok) throw new Error((d as any).refused || (d as any).error || 'HTTP ' + r.status)
   return d as T

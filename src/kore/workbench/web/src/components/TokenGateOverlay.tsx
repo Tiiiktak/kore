@@ -1,18 +1,22 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { KeyRound, Loader2 } from 'lucide-react'
 import { BrandMark } from '@/components/BrandMark'
-import { getToken, setToken } from '@/lib/api'
+import { getToken, isAuthRequired, setToken } from '@/lib/api'
 import { withBase } from '@/lib/base'
 import { clientRuntime } from '@/lib/runtime/client-runtime'
 import { kws } from '@/lib/term/kws'
 
 export function TokenGateOverlay() {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(() => isAuthRequired())
   const [value, setValue] = useState(() => getToken())
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
 
   useEffect(() => {
+    if (isAuthRequired()) {
+      setValue(getToken())
+      setOpen(true)
+    }
     const onAuthRequired = () => {
       setValue(getToken())
       setOpen(true)

@@ -135,7 +135,7 @@ pub fn build_local_roster_json(st: &DaemonState) -> Value {
 
 fn build_local_roster_json_for(st: &DaemonState, blocks: &[BlockInfo]) -> Value {
     let model_snap = st.model_store.path().exists().then(|| st.model_store.snapshot());
-    let sessions: Vec<Value> = blocks
+    let visible_blocks: Vec<&BlockInfo> = blocks
         .iter()
         .filter(|b| {
             if b.status != BlockStatus::Exited {
@@ -151,7 +151,30 @@ fn build_local_roster_json_for(st: &DaemonState, blocks: &[BlockInfo]) -> Value 
                 None => true,
             }
         })
-        .map(|b| block_to_session_json(st, b))
+        .collect();
+    // Detect duplicate display names (e.g., multiple v2.1 blocks named "shell") so roster
+    // entries always expose an unambiguous target identifier for WS sub/resize/kill/input.
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for b in &visible_blocks {
+        let sess_name = if b.name.starts_with(PREFIX) {
+            b.name.clone()
+        } else {
+            format!("{PREFIX}{}", b.name)
+        };
+        *name_counts.entry(sess_name).or_insert(0) += 1;
+    }
+    let sessions: Vec<Value> = visible_blocks
+        .into_iter()
+        .map(|b| {
+            let mut val = block_to_session_json(st, b);
+            if let Some(obj) = val.as_object_mut() {
+                let sess_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                if name_counts.get(sess_name).copied().unwrap_or(0) > 1 {
+                    obj.insert("name".into(), json!(b.id));
+                }
+            }
+            val
+        })
         .collect();
     let mut labels = st.store.labels();
     if !st.label.is_empty() && !labels.nodes.contains_key(&st.self_ip) {
