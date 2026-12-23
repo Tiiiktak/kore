@@ -1547,6 +1547,9 @@ pub async fn cmd_session_focus(v21: &V21Client, session: Option<&str>) -> Result
 }
 
 pub async fn cmd_session_kill(v21: &V21Client, sessions: &[String]) -> Result<()> {
+    if sessions.is_empty() || sessions.iter().any(|s| s.trim().is_empty()) {
+        return Err(CliExitError::usage("session target cannot be empty").into());
+    }
     // Atomic resolution: resolve every session before destroying any.
     let resolved = v21.resolve_sessions(sessions).await?;
     let mut seen = std::collections::BTreeSet::new();

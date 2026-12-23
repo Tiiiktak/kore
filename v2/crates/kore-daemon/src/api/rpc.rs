@@ -242,12 +242,14 @@ async fn api_rpc_call(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
     peer_cred: Option<Extension<Option<UdsPeerCred>>>,
+    remote: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     AxumPath(method): AxumPath<String>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
     body: Bytes,
 ) -> Response {
     let cred = peer_cred.and_then(|e| e.0);
+    let peer_pid = cred.as_ref().and_then(|c| c.pid);
     let auth = match authenticate_request(&st, &headers, is_uds, cred, q.token.as_deref()) {
         Ok(a) => a,
         Err(e) => return rpc_http_response(Err(e)),
@@ -266,6 +268,33 @@ async fn api_rpc_call(
             }
         }
     };
+    if matches!(
+        method.as_str(),
+        "session.destroy" | "session.close_window" | "block.close" | "server.stop"
+    ) {
+        let remote_addr = remote
+            .map(|c| c.0.to_string())
+            .unwrap_or_else(|| if is_uds.0 { "uds".into() } else { "unknown".into() });
+        let ua = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let xff = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        tracing::warn!(
+            method = %method,
+            remote_addr = %remote_addr,
+            is_uds = is_uds.0,
+            peer_pid = ?peer_pid,
+            principal = ?auth.principal,
+            user_agent = %ua,
+            x_forwarded_for = %xff,
+            payload = ?payload,
+            "audit destructive REST RPC"
+        );
+    }
     let res = dispatch_rpc(&st, &auth, &RpcOrigin::Rest, &method, payload.as_ref()).await;
     rpc_http_response(res)
 }
@@ -3096,12 +3125,50 @@ async fn dispatch_control_method(
     // -----------------------------------------------------------------------
     match name {
         "session.destroy" => {
+            let protect_default = std::env::var("KORE_PROTECT_DEFAULT_SESSION")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            let ws_cid = origin.ws_client_id().map(|c| c.0.clone());
             let mut kill_after = Vec::new();
             let res = st.model_store.mutate_and_commit(
                 StoreChange::Unrevisioned,
                 |store| {
                     let req: SessionDestroyRequest = parse_payload(payload)?;
                     check_session_and_attach(st, store, origin, name, spec.attach, Some(&req.session_id))?;
+                    let target_label = store
+                        .sessions
+                        .iter()
+                        .find(|s| s.session_id == req.session_id)
+                        .map(|s| s.label.clone())
+                        .unwrap_or_default();
+                    let block_count = store
+                        .blocks
+                        .iter()
+                        .filter(|b| b.session_id == req.session_id)
+                        .count();
+                    tracing::warn!(
+                        session_id = %req.session_id.0,
+                        label = %target_label,
+                        block_count,
+                        undoable = ?req.undoable,
+                        ws_client_id = ?ws_cid,
+                        principal = ?auth.principal,
+                        protect_default,
+                        "audit session.destroy dispatch"
+                    );
+                    if protect_default && target_label == "default" && block_count > 0 {
+                        tracing::warn!(
+                            session_id = %req.session_id.0,
+                            block_count,
+                            ws_client_id = ?ws_cid,
+                            principal = ?auth.principal,
+                            "BLOCKED session.destroy on protected default session with live blocks"
+                        );
+                        return Err(RpcError::new(
+                            ErrorCode::Refused,
+                            "refused: default session is protected while blocks are running",
+                        ));
+                    }
                     let allow_undo = req.undoable.unwrap_or(false)
                         && is_ws_attached_to_session(st, origin, &req.session_id);
                     let (op, held) = op_session_destroy(store, &req.session_id, allow_undo)?;

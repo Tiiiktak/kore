@@ -311,11 +311,27 @@ async fn api_create_block(
 async fn api_delete_block(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
+    peer_cred: Option<Extension<Option<crate::auth::UdsPeerCred>>>,
+    remote: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    let remote_addr = remote
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| if is_uds.0 { "uds".into() } else { "unknown".into() });
+    let peer_pid = peer_cred.and_then(|e| e.0).and_then(|c| c.pid);
+    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    tracing::warn!(
+        target = %id,
+        node_ip = ?q.node_ip,
+        remote_addr = %remote_addr,
+        is_uds = is_uds.0,
+        peer_pid = ?peer_pid,
+        user_agent = %ua,
+        "audit DELETE /api/v2/blocks/:id"
+    );
     match resolve_remote_peer(&st, q.node_ip.as_deref()) {
         Ok(Some(peer)) => {
             let (status, Json(resp)) = st
@@ -361,11 +377,27 @@ async fn api_delete_block(
 async fn api_kill_block(
     State(st): State<DaemonState>,
     Extension(is_uds): Extension<IsLocalUds>,
+    peer_cred: Option<Extension<Option<crate::auth::UdsPeerCred>>>,
+    remote: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Query(q): Query<TokenQ>,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&st, &headers, is_uds, q.token.as_deref()) { return e; }
+    let remote_addr = remote
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| if is_uds.0 { "uds".into() } else { "unknown".into() });
+    let peer_pid = peer_cred.and_then(|e| e.0).and_then(|c| c.pid);
+    let ua = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    tracing::warn!(
+        target = %block_name_arg(&body),
+        node_ip = ?body["node_ip"].as_str(),
+        remote_addr = %remote_addr,
+        is_uds = is_uds.0,
+        peer_pid = ?peer_pid,
+        user_agent = %ua,
+        "audit POST /api/v2/blocks/kill"
+    );
     match resolve_remote_peer(&st, body["node_ip"].as_str()) {
         Ok(Some(peer)) => {
             let (status, Json(resp)) = st.cluster.proxy_post(&peer, "/api/v2/blocks/kill", &body).await;

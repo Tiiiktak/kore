@@ -1077,6 +1077,7 @@ impl PtyManager {
     }
 
     pub fn kill_block(&self, block_id: &str) -> Result<()> {
+        tracing::warn!(block_id = %block_id, "pty kill_block invoked");
         let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let blk = map
             .remove(block_id)
@@ -1103,6 +1104,7 @@ impl PtyManager {
     /// `DELETE /api/v2/blocks/:id`) never leave a racing shim socket behind on
     /// immediate daemon restarts.
     pub async fn kill_block_and_wait(&self, block_id: &str) -> Result<()> {
+        tracing::warn!(block_id = %block_id, "pty kill_block_and_wait invoked");
         let sock_path = {
             let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let blk = map
