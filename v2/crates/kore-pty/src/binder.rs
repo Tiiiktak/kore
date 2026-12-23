@@ -2,9 +2,13 @@
 //! on macOS) for coding-agent detection, live foreground process probing, transcript FDs,
 //! and CWD resolution (runs outside global locks).
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 use kore_proto::model::{AgentActivity, AgentBinding};
 
@@ -70,34 +74,41 @@ pub fn probe_live_process(
             }
             let mut session_id = extract_resume_id(&cmdline);
             let mut transcript_path = String::new();
+            let mut agy_home = String::new();
             let mut confidence = if !session_id.is_empty() { "cmdline" } else { "proc" };
 
-            if let Some((fd_path, fd_sid)) = find_open_transcript_fd(cpid) {
-                transcript_path = fd_path;
-                if session_id.is_empty() && !fd_sid.is_empty() {
-                    session_id = fd_sid;
+            if let Some(fd_hit) = find_open_transcript_fd(cpid) {
+                transcript_path = fd_hit.transcript_path;
+                if !fd_hit.agy_home.is_empty() {
+                    agy_home = fd_hit.agy_home;
+                }
+                if session_id.is_empty() && !fd_hit.session_id.is_empty() {
+                    session_id = fd_hit.session_id;
                 }
                 confidence = "fd";
             }
-            let first_prompt = if !transcript_path.is_empty() {
-                if let Some((c_path, c_prompt)) = cached_transcript {
-                    if c_path == transcript_path && !c_prompt.is_empty() {
-                        c_prompt.to_string()
-                    } else {
-                        read_first_prompt_from_jsonl(&transcript_path).unwrap_or_default()
-                    }
-                } else {
-                    read_first_prompt_from_jsonl(&transcript_path).unwrap_or_default()
+            if prov == "agy" && !session_id.is_empty() {
+                if agy_home.is_empty() {
+                    agy_home = infer_agy_home_for_pid(cpid);
                 }
-            } else {
-                String::new()
-            };
+                if transcript_path.is_empty() && !agy_home.is_empty() {
+                    transcript_path = resolve_agy_transcript_path(&agy_home, &session_id);
+                }
+            }
+            let (native_title, resolved_prompt) = resolve_agent_title_and_prompt(
+                prov,
+                cpid,
+                &session_id,
+                &transcript_path,
+                &agy_home,
+                cached_transcript,
+            );
             detected_agent = Some(AgentBinding {
                 provider: prov.to_string(),
                 session_id,
                 transcript_path,
-                title: first_prompt.clone(),
-                first_prompt,
+                title: native_title,
+                first_prompt: resolved_prompt,
                 activity: if is_busy {
                     AgentActivity::Working
                 } else {
@@ -229,71 +240,497 @@ fn collect_descendants(pid: u32, depth: usize, out: &mut Vec<u32>) {
     }
 }
 
-fn find_open_transcript_fd(pid: u32) -> Option<(String, String)> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct OpenTranscriptHit {
+    transcript_path: String,
+    session_id: String,
+    agy_home: String,
+}
+
+fn is_safe_sid(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 96
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn resolve_agy_transcript_path(agy_home: &str, sid: &str) -> String {
+    if agy_home.is_empty() || !is_safe_sid(sid) {
+        return String::new();
+    }
+    let logs = Path::new(agy_home)
+        .join("brain")
+        .join(sid)
+        .join(".system_generated")
+        .join("logs");
+    for fname in ["transcript.jsonl", "transcript_full.jsonl"] {
+        let p = logs.join(fname);
+        if p.is_file() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    String::new()
+}
+
+/// Parse an open file path from `/proc/{pid}/fd` into `(transcript_path, session_id, agy_home)`.
+fn parse_agent_fd_target(s: &str) -> Option<OpenTranscriptHit> {
+    // 1. Antigravity CLI (AGY):
+    //    - .../.gemini/antigravity-cli/presence/<uuid>.lock
+    //    - .../.gemini/antigravity-cli/conversations/<uuid>.db(|-wal|-shm)
+    //    - .../.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript*.jsonl
+    if let Some(idx) = s.find("/antigravity-cli/") {
+        let agy_home = &s[..idx + "/antigravity-cli".len()];
+        let rest = &s[idx + "/antigravity-cli/".len()..];
+        if let Some(after) = rest.strip_prefix("presence/") {
+            if let Some(sid) = after.strip_suffix(".lock") {
+                if !sid.contains('/') && is_safe_sid(sid) {
+                    return Some(OpenTranscriptHit {
+                        transcript_path: resolve_agy_transcript_path(agy_home, sid),
+                        session_id: sid.to_string(),
+                        agy_home: agy_home.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix("conversations/") {
+            let sid = after
+                .strip_suffix(".db-wal")
+                .or_else(|| after.strip_suffix(".db-shm"))
+                .or_else(|| after.strip_suffix(".db"));
+            if let Some(sid) = sid {
+                if !sid.contains('/') && is_safe_sid(sid) {
+                    return Some(OpenTranscriptHit {
+                        transcript_path: resolve_agy_transcript_path(agy_home, sid),
+                        session_id: sid.to_string(),
+                        agy_home: agy_home.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix("brain/") {
+            if let Some((sid, _)) = after.split_once('/') {
+                if is_safe_sid(sid) && s.ends_with(".jsonl") {
+                    return Some(OpenTranscriptHit {
+                        transcript_path: s.to_string(),
+                        session_id: sid.to_string(),
+                        agy_home: agy_home.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Claude Code / Codex / DUCX / Gemini JSONL transcript FDs
+    if s.ends_with(".jsonl")
+        && (s.contains("/.claude/")
+            || s.contains("/.codex/")
+            || s.contains("/.ducx/")
+            || s.contains("/.gemini/"))
+    {
+        let stem = Path::new(s)
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .unwrap_or("");
+        // Codex rollout filenames look like `rollout-2026-12-20T10-00-00-<uuid>.jsonl`
+        let sid = if let Some(rest) = stem.strip_prefix("rollout-") {
+            rest.rsplit_once('T')
+                .and_then(|(_, after_t)| after_t.get(9..))
+                .filter(|x| is_safe_sid(x))
+                .unwrap_or(stem)
+        } else {
+            stem
+        };
+        return Some(OpenTranscriptHit {
+            transcript_path: s.to_string(),
+            session_id: sid.to_string(),
+            agy_home: String::new(),
+        });
+    }
+    None
+}
+
+fn find_open_transcript_fd(pid: u32) -> Option<OpenTranscriptHit> {
     let fd_dir = format!("/proc/{pid}/fd");
     let entries = fs::read_dir(&fd_dir).ok()?;
+    let mut fallback: Option<OpenTranscriptHit> = None;
     for ent in entries.flatten().take(512) {
         if let Ok(target) = fs::read_link(ent.path()) {
             let s = target.to_string_lossy();
-            if s.ends_with(".jsonl")
-                && (s.contains("/.claude/")
-                    || s.contains("/.codex/")
-                    || s.contains("/.ducx/")
-                    || s.contains("/.gemini/")
-                    || s.contains("/antigravity"))
-            {
-                let stem = target
-                    .file_stem()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Some((s.into_owned(), stem));
+            if let Some(hit) = parse_agent_fd_target(&s) {
+                // Prefer hits that resolved an actual transcript file or presence lock
+                if !hit.transcript_path.is_empty() {
+                    return Some(hit);
+                }
+                if fallback.is_none() {
+                    fallback = Some(hit);
+                }
             }
+        }
+    }
+    fallback
+}
+
+fn read_proc_env_var(pid: u32, key: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        let prefix = format!("{key}=");
+        for part in bytes.split(|&b| b == 0) {
+            if let Ok(s) = std::str::from_utf8(part) {
+                if let Some(val) = s.strip_prefix(&prefix) {
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, key);
+        None
+    }
+}
+
+fn infer_home_for_pid(pid: u32) -> String {
+    read_proc_env_var(pid, "HOME")
+        .or_else(|| std::env::var("HOME").ok())
+        .unwrap_or_default()
+}
+
+fn infer_agy_home_for_pid(pid: u32) -> String {
+    let home = infer_home_for_pid(pid);
+    if home.is_empty() {
+        return String::new();
+    }
+    let cand = PathBuf::from(&home).join(".gemini").join("antigravity-cli");
+    if cand.is_dir() {
+        cand.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    }
+}
+
+struct AgySummaryCacheEntry {
+    db_mtime: Option<SystemTime>,
+    wal_mtime: Option<SystemTime>,
+    checked_at: Instant,
+    rows: HashMap<String, (String, String)>, // cid -> (title, preview)
+}
+
+static AGY_SUMMARY_CACHE: OnceLock<Mutex<HashMap<String, AgySummaryCacheEntry>>> = OnceLock::new();
+
+fn file_mtime(p: &Path) -> Option<SystemTime> {
+    fs::metadata(p).ok()?.modified().ok()
+}
+
+/// O(1) mtime-cached lookup of `(title, preview)` from AGY's `conversation_summaries.db`.
+/// Refreshes at most once per 3s when DB/WAL mtime actually changes.
+fn lookup_agy_summary(agy_home: &str, cid: &str) -> Option<(String, String)> {
+    if agy_home.is_empty() || !is_safe_sid(cid) {
+        return None;
+    }
+    let db_path = PathBuf::from(agy_home).join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let db_key = db_path.to_string_lossy().into_owned();
+    let cur_db_mtime = file_mtime(&db_path);
+    let cur_wal_mtime = file_mtime(&wal_path);
+    let cache = AGY_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ent) = guard.get(&db_key) {
+            let unchanged = ent.db_mtime == cur_db_mtime && ent.wal_mtime == cur_wal_mtime;
+            let recent = ent.checked_at.elapsed().as_secs() < 3;
+            if unchanged || recent {
+                return ent.rows.get(cid).cloned();
+            }
+        }
+    }
+
+    // Refresh outside the cache lock using read-only SQLite URI (never touches WAL locks).
+    let rows = load_agy_summary_table(&db_path).unwrap_or_default();
+    let hit = rows.get(cid).cloned();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        db_key,
+        AgySummaryCacheEntry {
+            db_mtime: cur_db_mtime,
+            wal_mtime: cur_wal_mtime,
+            checked_at: Instant::now(),
+            rows,
+        },
+    );
+    hit
+}
+
+fn load_agy_summary_table(db_path: &Path) -> Option<HashMap<String, (String, String)>> {
+    let py = r#"
+import json, sqlite3, sys
+uri = f"file:{sys.argv[1]}?mode=ro&immutable=0"
+conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+try:
+    out = {}
+    for cid, title, preview in conn.execute("SELECT conversation_id, title, preview FROM conversation_summaries WHERE title != '' OR preview != ''"):
+        if cid:
+            out[str(cid)] = [str(title or ""), str(preview or "")]
+    sys.stdout.write(json.dumps(out, ensure_ascii=False))
+finally:
+    conn.close()
+"#;
+    let out = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(py)
+        .arg(db_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw: HashMap<String, Vec<String>> = serde_json::from_slice(&out.stdout).ok()?;
+    let mut map = HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let title = v.first().map(|s| clean_title_text(s, 96)).unwrap_or_default();
+        let preview = v.get(1).map(|s| clean_title_text(s, 96)).unwrap_or_default();
+        if !title.is_empty() || !preview.is_empty() {
+            map.insert(k, (title, preview));
+        }
+    }
+    Some(map)
+}
+
+fn lookup_codex_session_title(pid: u32, sid: &str) -> Option<String> {
+    if !is_safe_sid(sid) {
+        return None;
+    }
+    let home = infer_home_for_pid(pid);
+    if home.is_empty() {
+        return None;
+    }
+    for rel in [".codex/session_index.jsonl", ".ducx/session_index.jsonl"] {
+        let p = PathBuf::from(&home).join(rel);
+        let Ok(file) = fs::File::open(&p) else {
+            continue;
+        };
+        let mut last_match: Option<String> = None;
+        for line in BufReader::new(file.take(512 * 1024)).lines().flatten() {
+            if !line.contains(sid) {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("id").and_then(|x| x.as_str()) == Some(sid) {
+                    if let Some(t) = v
+                        .get("thread_name")
+                        .or_else(|| v.get("title"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let cleaned = clean_title_text(t, 96);
+                        if !cleaned.is_empty() {
+                            last_match = Some(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+        if last_match.is_some() {
+            return last_match;
         }
     }
     None
 }
 
-fn read_first_prompt_from_jsonl(path: &str) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    // Cap total bytes inspected to 256 KiB so huge transcripts never stall probing
-    let limited = file.take(256 * 1024);
-    let reader = BufReader::new(limited);
-    for line in reader.lines().take(80).flatten() {
-        if line.len() > 65_536 {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let role = v
-            .get("role")
-            .or_else(|| v.get("type"))
-            .or_else(|| v.pointer("/message/role"))
-            .or_else(|| v.pointer("/payload/role"))
-            .or_else(|| v.pointer("/payload/type"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        if !matches!(role, "user" | "human" | "user_message") {
-            continue;
-        }
-        let raw_text = v
-            .pointer("/message/content")
-            .or_else(|| v.pointer("/payload/content"))
-            .or_else(|| v.pointer("/payload/message"))
-            .or_else(|| v.get("content"))
-            .or_else(|| v.get("text"))
-            .and_then(extract_text_value)?;
-        let cleaned: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if cleaned.len() >= 2 && !cleaned.starts_with("<system") && !cleaned.starts_with("<command") {
-            let mut trunc: String = cleaned.chars().take(96).collect();
-            if cleaned.chars().count() > 96 {
-                trunc.push('…');
-            }
-            return Some(trunc);
+fn clean_title_text(raw: &str, max_chars: usize) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("<USER_REQUEST>") {
+        s = rest.trim();
+        if let Some((before, _)) = s.split_once("</USER_REQUEST>") {
+            s = before.trim();
         }
     }
-    None
+    let cleaned: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.len() < 2
+        || cleaned.starts_with("<system")
+        || cleaned.starts_with("<command")
+        || cleaned.starts_with("<CONTEXT_SUMMARY>")
+    {
+        return String::new();
+    }
+    let mut trunc: String = cleaned.chars().take(max_chars).collect();
+    if cleaned.chars().count() > max_chars {
+        trunc.push('…');
+    }
+    trunc
+}
+
+fn resolve_agent_title_and_prompt(
+    provider: &str,
+    cpid: u32,
+    session_id: &str,
+    transcript_path: &str,
+    agy_home: &str,
+    cached_transcript: Option<(&str, &str)>,
+) -> (String, String) {
+    let mut native_title = String::new();
+    let mut summary_preview = String::new();
+
+    if provider == "agy" && !session_id.is_empty() {
+        let home = if agy_home.is_empty() {
+            infer_agy_home_for_pid(cpid)
+        } else {
+            agy_home.to_string()
+        };
+        if let Some((t, prev)) = lookup_agy_summary(&home, session_id) {
+            native_title = t;
+            summary_preview = prev;
+        }
+    } else if provider == "codex" && !session_id.is_empty() {
+        if let Some(t) = lookup_codex_session_title(cpid, session_id) {
+            native_title = t;
+        }
+    }
+
+    let (jsonl_title, jsonl_prompt) = if !transcript_path.is_empty() {
+        let can_reuse = cached_transcript
+            .is_some_and(|(c_path, c_prompt)| c_path == transcript_path && !c_prompt.is_empty())
+            && (provider != "claude" || !native_title.is_empty());
+        if can_reuse {
+            (
+                String::new(),
+                cached_transcript.map(|(_, fp)| fp.to_string()).unwrap_or_default(),
+            )
+        } else {
+            read_title_and_first_prompt_from_jsonl(transcript_path)
+        }
+    } else {
+        (String::new(), String::new())
+    };
+
+    if native_title.is_empty() && !jsonl_title.is_empty() {
+        native_title = jsonl_title;
+    }
+    let first_prompt = if !jsonl_prompt.is_empty() {
+        jsonl_prompt
+    } else {
+        summary_preview
+    };
+    (native_title, first_prompt)
+}
+
+fn read_title_and_first_prompt_from_jsonl(path: &str) -> (String, String) {
+    let Ok(mut file) = fs::File::open(path) else {
+        return (String::new(), String::new());
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut native_title = String::new();
+    let mut first_prompt = String::new();
+
+    // Scan head (up to 256 KiB / 80 lines) for first user prompt and any early title record.
+    let mut head_buf = vec![0u8; (file_len.min(256 * 1024)) as usize];
+    if file.read_exact(&mut head_buf).is_ok() {
+        for line in head_buf.split(|&b| b == b'\n').take(80) {
+            if line.is_empty() || line.len() > 65_536 {
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+                continue;
+            };
+            extract_jsonl_title_and_prompt_record(&v, &mut native_title, &mut first_prompt);
+        }
+    }
+
+    // For long Claude/structured sessions, also check the last 16 KiB so the latest custom-title/ai-title wins.
+    if file_len > 256 * 1024 {
+        let tail_start = file_len.saturating_sub(16 * 1024);
+        if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+            let mut tail_buf = Vec::new();
+            if file.take(16 * 1024).read_to_end(&mut tail_buf).is_ok() {
+                let mut lines = tail_buf.split(|&b| b == b'\n');
+                let _ = lines.next();
+                for line in lines.rev() {
+                    if line.is_empty() || line.len() > 65_536 {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let mut dummy_fp = String::new();
+                    let mut tail_title = String::new();
+                    extract_jsonl_title_and_prompt_record(&v, &mut tail_title, &mut dummy_fp);
+                    if !tail_title.is_empty() {
+                        native_title = tail_title;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (native_title, first_prompt)
+}
+
+fn extract_jsonl_title_and_prompt_record(
+    v: &serde_json::Value,
+    native_title: &mut String,
+    first_prompt: &mut String,
+) {
+    let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    if matches!(rtype, "custom-title" | "ai-title" | "session_info" | "title") {
+        if let Some(t) = v
+            .get("customTitle")
+            .or_else(|| v.get("title"))
+            .and_then(|x| x.as_str())
+        {
+            let cleaned = clean_title_text(t, 96);
+            if !cleaned.is_empty() {
+                *native_title = cleaned;
+            }
+        }
+        return;
+    }
+
+    if !first_prompt.is_empty() {
+        return;
+    }
+    if v.get("isMeta").and_then(|x| x.as_bool()) == Some(true)
+        || v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true)
+    {
+        return;
+    }
+
+    let role = v
+        .get("role")
+        .or_else(|| v.get("type"))
+        .or_else(|| v.pointer("/message/role"))
+        .or_else(|| v.pointer("/payload/role"))
+        .or_else(|| v.pointer("/payload/type"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if !matches!(
+        role,
+        "user" | "human" | "user_message" | "USER_INPUT" | "user_input"
+    ) {
+        return;
+    }
+    let Some(raw_text) = v
+        .pointer("/message/content")
+        .or_else(|| v.pointer("/payload/content"))
+        .or_else(|| v.pointer("/payload/message"))
+        .or_else(|| v.get("content"))
+        .or_else(|| v.get("text"))
+        .and_then(extract_text_value)
+    else {
+        return;
+    };
+    let cleaned = clean_title_text(&raw_text, 96);
+    if !cleaned.is_empty() {
+        *first_prompt = cleaned;
+    }
 }
 
 fn extract_text_value(val: &serde_json::Value) -> Option<String> {
@@ -608,5 +1045,55 @@ mod tests {
         assert_eq!(fg.as_ref().map(|p| p.name.as_str()), Some("sleep"));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn parses_agy_presence_and_conversation_db_fds_and_codex_rollout() {
+        let h1 = parse_agent_fd_target(
+            "/tmp/test-home/.gemini/antigravity-cli/presence/c25df770-f422-4de5-ace9-e3ec1277d8e2.lock",
+        )
+        .expect("presence lock");
+        assert_eq!(h1.session_id, "c25df770-f422-4de5-ace9-e3ec1277d8e2");
+        assert_eq!(h1.agy_home, "/tmp/test-home/.gemini/antigravity-cli");
+
+        let h2 = parse_agent_fd_target(
+            "/tmp/test-home/.gemini/antigravity-cli/conversations/ac0f3094-ba28-4e20-90b7-670e3f27b637.db-wal",
+        )
+        .expect("conv wal");
+        assert_eq!(h2.session_id, "ac0f3094-ba28-4e20-90b7-670e3f27b637");
+
+        let h3 = parse_agent_fd_target(
+            "/tmp/test-home/.codex/sessions/2026/12/rollout-2026-12-20T10-00-00-019b1234-5678.jsonl",
+        )
+        .expect("codex rollout");
+        assert_eq!(h3.session_id, "019b1234-5678");
+    }
+
+    #[test]
+    fn extracts_agy_user_input_and_claude_custom_title_from_jsonl() {
+        let dir = std::env::temp_dir().join(format!("kore-binder-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let agy_path = dir.join("agy.jsonl");
+        fs::write(
+            &agy_path,
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"<USER_REQUEST>\\n理解一下这个项目在做的事情\\n</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        let (t1, p1) = read_title_and_first_prompt_from_jsonl(agy_path.to_str().unwrap());
+        assert_eq!(t1, "");
+        assert_eq!(p1, "理解一下这个项目在做的事情");
+
+        let claude_path = dir.join("claude.jsonl");
+        fs::write(
+            &claude_path,
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix the login flow\"}}\n{\"type\":\"custom-title\",\"customTitle\":\"Login Flow Fix\"}\n",
+        )
+        .unwrap();
+        let (t2, p2) = read_title_and_first_prompt_from_jsonl(claude_path.to_str().unwrap());
+        assert_eq!(t2, "Login Flow Fix");
+        assert_eq!(p2, "fix the login flow");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
