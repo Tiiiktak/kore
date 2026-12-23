@@ -332,7 +332,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = s.read(&mut buf).await;
                     h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok").await;
                 });
             }
         });
