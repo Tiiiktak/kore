@@ -1469,7 +1469,7 @@ function Shell() {
       <>
         <div
           className="bg-[var(--app-canvas)] fixed inset-x-0 flex flex-col overflow-hidden"
-          style={{ top: 'var(--vv-top, 0px)', height: 'var(--vv-h, 100dvh)' }}
+          style={{ top: 'var(--vv-top, 0px)', height: 'var(--vv-h, 100%)' }}
         >
           <main className="relative min-h-0 flex-1 overflow-hidden">
             {pane.mainMode === 'overview' ? (

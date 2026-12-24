@@ -64,6 +64,7 @@ export class TouchGestureController {
   private momentumAccumY = 0
   private lastTouchClientX = 0
   private lastTouchClientY = 0
+  private cachedCellH = 0
 
   private disposed = false
 
@@ -90,7 +91,7 @@ export class TouchGestureController {
     return true
   }
 
-  private cellHeightPx(): number {
+  private measureCellHeightPx(): number {
     const term = this.opts.getTerm()
     const screen = this.opts.host.querySelector('.xterm-screen') as HTMLElement | null
     if (screen && term.rows > 0) {
@@ -98,6 +99,13 @@ export class TouchGestureController {
       if (Number.isFinite(h) && h > 4) return h
     }
     return (term.rows ? this.opts.host.clientHeight / term.rows : 0) || 18
+  }
+
+  private cellHeightPx(): number {
+    if (this.cachedCellH > 4) return this.cachedCellH
+    const h = this.measureCellHeightPx()
+    this.cachedCellH = h
+    return h
   }
 
   private pointerToCell(clientX: number, clientY: number): { col: number; row: number } {
@@ -310,6 +318,9 @@ export class TouchGestureController {
       this.phase = 'idle'
       return
     }
+
+    // Measure once per touch gesture instead of forcing layout reflow on every touchmove/rAF frame.
+    this.cachedCellH = this.measureCellHeightPx()
 
     const t = e.touches[0]
     const now = performance.now()

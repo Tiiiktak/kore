@@ -3,6 +3,8 @@
 // 12-byte big-endian fixed header (!BBHQ):
 //   [u8 version=1][u8 ftype][u16 sub_id BE][u64 seq BE][payload...]
 
+import { inflateZlibSync } from './zlib-inflate.ts'
+
 export const WIRE_VERSION = 1
 export const HEADER_SIZE = 12
 
@@ -178,8 +180,19 @@ export function packFrame(
   view.setUint8(0, WIRE_VERSION)
   view.setUint8(1, ftype & 0xff)
   view.setUint16(2, subId & 0xffff, false)
-  const seqBig = typeof seq === 'bigint' ? seq : BigInt(Math.max(0, Math.floor(seq)))
-  view.setBigUint64(4, seqBig & 0xffffffffffffffffn, false)
+  // Avoid DataView.setBigUint64 so older in-app WebViews never throw on binary framing
+  if (typeof seq === 'bigint') {
+    const hi = Number((seq >> 32n) & 0xffffffffn)
+    const lo = Number(seq & 0xffffffffn)
+    view.setUint32(4, hi, false)
+    view.setUint32(8, lo, false)
+  } else {
+    const clamped = Math.max(0, Math.floor(Number.isFinite(seq) ? seq : 0))
+    const hi = Math.floor(clamped / 0x100000000) >>> 0
+    const lo = clamped >>> 0
+    view.setUint32(4, hi, false)
+    view.setUint32(8, lo, false)
+  }
   if (body.byteLength > 0) {
     out.set(body, HEADER_SIZE)
   }
@@ -194,8 +207,13 @@ export function unpackFrame(raw: ArrayBuffer | Uint8Array): DecodedBinaryFrame |
   if (version !== WIRE_VERSION) return null
   const ftype = view.getUint8(1)
   const subId = view.getUint16(2, false)
-  const seqBigInt = view.getBigUint64(4, false)
-  const seq = Number(seqBigInt <= BigInt(Number.MAX_SAFE_INTEGER) ? seqBigInt : BigInt(Number.MAX_SAFE_INTEGER))
+  // Pure 32-bit reads avoid DataView.getBigUint64 incompatibilities in older WebViews
+  const seqHi = view.getUint32(4, false)
+  const seqLo = view.getUint32(8, false)
+  const seqBigInt =
+    typeof BigInt === 'function' ? (BigInt(seqHi) << 32n) | BigInt(seqLo) : (0 as unknown as bigint)
+  const combined = seqHi * 0x100000000 + seqLo
+  const seq = combined <= Number.MAX_SAFE_INTEGER ? combined : Number.MAX_SAFE_INTEGER
   const payload = bytes.subarray(HEADER_SIZE)
   return { version, ftype, subId, seq, seqBigInt, payload }
 }
@@ -247,6 +265,10 @@ export async function inflateZlib(
   data: Uint8Array,
   maxBytes: number = MAX_DECOMPRESSED_BYTES,
 ): Promise<Uint8Array | null> {
+  // Primary: pure-JS RFC 1950/1951 synchronous inflater (zero DecompressionStream dependency,
+  // immune to iOS WKWebView / Android WebView / 如流 missing or deadlocking TransformStream).
+  const pure = inflateZlibSync(data, maxBytes)
+  if (pure) return pure
   if (typeof DecompressionStream !== 'function') return null
   const limit = Math.max(0, maxBytes)
   const ds = new DecompressionStream('deflate')
@@ -356,10 +378,19 @@ function verifyKoresnp1Header(payload: Uint8Array): VerifiedKoresnp1 | null {
   }
 }
 
-/** Synchronous fast-path KORESNP1 decoder for uncompressed snapshots (<1ms first paint). */
+/** Synchronous fast-path KORESNP1 decoder (supports both raw & zlib-compressed snapshots in <1ms). */
 export function decodeViewportSnapshotSync(payload: Uint8Array): ViewportSnapshot | null {
   const verified = verifyKoresnp1Header(payload)
-  if (!verified || verified.compressed) return null
+  if (!verified) return null
+  if (verified.compressed) {
+    try {
+      const inflated = inflateZlibSync(verified.body, MAX_DECOMPRESSED_BYTES)
+      if (!inflated) return null
+      return parseViewportSnapshotJson(inflated)
+    } catch {
+      return null
+    }
+  }
   if (verified.body.byteLength > MAX_DECOMPRESSED_BYTES) return null
   return parseViewportSnapshotJson(verified.body)
 }

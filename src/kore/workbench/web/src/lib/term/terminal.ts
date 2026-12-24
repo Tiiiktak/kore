@@ -2044,12 +2044,29 @@ export function createKoreTerminal(
           void decodeViewportSnapshot(frame.payload)
             .then((snap) => {
               if (disposed || subGen !== myGen) return
-              if (snap) applyViewportSnapshot(snap, frame.seq)
+              if (snap) {
+                applyViewportSnapshot(snap, frame.seq)
+              } else {
+                emitWaiting({
+                  visible: true,
+                  mode: 'error',
+                  reason: '终端快照解码失败',
+                  detail: '点击重试重新拉取屏幕内容',
+                  canRetry: true,
+                })
+              }
               inflightSnapshotGen = null
               drainInflightSnapshotQueue(myGen)
             })
             .catch(() => {
               if (disposed || subGen !== myGen) return
+              emitWaiting({
+                visible: true,
+                mode: 'error',
+                reason: '终端快照解码异常',
+                detail: '点击重试重新拉取屏幕内容',
+                canRetry: true,
+              })
               inflightSnapshotGen = null
               drainInflightSnapshotQueue(myGen)
             })

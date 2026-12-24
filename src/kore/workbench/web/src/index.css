@@ -711,15 +711,15 @@ html.kore-mobile-shell .tw-host .xterm {
   padding-bottom: 4px;
 }
 
-/* REX Liquid-Glass / Soft-Onyx mobile dock & floating pill surface */
+/* Soft-Onyx mobile dock & switcher surface (GPU-friendly: avoids per-frame 18px blur over live terminal) */
 .kore-mobile-glass {
-  background: color-mix(in srgb, var(--card) 88%, transparent);
-  backdrop-filter: blur(18px) saturate(1.25);
-  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  background: var(--card);
+  background: color-mix(in srgb, var(--card) 96%, transparent);
 }
 
 .dark .kore-mobile-glass {
-  background: color-mix(in srgb, #121216 86%, transparent);
+  background: #121216;
+  background: color-mix(in srgb, #121216 96%, transparent);
 }
 
 /* Subtle Copy Shine keyframe animation (REX-inspired feedback on copy) */

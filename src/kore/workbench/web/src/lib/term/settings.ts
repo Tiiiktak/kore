@@ -154,10 +154,11 @@ export function lineHeightSet(v: number): number {
 }
 
 export function scrollbackGet(): number {
+  const fallback = isTouch ? 2500 : 10000
   const raw = readStringStorage(SCROLLBACK_KEY)
-  if (raw === null) return 10000
+  if (raw === null) return fallback
   const n = parseInt(raw, 10)
-  if (!Number.isFinite(n)) return 10000
+  if (!Number.isFinite(n)) return fallback
   return Math.max(1000, Math.min(50000, n))
 }
 

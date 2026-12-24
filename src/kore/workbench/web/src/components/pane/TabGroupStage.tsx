@@ -315,32 +315,37 @@ export function TabGroupStage({
   const groupCount = groupIds.length
   const zoomedId = paneStore.zoomedGroupId()
   const activeMobileGid = state.groups[state.focusedGroupId] ? state.focusedGroupId : groupIds[0]
-  const activeMobileGroup = activeMobileGid ? state.groups[activeMobileGid] : null
 
   if (mobile) {
     const activeGid = activeMobileGid
-    const activeGroup = activeMobileGroup
     const prefix = roster?.prefix || 'kore-'
     const labels = roster?.labels || emptyLabels
 
     return (
       <div className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col overflow-hidden">
         <div ref={stageRef} className="relative min-h-0 flex-1 overflow-hidden">
-          {activeGroup && box.w > 0 && box.h > 0 && (
-            <TabGroupPanel
-              key={activeGroup.id}
-              group={activeGroup}
-              tabs={state.tabs}
-              rect={{ groupId: activeGroup.id, x: 0, y: 0, w: box.w, h: box.h }}
-              isFocused
-              groupCount={1}
-              zoomed={false}
-              hidden={false}
-              mobile
-              onOpenMobileMenu={onOpenMobileMenu}
-              mobileHasAlert={mobileHasAlert}
-            />
-          )}
+          {box.w > 0 &&
+            box.h > 0 &&
+            groupIds.map((gid) => {
+              const group = state.groups[gid]
+              if (!group) return null
+              const isCurrent = gid === activeGid
+              return (
+                <TabGroupPanel
+                  key={group.id}
+                  group={group}
+                  tabs={state.tabs}
+                  rect={{ groupId: group.id, x: 0, y: 0, w: box.w, h: box.h }}
+                  isFocused={isCurrent}
+                  groupCount={1}
+                  zoomed={false}
+                  hidden={!isCurrent}
+                  mobile
+                  onOpenMobileMenu={onOpenMobileMenu}
+                  mobileHasAlert={mobileHasAlert}
+                />
+              )
+            })}
         </div>
         {groupCount > 1 && (
           <div
