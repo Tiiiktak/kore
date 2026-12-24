@@ -16,6 +16,7 @@ import {
   apiGet,
   kActivityList,
   kTunnelsList,
+  kV21Call,
   safeHttpUrl,
   setKorePrefix,
   type ActivityRecord,
@@ -48,6 +49,7 @@ import {
   type V21FocusSnapshot,
   type V21SessionView,
 } from '@/lib/v21-layout-bridge'
+import { createV21LayoutDriver } from '@/lib/v21-layout-driver'
 import type { Roster } from '@/lib/types'
 
 const ALL_RUNTIME_MODES: RuntimeMode[] = [
@@ -487,6 +489,32 @@ const pendingSessionViewRev = new Map<string, number>()
 const fetchingSessionViews = new Set<string>()
 const bootstrapNeededSessions = new Set<string>()
 
+const v21LayoutDriver = createV21LayoutDriver({
+  callRpc: (method, params) => kV21Call(method, params),
+  getViewport: () =>
+    typeof window === 'undefined'
+      ? { vw: 1280, vh: 800 }
+      : { vw: Math.max(320, window.innerWidth || 1280), vh: Math.max(240, window.innerHeight || 800) },
+  onStampBlockId: (tabId, blockId) => {
+    paneStore.stampTabBlockId(tabId, blockId)
+  },
+  onStampFloatLayer: (floatingId, layerId, sessionId) => {
+    paneStore.stampFloatingLayerId(floatingId, layerId, sessionId)
+  },
+  onQueueDrained: (sessionId, { lastRevision, hadError }) => {
+    if (hadError) {
+      void fetchAndReconcileSessionView(sessionId, undefined, { isBootstrap: true })
+      return
+    }
+    const wantRev = Math.max(pendingSessionViewRev.get(sessionId) ?? -1, lastRevision)
+    const curRev = lastSessionRev.get(sessionId) ?? -1
+    if (wantRev > curRev) {
+      void fetchAndReconcileSessionView(sessionId, wantRev)
+    }
+  },
+})
+paneStore.setV21LayoutDriver(v21LayoutDriver)
+
 function applySessionViewSnapshot(
   view: V21SessionView | null | undefined,
   opts?: { isBootstrap?: boolean },
@@ -494,6 +522,11 @@ function applySessionViewSnapshot(
   if (!view || typeof view.session_id !== 'string' || !view.session_id) return
   const sid = view.session_id
   const rev = typeof view.revision === 'number' && Number.isFinite(view.revision) ? view.revision : 0
+  if (!opts?.isBootstrap && v21LayoutDriver.isSessionBusy(sid)) {
+    const prevPending = pendingSessionViewRev.get(sid) ?? -1
+    if (rev > prevPending) pendingSessionViewRev.set(sid, rev)
+    return
+  }
   const prevRev = lastSessionRev.get(sid) ?? -1
   if (!opts?.isBootstrap && rev <= prevRev) return
 
@@ -510,6 +543,7 @@ function applySessionViewSnapshot(
 
   const res = paneStore.reconcileSessionView(view, state.roster, {
     applyFocus,
+    isBootstrap: opts?.isBootstrap === true,
     prevFocus: opts?.isBootstrap ? null : prevFocus,
   })
   if (res.applied && applyFocus && typeof window !== 'undefined') {
@@ -698,7 +732,12 @@ function handleControlFrame(rawFrame: ControlServerFrame | Record<string, unknow
               : 0
           const prevRev = lastSessionRev.get(sessionId) ?? -1
           if (rev > prevRev) {
-            void fetchAndReconcileSessionView(sessionId, rev)
+            if (v21LayoutDriver.isSessionBusy(sessionId)) {
+              const prevPending = pendingSessionViewRev.get(sessionId) ?? -1
+              if (rev > prevPending) pendingSessionViewRev.set(sessionId, rev)
+            } else {
+              void fetchAndReconcileSessionView(sessionId, rev)
+            }
           }
         }
       }

@@ -91,6 +91,13 @@ async function v2Post<T = unknown>(path: string, body: unknown = {}): Promise<T>
   return d as T
 }
 
+export async function kV21Call<T = Record<string, unknown>>(
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  return v2Post<T>(`/api/v2/call/${encodeURIComponent(method)}`, params)
+}
+
 let korePrefix = 'kore-'
 export const setKorePrefix = (p?: string) => {
   if (p) korePrefix = p

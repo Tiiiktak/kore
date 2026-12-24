@@ -426,6 +426,7 @@ export function computeShouldApplyFocus(
 
 export interface ReconcileSessionViewOptions {
   applyFocus?: boolean
+  isBootstrap?: boolean
   prevFocus?: V21FocusSnapshot | null
   viewport?: { vw: number; vh: number }
   allocateId?: (prefix: string) => string
@@ -881,7 +882,9 @@ export function reconcileSessionView(
 
     const zoomedGroupId = normalizeZoom(
       nextRoot,
-      applyFocus || serverZoomChanged ? serverZoomedGid : prevZoomedGid,
+      !prevWsLayout || opts?.isBootstrap || applyFocus || serverZoomChanged
+        ? serverZoomedGid
+        : prevZoomedGid,
     )
 
     const firstMetaTab = Object.values(nextTabs).find(
@@ -898,7 +901,7 @@ export function reconcileSessionView(
 
     const nextWs: Workspace = {
       id: wsId,
-      title: targetWs?.title || (win.label?.trim() ? win.label.trim() : undefined),
+      title: win.label?.trim() ? win.label.trim() : targetWs?.title,
       v21SessionId: view.session_id,
       v21WindowId: win.window_id,
       node_ip: wsNodeIp,

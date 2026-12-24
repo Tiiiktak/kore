@@ -25,6 +25,7 @@ import {
   type V21FocusSnapshot,
   type V21SessionView,
 } from '@/lib/v21-layout-bridge'
+import type { V21LayoutDriver } from '@/lib/v21-layout-driver'
 import {
   balanceSplitTree,
   collectGroupIds,
@@ -97,6 +98,53 @@ let suppressHistoryPush = false
 let layoutRevision = 0
 let serverLayoutTreeRevision = 0
 let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null
+let v21Driver: V21LayoutDriver | null = null
+
+function activeV21SessionId(): string | undefined {
+  return state.workspaces[state.activeWorkspaceId]?.v21SessionId
+}
+
+function groupActiveTab(
+  groups: Record<string, TabGroup>,
+  tabs: Record<string, PaneTab>,
+  groupId: string | null | undefined,
+): PaneTab | null {
+  if (!groupId) return null
+  const g = groups[groupId]
+  if (!g) return null
+  const tid = g.activeTabId || g.tabIds[0]
+  return tid ? tabs[tid] ?? null : null
+}
+
+function firstTabInSubtree(
+  node: PaneSplitNode,
+  groups: Record<string, TabGroup>,
+  tabs: Record<string, PaneTab>,
+): PaneTab | null {
+  if (node.type === 'group') return groupActiveTab(groups, tabs, node.groupId)
+  return firstTabInSubtree(node.a, groups, tabs) ?? firstTabInSubtree(node.b, groups, tabs)
+}
+
+function findSiblingSplitForGroup(
+  node: PaneSplitNode,
+  targetGroupId: string,
+  groups: Record<string, TabGroup>,
+  tabs: Record<string, PaneTab>,
+): { anchorTab: PaneTab; dir: SplitDir; place: SplitPlace; ratio: number } | null {
+  if (node.type === 'group') return null
+  if (node.a.type === 'group' && node.a.groupId === targetGroupId) {
+    const anchorTab = firstTabInSubtree(node.b, groups, tabs)
+    return anchorTab ? { anchorTab, dir: node.dir, place: 'before', ratio: node.ratio } : null
+  }
+  if (node.b.type === 'group' && node.b.groupId === targetGroupId) {
+    const anchorTab = firstTabInSubtree(node.a, groups, tabs)
+    return anchorTab ? { anchorTab, dir: node.dir, place: 'after', ratio: node.ratio } : null
+  }
+  return (
+    findSiblingSplitForGroup(node.a, targetGroupId, groups, tabs) ??
+    findSiblingSplitForGroup(node.b, targetGroupId, groups, tabs)
+  )
+}
 
 // Debounced localStorage persistence for high-frequency drag/resize (zero 20x sync writes during drags)
 const PERSIST_DEBOUNCE_MS = 250
@@ -712,10 +760,6 @@ function restoreState(): PaneState {
 
 let state: PaneState = restoreState()
 
-function scheduleServerLayoutSync(): void {
-  // Layout preferences persist locally in localStorage (writeStateNow); no server /api/v2/layout push.
-}
-
 function writeStateNow(): void {
   if (persistTimer) {
     clearTimeout(persistTimer)
@@ -730,6 +774,7 @@ function writeStateNow(): void {
 }
 
 function flushPendingPersist(): void {
+  v21Driver?.flush()
   if (!persistDirty && !persistTimer) return
   writeStateNow()
 }
@@ -745,18 +790,11 @@ function save(opts?: { skipServerSync?: boolean; deferPersist?: boolean }) {
   } else {
     writeStateNow()
   }
-  if (!opts?.skipServerSync) {
-    scheduleServerLayoutSync()
-  }
 }
 
-// Keep keybinding overrides & terminal theme changes synced with /api/v2/layout automatically
-keybindingsStore.onUserOverridesChange(() => {
-  scheduleServerLayoutSync()
-})
-onThemeIdChange(() => {
-  scheduleServerLayoutSync()
-})
+// Theme & keybinding overrides stay local to browser preferences (decoupled from v2.1 layout topology).
+void keybindingsStore
+void onThemeIdChange
 
 function projectWorkspace(next: PaneState, wsId: string): PaneState {
   const ws = next.workspaces[wsId]
@@ -1338,6 +1376,7 @@ export const paneStore = {
       },
       { skipSyncActive: true },
     )
+    v21Driver?.syncRenameWorkspace(ws.v21SessionId, ws.v21WindowId, clean)
   },
 
   closeWorkspace(workspaceId: string): void {
@@ -1374,6 +1413,7 @@ export const paneStore = {
         { skipSyncActive: true },
       )
       cleanupClosedEphemeralTabs(removedTabs, finalWs)
+      v21Driver?.syncCloseWorkspace(ws, removedTabs)
       return
     }
 
@@ -1392,16 +1432,24 @@ export const paneStore = {
       { skipSyncActive: true },
     )
     cleanupClosedEphemeralTabs(removedTabs, nextWorkspaces)
+    v21Driver?.syncCloseWorkspace(ws, removedTabs)
   },
 
   // ---- Pane operations inside the active workspace ----
 
   focusGroup(groupId: string): void {
     if (!state.groups[groupId] || !hasGroup(state.root, groupId)) return
+    const prevZoomedTab = state.zoomedGroupId
+      ? groupActiveTab(state.groups, state.tabs, state.zoomedGroupId)
+      : null
     const nextZoom =
       state.zoomedGroupId && state.zoomedGroupId !== groupId ? null : state.zoomedGroupId
     if (state.focusedGroupId === groupId && state.zoomedGroupId === nextZoom) return
+    const ws = state.workspaces[state.activeWorkspaceId]
     commit({ ...state, focusedGroupId: groupId, zoomedGroupId: nextZoom })
+    if (prevZoomedTab && nextZoom === null) {
+      v21Driver?.syncZoom(ws?.v21SessionId, ws?.v21WindowId, null, prevZoomedTab)
+    }
   },
 
   activateTab(groupId: string, tabId: string): void {
@@ -1499,6 +1547,8 @@ export const paneStore = {
 
     if (opts?.split) {
       const { dir, place } = splitSpecToDirPlace(opts.split)
+      const anchorTab = groupActiveTab(state.groups, state.tabs, targetGroupId)
+      const v21Sid = activeV21SessionId()
       const newGroupId = uid('g')
       const inserted = insertGroupSplit(state.root, targetGroupId, dir, place, newGroupId, uid('s'))
       if (inserted) {
@@ -1516,12 +1566,18 @@ export const paneStore = {
           zoomedGroupId: shouldFocus ? null : state.zoomedGroupId,
           mainMode: shouldFocus ? 'workbench' : state.mainMode,
         })
+        v21Driver?.syncCreateSplitTab(v21Sid, anchorTab, tab, dir, place, { focus: shouldFocus })
         return tab.id
       }
     }
 
     // Single-slot pane replacement (no multi-tab clutter!)
     const targetGroup = state.groups[targetGroupId]
+    const v21Sid = activeV21SessionId()
+    const wasEmptySlot = targetGroup.tabIds.length === 0
+    const emptySlotSibling = wasEmptySlot
+      ? findSiblingSplitForGroup(state.root, targetGroupId, state.groups, state.tabs)
+      : null
     const replacedTabs: PaneTab[] = []
     const nextTabs = { ...state.tabs }
     for (const oldId of targetGroup.tabIds) {
@@ -1551,8 +1607,19 @@ export const paneStore = {
         : state.zoomedGroupId,
       mainMode: shouldFocus ? 'workbench' : state.mainMode,
     })
+    if (emptySlotSibling) {
+      v21Driver?.syncCreateSplitTab(
+        v21Sid,
+        emptySlotSibling.anchorTab,
+        tab,
+        emptySlotSibling.dir,
+        emptySlotSibling.place,
+        { ratio: emptySlotSibling.ratio, focus: shouldFocus },
+      )
+    }
     if (replacedTabs.length > 0) {
       cleanupClosedEphemeralTabs(replacedTabs, state.workspaces, state.activeWorkspaceId, nextTabs)
+      v21Driver?.syncCloseTabs(v21Sid, replacedTabs)
     }
     return tab.id
   },
@@ -1700,10 +1767,21 @@ export const paneStore = {
     const prev = state.tabs[tabId]
     if (!prev) return
     const next = { ...prev, ...patch, id: prev.id } as PaneTab
+    const v21Sid = activeV21SessionId()
     commit({
       ...state,
       tabs: { ...state.tabs, [tabId]: next },
     })
+    if (
+      (next.kind === 'browser' &&
+        (prev.kind !== 'browser' || next.url !== prev.url || next.title !== prev.title)) ||
+      (next.kind === 'files' &&
+        (prev.kind !== 'files' ||
+          next.path !== prev.path ||
+          next.selectedFile !== prev.selectedFile))
+    ) {
+      v21Driver?.syncTabConfig(v21Sid, next)
+    }
   },
 
   closeTab(groupId: string, tabId: string): void {
@@ -1734,7 +1812,10 @@ export const paneStore = {
 
     if (zone === 'center') {
       // Swap the single panes between fromGroup and targetGroup
+      const movingTab = state.tabs[tabId]
       const targetTabId = targetGroup.activeTabId
+      const targetTab = targetTabId ? state.tabs[targetTabId] : null
+      const v21Sid = activeV21SessionId()
       const nextGroups: Record<string, TabGroup> = {
         ...state.groups,
         [targetGroupId]: { ...targetGroup, tabIds: [tabId], activeTabId: tabId },
@@ -1749,10 +1830,16 @@ export const paneStore = {
         zoomedGroupId:
           state.zoomedGroupId && state.zoomedGroupId !== targetGroupId ? null : state.zoomedGroupId,
       })
+      if (movingTab && targetTab) {
+        v21Driver?.syncSwapBlocks(v21Sid, movingTab, targetTab)
+      }
       return
     }
 
     // Edge drop: split targetGroupId in direction of `zone` and collapse emptied fromGroup
+    const movingTab = state.tabs[tabId]
+    const targetTab = groupActiveTab(state.groups, state.tabs, targetGroupId)
+    const v21Sid = activeV21SessionId()
     const newGroupId = uid('g')
     const { dir, place } = dropZoneToDirPlace(zone)
     let nextRoot = insertGroupSplit(state.root, targetGroupId, dir, place, newGroupId, uid('s'))
@@ -1777,6 +1864,7 @@ export const paneStore = {
       focusedGroupId: newGroupId,
       zoomedGroupId: null,
     })
+    v21Driver?.syncMoveBlock(v21Sid, movingTab, targetTab, dir, place)
   },
 
   splitGroup(
@@ -1791,6 +1879,8 @@ export const paneStore = {
     },
   ): string {
     const targetGroupId = resolveGroupId(state, groupId)
+    const anchorTab = groupActiveTab(state.groups, state.tabs, targetGroupId)
+    const v21Sid = activeV21SessionId()
     const newGroupId = uid('g')
     const resolved = opts?.split ? splitSpecToDirPlace(opts.split) : null
     const effectiveDir: SplitDir = resolved ? resolved.dir : dir
@@ -1818,8 +1908,10 @@ export const paneStore = {
     const nextTabs = { ...state.tabs }
     let tabIds: string[] = []
     let activeTabId: string | null = null
+    let createdTab: PaneTab | null = null
     if (initialTab) {
       const tab = createTab(initialTab)
+      createdTab = tab
       nextTabs[tab.id] = tab
       tabIds = [tab.id]
       activeTabId = tab.id
@@ -1837,6 +1929,12 @@ export const paneStore = {
       zoomedGroupId: shouldFocus ? null : state.zoomedGroupId,
       mainMode: shouldFocus ? 'workbench' : state.mainMode,
     })
+    if (createdTab) {
+      v21Driver?.syncCreateSplitTab(v21Sid, anchorTab, createdTab, effectiveDir, place, {
+        ratio: hasCustomRatio ? opts!.ratio : undefined,
+        focus: shouldFocus,
+      })
+    }
     return newGroupId
   },
 
@@ -1856,6 +1954,9 @@ export const paneStore = {
     }
     if (!state.groups[groupIdA] || !state.groups[groupIdB]) return false
     if (!hasGroup(state.root, groupIdA) || !hasGroup(state.root, groupIdB)) return false
+    const tabA = groupActiveTab(state.groups, state.tabs, groupIdA)
+    const tabB = groupActiveTab(state.groups, state.tabs, groupIdB)
+    const v21Sid = activeV21SessionId()
     const nextRoot = swapGroupsInTree(state.root, groupIdA, groupIdB)
     if (nextRoot === state.root) return false
     commit({
@@ -1864,6 +1965,7 @@ export const paneStore = {
       zoomedGroupId: null,
       mainMode: 'workbench',
     })
+    v21Driver?.syncSwapBlocks(v21Sid, tabA, tabB)
     return true
   },
 
@@ -1889,6 +1991,10 @@ export const paneStore = {
     }
     if (!state.groups[sourceGroupId] || !state.groups[anchorGroupId]) return false
     if (!hasGroup(state.root, sourceGroupId) || !hasGroup(state.root, anchorGroupId)) return false
+
+    const movingTab = groupActiveTab(state.groups, state.tabs, sourceGroupId)
+    const anchorTab = groupActiveTab(state.groups, state.tabs, anchorGroupId)
+    const v21Sid = activeV21SessionId()
 
     const pruned = removeGroupFromTree(state.root, sourceGroupId)
     if (!pruned || !hasGroup(pruned, anchorGroupId)) return false
@@ -1918,12 +2024,14 @@ export const paneStore = {
       zoomedGroupId: null,
       mainMode: 'workbench',
     })
+    v21Driver?.syncMoveBlock(v21Sid, movingTab, anchorTab, dir, place, hasCustomRatio ? ratio : undefined)
     return true
   },
 
   closeGroup(groupId: string): void {
     const g = state.groups[groupId]
     if (!g) return
+    const v21Sid = activeV21SessionId()
     const removed: PaneTab[] = []
     const nextTabs = { ...state.tabs }
     for (const tid of g.tabIds) {
@@ -1957,6 +2065,7 @@ export const paneStore = {
         zoomedGroupId: null,
       })
       cleanupClosedEphemeralTabs(removed, state.workspaces, state.activeWorkspaceId, nextTabs)
+      v21Driver?.syncCloseTabs(v21Sid, removed)
       return
     }
 
@@ -1978,6 +2087,7 @@ export const paneStore = {
       zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === groupId ? null : state.zoomedGroupId),
     })
     cleanupClosedEphemeralTabs(removed, state.workspaces, state.activeWorkspaceId, nextTabs)
+    v21Driver?.syncCloseTabs(v21Sid, removed)
   },
 
   setSplitRatio(
@@ -1990,10 +2100,14 @@ export const paneStore = {
     const manual = opts?.manual ?? true
     const nextRoot = updateSplitRatio(state.root, splitId, clamped, manual)
     if (nextRoot === state.root) return
+    const v21Sid = activeV21SessionId()
     commit(
       { ...state, root: nextRoot },
       { deferPersist: !opts?.persistNow },
     )
+    v21Driver?.syncSplitResize(v21Sid, nextRoot, state.groups, state.tabs, splitId, clamped, {
+      immediate: opts?.persistNow,
+    })
   },
 
   flushPersist(): void {
@@ -2002,9 +2116,14 @@ export const paneStore = {
 
   setZoom(groupId: string | null, mode: 'toggle' | 'on' | 'off' = 'toggle'): string | null {
     const ids = listGroupIds(state.root)
+    const ws = state.workspaces[state.activeWorkspaceId]
+    const prevZoomedTab = state.zoomedGroupId
+      ? groupActiveTab(state.groups, state.tabs, state.zoomedGroupId)
+      : null
     if (mode === 'off' || (groupId === null && mode !== 'on')) {
       if (state.zoomedGroupId !== null) {
         commit({ ...state, zoomedGroupId: null })
+        v21Driver?.syncZoom(ws?.v21SessionId, ws?.v21WindowId, null, prevZoomedTab)
       }
       return null
     }
@@ -2022,12 +2141,14 @@ export const paneStore = {
 
     if (mode === 'toggle' && state.zoomedGroupId === targetId) {
       commit({ ...state, zoomedGroupId: null })
+      v21Driver?.syncZoom(ws?.v21SessionId, ws?.v21WindowId, null, prevZoomedTab)
       return null
     }
 
     if (ids.length <= 1) {
       if (state.zoomedGroupId !== null) {
         commit({ ...state, zoomedGroupId: null })
+        v21Driver?.syncZoom(ws?.v21SessionId, ws?.v21WindowId, null, prevZoomedTab)
       }
       return null
     }
@@ -2035,12 +2156,14 @@ export const paneStore = {
     if (state.zoomedGroupId === targetId && state.focusedGroupId === targetId && state.mainMode === 'workbench') {
       return targetId
     }
+    const nextZoomedTab = groupActiveTab(state.groups, state.tabs, targetId)
     commit({
       ...state,
       zoomedGroupId: targetId,
       focusedGroupId: targetId,
       mainMode: 'workbench',
     })
+    v21Driver?.syncZoom(ws?.v21SessionId, ws?.v21WindowId, nextZoomedTab, prevZoomedTab)
     return targetId
   },
 
@@ -2079,7 +2202,7 @@ export const paneStore = {
   },
 
   scheduleLayoutSync(): void {
-    scheduleServerLayoutSync()
+    v21Driver?.flush()
   },
 
   /**
@@ -2677,12 +2800,14 @@ export const paneStore = {
     if (!g || !g.activeTabId) return null
     const tab = state.tabs[g.activeTabId]
     if (!tab) return null
+    const v21Sid = activeV21SessionId()
 
     const floatId = uid('flt')
     const rect = defaultFloatingRect(state.floatingPanes.length)
     const item: FloatingPaneItem = {
       id: floatId,
       tab: { ...tab },
+      ...(v21Sid ? { v21SessionId: v21Sid } : {}),
       ...rect,
       minimized: false,
       corner: 'bottom-right',
@@ -2722,6 +2847,7 @@ export const paneStore = {
       zoomedGroupId: normalizeZoom(nextRoot, state.zoomedGroupId === targetId ? null : state.zoomedGroupId),
       floatingPanes: normalizeFloatingZIndexes([...state.floatingPanes, item], floatId),
     })
+    v21Driver?.syncFloatTab(v21Sid, tab, floatId, rect)
     return floatId
   },
 
@@ -2772,10 +2898,30 @@ export const paneStore = {
       patch.tab === undefined &&
       patch.zIndex === undefined
     const normalized = patch.zIndex !== undefined ? normalizeFloatingZIndexes(next) : next
+    const geomChanged =
+      nextItem.x !== prev.x ||
+      nextItem.y !== prev.y ||
+      nextItem.w !== prev.w ||
+      nextItem.h !== prev.h
     commit(
       { ...state, floatingPanes: normalized },
       { skipSyncActive: true, deferPersist: isGeometryOnly && !opts?.persistNow },
     )
+    if (geomChanged || (opts?.persistNow && isGeometryOnly)) {
+      v21Driver?.syncFloatingBounds(nextItem, { immediate: opts?.persistNow })
+    }
+    if (patch.tab) {
+      const nt = nextItem.tab
+      const pt = prev.tab
+      if (
+        (nt.kind === 'browser' &&
+          (pt.kind !== 'browser' || nt.url !== pt.url || nt.title !== pt.title)) ||
+        (nt.kind === 'files' &&
+          (pt.kind !== 'files' || nt.path !== pt.path || nt.selectedFile !== pt.selectedFile))
+      ) {
+        v21Driver?.syncTabConfig(nextItem.v21SessionId, nt)
+      }
+    }
   },
 
   clampAllFloatingPanes(): void {
@@ -2811,6 +2957,7 @@ export const paneStore = {
       { ...state, floatingPanes: normalizeFloatingZIndexes(next, id) },
       { skipSyncActive: true },
     )
+    v21Driver?.syncFloatingRaise(item)
   },
 
   toggleMinimizeFloatingPane(id?: string): boolean {
@@ -2836,6 +2983,7 @@ export const paneStore = {
       },
       { skipSyncActive: true },
     )
+    v21Driver?.syncFloatingState(target, nextMin)
     return true
   },
 
@@ -2908,6 +3056,8 @@ export const paneStore = {
     }
 
     const newGroupId = uid('g')
+    const anchorTab = groupActiveTab(baseState.groups, baseState.tabs, activeGid)
+    const targetWs = baseState.workspaces[baseState.activeWorkspaceId]
     const inserted = insertGroupSplit(baseState.root, activeGid, 'row', 'after', newGroupId, uid('s'))
     if (inserted) {
       const nextRoot = baseState.autoBalance ? balanceSplitTree(inserted, { force: false }) : inserted
@@ -2925,6 +3075,7 @@ export const paneStore = {
         dismissedSessions: nextDismissed,
         mainMode: 'workbench',
       })
+      v21Driver?.syncDockFloating(item, targetWs?.v21SessionId, anchorTab)
       return
     }
 
@@ -2965,6 +3116,7 @@ export const paneStore = {
       { skipSyncActive: true },
     )
     cleanupClosedEphemeralTabs([item.tab], state.workspaces, state.activeWorkspaceId, state.tabs, nextFloating)
+    v21Driver?.syncCloseFloating(item)
   },
 
   // ---- Bidirectional /api/v2/layout Sync ----
@@ -3119,16 +3271,70 @@ export const paneStore = {
 
   // ---- v2.1 SessionView Reconciliation & Zero-Remount Block Config Patch ----
 
+  setV21LayoutDriver(driver: V21LayoutDriver | null): void {
+    v21Driver = driver
+  },
+
+  stampTabBlockId(tabId: string, blockId: string): void {
+    if (!tabId || !blockId) return
+    let changed = false
+    const patchTab = (t: PaneTab): PaneTab => {
+      if (t.id !== tabId || t.kind === 'overview' || t.blockId === blockId) return t
+      changed = true
+      return { ...t, blockId }
+    }
+    const nextTabs: Record<string, PaneTab> = {}
+    for (const [tid, t] of Object.entries(state.tabs)) {
+      nextTabs[tid] = patchTab(t)
+    }
+    const nextWorkspaces: Record<string, Workspace> = {}
+    for (const [wid, ws] of Object.entries(state.workspaces)) {
+      if (wid === state.activeWorkspaceId) {
+        nextWorkspaces[wid] = { ...ws, layout: { ...ws.layout, tabs: nextTabs } }
+      } else {
+        const wsTabs: Record<string, PaneTab> = {}
+        let wsChanged = false
+        for (const [tid, t] of Object.entries(ws.layout.tabs)) {
+          const nt = patchTab(t)
+          if (nt !== t) wsChanged = true
+          wsTabs[tid] = nt
+        }
+        nextWorkspaces[wid] = wsChanged ? { ...ws, layout: { ...ws.layout, tabs: wsTabs } } : ws
+      }
+    }
+    const nextFloating = state.floatingPanes.map((p) => {
+      const nt = patchTab(p.tab)
+      return nt !== p.tab ? { ...p, tab: nt } : p
+    })
+    if (!changed) return
+    commit(
+      { ...state, tabs: nextTabs, workspaces: nextWorkspaces, floatingPanes: nextFloating },
+      { skipSyncActive: true, skipServerSync: true },
+    )
+  },
+
+  stampFloatingLayerId(floatingId: string, layerId: string, sessionId: string): void {
+    if (!floatingId || !layerId) return
+    const idx = state.floatingPanes.findIndex((p) => p.id === floatingId)
+    if (idx < 0) return
+    const prev = state.floatingPanes[idx]
+    if (prev.v21LayerId === layerId && prev.v21SessionId === sessionId) return
+    const nextFloating = [...state.floatingPanes]
+    nextFloating[idx] = { ...prev, v21LayerId: layerId, v21SessionId: sessionId }
+    commit({ ...state, floatingPanes: nextFloating }, { skipSyncActive: true, skipServerSync: true })
+  },
+
   reconcileSessionView(
     view: V21SessionView | null | undefined,
     roster: Roster | null,
-    opts?: { applyFocus?: boolean; prevFocus?: V21FocusSnapshot | null },
+    opts?: { applyFocus?: boolean; isBootstrap?: boolean; prevFocus?: V21FocusSnapshot | null },
   ): { applied: boolean; matchedBlockIds: string[] } {
     if (!view || !view.session_id) {
       return { applied: false, matchedBlockIds: [] }
     }
     const res = reconcileSessionViewPure(state, view, roster, {
       applyFocus: opts?.applyFocus === true,
+      isBootstrap: opts?.isBootstrap === true,
       prevFocus: opts?.prevFocus,
       viewport: viewportBounds(),
       allocateId: uid,

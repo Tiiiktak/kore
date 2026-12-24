@@ -407,6 +407,7 @@ function RetainedTabBody({
               nodeName={tab.nodeName}
               selectedFile={tab.selectedFile}
               mobile={mobile}
+              onSelectFile={(filePath) => paneStore.updateTab(tab.id, { selectedFile: filePath })}
             />
           )
         } else {

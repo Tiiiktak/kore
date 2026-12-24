@@ -285,6 +285,7 @@ export function FilesView({
   path,
   selectedFile,
   mobile = false,
+  onSelectFile,
 }: {
   winId: string
   nodeIp: string
@@ -293,6 +294,7 @@ export function FilesView({
   nodeName?: string
   selectedFile?: string
   mobile?: boolean
+  onSelectFile?: (filePath: string) => void
 }) {
   const base = noTrail(path || root)
   const [tree, setTree] = useState<FNode[]>([])
@@ -446,6 +448,9 @@ export function FilesView({
 
   const openFile = async (n: FNode, tail = false) => {
     setSel(n)
+    if (n.path && n.path !== selectedFile) {
+      onSelectFile?.(n.path)
+    }
     setPreview(null)
     setImg(null)
     setEditing(false)

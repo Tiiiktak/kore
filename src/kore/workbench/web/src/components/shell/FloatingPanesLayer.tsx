@@ -260,7 +260,7 @@ function FloatingPaneWindow({
             latestDraftRef.current = null
             setDragging(null)
             setDraftRect(null)
-            if (committed) paneStore.updateFloatingPane(item.id, committed)
+            if (committed) paneStore.updateFloatingPane(item.id, committed, { persistNow: true })
           }
         }}
         className="flex h-9 shrink-0 cursor-grab touch-none items-center justify-between gap-2 border-b border-border/60 bg-popover/95 px-2.5 select-none active:cursor-grabbing"
@@ -343,6 +343,13 @@ function FloatingPaneWindow({
             path={item.tab.path}
             nodeName={item.tab.nodeName}
             selectedFile={item.tab.selectedFile}
+            onSelectFile={(filePath) => {
+              if (item.tab.kind === 'files') {
+                paneStore.updateFloatingPane(item.id, {
+                  tab: { ...item.tab, selectedFile: filePath },
+                })
+              }
+            }}
           />
         ) : null}
 
@@ -378,7 +385,7 @@ function FloatingPaneWindow({
             latestDraftRef.current = null
             setDragging(null)
             setDraftRect(null)
-            if (committed) paneStore.updateFloatingPane(item.id, committed)
+            if (committed) paneStore.updateFloatingPane(item.id, committed, { persistNow: true })
           }
         }}
         className="absolute right-0 bottom-0 z-30 size-7 cursor-nwse-resize touch-none sm:size-5"
