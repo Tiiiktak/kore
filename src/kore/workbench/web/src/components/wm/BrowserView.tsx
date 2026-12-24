@@ -194,6 +194,24 @@ export function BrowserView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initial])
 
+  // Only allow `allow-same-origin` in Direct mode when targeting a strictly different origin
+  // from the Kore Workbench (the browser SOP still isolates it from Workbench localStorage/tokens,
+  // while letting cross-origin apps use their own storage/cookies/same-origin APIs).
+  // In Proxy mode (or same-origin Direct), omit `allow-same-origin` to enforce opaque isolation.
+  const iframeSandbox = useMemo(() => {
+    const base = 'allow-scripts allow-forms allow-popups allow-modals allow-downloads'
+    if (mode !== 'direct' || !url) return base
+    try {
+      const targetOrigin = new URL(url).origin
+      if (targetOrigin && targetOrigin !== 'null' && targetOrigin !== window.location.origin) {
+        return `${base} allow-same-origin`
+      }
+    } catch {
+      /* ignore invalid URL */
+    }
+    return base
+  }, [mode, url])
+
   // Drive iframe source via Kore sandboxed proxy (default) or direct mode
   useEffect(() => {
     if (!url) {
@@ -227,7 +245,7 @@ export function BrowserView({
     return () => {
       alive = false
     }
-  }, [url, reloadTick, mode])
+  }, [url, reloadTick, mode, iframeSandbox])
 
   const recordRecent = (u: string) => {
     setRecents((prev) => {
@@ -969,11 +987,12 @@ export function BrowserView({
             )}
           >
             <iframe
+              key={iframeSandbox}
               ref={frameRef}
               onLoad={() => setLoading(false)}
               className="h-full w-full flex-1 bg-card"
               referrerPolicy="no-referrer"
-              sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+              sandbox={iframeSandbox}
               title="浏览器窗口"
             />
           </div>

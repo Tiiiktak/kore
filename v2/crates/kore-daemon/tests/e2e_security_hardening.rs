@@ -378,15 +378,25 @@ async fn e2e_security_share_paired_tunnel_wview_sandbox_and_ratelimit() {
     // 5. BrowserView /api/v2/wview/* CSP sandbox + SSRF protection
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_port = upstream.local_addr().unwrap().port();
-    let up_app = axum::Router::new().route(
-        "/",
-        axum::routing::get(|| async {
-            (
-                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                "<html><body><script>alert(1)</script>ok</body></html>",
-            )
-        }),
-    );
+    let up_app = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    "<html><head><link rel=\"stylesheet\" href=\"/static/app.css\"></head><body><script src=\"/static/compare.js\"></script>ok</body></html>",
+                )
+            }),
+        )
+        .route(
+            "/api/echo",
+            axum::routing::get(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                format!("get:{}", q.unwrap_or_default())
+            })
+            .post(|body: axum::body::Bytes| async move {
+                format!("post:{}", String::from_utf8_lossy(&body))
+            }),
+        );
     tokio::spawn(async move {
         let _ = axum::serve(upstream, up_app).await;
     });
@@ -401,28 +411,91 @@ async fn e2e_security_share_paired_tunnel_wview_sandbox_and_ratelimit() {
         .unwrap();
     let wv_ticket = wv["ticket"].as_str().unwrap();
     let b64_ok = URL_SAFE_NO_PAD.encode(format!("http://127.0.0.1:{up_port}"));
-    let wv_resp = http
-        .get(format!("{base}/api/v2/wview/{wv_ticket}/{b64_ok}"))
+    // Both no-trailing-slash and trailing-slash root requests must return 200 OK
+    for suffix in ["", "/"] {
+        let wv_resp = http
+            .get(format!("{base}/api/v2/wview/{wv_ticket}/{b64_ok}{suffix}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            wv_resp.status().as_u16(),
+            200,
+            "wview root with suffix {suffix:?} must succeed"
+        );
+        let csp = wv_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(csp.contains("sandbox"), "wview missing CSP sandbox: {csp:?}");
+        assert!(
+            !csp.contains("allow-same-origin"),
+            "wview CSP must NOT include allow-same-origin: {csp:?}"
+        );
+        assert_eq!(
+            wv_resp
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            wv_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let body = wv_resp.text().await.unwrap();
+        let expected_prefix = format!("/api/v2/wview/{wv_ticket}/{b64_ok}/");
+        assert!(
+            body.contains(&format!("<base href=\"{expected_prefix}\">")),
+            "wview HTML missing injected <base>: {body}"
+        );
+        assert!(
+            body.contains(&format!("src=\"{expected_prefix}static/compare.js\"")),
+            "wview HTML failed to rewrite root-relative script src: {body}"
+        );
+        assert!(
+            body.contains("data-kore-wview-shim=\"1\""),
+            "wview HTML missing fetch/XHR shim: {body}"
+        );
+    }
+    // Query string, POST body, and CORS preflight forwarding
+    let q_resp = http
+        .get(format!("{base}/api/v2/wview/{wv_ticket}/{b64_ok}/api/echo?k=42"))
         .send()
         .await
         .unwrap();
-    assert_eq!(wv_resp.status().as_u16(), 200);
-    let csp = wv_resp
-        .headers()
-        .get("content-security-policy")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(csp.contains("sandbox"), "wview missing CSP sandbox: {csp:?}");
-    assert!(
-        !csp.contains("allow-same-origin"),
-        "wview CSP must NOT include allow-same-origin: {csp:?}"
-    );
+    assert_eq!(q_resp.status().as_u16(), 200);
+    assert_eq!(q_resp.text().await.unwrap(), "get:k=42");
+
+    let post_resp = http
+        .post(format!("{base}/api/v2/wview/{wv_ticket}/{b64_ok}/api/echo"))
+        .body("hello-wview")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status().as_u16(), 200);
+    assert_eq!(post_resp.text().await.unwrap(), "post:hello-wview");
+
+    let opt_resp = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/api/v2/wview/{wv_ticket}/{b64_ok}/api/echo"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opt_resp.status().as_u16(), 204);
     assert_eq!(
-        wv_resp
+        opt_resp
             .headers()
-            .get("x-content-type-options")
+            .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
+        Some("*")
     );
     // Cloud metadata & embedded-credential SSRF blocked
     let cred_origin = ["http://", "demo", ":", "cred", "@", "127.0.0.1:80"].concat();

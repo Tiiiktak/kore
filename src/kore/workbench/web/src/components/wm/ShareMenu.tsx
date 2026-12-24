@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Bot, Share2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Hint } from '@/components/Hint'
 import { CopyLine } from '@/components/CopyLine'
 import { Segmented } from '@/components/Segmented'
@@ -46,12 +46,24 @@ export function ShareMenu({
   nodeIp,
   name,
   currentView = 'terminal',
+  open: controlledOpen,
+  onOpenChange: controlledOnOpenChange,
+  anchor,
 }: {
   nodeIp: string
   name: string
   currentView?: ShareView
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  /** Visible non-trigger positioning anchor when opened from a parent DropdownMenu. */
+  anchor?: ReactNode
 }) {
-  const [open, setOpen] = useState(false)
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false)
+  const open = controlledOpen ?? uncontrolledOpen
+  const setOpen = (next: boolean) => {
+    setUncontrolledOpen(next)
+    controlledOnOpenChange?.(next)
+  }
   const [scope, setScope] = useState<ShareScope>('read')
   const [ttl, setTtl] = useState(86400)
   const [label, setLabel] = useState('')
@@ -113,17 +125,21 @@ export function ShareMenu({
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <Hint label="分享会话" side="bottom">
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            aria-label="分享这个会话"
-            className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-7 items-center justify-center rounded-full transition-colors"
-          >
-            <Share2 className="size-3.5" />
-          </button>
-        </PopoverTrigger>
-      </Hint>
+      {anchor ? (
+        <PopoverAnchor asChild>{anchor}</PopoverAnchor>
+      ) : (
+        <Hint label="分享会话" side="bottom">
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              aria-label="分享这个会话"
+              className="text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground aria-expanded:bg-foreground/[0.08] flex size-7 items-center justify-center rounded-full transition-colors"
+            >
+              <Share2 className="size-3.5" />
+            </button>
+          </PopoverTrigger>
+        </Hint>
+      )}
       <PopoverContent align="end" className="w-[420px] max-w-[calc(100vw-24px)]">
         <div className="flex min-w-0 flex-col gap-3">
           <div className="flex items-center justify-between gap-2">

@@ -197,7 +197,8 @@ export function TabGroupHeaderStrip({
   const [promoting, setPromoting] = useState(false)
   const [mobileNewOpen, setMobileNewOpen] = useState(false)
   const pendingMobileNewRef = useRef(false)
-  const shareHostRef = useRef<HTMLSpanElement>(null)
+  const [shareMenuOpen, setShareMenuOpen] = useState(false)
+  const pendingShareRef = useRef(false)
 
   const prefix = roster?.prefix || 'kore-'
   const labels = roster?.labels || emptyLabels
@@ -732,21 +733,6 @@ export function TabGroupHeaderStrip({
           <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/60" aria-hidden />
         )}
 
-        {/* Hidden anchor for ShareMenu when secondary actions collapse into the overflow menu */}
-        {collapseSecondary && isSessionTab && !isEphemeral && activeTab && (
-          <span
-            ref={shareHostRef}
-            className="pointer-events-none absolute top-1/2 right-8 size-0 overflow-hidden opacity-0"
-            aria-hidden="true"
-          >
-            <ShareMenu
-              nodeIp={activeTab.node_ip}
-              name={activeTab.name}
-              currentView="terminal"
-            />
-          </span>
-        )}
-
         {/* T3-style direct visual SVG split buttons + REX zero-friction new terminal popover + compact overflow menu */}
         <div className="flex items-center gap-0.5" data-pane-layout-controls="">
           <NewTabPopover
@@ -801,79 +787,106 @@ export function TabGroupHeaderStrip({
             </Hint>
           )}
 
-          {collapseSecondary && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="更多面板操作"
-                  title="更多操作"
-                  className={cn(
-                    'flex size-7 items-center justify-center rounded-full transition-colors',
-                    isMuted
-                      ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
-                      : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
-                  )}
-                >
-                  <MoreVertical className="size-3.5" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" sideOffset={4} className="w-48">
-                <DropdownMenuItem
-                  disabled={!canSplitCol || quickTerm.busy}
-                  onSelect={() => paneStore.splitGroup(group.id, 'col')}
-                >
-                  <SplitDownSvg className="size-3.5" /> 向下分屏
-                </DropdownMenuItem>
-                {activeTab && (
-                  <DropdownMenuItem onSelect={() => paneStore.floatGroup(group.id)}>
-                    <PictureInPicture2 className="size-3.5" />
-                    <span className="flex-1">悬浮当前面板</span>
-                    {floatShortcut && (
-                      <span className="text-muted-foreground font-mono text-[10px]">
-                        {floatShortcut}
-                      </span>
-                    )}
-                  </DropdownMenuItem>
-                )}
-                {isEphemeral && (
-                  <DropdownMenuItem disabled={promoting} onSelect={() => void handlePromote()}>
-                    <Pin className="size-3.5" /> 固定为持久终端
-                  </DropdownMenuItem>
-                )}
-                {activeSessionKey && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem onSelect={() => activityStore.toggleMute(activeSessionKey)}>
-                      {isMuted ? <Bell className="size-3.5" /> : <BellOff className="size-3.5" />}
-                      {isMuted ? '取消静音此标签' : '静音此标签通知'}
-                    </DropdownMenuItem>
-                  </>
-                )}
-                {isSessionTab && (
-                  <DropdownMenuItem onSelect={openRenameActive}>
-                    <Pencil className="size-3.5" /> 重命名会话
-                  </DropdownMenuItem>
-                )}
-                {isSessionTab && !isEphemeral && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      requestAnimationFrame(() => {
-                        shareHostRef.current?.querySelector('button')?.click()
-                      })
-                    }}
-                  >
-                    <Share2 className="size-3.5" /> 分享会话
-                  </DropdownMenuItem>
-                )}
-                {activeTab?.kind === 'terminal' && (
-                  <DropdownMenuItem onSelect={() => onReloadTerminal?.(activeTab.id)}>
-                    <RotateCw className="size-3.5" /> 重连终端
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+          {collapseSecondary &&
+            (() => {
+              const overflowMenu = (
+                <div className="inline-flex">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label="更多面板操作"
+                        title="更多操作"
+                        className={cn(
+                          'flex size-7 items-center justify-center rounded-full transition-colors',
+                          isMuted
+                            ? 'bg-[var(--warn-bg)] text-[var(--warn)]'
+                            : 'text-muted-foreground hover:bg-foreground/[0.08] hover:text-foreground',
+                        )}
+                      >
+                        <MoreVertical className="size-3.5" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent
+                      align="end"
+                      sideOffset={4}
+                      className="w-48"
+                      onCloseAutoFocus={(e) => {
+                        if (pendingShareRef.current) {
+                          e.preventDefault()
+                          pendingShareRef.current = false
+                          setShareMenuOpen(true)
+                        }
+                      }}
+                    >
+                      <DropdownMenuItem
+                        disabled={!canSplitCol || quickTerm.busy}
+                        onSelect={() => paneStore.splitGroup(group.id, 'col')}
+                      >
+                        <SplitDownSvg className="size-3.5" /> 向下分屏
+                      </DropdownMenuItem>
+                      {activeTab && (
+                        <DropdownMenuItem onSelect={() => paneStore.floatGroup(group.id)}>
+                          <PictureInPicture2 className="size-3.5" />
+                          <span className="flex-1">悬浮当前面板</span>
+                          {floatShortcut && (
+                            <span className="text-muted-foreground font-mono text-[10px]">
+                              {floatShortcut}
+                            </span>
+                          )}
+                        </DropdownMenuItem>
+                      )}
+                      {isEphemeral && (
+                        <DropdownMenuItem disabled={promoting} onSelect={() => void handlePromote()}>
+                          <Pin className="size-3.5" /> 固定为持久终端
+                        </DropdownMenuItem>
+                      )}
+                      {activeSessionKey && (
+                        <>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem onSelect={() => activityStore.toggleMute(activeSessionKey)}>
+                            {isMuted ? <Bell className="size-3.5" /> : <BellOff className="size-3.5" />}
+                            {isMuted ? '取消静音此标签' : '静音此标签通知'}
+                          </DropdownMenuItem>
+                        </>
+                      )}
+                      {isSessionTab && (
+                        <DropdownMenuItem onSelect={openRenameActive}>
+                          <Pencil className="size-3.5" /> 重命名会话
+                        </DropdownMenuItem>
+                      )}
+                      {isSessionTab && !isEphemeral && (
+                        <DropdownMenuItem
+                          onSelect={() => {
+                            pendingShareRef.current = true
+                          }}
+                        >
+                          <Share2 className="size-3.5" /> 分享会话
+                        </DropdownMenuItem>
+                      )}
+                      {activeTab?.kind === 'terminal' && (
+                        <DropdownMenuItem onSelect={() => onReloadTerminal?.(activeTab.id)}>
+                          <RotateCw className="size-3.5" /> 重连终端
+                        </DropdownMenuItem>
+                      )}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              )
+              if (isSessionTab && !isEphemeral && activeTab) {
+                return (
+                  <ShareMenu
+                    nodeIp={activeTab.node_ip}
+                    name={activeTab.name}
+                    currentView="terminal"
+                    open={shareMenuOpen}
+                    onOpenChange={setShareMenuOpen}
+                    anchor={overflowMenu}
+                  />
+                )
+              }
+              return overflowMenu
+            })()}
 
           {groupCount > 1 && (
             <>

@@ -871,7 +871,7 @@ fn golden_all_34_rex_commands_help_polish_and_six_new_commands() {
                 "--",
                 "/bin/sh",
                 "-c",
-                "sleep 0.3; echo STREAM_TOKEN_991; sleep 0.2",
+                "sleep 1.0; echo STREAM_TOKEN_991; sleep 0.5",
             ])
             .output()
             .unwrap(),

@@ -2,8 +2,8 @@
 //! REST endpoints (`/api/v2/{activity,shares,share/*,wview*}`, `/s/:token`).
 
 use axum::body::Bytes as AxumBytes;
-use axum::extract::{Extension, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Extension, Path as AxumPath, Query, RawQuery, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
@@ -36,6 +36,7 @@ pub fn routes() -> Router<DaemonState> {
         .route("/api/v2/share/:token/export", get(api_share_export))
         .route("/api/v2/wview-ticket", get(api_wview_ticket))
         .route("/api/v2/wview/:ticket/:b64", any(api_wview_proxy_root))
+        .route("/api/v2/wview/:ticket/:b64/", any(api_wview_proxy_root))
         .route("/api/v2/wview/:ticket/:b64/*rest", any(api_wview_proxy_path))
 }
 
@@ -373,16 +374,24 @@ async fn api_wview_ticket(
 
 async fn api_wview_proxy_root(
     State(st): State<DaemonState>,
+    method: Method,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
     AxumPath((ticket, b64)): AxumPath<(String, String)>,
+    body: AxumBytes,
 ) -> Response {
-    proxy_wview(&st, &ticket, &b64, "").await
+    proxy_wview(&st, method, &headers, &ticket, &b64, "", raw_query.as_deref(), body).await
 }
 
 async fn api_wview_proxy_path(
     State(st): State<DaemonState>,
+    method: Method,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
     AxumPath((ticket, b64, rest)): AxumPath<(String, String, String)>,
+    body: AxumBytes,
 ) -> Response {
-    proxy_wview(&st, &ticket, &b64, &rest).await
+    proxy_wview(&st, method, &headers, &ticket, &b64, &rest, raw_query.as_deref(), body).await
 }
 
 fn is_blocked_wview_ipv4(v4: std::net::Ipv4Addr) -> bool {
@@ -445,20 +454,206 @@ fn validate_wview_target_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     Ok(url)
 }
 
-async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> Response {
+fn is_safe_wview_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'=')
+}
+
+fn rewrite_wview_location(loc: &str, upstream_origin: &str, prefix: &str) -> String {
+    let trimmed = loc.trim();
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/api/v2/wview/") {
+        return format!("{prefix}{trimmed}");
+    }
+    let origin_norm = upstream_origin.trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix(origin_norm) {
+        if rest.is_empty() {
+            return format!("{prefix}/");
+        }
+        if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+            return format!("{prefix}{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Rewrite root-relative attribute URLs (`src="/..."`, `href="/..."`, `action="/..."`,
+/// `poster="/..."`, `data-src="/..."`) in proxied HTML and inject `<base>` + an early
+/// `fetch`/`XMLHttpRequest`/`EventSource` root-path shim so proxied apps load static
+/// assets and relative API calls cleanly inside the opaque sandbox origin.
+fn rewrite_wview_html(html: &str, prefix: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len() + 1024);
+    let mut i = 0usize;
+    let mut last = 0usize;
+    let attrs: &[&[u8]] = &[b"src", b"href", b"action", b"poster", b"data-src"];
+
+    while i < bytes.len() {
+        // Check if position `i` starts a matching attribute name preceded by whitespace.
+        let mut matched_len = 0usize;
+        if i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            for attr in attrs {
+                let alen = attr.len();
+                if i + alen < bytes.len()
+                    && bytes[i..i + alen].eq_ignore_ascii_case(attr)
+                {
+                    matched_len = alen;
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            let mut j = i + matched_len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let val_start = j + 1;
+                    if val_start < bytes.len()
+                        && bytes[val_start] == b'/'
+                        && bytes.get(val_start + 1) != Some(&b'/')
+                        && !html[val_start..].starts_with("/api/v2/wview/")
+                    {
+                        out.push_str(&html[last..val_start]);
+                        out.push_str(prefix);
+                        last = val_start;
+                        i = val_start + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&html[last..]);
+
+    let lower = out.to_ascii_lowercase();
+    let has_base = lower.contains("<base ") || lower.contains("<base>");
+    let base_tag = if has_base {
+        String::new()
+    } else {
+        format!(r#"<base href="{prefix}/">"#)
+    };
+    let shim = format!(
+        r#"{base_tag}<script data-kore-wview-shim="1">(function(){{var P="{prefix}";var O=(location.protocol==="http:"||location.protocol==="https:")&&location.host?location.protocol+"//"+location.host:"";function R(u){{if(typeof u!=="string"||!u)return u;if(u[0]==="/"&&u[1]!=="/"&&u.indexOf("/api/v2/wview/")!==0)return P+u;if(O&&u.indexOf(O+"/")===0&&u.indexOf(O+"/api/v2/wview/")!==0)return O+P+u.slice(O.length);return u;}}var F=window.fetch;if(F){{window.fetch=function(i,o){{if(typeof i==="string")return F.call(this,R(i),o);if(i&&typeof URL!=="undefined"&&i instanceof URL)return F.call(this,R(i.href),o);if(i&&typeof Request!=="undefined"&&i instanceof Request){{var n=R(i.url);if(n!==i.url)return F.call(this,new Request(n,i),o);}}return F.call(this,i,o);}};}}var X=window.XMLHttpRequest&&XMLHttpRequest.prototype.open;if(X){{XMLHttpRequest.prototype.open=function(m,u){{var a=Array.prototype.slice.call(arguments);if(typeof u==="string")a[1]=R(u);else if(u&&typeof URL!=="undefined"&&u instanceof URL)a[1]=R(u.href);return X.apply(this,a);}};}}var E=window.EventSource;if(E){{window.EventSource=function(u,o){{return new E(R(typeof u==="string"?u:String(u)),o);}};window.EventSource.prototype=E.prototype;}}}})();</script>"#
+    );
+
+    if let Some(head_pos) = lower.find("<head") {
+        if let Some(gt_rel) = out[head_pos..].find('>') {
+            let insert_at = head_pos + gt_rel + 1;
+            let mut with_shim = String::with_capacity(out.len() + shim.len());
+            with_shim.push_str(&out[..insert_at]);
+            with_shim.push_str(&shim);
+            with_shim.push_str(&out[insert_at..]);
+            return with_shim;
+        }
+    }
+    if let Some(html_pos) = lower.find("<html") {
+        if let Some(gt_rel) = out[html_pos..].find('>') {
+            let insert_at = html_pos + gt_rel + 1;
+            let mut with_shim = String::with_capacity(out.len() + shim.len());
+            with_shim.push_str(&out[..insert_at]);
+            with_shim.push_str(&shim);
+            with_shim.push_str(&out[insert_at..]);
+            return with_shim;
+        }
+    }
+    format!("{shim}{out}")
+}
+
+/// Rewrite root-relative `url(/...)` references in proxied CSS stylesheets.
+fn rewrite_wview_css(css: &str, prefix: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len() + 128);
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'/'
+                && bytes.get(j + 1) != Some(&b'/')
+                && !css[j..].starts_with("/api/v2/wview/")
+            {
+                out.push_str(&css[last..j]);
+                out.push_str(prefix);
+                last = j;
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+fn attach_wview_cors_headers(hdrs: &mut HeaderMap) {
+    hdrs.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    hdrs.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"),
+    );
+    hdrs.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("*"),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_wview(
+    st: &DaemonState,
+    method: Method,
+    req_headers: &HeaderMap,
+    ticket: &str,
+    b64: &str,
+    rest: &str,
+    raw_query: Option<&str>,
+    req_body: AxumBytes,
+) -> Response {
+    if !is_safe_wview_segment(ticket) || !is_safe_wview_segment(b64) {
+        return (StatusCode::BAD_REQUEST, "Invalid preview route parameters").into_response();
+    }
     if !st.store.shares.verify_wview_ticket(ticket) {
         return (StatusCode::UNAUTHORIZED, "Invalid or expired preview ticket").into_response();
+    }
+    // Answer CORS preflight for opaque-origin sandboxed `fetch`/`XHR` calls cleanly.
+    if method == Method::OPTIONS {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        attach_wview_cors_headers(res.headers_mut());
+        return res;
+    }
+    if req_body.len() > MAX_WVIEW_BODY_BYTES {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "Preview request body exceeds 16 MiB limit").into_response();
     }
     let origin_bytes = URL_SAFE_NO_PAD
         .decode(b64)
         .or_else(|_| URL_SAFE.decode(b64))
         .unwrap_or_default();
     let origin = String::from_utf8_lossy(&origin_bytes).trim_end_matches('/').to_string();
-    let target = if rest.is_empty() {
+    let mut target = if rest.is_empty() {
         format!("{origin}/")
     } else {
         format!("{origin}/{}", rest.trim_start_matches('/'))
     };
+    if let Some(q) = raw_query.filter(|s| !s.is_empty()) {
+        target.push('?');
+        target.push_str(q);
+    }
     let parsed = match validate_wview_target_url(&target) {
         Ok(u) => u,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
@@ -496,7 +691,21 @@ async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> R
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("Preview client error: {e}")).into_response();
         }
     };
-    match client.get(parsed).send().await {
+    let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return (StatusCode::METHOD_NOT_ALLOWED, "Unsupported preview HTTP method").into_response(),
+    };
+    let mut rb = client.request(req_method, parsed);
+    for hdr_name in ["content-type", "accept", "range", "if-none-match", "if-modified-since"] {
+        if let Some(val) = req_headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            rb = rb.header(hdr_name, val);
+        }
+    }
+    if !req_body.is_empty() {
+        rb = rb.body(req_body.to_vec());
+    }
+    let proxy_prefix = format!("/api/v2/wview/{ticket}/{b64}");
+    match rb.send().await {
         Ok(mut resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             if let Some(cl) = resp.content_length() {
@@ -510,6 +719,11 @@ async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> R
                 .and_then(|h| h.to_str().ok())
                 .unwrap_or("application/octet-stream")
                 .to_string();
+            let loc_hdr = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .map(|l| rewrite_wview_location(l, &origin, &proxy_prefix));
             let mut body = Vec::new();
             loop {
                 match resp.chunk().await {
@@ -525,16 +739,38 @@ async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> R
                     }
                 }
             }
-            let mut res = (status, body).into_response();
+            let ct_lc = ct.to_ascii_lowercase();
+            let final_body = if ct_lc.starts_with("text/html") || ct_lc.starts_with("application/xhtml+xml") {
+                match String::from_utf8(body) {
+                    Ok(s) => rewrite_wview_html(&s, &proxy_prefix).into_bytes(),
+                    Err(e) => e.into_bytes(),
+                }
+            } else if ct_lc.starts_with("text/css") {
+                match String::from_utf8(body) {
+                    Ok(s) => rewrite_wview_css(&s, &proxy_prefix).into_bytes(),
+                    Err(e) => e.into_bytes(),
+                }
+            } else {
+                body
+            };
+            let mut res = (status, final_body).into_response();
             let hdrs = res.headers_mut();
             if let Ok(v) = HeaderValue::from_str(&ct) {
                 hdrs.insert(axum::http::header::CONTENT_TYPE, v);
             }
+            if let Some(loc) = loc_hdr {
+                if let Ok(v) = HeaderValue::from_str(&loc) {
+                    hdrs.insert(axum::http::header::LOCATION, v);
+                }
+            }
+            attach_wview_cors_headers(hdrs);
             // Isolate proxied content in an opaque sandbox origin (NO allow-same-origin)
             // so upstream scripts can NEVER access Workbench localStorage/tokens/API.
             hdrs.insert(
                 axum::http::header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("sandbox allow-scripts allow-forms allow-popups"),
+                HeaderValue::from_static(
+                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
+                ),
             );
             hdrs.insert(
                 axum::http::header::X_CONTENT_TYPE_OPTIONS,
@@ -547,5 +783,40 @@ async fn proxy_wview(st: &DaemonState, ticket: &str, b64: &str, rest: &str) -> R
             res
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("Preview upstream error: {e}")).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod wview_tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_html_root_relative_assets_and_injects_base_and_fetch_shim() {
+        let html = r#"<!doctype html><html><head><title>App</title><link rel="stylesheet" href="/static/app.css"><script src="/static/compare.js"></script><script src="//cdn.example/x.js"></script></head><body><form action='/api/submit'></form></body></html>"#;
+        let out = rewrite_wview_html(html, "/api/v2/wview/t1/b64");
+        assert!(out.contains(r#"<base href="/api/v2/wview/t1/b64/">"#));
+        assert!(out.contains(r#"href="/api/v2/wview/t1/b64/static/app.css""#));
+        assert!(out.contains(r#"src="/api/v2/wview/t1/b64/static/compare.js""#));
+        assert!(out.contains(r#"src="//cdn.example/x.js""#));
+        assert!(out.contains(r#"action='/api/v2/wview/t1/b64/api/submit'"#));
+        assert!(out.contains("data-kore-wview-shim"));
+    }
+
+    #[test]
+    fn rewrites_css_urls_and_redirect_locations() {
+        let css = r#"body{background:url(/img/bg.png);font:url('/fonts/a.woff2');ext:url(//cdn/x.png);}"#;
+        let out = rewrite_wview_css(css, "/api/v2/wview/t1/b64");
+        assert!(out.contains("url(/api/v2/wview/t1/b64/img/bg.png)"));
+        assert!(out.contains("url('/api/v2/wview/t1/b64/fonts/a.woff2')"));
+        assert!(out.contains("url(//cdn/x.png)"));
+
+        assert_eq!(
+            rewrite_wview_location("/docs", "http://127.0.0.1:8489", "/api/v2/wview/t1/b64"),
+            "/api/v2/wview/t1/b64/docs"
+        );
+        assert_eq!(
+            rewrite_wview_location("http://127.0.0.1:8489/a?k=1", "http://127.0.0.1:8489", "/api/v2/wview/t1/b64"),
+            "/api/v2/wview/t1/b64/a?k=1"
+        );
     }
 }
