@@ -159,6 +159,7 @@ export function PaneLeaf({
   renderBrowser: (
     tab: Extract<PaneTab, { kind: 'browser' }>,
     onConfigChange?: (patch: PanelConfig) => void,
+    blockId?: string,
   ) => React.ReactNode
 }) {
   const { t } = useI18n()
@@ -1127,7 +1128,7 @@ export function PaneLeaf({
           ) : tab.kind === 'files' ? (
             renderFiles(tab, onPanelConfigChange)
           ) : tab.kind === 'browser' ? (
-            renderBrowser(tab, onPanelConfigChange)
+            renderBrowser(tab, onPanelConfigChange, v21BlockId)
           ) : (
             <div className="flex h-full items-center justify-center">
               <button

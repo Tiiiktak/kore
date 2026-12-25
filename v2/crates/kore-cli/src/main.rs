@@ -13,8 +13,10 @@ mod hooks;
 mod hosts;
 mod hosts_cmds;
 mod layout_cmds;
+mod mcp_cmd;
 mod mosh;
 mod net_cmds;
+mod policy;
 mod send_key;
 mod server_cmds;
 mod skill;
@@ -22,6 +24,7 @@ mod ssh_tunnel;
 mod tls_client;
 mod v21_cmds;
 mod v21_rpc;
+mod workspace_cmd;
 mod ws;
 
 use std::io::IsTerminal;
@@ -303,6 +306,9 @@ enum Command {
         /// Target block IDs or labels
         #[arg(required = true, value_name = "BLOCK")]
         blocks: Vec<String>,
+        /// Print the resolved targets and risk level without closing anything
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
     /// Split a pane in the layout tree
     Split(v21_cmds::V21SplitArgs),
@@ -336,6 +342,13 @@ enum Command {
     Events(v21_cmds::EventsArgs),
     /// Wait for a terminal block, window, or session to exit/close
     Wait(v21_cmds::WaitArgs),
+    /// Declarative workspace orchestration (`apply`, `snapshot`, `diff`, `undo`)
+    Workspace {
+        #[command(subcommand)]
+        action: workspace_cmd::WorkspaceAction,
+    },
+    /// Run a Model Context Protocol (MCP) server over stdio exposing Kore tools
+    Mcp,
     /// Inspect and call the Kore server API (`api call`, `api list`, `api describe`, or `api raw`)
     Api {
         #[command(subcommand)]
@@ -1010,10 +1023,136 @@ fn print_help_and_ok(sub_path: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// True when `KORE_AGENT` marks a token-frugal Agent invocation (compact help).
+fn compact_help_enabled() -> bool {
+    std::env::var("KORE_AGENT")
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false)
+}
+
+/// True when the invocation asked for machine-readable JSON output, either via a
+/// per-command `--json` flag or the `KORE_OUTPUT=json` environment variable.
+fn wants_json_output(raw_args: &[String]) -> bool {
+    if std::env::var("KORE_OUTPUT")
+        .map(|v| v.trim().eq_ignore_ascii_case("json"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    raw_args.iter().any(|a| {
+        a == "--json"
+            || (a.starts_with("--json=")
+                && !matches!(a.as_str(), "--json=false" | "--json=0"))
+    })
+}
+
+/// Compact command signature for `KORE_AGENT=1` sessions: one line per top-level
+/// command plus its first sentence of help, with no long global-options block.
+fn render_compact_help(sub_path: &[String]) -> String {
+    let mut root = Cli::command();
+    root.build();
+    let mut resolved: Vec<String> = Vec::new();
+    {
+        let mut probe: &clap::Command = &root;
+        for name in sub_path {
+            if let Some(next) = probe.find_subcommand(name) {
+                resolved.push(next.get_name().to_string());
+                probe = next;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut cur: &mut clap::Command = &mut root;
+    for name in &resolved {
+        cur = cur
+            .find_subcommand_mut(name)
+            .expect("validated subcommand exists");
+    }
+    let mut out = String::new();
+    let usage = cur.render_usage().to_string();
+    let usage = usage.replace("[OPTIONS]", "[flags]");
+    for line in usage.lines() {
+        out.push_str(line.trim());
+        out.push('\n');
+    }
+    if let Some(about) = cur.get_about().map(|s| s.to_string()).filter(|s| !s.is_empty()) {
+        out.push_str(about.split('.').next().unwrap_or(&about).trim());
+        out.push('\n');
+    }
+    let subs: Vec<&clap::Command> = cur.get_subcommands().filter(|c| !c.is_hide_set()).collect();
+    if !subs.is_empty() {
+        out.push_str("Commands:\n");
+        for sub in subs {
+            let about = sub
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let short = about.split('.').next().unwrap_or(&about).trim();
+            out.push_str(&format!("  {:<14} {short}\n", sub.get_name()));
+        }
+    }
+    out.push_str("Use KORE_AGENT=0 or --help for full help. Prefer --json / KORE_OUTPUT=json.\n");
+    out
+}
+
+fn print_help_path(sub_path: &[String]) {
+    if compact_help_enabled() {
+        print!("{}", render_compact_help(sub_path));
+    } else {
+        print!("{}", cobra_err::render_help_for_path(Cli::command(), sub_path));
+    }
+}
+
+fn print_help_for_args(raw_args: &[String]) {
+    let (_, _, sub_path) = cobra_err::resolve_invoked_command(Cli::command(), raw_args);
+    print_help_path(&sub_path);
+}
+
+/// Return the structured JSON error envelope written on stderr in `--json` /
+/// `KORE_OUTPUT=json` mode. Shape: `{"ok":false,"error":{code,message,exit_code,retryable}}`.
+fn format_json_error_envelope(code: i32, message: &str) -> String {
+    let err_code = exit::error_code_for_exit(code);
+    let retryable = matches!(code, exit::EXIT_UNREACHABLE | exit::EXIT_RUNTIME);
+    serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": err_code,
+            "message": message,
+            "exit_code": code,
+            "retryable": retryable,
+        }
+    })
+    .to_string()
+}
+
+/// `println!` panics when stdout is a closed pipe (`kore ls | head -n 1`). Convert
+/// that specific panic into a clean exit 0 with no stderr noise.
+fn install_broken_pipe_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        if msg.contains("Broken pipe") || msg.contains("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+}
+
 #[tokio::main]
 async fn main() {
     let raw_args = normalize_multicall_args(std::env::args().collect());
+    install_broken_pipe_panic_hook();
     pre_init_stderr_color_from_args(&raw_args);
+    let json_mode = wants_json_output(&raw_args);
     let cli = match Cli::try_parse_from(&raw_args) {
         Ok(c) => c,
         Err(e) => {
@@ -1022,25 +1161,36 @@ async fn main() {
                 ErrorKind::DisplayHelp
                 | ErrorKind::DisplayVersion
                 | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                    let (_, _, sub_path) = cobra_err::resolve_invoked_command(Cli::command(), &raw_args);
-                    print!("{}", cobra_err::render_help_for_path(Cli::command(), &sub_path));
+                    print_help_for_args(&raw_args);
                     std::process::exit(0);
                 }
                 _ => {
                     let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
                     let err_body = format_clap_error_body(&e, &raw_args);
-                    eprintln!(
-                        "{} {err_body}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
-                        format_error_prefix()
-                    );
+                    if json_mode {
+                        eprintln!("{}", format_json_error_envelope(exit::EXIT_USAGE, &err_body));
+                    } else {
+                        eprintln!(
+                            "{} {err_body}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
+                            format_error_prefix()
+                        );
+                    }
                     std::process::exit(exit::EXIT_USAGE);
                 }
             }
         }
     };
     if let Err(err) = run_main(cli).await {
+        if exit::is_broken_pipe(&err) {
+            std::process::exit(0);
+        }
         let code = exit::classify_error(&err);
-        if code == exit::EXIT_USAGE {
+        if json_mode {
+            eprintln!(
+                "{}",
+                format_json_error_envelope(code, &format!("{err:#}"))
+            );
+        } else if code == exit::EXIT_USAGE {
             let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
             eprintln!(
                 "{} {err:#}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
@@ -1458,9 +1608,12 @@ async fn run_main(cli: Cli) -> Result<()> {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             commands::cmd_wake(&c, &target, gnode, false).await
         }
-        Command::Kill { blocks } => {
+        Command::Kill { blocks, dry_run } => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             let v21 = mk_v21(c, resolved.explicit_server);
+            if dry_run {
+                return v21_cmds::dry_run_block_close(&v21, &blocks, None, None).await;
+            }
             v21_cmds::cmd_block_kill(&v21, &blocks, None, None).await
         }
         Command::Split(args) => {
@@ -1571,6 +1724,13 @@ async fn run_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Workspace { action } => {
+            let (c, resolved) =
+                make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
+            let v21 = mk_v21(c, resolved.explicit_server);
+            workspace_cmd::dispatch_workspace(&v21, action).await
+        }
+        Command::Mcp => mcp_cmd::run_stdio(),
         Command::Api { action } => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             let v21 = mk_v21(c.clone(), resolved.explicit_server);
@@ -1954,9 +2114,9 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
             }
             if matched && !resolved.is_empty() {
-                print!("{}", cobra_err::render_help_for_path(Cli::command(), &resolved));
+                print_help_path(&resolved);
             } else {
-                print!("{}", cobra_err::render_help_for_path(Cli::command(), &[]));
+                print_help_path(&[]);
             }
             Ok(())
         }
@@ -2210,6 +2370,56 @@ mod tests {
         ])
         .expect("kore daemon --tls");
         assert!(matches!(c4.cmd, Command::Daemon { tls: true, .. }));
+    }
+
+    #[test]
+    fn verify_exit_code_and_json_error_envelope() {
+        assert_eq!(exit::EXIT_VERIFY, 5);
+        assert_eq!(exit::classify_error_code("verify_failed"), exit::EXIT_VERIFY);
+        assert_eq!(exit::error_code_for_exit(exit::EXIT_VERIFY), "verify_failed");
+        let e = anyhow::Error::from(CliExitError::verify("browser panel not loaded"));
+        assert_eq!(exit::classify_error(&e), exit::EXIT_VERIFY);
+
+        // Broken pipe is a clean exit, not a runtime/unreachable failure.
+        let epipe = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        ));
+        assert!(exit::is_broken_pipe(&epipe));
+        let other = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert!(!exit::is_broken_pipe(&other));
+
+        let env: serde_json::Value = serde_json::from_str(&format_json_error_envelope(
+            exit::EXIT_VERIFY,
+            "panel not verified",
+        ))
+        .unwrap();
+        assert_eq!(env["ok"], serde_json::json!(false));
+        assert_eq!(env["error"]["code"], serde_json::json!("verify_failed"));
+        assert_eq!(env["error"]["exit_code"], serde_json::json!(5));
+        assert_eq!(env["error"]["retryable"], serde_json::json!(false));
+        assert_eq!(env["error"]["message"], serde_json::json!("panel not verified"));
+    }
+
+    #[test]
+    fn wants_json_output_detects_flag_and_env() {
+        assert!(wants_json_output(&["kore".into(), "ls".into(), "--json".into()]));
+        assert!(wants_json_output(&["kore".into(), "ls".into(), "--json=true".into()]));
+        assert!(!wants_json_output(&["kore".into(), "ls".into(), "--json=false".into()]));
+        assert!(!wants_json_output(&["kore".into(), "ls".into()]));
+    }
+
+    #[test]
+    fn compact_help_is_much_shorter_and_lists_commands() {
+        let full = cobra_err::render_help_for_path(Cli::command(), &[]);
+        let compact = render_compact_help(&[]);
+        assert!(compact.contains("Commands:"));
+        assert!(compact.contains("events"));
+        assert!(compact.len() < full.len());
+        assert!(!compact.contains("Global options:"));
     }
 
     #[test]

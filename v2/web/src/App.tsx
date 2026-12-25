@@ -280,11 +280,16 @@ function WorkbenchApp() {
   )
 
   const renderBrowser = useCallback(
-    (tab: Extract<PaneTab, { kind: 'browser' }>, onConfigChange?: (cfg: PanelConfig) => void) => (
+    (
+      tab: Extract<PaneTab, { kind: 'browser' }>,
+      onConfigChange?: (cfg: PanelConfig) => void,
+      blockId?: string,
+    ) => (
       <BrowserView
         key={tab.id}
         initialUrl={tab.url}
         nodeIp={tab.node_ip}
+        blockId={blockId}
         onUrlChange={
           onConfigChange
             ? (url) =>

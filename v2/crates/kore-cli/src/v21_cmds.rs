@@ -174,6 +174,9 @@ pub enum SessionAction {
         /// Sessions to destroy
         #[arg(required = true)]
         sessions: Vec<String>,
+        /// Print the resolved targets and risk level without destroying anything
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
 }
 
@@ -318,6 +321,9 @@ pub enum WindowAction {
         /// Use session SESSION
         #[arg(short = 's', long = "session")]
         session: Option<String>,
+        /// Print the resolved targets and risk level without closing anything
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
 }
 
@@ -426,6 +432,20 @@ pub enum BlockAction {
         #[arg(long)]
         json: bool,
     },
+    /// Closed-loop verify a panel (browser/file/terminal) and exit 5 on failure
+    Verify {
+        /// Target block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Output verify report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Focus a block
     Focus {
         /// Target block
@@ -466,6 +486,9 @@ pub enum BlockAction {
         /// Use window WINDOW
         #[arg(short = 'w', long = "window")]
         window: Option<String>,
+        /// Print the resolved targets and risk level without closing anything
+        #[arg(long = "dry-run")]
+        dry_run: bool,
     },
     /// Move a tiled block into a floating layer
     Float {
@@ -888,6 +911,9 @@ pub struct CaptureArgs {
     /// Capture only the visible viewport screen (exclude scrollback)
     #[arg(long)]
     pub screen: bool,
+    /// Return only the last command's output (OSC 133), marked untrusted in JSON
+    #[arg(long = "last-command")]
+    pub last_command: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -906,6 +932,21 @@ pub struct WaitArgs {
     /// Output terminating payload as one line of JSON
     #[arg(long)]
     pub json: bool,
+    /// Wait until a TCP port is listening in the block's process tree
+    #[arg(long = "until-port")]
+    pub until_port: Option<u16>,
+    /// Wait until captured terminal output matches a substring
+    #[arg(long = "until-match")]
+    pub until_match: Option<String>,
+    /// Wait until the shell is idle at a prompt (OSC 133, heuristic fallback)
+    #[arg(long = "until-prompt")]
+    pub until_prompt: bool,
+    /// Wait until the block exits (default behavior)
+    #[arg(long = "until-exit")]
+    pub until_exit: bool,
+    /// Poll interval for --until-* conditions (default 250ms)
+    #[arg(long = "poll", default_value = "250ms")]
+    pub poll: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1198,6 +1239,9 @@ pub struct OpenPanelArgs {
     /// Output creation result as JSON
     #[arg(long)]
     pub json: bool,
+    /// Closed-loop verify the created panel (exit 5 with diagnostics on failure)
+    #[arg(long)]
+    pub verify: bool,
 }
 
 impl OpenPanelArgs {
@@ -1291,6 +1335,19 @@ fn format_panel_config_summary(cfg: Option<&Value>) -> String {
         return format!("url={u}");
     }
     serde_json::to_string(map).unwrap_or_else(|_| "-".into())
+}
+
+/// Percent-encode a path segment (block ids contain `:`).
+fn pct_encode_uri(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn new_idempotency_key() -> String {
@@ -1560,6 +1617,50 @@ pub async fn cmd_session_focus(v21: &V21Client, session: Option<&str>) -> Result
 /// kills ONLY individual blocks — NEVER destroys an entire session!
 /// Uses explicit-only target resolution (`allow_implicit_default: false`) and
 /// daemon 2FA confirmation for active non-shell Agent blocks.
+/// Print the impact plan for a destructive command without executing it.
+fn print_dry_run_plan(action: &str, resolved: &[kore_proto::object_model::TargetRef]) -> Result<()> {
+    let targets: Vec<Value> = resolved
+        .iter()
+        .map(|t| {
+            json!({
+                "session_id": t.session_id.as_ref().map(|s| s.0.clone()),
+                "window_id": t.window_id.as_ref().map(|w| w.0.clone()),
+                "block_id": t.block_id.as_ref().map(|b| b.0.clone()),
+                "label": t.label,
+            })
+        })
+        .collect();
+    print_json_pretty(&json!({
+        "ok": true,
+        "dry_run": true,
+        "action": action,
+        "risk": crate::policy::risk_level(action),
+        "targets": targets,
+    }))?;
+    Ok(())
+}
+
+pub async fn dry_run_block_close(
+    v21: &V21Client,
+    blocks: &[String],
+    session: Option<&str>,
+    window: Option<&str>,
+) -> Result<()> {
+    if blocks.is_empty() {
+        return Err(CliExitError::usage("block target cannot be empty").into());
+    }
+    let resolved = v21.resolve_blocks_explicit(session, window, blocks).await?;
+    print_dry_run_plan("block.close", &resolved)
+}
+
+pub async fn dry_run_session_destroy(v21: &V21Client, sessions: &[String]) -> Result<()> {
+    if sessions.is_empty() {
+        return Err(CliExitError::usage("session target cannot be empty").into());
+    }
+    let resolved = v21.resolve_sessions_explicit(sessions).await?;
+    print_dry_run_plan("session.destroy", &resolved)
+}
+
 pub async fn cmd_block_kill(
     v21: &V21Client,
     blocks: &[String],
@@ -1645,7 +1746,13 @@ pub async fn dispatch_session(v21: &V21Client, action: SessionAction) -> Result<
             .await
         }
         SessionAction::Focus { session } => cmd_session_focus(v21, session.as_deref()).await,
-        SessionAction::Kill { sessions } => cmd_session_kill(v21, &sessions).await,
+        SessionAction::Kill { sessions, dry_run } => {
+            if dry_run {
+                dry_run_session_destroy(v21, &sessions).await
+            } else {
+                cmd_session_kill(v21, &sessions).await
+            }
+        }
     }
 }
 
@@ -2070,10 +2177,13 @@ pub async fn dispatch_window(v21: &V21Client, action: WindowAction) -> Result<()
                 .await?;
             Ok(())
         }
-        WindowAction::Close { windows, session } => {
+        WindowAction::Close { windows, session, dry_run } => {
             let resolved = v21
                 .resolve_windows_explicit(session.as_deref(), &windows)
                 .await?;
+            if dry_run {
+                return print_dry_run_plan("session.close_window", &resolved);
+            }
             let mut seen = std::collections::BTreeSet::new();
             for t in resolved {
                 if let (Some(sid), Some(wid)) = (t.session_id, t.window_id) {
@@ -2423,7 +2533,7 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                     "session.describe_block",
                     &BlockRequest {
                         session_id: sid.clone(),
-                        block_id: bid,
+                        block_id: bid.clone(),
                     },
                 )
                 .await?;
@@ -2434,6 +2544,55 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                 out.insert("block".into(), serde_json::to_value(&desc.block)?);
                 if let Some(api) = desc.api {
                     out.insert("api".into(), serde_json::to_value(&api)?);
+                }
+                if let Some(ref ch) = desc.command_history {
+                    out.insert("command_history".into(), ch.clone());
+                    let shell_state = if ch["running_command"].as_str().is_some_and(|s| !s.is_empty()) {
+                        "running_command"
+                    } else if ch["last_prompt_at"].as_u64().is_some() {
+                        "prompt_idle"
+                    } else {
+                        "unknown"
+                    };
+                    out.insert("shell_state".into(), json!(shell_state));
+                }
+                // Live foreground process + listening ports + client telemetry.
+                let method_req = |m: &str| BlockMethodRequest {
+                    session_id: sid.clone(),
+                    block_id: bid.clone(),
+                    method: m.into(),
+                    args: None,
+                    client_seq: None,
+                };
+                if let Ok(proc_resp) = v21
+                    .call_raw(
+                        "block.method",
+                        Some(&serde_json::to_value(method_req("process"))?),
+                        CliCommand::BlockCall,
+                    )
+                    .await
+                {
+                    out.insert("foreground_process".into(), proc_resp);
+                }
+                if let Ok(ports_resp) = v21
+                    .call_raw(
+                        "block.method",
+                        Some(&serde_json::to_value(method_req("ports"))?),
+                        CliCommand::BlockCall,
+                    )
+                    .await
+                {
+                    let ports: Vec<u64> = ports_resp["ports"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|p| p["port"].as_u64()).collect())
+                        .unwrap_or_default();
+                    out.insert("listening_ports".into(), json!(ports));
+                }
+                let tpath = format!("/api/v2/blocks/{}/telemetry", pct_encode_uri(bid.as_str()));
+                if let Ok(tresp) = v21.raw_client().api("GET", &tpath, None).await {
+                    if !tresp["telemetry"].is_null() {
+                        out.insert("telemetry".into(), tresp["telemetry"].clone());
+                    }
                 }
                 print_json_pretty(&Value::Object(out))?;
                 return Ok(None);
@@ -2495,6 +2654,49 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
                 }
             }
             Ok(None)
+        }
+        BlockAction::Verify {
+            block,
+            session,
+            window,
+            json,
+        } => {
+            let bt = v21
+                .resolve_block_opt_explicit(session.as_deref(), window.as_deref(), block.as_deref())
+                .await?;
+            let bid = bt
+                .block_id
+                .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+            let path = format!("/api/v2/blocks/{}/verify", pct_encode_uri(bid.as_str()));
+            let resp = v21
+                .raw_client()
+                .api("POST", &path, Some(&json!({})))
+                .await?;
+            let verified = resp["verified"].as_bool().unwrap_or(false);
+            if json {
+                print_json_pretty(&resp)?;
+            } else if verified {
+                println!("verified: {bid}");
+            } else {
+                let hint = resp["hint"]
+                    .as_str()
+                    .or_else(|| resp["verify"]["hint"].as_str())
+                    .unwrap_or("panel verification failed");
+                let diag = resp["verify"]["diagnostics"].clone();
+                eprintln!("verify failed: {bid}: {hint}");
+                if !diag.is_null() {
+                    eprintln!("diagnostics: {}", diag);
+                }
+            }
+            if verified {
+                Ok(None)
+            } else {
+                let hint = resp["hint"]
+                    .as_str()
+                    .or_else(|| resp["verify"]["hint"].as_str())
+                    .unwrap_or("panel verification failed");
+                Err(CliExitError::verify(format!("verify failed for {bid}: {hint}")).into())
+            }
         }
         BlockAction::Focus {
             block,
@@ -2580,8 +2782,13 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             blocks,
             session,
             window,
+            dry_run,
         } => {
-            cmd_block_kill(v21, &blocks, session.as_deref(), window.as_deref()).await?;
+            if dry_run {
+                dry_run_block_close(v21, &blocks, session.as_deref(), window.as_deref()).await?;
+            } else {
+                cmd_block_kill(v21, &blocks, session.as_deref(), window.as_deref()).await?;
+            }
             Ok(None)
         }
         BlockAction::Float {
@@ -3911,6 +4118,85 @@ pub async fn cmd_capture(v21: &V21Client, args: CaptureArgs) -> Result<()> {
         .block_id
         .ok_or_else(|| CliExitError::not_found("block target not found"))?;
 
+    // `--last-command`: return only the most recent OSC 133 command's output,
+    // with an explicit `untrusted: true` marker in JSON output.
+    if args.last_command {
+        let req = BlockMethodRequest {
+            session_id: sid.clone(),
+            block_id: bid.clone(),
+            method: "command_history".into(),
+            args: None,
+            client_seq: None,
+        };
+        let hist = v21
+            .call_raw(
+                "block.method",
+                Some(&serde_json::to_value(&req)?),
+                CliCommand::BlockCall,
+            )
+            .await
+            .map_err(|e| {
+                if crate::exit::classify_error(&e) == crate::exit::EXIT_NOT_FOUND {
+                    CliExitError::runtime(
+                        "no command history: shell integration (OSC 133) is not active for this block",
+                    )
+                    .into()
+                } else {
+                    e
+                }
+            })?;
+        let cmd_text = hist["last_command"]
+            .as_str()
+            .or_else(|| hist["running_command"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let exit_code = hist["last_exit_code"].as_i64();
+        // Screen-only capture gives the post-command output area without old scrollback.
+        let screen_req = BlockMethodRequest {
+            session_id: sid.clone(),
+            block_id: bid.clone(),
+            method: "capture".into(),
+            args: Some(json!({ "lines": 200, "screen": true })),
+            client_seq: None,
+        };
+        let cap = v21
+            .call_raw(
+                "block.method",
+                Some(&serde_json::to_value(&screen_req)?),
+                CliCommand::BlockCall,
+            )
+            .await?;
+        let output = cap["text"]
+            .as_str()
+            .or_else(|| cap["content"].as_str())
+            .unwrap_or("")
+            .to_string();
+        // Decide output form: JSON when caller passed `--json` via env KORE_OUTPUT or format
+        // `html`/`vt` is not meaningful here; default prints the clean output text.
+        let want_json = std::env::var("KORE_OUTPUT")
+            .map(|v| v.trim().eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if want_json {
+            print_json_pretty(&json!({
+                "block_id": bid,
+                "command": cmd_text,
+                "exit_code": exit_code,
+                "output": output,
+                "untrusted": true,
+                "trust": "untrusted_terminal_output",
+            }))?;
+        } else {
+            if !cmd_text.is_empty() {
+                println!("$ {cmd_text}");
+            }
+            print!("{output}");
+            if !output.ends_with('\n') {
+                println!();
+            }
+        }
+        return Ok(());
+    }
+
     let fmt_str = match args.format {
         CaptureFormat::Text => "text",
         CaptureFormat::Html => "html",
@@ -4029,6 +4315,9 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
         let sid = resolved
             .session_id
             .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+        if args.until_port.is_some() || args.until_match.is_some() || args.until_prompt {
+            return wait_until_condition(v21, sid.as_str(), bid.as_str(), &args, wait_dur).await;
+        }
         let outcome = crate::ws::wait_block_v21(v21, &sid, &bid, wait_dur).await?;
         if args.json {
             if outcome.exit_code == 0 {
@@ -4147,6 +4436,151 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+/// Poll a block until one of the semantic conditions holds:
+/// `--until-port`, `--until-match`, or `--until-prompt` (OSC 133, with a
+/// silence+foreground heuristic fallback flagged as `confidence: "heuristic"`).
+async fn wait_until_condition(
+    v21: &V21Client,
+    sid: &str,
+    bid: &str,
+    args: &WaitArgs,
+    wait_dur: Option<Duration>,
+) -> Result<WaitResult> {
+    let poll = crate::exit::parse_duration(&args.poll).unwrap_or(Duration::from_millis(250));
+    let deadline = wait_dur.map(|d| tokio::time::Instant::now() + d);
+    let started = tokio::time::Instant::now();
+    let sid_owned = kore_proto::object_model::SessionId::new(sid);
+    let bid_owned = kore_proto::object_model::BlockId::new(bid);
+    let method = |name: &str, a: Option<Value>| BlockMethodRequest {
+        session_id: sid_owned.clone(),
+        block_id: bid_owned.clone(),
+        method: name.into(),
+        args: a,
+        client_seq: None,
+    };
+    loop {
+        // 1) --until-port: scan the block's process tree for a listening TCP port.
+        if let Some(port) = args.until_port {
+            let req = method("ports", None);
+            if let Ok(resp) = v21
+                .call_raw(
+                    "block.method",
+                    Some(&serde_json::to_value(&req)?),
+                    CliCommand::BlockCall,
+                )
+                .await
+            {
+                let found = resp["ports"]
+                    .as_array()
+                    .map(|arr| arr.iter().any(|p| p["port"].as_u64() == Some(port as u64)))
+                    .unwrap_or(false);
+                if found {
+                    if args.json {
+                        println!("{}", serde_json::to_string(&json!({
+                            "matched": "port",
+                            "port": port,
+                            "block_id": bid,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                        }))?);
+                    }
+                    return Ok(WaitResult::from_raw(Some(0)));
+                }
+            }
+        }
+        // 2) --until-match: substring on the captured viewport text.
+        if let Some(ref needle) = args.until_match {
+            let req = method("capture", Some(json!({ "lines": 200, "screen": true })));
+            if let Ok(resp) = v21
+                .call_raw(
+                    "block.method",
+                    Some(&serde_json::to_value(&req)?),
+                    CliCommand::BlockCall,
+                )
+                .await
+            {
+                let text = resp["text"]
+                    .as_str()
+                    .or_else(|| resp["content"].as_str())
+                    .unwrap_or("");
+                if text.contains(needle.as_str()) {
+                    if args.json {
+                        println!("{}", serde_json::to_string(&json!({
+                            "matched": "output",
+                            "pattern": needle,
+                            "block_id": bid,
+                            "elapsed_ms": started.elapsed().as_millis() as u64,
+                        }))?);
+                    }
+                    return Ok(WaitResult::from_raw(Some(0)));
+                }
+            }
+        }
+        // 3) --until-prompt: OSC 133 prompt idle; heuristic fallback otherwise.
+        if args.until_prompt {
+            let req = method("command_history", None);
+            let mut prompt_ready = false;
+            let mut confidence = "osc133";
+            if let Ok(resp) = v21
+                .call_raw(
+                    "block.method",
+                    Some(&serde_json::to_value(&req)?),
+                    CliCommand::BlockCall,
+                )
+                .await
+            {
+                let running = resp["running_command"].as_str().unwrap_or("");
+                let has_prompt = resp["last_prompt_at"].as_u64().is_some();
+                if has_prompt && running.is_empty() {
+                    prompt_ready = true;
+                } else if !has_prompt {
+                    // Heuristic: no foreground child process and output quiet.
+                    let preq = method("process", None);
+                    if let Ok(pr) = v21
+                        .call_raw(
+                            "block.method",
+                            Some(&serde_json::to_value(&preq)?),
+                            CliCommand::BlockCall,
+                        )
+                        .await
+                    {
+                        let fg = pr["foreground"].as_str().unwrap_or("");
+                        if fg.is_empty() || fg == "bash" || fg == "zsh" || fg == "sh" {
+                            prompt_ready = true;
+                            confidence = "heuristic";
+                        }
+                    }
+                }
+            }
+            if prompt_ready {
+                if args.json {
+                    println!("{}", serde_json::to_string(&json!({
+                        "matched": "prompt",
+                        "confidence": confidence,
+                        "block_id": bid,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }))?);
+                }
+                return Ok(WaitResult::from_raw(Some(0)));
+            }
+        }
+        if let Some(dl) = deadline {
+            if tokio::time::Instant::now() >= dl {
+                return Err(CliExitError::runtime(format!(
+                    "wait timed out after {:?}: condition not met",
+                    wait_dur.unwrap_or_default()
+                ))
+                .into());
+            }
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                return Err(CliExitError::interrupted("interrupted while waiting").into());
+            }
+            _ = tokio::time::sleep(poll) => {}
         }
     }
 }
@@ -4845,6 +5279,12 @@ pub async fn cmd_open_panel(v21: &V21Client, args: OpenPanelArgs) -> Result<()> 
             label: None,
         };
         let resp: NewLayerResponse = v21.call("session.new_layer", &req).await?;
+        if args.verify {
+            if let Some(bid) = resp.block_ids.first() {
+                verify_block_cli(v21, bid.as_str(), args.json).await?;
+                return Ok(());
+            }
+        }
         if args.json {
             print_json_pretty(&serde_json::to_value(&resp)?)?;
         } else if let Some(bid) = resp.block_ids.first() {
@@ -4870,6 +5310,12 @@ pub async fn cmd_open_panel(v21: &V21Client, args: OpenPanelArgs) -> Result<()> 
         label: None,
     };
     let resp: NewWindowResponse = v21.call("session.new_window", &req).await?;
+    if args.verify {
+        if let Some(bid) = resp.block_ids.first() {
+            verify_block_cli(v21, bid.as_str(), args.json).await?;
+            return Ok(());
+        }
+    }
     if args.json {
         print_json_pretty(&serde_json::to_value(&resp)?)?;
     } else if let Some(bid) = resp.block_ids.first() {
@@ -4878,6 +5324,40 @@ pub async fn cmd_open_panel(v21: &V21Client, args: OpenPanelArgs) -> Result<()> 
         println!("{}", resp.window_id);
     }
     Ok(())
+}
+
+/// Run `POST /api/v2/blocks/:id/verify` and map a failed verification to exit 5.
+async fn verify_block_cli(v21: &V21Client, block_id: &str, json: bool) -> Result<()> {
+    let path = format!("/api/v2/blocks/{}/verify", pct_encode_uri(block_id));
+    let resp = v21
+        .raw_client()
+        .api("POST", &path, Some(&json!({})))
+        .await?;
+    let verified = resp["verified"].as_bool().unwrap_or(false);
+    if json {
+        print_json_pretty(&resp)?;
+    } else if verified {
+        println!("verified: {block_id}");
+    } else {
+        let hint = resp["hint"]
+            .as_str()
+            .or_else(|| resp["verify"]["hint"].as_str())
+            .unwrap_or("panel verification failed");
+        eprintln!("verify failed: {block_id}: {hint}");
+        let diag = resp["verify"]["diagnostics"].clone();
+        if !diag.is_null() {
+            eprintln!("diagnostics: {diag}");
+        }
+    }
+    if verified {
+        Ok(())
+    } else {
+        let hint = resp["hint"]
+            .as_str()
+            .or_else(|| resp["verify"]["hint"].as_str())
+            .unwrap_or("panel verification failed");
+        Err(CliExitError::verify(format!("verify failed for {block_id}: {hint}")).into())
+    }
 }
 
 pub async fn cmd_view(v21: &V21Client, args: ViewArgs) -> Result<()> {

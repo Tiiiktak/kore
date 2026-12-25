@@ -6,6 +6,44 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.3] — 2026-12-26
+
+### Added
+- **Closed-loop panel verification (`--verify`, `kore block verify`, exit 5).** New daemon endpoints
+  `POST /api/v2/blocks/:id/verify` and `GET|POST /api/v2/blocks/:id/telemetry`. Verification is
+  authoritative on the server: browser panels are probed over HTTP (2xx, non-empty HTML body, SSRF
+  checks), file panels check path existence/non-emptiness, terminal panels check running state;
+  client-reported console/page/request errors from the bounded telemetry ring fail verification
+  too. CLI: `kore block verify [BLOCK] [--json]` and `kore open --flavor ... --verify` return
+  exit `5` with diagnostics on failure.
+- **Semantic terminal reads & waits.** `kore capture --last-command` returns the most recent OSC 133
+  command's output with `untrusted: true`; `kore wait` gains `--until-port`, `--until-match`,
+  `--until-prompt` (OSC 133 with heuristic fallback marked `confidence: "heuristic"`), `--until-exit`
+  and `--poll`. `kore block inspect --json` now includes `shell_state`, `foreground_process`,
+  `listening_ports`, `telemetry`, and `command_history`.
+- **Declarative workspace orchestration (`kore workspace apply|snapshot|diff|undo`).** `apply -f -`
+  creates tabs from a JSON manifest with per-tab idempotency keys, rolls back (closes) created
+  windows on failure and reports residuals; `snapshot` exports the live layout as a manifest;
+  `diff` compares a manifest against the live layout; `undo` closes what the most recent `apply`
+  created (bounded undo journal in `~/.config/kore/workspace-undo.json`).
+- **Native MCP stdio server (`kore mcp`).** Speaks JSON-RPC 2.0 over stdio (`initialize`,
+  `tools/list`, `tools/call`, `ping`) and exposes `kore_ls`, `kore_run`, `kore_send`,
+  `kore_capture`, `kore_wait`, `kore_block_ls`, `kore_block_inspect`, `kore_block_verify`,
+  `kore_split`, `kore_view`, `kore_open_panel`, `kore_workspace_apply`, `kore_workspace_snapshot`.
+- **`--dry-run` impact plans & risk levels.** `kore kill --dry-run`, `kore session kill --dry-run`,
+  `kore window close --dry-run`, `kore block close --dry-run` print the resolved targets with a
+  coarse risk level (`R0`–`R3`) without executing.
+- **Structured CLI errors & Agent-friendly output.** `--json` / `KORE_OUTPUT=json` failures emit a
+  structured error envelope on stderr; `BrokenPipe` (`| head`) exits cleanly with 0; `KORE_AGENT=1`
+  yields a compact `--help`.
+- **SessionStart hook sibling health.** The L0 runtime context now includes a `siblings=` line with
+  sibling block status and panel telemetry health.
+- **Browser panel telemetry reporting** from the v2 web workbench (`BrowserView`) to
+  `/api/v2/blocks/:id/telemetry` on load/error.
+
+### Changed
+- Create-RPC idempotency TTL extended from 15s to 600s.
+
 ## [0.8.1] — 2026-12-18
 
 ### Added

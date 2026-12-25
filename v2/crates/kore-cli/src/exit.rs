@@ -19,6 +19,7 @@ pub const EXIT_RUNTIME: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_UNREACHABLE: i32 = 4;
+pub const EXIT_VERIFY: i32 = 5;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
 /// Typed CLI error carrying an explicit exit code aligned with Rex / Q16.
@@ -43,6 +44,11 @@ impl CliExitError {
 
     pub fn unreachable(msg: impl Into<String>) -> Self {
         Self { code: EXIT_UNREACHABLE, message: msg.into() }
+    }
+
+    /// A closed-loop verification failed (`--verify`, `kore block verify`).
+    pub fn verify(msg: impl Into<String>) -> Self {
+        Self { code: EXIT_VERIFY, message: msg.into() }
     }
 
     pub fn interrupted(msg: impl Into<String>) -> Self {
@@ -295,6 +301,7 @@ pub fn classify_error_code(code: &str) -> i32 {
     match code {
         "not_found" | "session_not_found" | "method_not_found" | "ambiguous" => EXIT_NOT_FOUND,
         "unauthorized" | "host_unreachable" => EXIT_UNREACHABLE,
+        "verify_failed" => EXIT_VERIFY,
         // bad_request, conflict, not_supported, revision_too_low, refused,
         // client_unavailable, too_large, timeout, internal, and unknown codes.
         _ => EXIT_RUNTIME,
@@ -308,6 +315,27 @@ pub fn classify_http_status(status: u16) -> i32 {
         401 | 403 | 408 | 502 | 503 | 504 => EXIT_UNREACHABLE,
         404 | 410 => EXIT_NOT_FOUND,
         _ => EXIT_RUNTIME,
+    }
+}
+
+/// True when the error chain contains an EPIPE (`BrokenPipe`) I/O error — the
+/// downstream consumer closed the pipe (`| head -n 1`), which is a clean exit 0.
+pub fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+/// Stable machine-readable error code for the structured JSON error envelope.
+pub fn error_code_for_exit(code: i32) -> &'static str {
+    match code {
+        EXIT_USAGE => "usage",
+        EXIT_NOT_FOUND => "not_found",
+        EXIT_UNREACHABLE => "unreachable",
+        EXIT_VERIFY => "verify_failed",
+        EXIT_INTERRUPTED => "interrupted",
+        _ => "runtime",
     }
 }
 
@@ -339,7 +367,6 @@ pub fn classify_error(err: &anyhow::Error) -> i32 {
                     | TimedOut
                     | AddrNotAvailable
                     | NotConnected
-                    | BrokenPipe
             ) {
                 return EXIT_UNREACHABLE;
             }

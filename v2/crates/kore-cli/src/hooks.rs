@@ -476,6 +476,85 @@ fn probe_live_node_and_peers(server: &str) -> (Option<String>, Option<String>, V
     (label, ip, peers)
 }
 
+/// Probe sibling blocks in the same session (short id + status + telemetry
+/// health) over the local UDS. Returns one compact line, e.g.
+/// `siblings=160b0a:running,b22b55:exited,0190ab:file,0190ac:browser(load_state=error,http_status=404)`.
+/// Fails open (returns None) on any error or non-UDS server.
+fn probe_siblings_line(server: &str, session: &str, my_block: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let sock = server.trim().strip_prefix("unix://")?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let blocks = blocking_uds_get_json(sock, "/api/v2/blocks", deadline)?;
+        let arr = blocks["blocks"].as_array()?;
+        let mut parts: Vec<String> = Vec::new();
+        for b in arr {
+            let id = b["id"].as_str().unwrap_or("");
+            if id.is_empty() || id == my_block {
+                continue;
+            }
+            if !session.is_empty() && b["session_id"].as_str().unwrap_or("") != session {
+                continue;
+            }
+            let short = id.strip_prefix("block:").unwrap_or(id);
+            let short = short.get(..6).unwrap_or(short);
+            let status = b["status"].as_str().unwrap_or("").to_ascii_lowercase();
+            let mut entry = format!("{short}:{}", if status.is_empty() { "unknown" } else { &status });
+            let tpath = format!("/api/v2/blocks/{}/telemetry", id);
+            if let Some(t) = blocking_uds_get_json(sock, &tpath, deadline) {
+                if let Some(tel) = t.get("telemetry").filter(|v| v.is_object()) {
+                    let kind = tel["kind"].as_str().unwrap_or("");
+                    let load = tel["load_state"].as_str().unwrap_or("");
+                    let code = tel["http_status"].as_i64();
+                    if !kind.is_empty() || !load.is_empty() {
+                        let mut bits: Vec<String> = Vec::new();
+                        if !kind.is_empty() {
+                            bits.push(kind.to_string());
+                        }
+                        if !load.is_empty() {
+                            bits.push(format!("load_state={load}"));
+                        }
+                        if let Some(c) = code {
+                            bits.push(format!("http_status={c}"));
+                        }
+                        entry = format!("{short}:{}", bits.join(","));
+                    }
+                }
+            }
+            parts.push(entry);
+            if parts.len() >= 8 {
+                break;
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("siblings={}", parts.join(",")))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (server, session, my_block);
+        None
+    }
+}
+
+/// Insert an extra metadata line into the `<kore_runtime_metadata>` block
+/// produced by `build_kore_context_prompt_enriched`.
+fn inject_runtime_meta_line(ctx: String, line: &str) -> String {
+    let marker = "</kore_runtime_metadata>";
+    if let Some(pos) = ctx.find(marker) {
+        let mut out = String::with_capacity(ctx.len() + line.len() + 1);
+        out.push_str(&ctx[..pos]);
+        out.push_str(line);
+        out.push('\n');
+        out.push_str(&ctx[pos..]);
+        out
+    } else {
+        ctx
+    }
+}
+
 /// Format `SessionStart` hook stdout payload:
 /// - For Antigravity (`agent == "agy"`): strict protojson `{"injectSteps":[{"systemMessage":{"systemMessage":...}}]}`.
 /// - For Codex (`agent == "codex"`): Codex JSON `hookSpecificOutput`.
@@ -617,6 +696,10 @@ pub fn session_start(agent: Option<&str>) {
         block,
         pane_known,
     );
+    let out = match probe_siblings_line(&server, &session, block) {
+        Some(line) => inject_runtime_meta_line(out, &line),
+        None => out,
+    };
     println!("{out}");
 }
 

@@ -169,7 +169,9 @@ pub const BOOTSTRAP_DATA_TICKET_KINDS_MAX: usize = 8;
 /// Max `idempotency_key` length in bytes (rex-api/session.create.txt).
 pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 128;
 /// Kore choice: how long a repeated `idempotency_key` returns the earlier response.
-pub const IDEMPOTENCY_TTL_SECS: u64 = 15;
+/// How long a repeated `idempotency_key` returns the earlier response (10 minutes;
+/// long enough for Agent retries after a timeout or reconnect).
+pub const IDEMPOTENCY_TTL_SECS: u64 = 600;
 /// Kore choice: a restored session's revision is the persisted one plus this.
 pub const REVISION_RESTORE_JUMP: u64 = 1024;
 /// Kore choice: the daemon starts a background write of the store once this

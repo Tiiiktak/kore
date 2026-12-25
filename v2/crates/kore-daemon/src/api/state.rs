@@ -394,7 +394,7 @@ async fn api_wview_proxy_path(
     proxy_wview(&st, method, &headers, &ticket, &b64, &rest, raw_query.as_deref(), body).await
 }
 
-fn is_blocked_wview_ipv4(v4: std::net::Ipv4Addr) -> bool {
+pub(crate) fn is_blocked_wview_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let octets = v4.octets();
     // Block 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / AWS+GCP+Azure IMDS),
     // 100.64.0.0/10 (CGNAT / Alibaba Cloud IMDS 100.100.100.200), broadcast, multicast.
@@ -405,7 +405,7 @@ fn is_blocked_wview_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
 }
 
-fn is_blocked_wview_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_blocked_wview_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => is_blocked_wview_ipv4(v4),
         std::net::IpAddr::V6(v6) => {
@@ -426,7 +426,7 @@ fn is_blocked_wview_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn validate_wview_target_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+pub(crate) fn validate_wview_target_url(raw: &str) -> Result<reqwest::Url, &'static str> {
     let url = reqwest::Url::parse(raw).map_err(|_| "Invalid preview URL")?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Only http/https preview origins are permitted");

@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod fs;
 pub mod layout;
 pub mod net;
+pub mod panel;
 pub mod roster;
 pub mod rpc;
 pub mod schema;
@@ -190,4 +191,5 @@ pub fn v2_routes() -> Router<DaemonState> {
         .merge(net::routes())
         .merge(rpc::routes())
         .merge(state::routes())
+        .merge(panel::routes())
 }

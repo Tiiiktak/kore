@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, ArrowRight, ExternalLink, Globe, Loader2, Radio, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
-import { apiGet, apiUrl } from '@/core/api'
+import { apiGet, apiPost, apiUrl } from '@/core/api'
 import { useI18n } from '@/core/useI18n'
 import type { PortInfo } from '@/core/types'
 import { cn } from '@/core/utils'
@@ -33,10 +33,12 @@ export function BrowserView({
   initialUrl = '',
   nodeIp,
   onUrlChange,
+  blockId,
 }: {
   initialUrl?: string
   nodeIp?: string
   onUrlChange?: (url: string) => void
+  blockId?: string
 }) {
   const { t } = useI18n()
   const initialNorm = initialUrl ? normalizeTargetUrl(initialUrl) : ''
@@ -147,6 +149,23 @@ export function BrowserView({
   }
 
   const iframeSrc = ticket && activeUrl ? buildWviewSrc(ticket, activeUrl) : null
+
+  const reportTelemetry = useCallback(
+    (loadState: 'loading' | 'loaded' | 'error') => {
+      if (!blockId) return
+      void apiPost<void>(`/api/v2/blocks/${encodeURIComponent(blockId)}/telemetry`, {
+        kind: 'browser',
+        load_state: loadState,
+        url: activeUrl,
+      }).catch(() => {})
+    },
+    [blockId, activeUrl],
+  )
+
+  useEffect(() => {
+    if (!blockId || !iframeSrc || !activeUrl) return
+    reportTelemetry('loading')
+  }, [blockId, iframeSrc, activeUrl, reportTelemetry])
 
   return (
     <div
@@ -280,6 +299,8 @@ export function BrowserView({
             title={`Browser ${activeUrl}`}
             className="h-full w-full border-0 bg-white"
             sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+            onLoad={() => reportTelemetry('loaded')}
+            onError={() => reportTelemetry('error')}
           />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-muted-foreground">

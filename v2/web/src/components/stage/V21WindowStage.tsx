@@ -68,6 +68,7 @@ export function V21WindowStage({
   renderBrowser: (
     tab: Extract<PaneTab, { kind: 'browser' }>,
     onConfigChange?: (patch: PanelConfig) => void,
+    blockId?: string,
   ) => React.ReactNode
 }) {
   const { t } = useI18n()
@@ -384,6 +385,7 @@ function V21SplitNodeView({
   renderBrowser: (
     tab: Extract<PaneTab, { kind: 'browser' }>,
     onConfigChange?: (patch: PanelConfig) => void,
+    blockId?: string,
   ) => React.ReactNode
 }) {
   const { t } = useI18n()

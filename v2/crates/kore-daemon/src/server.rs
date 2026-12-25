@@ -308,6 +308,8 @@ pub struct DaemonState {
     pub input_queues: KeyedInputQueues,
     /// Bounded cache for paginated `kore.terminal.format` / `kore.terminal.blob_read`.
     pub format_blobs: Arc<Mutex<FormatBlobCache>>,
+    /// Bounded in-memory store of client-reported panel telemetry (browser/file health).
+    pub panel_telemetry: crate::api::panel::PanelTelemetryStore,
 }
 
 impl DaemonState {
@@ -443,6 +445,7 @@ impl DaemonState {
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
             input_queues: KeyedInputQueues::new(),
             format_blobs: Arc::new(Mutex::new(FormatBlobCache::default())),
+            panel_telemetry: crate::api::panel::PanelTelemetryStore::new(),
         };
         if !object_model_path(runtime_dir).exists() {
             let has_peers = !state.cluster.list_peers().is_empty();
