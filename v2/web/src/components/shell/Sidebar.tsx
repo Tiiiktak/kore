@@ -276,7 +276,14 @@ export function Sidebar({
           </div>
         </header>
       ) : (
-        <div className="flex h-[var(--chrome-header-h)] shrink-0 items-center justify-between px-3">
+        <div
+          className={cn(
+            'flex shrink-0 items-center justify-between px-3',
+            mobile
+              ? 'safe-top min-h-[calc(var(--chrome-header-h)+env(safe-area-inset-top,0px))]'
+              : 'h-[var(--chrome-header-h)]',
+          )}
+        >
           <ServerProfileMenu />
           {!mobile && (
             <button

@@ -767,11 +767,8 @@ html.kore-mobile-shell .tw-host .xterm {
   top: calc(env(safe-area-inset-top, 0px) + 12px);
 }
 
-.safe-bottom-pad {
-  padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
-}
-
-[data-kb-open='1'] .safe-bottom-pad {
+/* While the on-screen keyboard is open, bottom bars sit right above it (no home-indicator inset). */
+[data-kb-open='1'] .safe-bottom {
   padding-bottom: 4px;
 }
 

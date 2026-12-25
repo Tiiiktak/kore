@@ -11,6 +11,7 @@ import type { PanelConfig } from '@/core/protocol'
 import { koreRpc } from '@/core/rpc'
 import { appStore, useAppStore } from '@/core/store'
 import { useI18n } from '@/core/useI18n'
+import { useIsMobile } from '@/core/useIsMobile'
 import type { PaneTab, SessionBlock } from '@/core/types'
 import { cn } from '@/core/utils'
 import { BrowserView } from '@/views/BrowserView'
@@ -31,20 +32,6 @@ interface UiPromptState {
   kind: 'info' | 'confirm' | 'input'
   placeholder?: string
   defaultValue?: string
-}
-
-function useIsMobile(): boolean {
-  const [mobile, setMobile] = useState(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
-  )
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 767px)')
-    const onChange = (e: MediaQueryListEvent) => setMobile(e.matches)
-    setMobile(mq.matches)
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [])
-  return mobile
 }
 
 export function App() {

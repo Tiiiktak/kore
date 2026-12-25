@@ -61,8 +61,14 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // Lightweight cache fallback for static PWA assets (manifest, icon).
-  if (url.pathname === '/icon.svg' || url.pathname === '/manifest.webmanifest') {
+  // Lightweight cache fallback for static PWA assets (manifest, icons).
+  if (
+    url.pathname === '/icon.svg' ||
+    url.pathname === '/icon-192.png' ||
+    url.pathname === '/icon-512.png' ||
+    url.pathname === '/apple-touch-icon.png' ||
+    url.pathname === '/manifest.webmanifest'
+  ) {
     event.respondWith(
       fetch(req)
         .then((res) => {

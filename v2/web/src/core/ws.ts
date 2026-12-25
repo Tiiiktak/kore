@@ -184,7 +184,23 @@ export class KoreWsClient {
   constructor() {
     if (typeof window === 'undefined') return
     const wake = () => {
-      if (!this.intentionalClose && this.wsUrl && this.connState !== 'open' && this.connState !== 'connecting') {
+      if (this.intentionalClose || !this.wsUrl) return
+      if (this.connState === 'open' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        // Mobile browsers freeze sockets in the background without firing `close`.
+        // On foreground/online, reconnect immediately if the watchdog window elapsed,
+        // otherwise probe liveness with an immediate ping.
+        if (Date.now() - this.lastRxAt > WATCHDOG_TIMEOUT_MS) {
+          try {
+            this.ws.close()
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        this.sendBinaryPing()
+        return
+      }
+      if (this.connState !== 'connecting') {
         this.attempt = 0
         this.connectNow()
       }

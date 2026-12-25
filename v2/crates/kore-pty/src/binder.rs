@@ -1039,7 +1039,18 @@ mod tests {
             .spawn()
             .expect("spawn /bin/sleep");
         let child_pid = child.id();
-        let (fg, ch, _anc) = probe_terminal_process(my_pid, child_pid);
+        // `spawn` returns after fork(), before execve() has replaced the image, so
+        // `/proc/<pid>/comm` can still report the test binary for a few microseconds.
+        let mut probed = None;
+        for _ in 0..100 {
+            let res = probe_terminal_process(my_pid, child_pid);
+            if res.0.as_ref().is_some_and(|p| p.name == "sleep") {
+                probed = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (fg, ch, _anc) = probed.expect("child should exec /bin/sleep promptly");
         assert_eq!(ch.as_ref().map(|p| p.pid), Some(i64::from(my_pid)));
         assert_eq!(fg.as_ref().map(|p| p.pid), Some(i64::from(child_pid)));
         assert_eq!(fg.as_ref().map(|p| p.name.as_str()), Some("sleep"));

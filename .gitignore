@@ -38,3 +38,6 @@ v2/web/dist/
 v2/web/node_modules/
 
 v2/target/
+
+# TypeScript incremental build info
+*.tsbuildinfo

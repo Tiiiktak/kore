@@ -11,6 +11,7 @@ import {
   FTYPE_TERM_SCROLLBACK, FTYPE_TERM_VIEWPORT, buildViewportRestoreAnsi,
   decodeViewportSnapshot, type DecodedFrame,
 } from '@/core/wire';
+import { copyToClipboard } from '@/core/clipboard';
 import { koreWs } from '@/core/ws';
 import { ScrollbackPager } from './scrollback';
 import {
@@ -350,7 +351,7 @@ export class TerminalEngine {
       }
       if ((ev.metaKey && k === 'c') || (ev.ctrlKey && ev.shiftKey && k === 'c')) {
         if (this.term.hasSelection()) {
-          void navigator.clipboard?.writeText(this.term.getSelection()).catch(() => {});
+          void copyToClipboard(this.term.getSelection());
           return false;
         }
         if (ev.ctrlKey && ev.shiftKey) return false;
@@ -384,7 +385,7 @@ export class TerminalEngine {
       this.searchAddon.onDidChangeResults((r) => this.cb.onSearchResults?.(r.resultIndex, r.resultCount)),
       this.term.parser.registerOscHandler(52, (data) => {
         const txt = decodeOsc52Text(data);
-        if (txt !== null) void navigator.clipboard?.writeText(txt).catch(() => {});
+        if (txt !== null) void copyToClipboard(txt);
         return txt !== null;
       }),
     );

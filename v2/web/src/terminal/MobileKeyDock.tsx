@@ -14,8 +14,11 @@ import {
 } from 'lucide-react';
 import { appStore, useAppStore } from '@/core/store';
 import type { StickyModifiers } from './engine';
+import { applyCtrlModifier } from './theme';
 
 export interface MobileKeyDockProps {
+  /** Keyboard overlap reported by the terminal pane (0 when closed / layout-resized). */
+  kbInset: number;
   modifiers: StickyModifiers;
   onModifiersChange: (next: StickyModifiers) => void;
   onSendData: (data: string) => void;
@@ -32,17 +35,18 @@ const CTRL_QUICK: ReadonlyArray<{ label: string; seq: string }> = [
 ];
 
 const KEY_BTN =
-  'flex h-[36px] min-w-[36px] shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 ' +
+  'flex h-10 min-w-10 shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 ' +
   'font-mono text-[12px] font-semibold select-none transition-colors active:scale-[0.97] ' +
   'border-border/75 bg-secondary/95 text-foreground active:bg-accent ' +
   'dark:border-white/[0.09] dark:bg-[#1e1f26] dark:active:bg-[#2a2b34]';
 
 const KEY_BTN_ACTIVE =
-  'flex h-[36px] min-w-[36px] shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 ' +
+  'flex h-10 min-w-10 shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 ' +
   'font-mono text-[12px] font-semibold select-none transition-colors active:scale-[0.97] ' +
   'border-foreground bg-foreground text-background';
 
 export function MobileKeyDock({
+  kbInset,
   modifiers,
   onModifiersChange,
   onSendData,
@@ -51,27 +55,10 @@ export function MobileKeyDock({
   onFocusTerminal,
 }: MobileKeyDockProps) {
   const { prefs } = useAppStore();
-  const [kbInset, setKbInset] = useState(0);
   const [imeOpen, setImeOpen] = useState(false);
   const [imeText, setImeText] = useState('');
   const composingRef = useRef(false);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    const vv = window.visualViewport;
-    if (!vv) return;
-    const sync = () => {
-      const inset = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
-      setKbInset(inset > 40 ? inset : 0);
-    };
-    sync();
-    vv.addEventListener('resize', sync);
-    vv.addEventListener('scroll', sync);
-    return () => {
-      vv.removeEventListener('resize', sync);
-      vv.removeEventListener('scroll', sync);
-    };
-  }, []);
 
   useEffect(() => {
     if (imeOpen) {
@@ -79,28 +66,24 @@ export function MobileKeyDock({
     }
   }, [imeOpen]);
 
+  // Dock keys must never summon the soft keyboard on their own: `onPointerDown={keepFocus}`
+  // keeps the xterm textarea focused when it already was, and leaves it blurred otherwise.
   const sendKey = (raw: string, allowMod = true) => {
     let out = raw;
     if (allowMod && (modifiers.ctrl || modifiers.alt)) {
-      if (modifiers.ctrl && out.length === 1) {
-        const code = out.toUpperCase().charCodeAt(0);
-        if (code >= 64 && code <= 95) out = String.fromCharCode(code - 64);
-      }
+      if (modifiers.ctrl) out = applyCtrlModifier(out);
       if (modifiers.alt) out = `\x1b${out}`;
       onModifiersChange({ ctrl: false, alt: false });
     }
     onSendData(out);
-    if (!imeOpen) onFocusTerminal();
   };
 
   const toggleCtrl = () => {
     onModifiersChange({ ctrl: !modifiers.ctrl, alt: modifiers.alt });
-    onFocusTerminal();
   };
 
   const toggleAlt = () => {
     onModifiersChange({ ctrl: modifiers.ctrl, alt: !modifiers.alt });
-    onFocusTerminal();
   };
 
   const sendIme = (withEnter: boolean) => {
@@ -138,11 +121,13 @@ export function MobileKeyDock({
     <div
       data-mobile-terminal-dock=""
       className="kore-mobile-glass border-border/80 dark:border-white/[0.09] relative z-30 flex w-full shrink-0 flex-col border-t transition-[bottom] duration-100"
-      style={
-        kbInset > 0
-          ? { position: 'fixed', left: 0, right: 0, bottom: `${kbInset}px`, paddingBottom: '4px' }
-          : { paddingBottom: 'max(8px, env(safe-area-inset-bottom, 0px))' }
-      }
+      style={{
+        // The pane already reserves `kbInset` at its bottom, so the dock stays in flow right above the keyboard.
+        paddingBottom:
+          kbInset > 0
+            ? '4px'
+            : 'max(8px, var(--kb-safe-bottom, env(safe-area-inset-bottom, 0px)))',
+      }}
     >
       {imeOpen && (
         <div className="border-border/70 dark:border-white/[0.07] flex items-center gap-1.5 border-b px-2 pt-1.5 pb-1.5">
@@ -161,6 +146,8 @@ export function MobileKeyDock({
             placeholder="中文输入（拼音 / 五笔）回车发送…"
             autoComplete="off"
             autoCorrect="off"
+            autoCapitalize="off"
+            enterKeyHint="send"
             spellCheck={false}
             className="border-border/80 bg-card/90 text-foreground placeholder:text-muted-foreground focus:border-foreground/30 h-9 flex-1 rounded-xl border px-3 text-[13px] focus:outline-none dark:border-white/[0.09]"
           />
@@ -226,7 +213,7 @@ export function MobileKeyDock({
                 onSendData(item.seq);
                 onFocusTerminal();
               }}
-              className="flex h-[36px] shrink-0 items-center justify-center rounded-xl border border-[var(--claude)]/50 bg-[var(--claude)]/15 px-2.5 font-mono text-[12px] font-semibold text-[var(--claude)] active:scale-[0.97]"
+              className="flex h-10 shrink-0 items-center justify-center rounded-xl border border-[var(--claude)]/50 bg-[var(--claude)]/15 px-2.5 font-mono text-[12px] font-semibold text-[var(--claude)] active:scale-[0.97]"
             >
               {item.label}
             </button>

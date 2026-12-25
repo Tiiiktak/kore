@@ -3,12 +3,14 @@ import { AlertCircle, Check, Copy, Loader2, Moon, Play, Upload, WifiOff } from '
 import { toast } from 'sonner';
 import type { SessionBlock } from '@/core/types';
 import { uploadFileToSession, wakeBlock } from '@/core/api';
+import { copyToClipboard, readClipboardText } from '@/core/clipboard';
 import { appStore, useAppStore } from '@/core/store';
 import { BrandMark } from '@/components/icons/BrandMark';
 import { TerminalEngine, type StickyModifiers } from './engine';
 import { syncTermCssVars } from './theme';
 import { MobileKeyDock } from './MobileKeyDock';
 import { SearchOverlay } from './SearchOverlay';
+import { useKeyboardInset } from './useKeyboardInset';
 
 export interface TerminalPaneProps {
   nodeIp: string;
@@ -27,6 +29,7 @@ export function TerminalPane({
   nodeIp, name, blockId, cwd, paneId, focused, visible, mobile, reloadKey, session,
 }: TerminalPaneProps) {
   const { prefs, wsState } = useAppStore();
+  const kbInset = useKeyboardInset();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<TerminalEngine | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -264,25 +267,24 @@ export function TerminalPane({
   const handleCopySelection = async () => {
     const text = engineRef.current?.getSelection();
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedSel(true);
-      window.setTimeout(() => {
-        setCopiedSel(false);
-        engineRef.current?.clearSelection();
-      }, 900);
-    } catch {
+    if (!(await copyToClipboard(text))) {
       toast.error('剪贴板写入受限');
+      return;
     }
+    setCopiedSel(true);
+    window.setTimeout(() => {
+      setCopiedSel(false);
+      engineRef.current?.clearSelection();
+    }, 900);
   };
 
   const handleMobilePaste = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) engineRef.current?.pasteText(text);
-    } catch {
+    const text = await readClipboardText();
+    if (text === null) {
       toast.error('请长按终端或使用中文输入栏粘贴');
+      return;
     }
+    if (text) engineRef.current?.pasteText(text);
   };
 
   const connPill =
@@ -295,6 +297,7 @@ export function TerminalPane({
   return (
     <div
       className="relative flex size-full min-h-0 flex-col overflow-hidden bg-[var(--term-bg)] select-none"
+      style={mobile && kbInset > 0 ? { paddingBottom: kbInset } : undefined}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -457,6 +460,7 @@ export function TerminalPane({
 
       {mobile && visible && (
         <MobileKeyDock
+          kbInset={kbInset}
           modifiers={modifiers}
           onModifiersChange={setModifiers}
           onSendData={(data) => engineRef.current?.sendText(data)}

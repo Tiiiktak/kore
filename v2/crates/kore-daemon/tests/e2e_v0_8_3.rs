@@ -263,3 +263,52 @@ async fn e2e_panel_telemetry_and_verify_browser_file_terminal() {
     let (sc, _) = send_req(&app, "POST", "/api/v2/blocks/block:nope/verify", Some(tok), Some(json!({}))).await;
     assert_eq!(sc, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn e2e_pwa_png_icons_served() {
+    let root = tmp_root("pwa");
+    let mut guard = common::TestRuntimeGuard::new(root.clone());
+    let cfg = root.join("cfg");
+    let rt = root.join("rt");
+    let boot = boot_v2_1(&rt, Some(&cfg), "v083-pwa".into(), &BTreeMap::new(), false, &[])
+        .await
+        .unwrap();
+    guard.track(boot.pty.clone());
+    let st = DaemonState::new(
+        "v083-pwa".into(),
+        "V083 PWA".into(),
+        "v083-pwa".into(),
+        "127.0.0.1".into(),
+        8198,
+        "v083-pwa-token".into(),
+        None,
+        None,
+        boot.pty.clone(),
+        &rt,
+    )
+    .with_v2_1(boot.identity.clone(), boot.model_store.clone());
+    let app = build_router(st.clone());
+
+    let routes = [
+        ("/icon-192.png", "image/png"),
+        ("/icon-512.png", "image/png"),
+        ("/apple-touch-icon.png", "image/png"),
+        ("/icon.svg", "image/svg+xml"),
+        ("/manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    ];
+    for (path, ctype) in routes {
+        let req = Request::builder().method("GET").uri(path).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path} should be served");
+        assert_eq!(
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some(ctype),
+            "{path} content-type"
+        );
+        let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!raw.is_empty(), "{path} body");
+        if path.ends_with(".png") {
+            assert_eq!(&raw[..8], b"\x89PNG\r\n\x1a\n", "{path} PNG signature");
+        }
+    }
+}

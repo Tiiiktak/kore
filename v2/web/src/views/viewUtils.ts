@@ -1,3 +1,4 @@
+import { copyToClipboard } from '@/core/clipboard'
 import { toast } from 'sonner'
 
 export function errMsg(e: unknown): string {
@@ -45,25 +46,10 @@ export function formatExpiry(expiresAt?: number): string {
 }
 
 export async function copyText(text: string, label = '已复制到剪贴板'): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-    } else {
-      const ta = document.createElement('textarea')
-      ta.value = text
-      ta.style.position = 'fixed'
-      ta.style.opacity = '0'
-      document.body.appendChild(ta)
-      ta.select()
-      document.execCommand('copy')
-      document.body.removeChild(ta)
-    }
-    toast.success(label)
-    return true
-  } catch {
-    toast.error('复制失败，请手动复制')
-    return false
-  }
+  const ok = await copyToClipboard(text)
+  if (ok) toast.success(label)
+  else toast.error('复制失败，请手动复制')
+  return ok
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

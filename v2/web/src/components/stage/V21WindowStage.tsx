@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type CSSProperties } from 'react'
 import { Folder, Globe, Layers, Plus, RotateCcw, Terminal, X } from 'lucide-react'
 import {
   collectLayoutBlockIds,
@@ -99,7 +99,8 @@ export function V21WindowStage({
     <div
       className={cn(
         'pointer-events-none absolute inset-x-0 z-40 flex justify-center px-3',
-        mobile ? 'bottom-14' : 'bottom-3',
+        // Mobile keeps the bottom edge for MobileKeyDock + block switcher bar.
+        mobile ? 'top-[calc(env(safe-area-inset-top,0px)+60px)]' : 'bottom-3',
       )}
     >
       <div
@@ -153,6 +154,11 @@ export function V21WindowStage({
         ref={stageRef}
         data-v21-window={windowView.window_id}
         data-v21-mobile="true"
+        style={
+          allBlockIds.length > 1
+            ? ({ '--kb-safe-bottom': '0px' } as CSSProperties)
+            : undefined
+        }
         className="relative flex size-full min-h-0 min-w-0 flex-col overflow-hidden"
       >
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -211,7 +217,7 @@ export function V21WindowStage({
                   type="button"
                   onClick={() => void appStore.focusBlock(sessionId, bid)}
                   className={cn(
-                    'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs transition-colors',
+                    'inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs transition-colors',
                     bid === activeBlockId
                       ? 'bg-accent text-foreground font-medium'
                       : 'text-muted-foreground hover:text-foreground',

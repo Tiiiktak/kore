@@ -3,6 +3,7 @@ import { Cloud, Keyboard, Palette, Server, Terminal, X } from 'lucide-react'
 import type { I18nKey } from '@/core/i18n'
 import { useAppStore } from '@/core/store'
 import { useI18n } from '@/core/useI18n'
+import { useIsMobile } from '@/core/useIsMobile'
 import { cn } from '@/core/utils'
 import { SettingsTabContent, type SettingsTabId } from '@/views/SettingsTabs'
 import type { BeforeInstallPromptEvent } from '@/views/viewUtils'
@@ -14,20 +15,6 @@ const TABS: Array<{ id: SettingsTabId; labelKey: I18nKey; icon: typeof Palette }
   { id: 'sync', labelKey: 'settings.tabSync', icon: Cloud },
   { id: 'shortcuts', labelKey: 'settings.tabShortcuts', icon: Keyboard },
 ]
-
-function useMobileQuery(): boolean {
-  const [mobile, setMobile] = useState(() =>
-    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
-  )
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 767px)')
-    const onChange = (e: MediaQueryListEvent) => setMobile(e.matches)
-    setMobile(mq.matches)
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [])
-  return mobile
-}
 
 export function SettingsModal({
   open,
@@ -44,7 +31,7 @@ export function SettingsModal({
 }) {
   const { roster, model } = useAppStore()
   const { t } = useI18n()
-  const mobile = useMobileQuery()
+  const mobile = useIsMobile()
   const [tab, setTab] = useState<SettingsTabId>('appearance')
   const ver = (model.serverStatus?.version || roster?.version || '2.1.0').replace(/^v/, '')
 

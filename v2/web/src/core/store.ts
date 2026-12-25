@@ -112,7 +112,6 @@ export interface AppStoreSnapshot {
   recentDirs: Record<string, string[]>
   sidebarWidth: number
   sidebarCollapsed: boolean
-  mobileTab: 'projects' | 'stage' | 'overview'
   nodeFilter: string | null
   searchQuery: string
   hoveredBlockId: string | null
@@ -154,7 +153,6 @@ let state: AppStoreSnapshot = {
   recentDirs: {},
   sidebarWidth: 268,
   sidebarCollapsed: false,
-  mobileTab: 'stage',
   nodeFilter: null,
   searchQuery: '',
   hoveredBlockId: null,
@@ -304,7 +302,6 @@ function openPane(
     workspaces: res.workspaces,
     activeWorkspaceId: res.activeWorkspaceId,
     mainView: 'workspace',
-    mobileTab: 'stage',
   })
   persistLocalState()
   refreshTitleBadge()
@@ -613,7 +610,7 @@ export const appStore = {
       })
       const attached = await koreRpc.sessionAttach(res.session_id)
       const next = applySessionView({ ...state.model, activeSessionId: res.session_id }, attached.view)
-      patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+      patch({ model: next, mainView: 'workspace' })
       return true
     } catch {
       if (opts?.flavor && !isTerminalFlavor(opts.flavor)) {
@@ -626,7 +623,7 @@ export const appStore = {
           panelConfig: opts.panelConfig,
           hostId: normalizedHost,
         })
-        patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+        patch({ model: next, mainView: 'workspace' })
         return true
       }
       return false
@@ -652,7 +649,6 @@ export const appStore = {
     patch({
       model: { ...state.model, activeSessionId: sessionId },
       mainView: 'workspace',
-      mobileTab: 'stage',
     })
     if (!(sessionId in state.model.views)) {
       try {
@@ -703,7 +699,7 @@ export const appStore = {
         focus: true,
       })
       scheduleSessionViewFetch(sid, syncCb)
-      patch({ mainView: 'workspace', mobileTab: 'stage' })
+      patch({ mainView: 'workspace' })
       return true
     } catch {
       if (opts?.flavor && !isTerminalFlavor(opts.flavor)) {
@@ -717,7 +713,7 @@ export const appStore = {
           panelConfig: opts.panelConfig,
           hostId: normalizedHost,
         })
-        patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+        patch({ model: next, mainView: 'workspace' })
         return true
       }
       return false
@@ -757,7 +753,6 @@ export const appStore = {
     patch({
       model: { ...state.model, activeSessionId: sessionId, views: nextViews },
       mainView: 'workspace',
-      mobileTab: 'stage',
     })
     if (isLocalVirtualId(windowId)) return
     try {
@@ -981,7 +976,7 @@ export const appStore = {
         syncCb,
       )
       if (ok) {
-        patch({ mainView: 'workspace', mobileTab: 'stage' })
+        patch({ mainView: 'workspace' })
       }
       return ok
     } catch {
@@ -1004,7 +999,7 @@ export const appStore = {
             panelConfig: opts.panelConfig,
             hostId: normalizedHost,
           })
-          patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+          patch({ model: next, mainView: 'workspace' })
           return true
         }
       }
@@ -1064,7 +1059,7 @@ export const appStore = {
         }
       }
     }
-    patch({ model: nextModel, mainView: 'workspace', mobileTab: 'stage' })
+    patch({ model: nextModel, mainView: 'workspace' })
     if (isLocalVirtualId(blockId) || isLocalVirtualId(sessionId)) return
     try {
       await koreRpc.paneFocus(sessionId, blockId)
@@ -1256,7 +1251,7 @@ export const appStore = {
         focus: true,
       })
       scheduleSessionViewFetch(sv.session_id, syncCb)
-      patch({ mainView: 'workspace', mobileTab: 'stage' })
+      patch({ mainView: 'workspace' })
       return true
     } catch {
       if (win && opts?.flavor && !isTerminalFlavor(opts.flavor)) {
@@ -1271,7 +1266,7 @@ export const appStore = {
           panelConfig: opts.panelConfig,
           hostId: normalizedHost,
         })
-        patch({ model: next, mainView: 'workspace', mobileTab: 'stage' })
+        patch({ model: next, mainView: 'workspace' })
         return true
       }
       return false
@@ -1589,7 +1584,7 @@ export const appStore = {
 
   setMainView(v: 'workspace' | 'overview'): void {
     pushNav(v, state.activeWorkspaceId, null)
-    patch({ mainView: v, mobileTab: v === 'overview' ? 'overview' : 'stage' })
+    patch({ mainView: v })
     refreshTitleBadge()
   },
 
@@ -1597,7 +1592,7 @@ export const appStore = {
     const ws = state.workspaces.find((w) => w.id === id)
     if (!ws) return
     pushNav('workspace', ws.id, ws.focusedPaneId)
-    patch({ activeWorkspaceId: ws.id, mainView: 'workspace', mobileTab: 'stage' })
+    patch({ activeWorkspaceId: ws.id, mainView: 'workspace' })
     persistLocalState()
     refreshTitleBadge()
   },
@@ -1741,7 +1736,8 @@ export const appStore = {
   },
 
   setMobileTab(t: 'projects' | 'stage' | 'overview'): void {
-    patch({ mobileTab: t, mainView: t === 'overview' ? 'overview' : 'workspace' })
+    // Mobile home tabs (projects / overview) both render the overview surface; `stage` is the workspace.
+    patch({ mainView: t === 'stage' ? 'workspace' : 'overview' })
   },
   setNodeFilter(ip: string | null): void {
     patch({ nodeFilter: ip })

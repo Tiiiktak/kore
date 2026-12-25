@@ -44,6 +44,21 @@ All notable changes to **kore** are documented here. The format follows
 ### Changed
 - Create-RPC idempotency TTL extended from 15s to 600s.
 
+### Fixed
+- **Mobile workbench hardening.** The mobile terminal dock no longer overlays the terminal: the
+  pane shrinks by the `visualViewport` keyboard inset so the cursor stays visible above the soft
+  keyboard, and dock keys no longer force the keyboard open. Header, dock and block-switcher touch
+  targets are 40px; the drawer header respects the top safe area; the undo banner no longer
+  overlaps the bottom dock/switcher; double safe-area padding is removed when a bottom bar exists.
+  Landscape phones (short viewport + coarse pointer) now use the mobile shell, `setMobileTab`
+  navigation to the projects/overview home surface is fixed, and the dead `mobileTab` store state
+  was removed.
+- **Mobile transport & clipboard.** Resuming the app from the background probes/reconnects the
+  WebSocket immediately instead of waiting for the 45s watchdog; copy/paste falls back to
+  `execCommand` on plain-HTTP LAN origins where `navigator.clipboard` is unavailable.
+- **PWA icons.** Real PNG icons (`icon-192.png`, `icon-512.png`, `apple-touch-icon.png`) are
+  embedded and served by the daemon, fixing iOS home-screen icons and Chrome installability.
+
 ## [0.8.1] — 2026-12-18
 
 ### Added

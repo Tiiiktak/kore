@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { getActiveSessionView, getActiveWindowView } from '@/core/objectModel'
 import type { PanelConfig } from '@/core/protocol'
 import { useI18n } from '@/core/useI18n'
@@ -130,7 +130,10 @@ export function SplitStage({
     const activeTab = activeWs && activePaneId ? activeWs.panes[activePaneId] : null
 
     return (
-      <div className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col overflow-hidden">
+      <div
+        className="bg-[var(--app-canvas)] absolute inset-0 flex flex-col overflow-hidden"
+        style={paneIds.length > 1 ? ({ '--kb-safe-bottom': '0px' } as CSSProperties) : undefined}
+      >
         {!hasActivePanes || !activeTab ? (
           <SplitPaneLanding mobile onOpenMobileMenu={onOpenMobileMenu} reserveLeftSpacer={false} />
         ) : (
@@ -188,7 +191,7 @@ export function SplitStage({
                       type="button"
                       onClick={() => appStore.focusPane(pid)}
                       className={cn(
-                        'flex h-9 shrink-0 items-center rounded-lg px-3 text-xs transition-colors',
+                        'flex h-10 shrink-0 items-center rounded-lg px-3 text-xs transition-colors',
                         pid === activePaneId
                           ? 'bg-accent text-foreground font-medium'
                           : 'text-muted-foreground hover:text-foreground',

@@ -65,6 +65,9 @@ pub const EMBEDDED_WORKBENCH_HTML: &str =
     include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
 const PWA_MANIFEST: &str = include_str!("../../../web/public/manifest.webmanifest");
 const PWA_ICON_SVG: &str = include_str!("../../../web/public/icon.svg");
+const PWA_ICON_192_PNG: &[u8] = include_bytes!("../../../web/public/icon-192.png");
+const PWA_ICON_512_PNG: &[u8] = include_bytes!("../../../web/public/icon-512.png");
+const PWA_APPLE_TOUCH_PNG: &[u8] = include_bytes!("../../../web/public/apple-touch-icon.png");
 const PWA_SW_JS: &str = include_str!("../../../web/public/sw.js");
 const MAX_WS_MSG_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1403,6 +1406,9 @@ fn build_router_with_uds(state: DaemonState, is_uds: bool) -> Router {
         .route("/", get(index_handler))
         .route("/manifest.webmanifest", get(pwa_manifest_handler))
         .route("/icon.svg", get(pwa_icon_handler))
+        .route("/icon-192.png", get(pwa_icon_192_handler))
+        .route("/icon-512.png", get(pwa_icon_512_handler))
+        .route("/apple-touch-icon.png", get(pwa_apple_touch_handler))
         .route("/sw.js", get(pwa_sw_handler))
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
@@ -1820,6 +1826,36 @@ async fn pwa_icon_handler() -> impl IntoResponse {
             (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         PWA_ICON_SVG,
+    )
+}
+
+async fn pwa_icon_192_handler() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/png"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        PWA_ICON_192_PNG,
+    )
+}
+
+async fn pwa_icon_512_handler() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/png"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        PWA_ICON_512_PNG,
+    )
+}
+
+async fn pwa_apple_touch_handler() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "image/png"),
+            (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        PWA_APPLE_TOUCH_PNG,
     )
 }
 

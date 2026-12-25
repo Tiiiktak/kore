@@ -484,7 +484,7 @@ export function PaneLeaf({
                 type="button"
                 onClick={onOpenMobileMenu}
                 aria-label={t('pane.openSidebar')}
-                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
               >
                 <Menu className="size-[18px]" strokeWidth={1.85} />
               </button>
@@ -494,7 +494,7 @@ export function PaneLeaf({
                 type="button"
                 onClick={onReload}
                 aria-label={t('pane.reconnectTerminal')}
-                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
               >
                 <RotateCw className="size-[17px]" strokeWidth={1.85} />
               </button>
@@ -504,7 +504,7 @@ export function PaneLeaf({
                 type="button"
                 onClick={onOpenSettings}
                 aria-label={t('app.settings')}
-                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-9 items-center justify-center rounded-xl transition-colors"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground flex size-10 items-center justify-center rounded-xl transition-colors"
               >
                 <Settings className="size-[18px]" strokeWidth={1.85} />
               </button>
