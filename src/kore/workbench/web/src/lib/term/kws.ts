@@ -34,6 +34,26 @@ import {
 import { buildControlHelloFrame } from './protocol-state'
 import { isMobileTerminalEnv } from './mobile-display'
 import { setTelemetryClientId, trackTelemetry } from '@/lib/telemetry'
+import {
+  HTTP_FALLBACK_BACKOFF_MS,
+  HTTP_OPEN_TIMEOUT_MS,
+  HTTP_SEND_FLUSH_MS,
+  HTTP_SEND_IMMEDIATE_BYTES,
+  HTTP_SEND_IMMEDIATE_FRAMES,
+  b64DecodeToArrayBuffer,
+  encodeHttpBinaryFrame,
+  encodeHttpTextFrame,
+  httpAuthHeaders,
+  httpCloseReason,
+  httpFrameByteSize,
+  httpTransportUrl,
+  readPreferHttpFlag,
+  takeHttpOutboundBatch,
+  writePreferHttpFlag,
+  type HttpOutboundFrame,
+  type HttpPollFrame,
+  type StorageLike,
+} from './http-transport'
 
 export const PROTOCOL_VERSION = 2
 
@@ -45,6 +65,9 @@ const PONG_TIMEOUT_MS = 15_000
 const VISIBILITY_PROBE_TIMEOUT_MS = 8_000
 const MOBILE_WAKE_PROBE_TIMEOUT_MS = 2_500
 const CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000
+// First-ever WebSocket attempt (before any successful open): fall back to HTTP faster
+// when the WebView silently blocks WS handshakes (e.g. 如流 in-app browser).
+const FIRST_HANDSHAKE_TIMEOUT_MS = 4_000
 const BACKOFF_INITIAL_MS = 400
 const BACKOFF_MAX_MS = 8_000
 const CLIENT_CAPS_DEBOUNCE_MS = 50
@@ -182,6 +205,41 @@ const CONTROL_FRAMES = new Set([
   'open_url',
 ])
 
+function getPreferHttpStorages(): StorageLike[] {
+  const out: StorageLike[] = []
+  try {
+    if (typeof localStorage !== 'undefined') out.push(localStorage)
+  } catch {
+    /* storage blocked */
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') out.push(sessionStorage)
+  } catch {
+    /* storage blocked */
+  }
+  return out
+}
+
+function readPreferHttpSessionFlag(): boolean {
+  return getPreferHttpStorages().some((s) => readPreferHttpFlag(s))
+}
+
+function persistPreferHttpFlag(): void {
+  for (const s of getPreferHttpStorages()) writePreferHttpFlag(s)
+}
+
+function makeAbortController(): AbortController | null {
+  try {
+    return typeof AbortController !== 'undefined' ? new AbortController() : null
+  } catch {
+    return null
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError')
+}
+
 function generateInstanceId(): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -192,6 +250,21 @@ function generateInstanceId(): string {
 
 function makeKws() {
   let ws: WebSocket | null = null
+  // HTTP long-poll fallback transport state. Used when WebSocket is unavailable or its
+  // handshake never opens (e.g. 如流 Infoflow in-app browser WebViews); the v2.1 session
+  // protocol on top is identical to `/ws`.
+  let preferHttp = readPreferHttpSessionFlag()
+  let httpSid: string | null = null
+  let httpConnecting = false
+  let httpTransportOpen = false
+  let httpGeneration = 0
+  let httpOpenAbort: AbortController | null = null
+  let httpPollAbort: AbortController | null = null
+  let httpSendAbort: AbortController | null = null
+  let httpFlushing = false
+  let httpFlushTimer: ReturnType<typeof setTimeout> | null = null
+  const httpOutQueue: HttpOutboundFrame[] = []
+  let httpOutQueueBytes = 0
   let connected = false
   let helloReady = false
   let transportState: WsTransportState = 'idle'
@@ -264,6 +337,27 @@ function makeKws() {
     }
   }
 
+  function httpMode(): boolean {
+    return preferHttp || typeof WebSocket !== 'function'
+  }
+
+  function enablePreferHttp(): void {
+    if (preferHttp) return
+    preferHttp = true
+    persistPreferHttpFlag()
+    trackTelemetry('transport_fallback_http', { transport: 'http' })
+  }
+
+  // Single liveness/open predicate for both transports (WS readyState === OPEN vs HTTP session open).
+  function transportOpen(): boolean {
+    if (httpMode()) return httpTransportOpen && httpSid !== null
+    return Boolean(ws && ws.readyState === WebSocket.OPEN)
+  }
+
+  function httpHeaders(withJson = false): Record<string, string> {
+    return httpAuthHeaders(getToken(), withJson)
+  }
+
   function sendClientCapsIfChanged(): boolean {
     // Removed in v2.1 control protocol (capabilities are advertised in ControlHello).
     void clientMetaProvider
@@ -271,7 +365,7 @@ function makeKws() {
   }
 
   function scheduleClientCaps(): boolean {
-    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return false
+    if (!connected || !transportOpen()) return false
     if (capsDebounceTimer) return true
     capsDebounceTimer = setTimeout(() => {
       capsDebounceTimer = null
@@ -305,7 +399,7 @@ function makeKws() {
 
   function flushPendingActionReplies(): void {
     if (pendingActionReplies.length === 0) return
-    if (!ws || !connected || !helloReady || ws.readyState !== WebSocket.OPEN) return
+    if (!connected || !helloReady || !transportOpen()) return
     const now = Date.now()
     while (pendingActionReplies.length > 0) {
       const head = pendingActionReplies[0]
@@ -543,7 +637,7 @@ function makeKws() {
   }
 
   function sendPing(timeoutMs: number = PONG_TIMEOUT_MS, forceReset = false) {
-    if (!ws || !connected || ws.readyState !== WebSocket.OPEN) return
+    if (!connected || !transportOpen()) return
     if (isDocumentHidden()) {
       clearPongTimeout()
       return
@@ -554,10 +648,14 @@ function makeKws() {
     rawsend({ t: 'ping', ts })
     if (!pongTimeout) {
       const targetSock = ws
+      const targetHttp = httpMode()
+      const targetGen = httpGeneration
       pendingPingSentAt = ts
       pongTimeout = setTimeout(() => {
         pongTimeout = null
-        if (ws !== targetSock) return
+        if (targetHttp) {
+          if (targetGen !== httpGeneration || !connected) return
+        } else if (ws !== targetSock) return
         if (isDocumentHidden()) {
           pendingPingSentAt = 0
           return
@@ -567,7 +665,16 @@ function makeKws() {
           return
         }
         pendingPingSentAt = 0
-        trackTelemetry('ws_heartbeat_timeout', { timeout_ms: timeoutMs, rtt_ms: rttMs })
+        trackTelemetry('ws_heartbeat_timeout', {
+          timeout_ms: timeoutMs,
+          rtt_ms: rttMs,
+          transport: targetHttp ? 'http' : 'ws',
+        })
+        if (targetHttp) {
+          handleHttpDropped('Heartbeat timeout', 4000)
+          return
+        }
+        if (!targetSock) return
         try {
           targetSock.close(4000, 'ping timeout')
         } catch {
@@ -597,24 +704,37 @@ function makeKws() {
     clearPongTimeout()
     if (!subs.size && !controlSubs.size) return
     backoff = BACKOFF_INITIAL_MS
-    if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+    if (!connected || !transportOpen()) {
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
-      if (ws && ws.readyState !== WebSocket.OPEN) {
-        const stale = ws
-        ws = null
-        connected = false
-        clearConnectTimeout()
-        clearHeartbeat()
-        try {
-          stale.close(4001, 'wake reconnect')
-        } catch {
-          /* ignore */
+      if (httpMode()) {
+        if (httpSid || httpConnecting || httpTransportOpen) {
+          closeHttpTransport()
+          connected = false
+          helloReady = false
+          notifiedControlSubs.clear()
+          clearCapsDebounce()
+          clearConnectTimeout()
+          clearHeartbeat()
         }
+        connect()
+      } else {
+        if (ws && ws.readyState !== WebSocket.OPEN) {
+          const stale = ws
+          ws = null
+          connected = false
+          clearConnectTimeout()
+          clearHeartbeat()
+          try {
+            stale.close(4001, 'wake reconnect')
+          } catch {
+            /* ignore */
+          }
+        }
+        connect()
       }
-      connect()
     } else {
       const timeoutMs = forceFastMobileProbe ? MOBILE_WAKE_PROBE_TIMEOUT_MS : wakeProbeTimeoutMs()
       sendPing(timeoutMs, true)
@@ -645,18 +765,27 @@ function makeKws() {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
-      if (!connected) {
-        if (ws) {
-          const stale = ws
-          ws = null
-          clearConnectTimeout()
-          try {
-            stale.close()
-          } catch {
-            /* ignore */
+      if (!connected || !transportOpen()) {
+        if (httpMode()) {
+          if (httpSid || httpConnecting || httpTransportOpen) {
+            closeHttpTransport()
+            connected = false
+            helloReady = false
           }
+          if (subs.size || controlSubs.size) connect()
+        } else {
+          if (ws) {
+            const stale = ws
+            ws = null
+            clearConnectTimeout()
+            try {
+              stale.close()
+            } catch {
+              /* ignore */
+            }
+          }
+          if (subs.size || controlSubs.size) connect()
         }
-        if (subs.size || controlSubs.size) connect()
       } else {
         sendPing(wakeProbeTimeoutMs(), true)
       }
@@ -794,13 +923,16 @@ function makeKws() {
     }
   }
 
-  function handleDropped(sock: WebSocket, reason?: string, closeCode?: number) {
-    if (ws !== sock) return
-    const wasOpen = connected
+  // Shared drop state reset + notification used by both WS and HTTP transports.
+  function dropTransport(
+    reason: string | undefined,
+    closeCode: number | undefined,
+    wasOpen: boolean,
+    transport: 'ws' | 'http',
+  ) {
     const now = Date.now()
     const durationMs =
       wasOpen && openedAt > 0 ? now - openedAt : connectStartedAt > 0 ? now - connectStartedAt : 0
-    ws = null
     connected = false
     helloReady = false
     notifiedControlSubs.clear()
@@ -817,6 +949,7 @@ function makeKws() {
       was_open: wasOpen,
       duration_ms: durationMs,
       consecutive_failures: consecutiveFailures,
+      transport,
     })
     setTransportState(offline ? 'offline' : 'connecting', why || 'ws_dropped')
     for (const [, h] of subs) h._down?.(why)
@@ -824,13 +957,545 @@ function makeKws() {
     schedule()
   }
 
-  function connect() {
+  function handleDropped(sock: WebSocket, reason?: string, closeCode?: number) {
+    if (ws !== sock) return
+    const wasOpen = connected
+    ws = null
+    if (!wasOpen && !everOpened) {
+      // Handshake never opened on this client (blocked WebSocket in an in-app WebView):
+      // switch to the HTTP fallback for the rest of the tab session and retry promptly.
+      enablePreferHttp()
+      backoff = HTTP_FALLBACK_BACKOFF_MS
+    }
+    dropTransport(reason, closeCode, wasOpen, 'ws')
+  }
+
+  // ---- HTTP long-poll fallback transport ------------------------------------------------
+
+  function clearHttpOutbound(): void {
+    if (httpFlushTimer) {
+      clearTimeout(httpFlushTimer)
+      httpFlushTimer = null
+    }
+    httpOutQueue.length = 0
+    httpOutQueueBytes = 0
+    httpFlushing = false
+    if (httpSendAbort) {
+      const ctrl = httpSendAbort
+      httpSendAbort = null
+      try {
+        ctrl.abort()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function abortHttpInflight(): void {
+    for (const ctrl of [httpOpenAbort, httpPollAbort]) {
+      if (!ctrl) continue
+      try {
+        ctrl.abort()
+      } catch {
+        /* ignore */
+      }
+    }
+    httpOpenAbort = null
+    httpPollAbort = null
+  }
+
+  function postHttpClose(sid: string): void {
+    if (typeof fetch !== 'function') return
+    try {
+      void fetch(httpTransportUrl(BASE, 'close', sid), {
+        method: 'POST',
+        headers: httpHeaders(false),
+        keepalive: true,
+      }).catch(() => {})
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // Close an active HTTP session (idle / wake / online / forceReconnect): abort poll, bump
+  // generation, fire-and-forget server close, reset session state and outbound queue.
+  function closeHttpTransport(): void {
+    httpGeneration += 1
+    httpConnecting = false
+    abortHttpInflight()
+    const sid = httpSid
+    httpSid = null
+    httpTransportOpen = false
+    clearHttpOutbound()
+    if (sid) postHttpClose(sid)
+  }
+
+  function handleHttpDropped(reason?: string, closeCode?: number): void {
+    const wasOpen = connected
+    httpGeneration += 1
+    httpConnecting = false
+    abortHttpInflight()
+    const sid = httpSid
+    httpSid = null
+    httpTransportOpen = false
+    clearHttpOutbound()
+    if (sid) postHttpClose(sid)
+    dropTransport(reason, closeCode, wasOpen, 'http')
+  }
+
+  function enqueueHttpOutbound(frame: HttpOutboundFrame): boolean {
+    if (!connected || !httpTransportOpen || !httpSid) return false
+    httpOutQueue.push(frame)
+    httpOutQueueBytes += httpFrameByteSize(frame)
+    if (
+      httpOutQueue.length >= HTTP_SEND_IMMEDIATE_FRAMES ||
+      httpOutQueueBytes >= HTTP_SEND_IMMEDIATE_BYTES
+    ) {
+      void flushHttpOutbound()
+      return true
+    }
+    if (!httpFlushTimer) {
+      httpFlushTimer = setTimeout(() => {
+        httpFlushTimer = null
+        void flushHttpOutbound()
+      }, HTTP_SEND_FLUSH_MS)
+    }
+    return true
+  }
+
+  // Serialized outbound flush: one POST in flight at a time; frames queued meanwhile are
+  // drained by the next loop iteration.
+  async function flushHttpOutbound(): Promise<void> {
+    if (httpFlushTimer) {
+      clearTimeout(httpFlushTimer)
+      httpFlushTimer = null
+    }
+    if (httpFlushing) return
+    if (!connected || !httpTransportOpen || !httpSid) return
+    if (httpOutQueue.length === 0) return
+    httpFlushing = true
+    const gen = httpGeneration
+    try {
+      while (
+        httpOutQueue.length > 0 &&
+        gen === httpGeneration &&
+        connected &&
+        httpTransportOpen &&
+        httpSid
+      ) {
+        const sid = httpSid
+        const batch = takeHttpOutboundBatch(httpOutQueue)
+        httpOutQueueBytes = 0
+        for (const f of httpOutQueue) httpOutQueueBytes += httpFrameByteSize(f)
+        const ctrl = makeAbortController()
+        httpSendAbort = ctrl
+        let res: Response
+        try {
+          res = await fetch(httpTransportUrl(BASE, 'send', sid), {
+            method: 'POST',
+            headers: httpHeaders(true),
+            body: JSON.stringify({ frames: batch }),
+            ...(ctrl ? { signal: ctrl.signal } : {}),
+            cache: 'no-store',
+          })
+        } catch (err) {
+          if (httpSendAbort === ctrl) httpSendAbort = null
+          if (gen !== httpGeneration) return
+          if (ctrl?.signal.aborted && isAbortError(err)) return
+          handleHttpDropped('Connection error', 1006)
+          return
+        }
+        if (httpSendAbort === ctrl) httpSendAbort = null
+        if (gen !== httpGeneration) return
+        if (!res.ok) {
+          // Drop and clear the queue; never infinitely requeue a failed batch.
+          handleHttpDropped('Connection error', 1006)
+          return
+        }
+        try {
+          await res.arrayBuffer()
+        } catch {
+          /* ignore body drain errors */
+        }
+      }
+    } finally {
+      if (gen === httpGeneration) httpFlushing = false
+    }
+  }
+
+  function connectHttp() {
     wireBrowserNetworkListeners()
-    if (ws) return
-    if (typeof WebSocket !== 'function') {
-      setTransportState('ws_degraded', 'websocket_unsupported')
+    if (httpConnecting || httpTransportOpen || httpSid) return
+    if (typeof fetch !== 'function') {
+      setTransportState('ws_degraded', 'http_unsupported')
       return
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setTransportState('offline', 'navigator_offline')
+      return
+    }
+    httpConnecting = true
+    const gen = ++httpGeneration
+    connectStartedAt = Date.now()
+    openedAt = 0
+    setTransportState('connecting')
+    trackTelemetry('ws_connect_start', {
+      attempt: consecutiveFailures + 1,
+      ever_opened: everOpened,
+      transport: 'http',
+    })
+
+    // ControlHello is the open request body: the daemon feeds it as the first inbound frame,
+    // so no separate hello send is needed once the session opens.
+    const meta = clientMetaProvider?.()
+    const advertisedFeatures = Array.from(
+      new Set(['app.open', 'ui.prompt', ...(meta?.client_actions ?? [])]),
+    )
+    const hello = buildControlHelloFrame({
+      instanceId,
+      version: '0.8.2',
+      label: meta?.label || 'Kore Web',
+      reconnectToken: reconnectToken || undefined,
+      lastEventSeq,
+      features: advertisedFeatures,
+    })
+    const ctrl = makeAbortController()
+    httpOpenAbort = ctrl
+    const timeout = setTimeout(() => {
+      try {
+        ctrl?.abort()
+      } catch {
+        /* ignore */
+      }
+    }, HTTP_OPEN_TIMEOUT_MS)
+
+    void (async () => {
+      let res: Response | null = null
+      let failure: unknown = null
+      try {
+        res = await fetch(httpTransportUrl(BASE, 'open'), {
+          method: 'POST',
+          headers: httpHeaders(true),
+          body: JSON.stringify(hello),
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+          cache: 'no-store',
+        })
+      } catch (err) {
+        failure = err
+      }
+      clearTimeout(timeout)
+      if (httpOpenAbort === ctrl) httpOpenAbort = null
+      if (gen !== httpGeneration) return
+      if (!res) {
+        httpConnecting = false
+        consecutiveFailures += 1
+        trackTelemetry('http_error', {
+          phase: 'open',
+          aborted: Boolean(ctrl?.signal.aborted),
+          message: failure instanceof Error ? failure.message : String(failure || 'http_open_failed'),
+          transport: 'http',
+        })
+        schedule()
+        return
+      }
+      let body: { ok?: boolean; sid?: string; code?: string; error?: string } | null = null
+      try {
+        body = (await res.json()) as { ok?: boolean; sid?: string; code?: string; error?: string }
+      } catch {
+        body = null
+      }
+      if (gen !== httpGeneration) {
+        // The open completed after a close/forceReconnect: release the server session.
+        if (res.ok && body && typeof body.sid === 'string' && body.sid) postHttpClose(body.sid)
+        return
+      }
+      if (!res.ok || !body || body.ok !== true || typeof body.sid !== 'string' || !body.sid) {
+        httpConnecting = false
+        consecutiveFailures += 1
+        trackTelemetry('http_error', {
+          phase: 'open',
+          status: res.status,
+          ...(body?.code ? { code: body.code } : {}),
+          transport: 'http',
+        })
+        schedule()
+        return
+      }
+      httpConnecting = false
+      httpSid = body.sid
+      httpTransportOpen = true
+      connected = true
+      helloReady = false
+      const now = Date.now()
+      openedAt = now
+      everOpened = true
+      consecutiveFailures = 0
+      lastRxAt = now
+      backoff = BACKOFF_INITIAL_MS
+      setTransportState('ws_open')
+      trackTelemetry('ws_open', {
+        handshake_ms: connectStartedAt > 0 ? now - connectStartedAt : 0,
+        transport: 'http',
+      })
+      void httpPollLoop(gen)
+    })()
+  }
+
+  async function httpPollLoop(gen: number): Promise<void> {
+    while (gen === httpGeneration && httpTransportOpen && httpSid) {
+      const sid = httpSid
+      const ctrl = makeAbortController()
+      httpPollAbort = ctrl
+      let res: Response | null = null
+      let failure: unknown = null
+      try {
+        res = await fetch(httpTransportUrl(BASE, 'poll', sid), {
+          method: 'GET',
+          headers: httpHeaders(false),
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+          cache: 'no-store',
+        })
+      } catch (err) {
+        failure = err
+      }
+      if (httpPollAbort === ctrl) httpPollAbort = null
+      if (gen !== httpGeneration) return
+      if (!res) {
+        // Aborts caused by close/forceReconnect already bumped the generation above.
+        if (ctrl?.signal.aborted || isAbortError(failure)) return
+        handleHttpDropped('Connection error', 1006)
+        return
+      }
+      if (!res.ok) {
+        // 404/410: session gone; 401/403: auth rejected. Drop; schedule() re-opens with backoff.
+        if (res.status === 401 || res.status === 403) {
+          handleHttpDropped('Unauthorized', 1008)
+        } else {
+          handleHttpDropped('Connection error', 1006)
+        }
+        return
+      }
+      let body: { ok?: boolean; frames?: HttpPollFrame[]; closed?: boolean; more?: boolean } | null =
+        null
+      try {
+        body = (await res.json()) as {
+          ok?: boolean
+          frames?: HttpPollFrame[]
+          closed?: boolean
+          more?: boolean
+        }
+      } catch {
+        body = null
+      }
+      if (gen !== httpGeneration) return
+      if (!body || body.ok !== true) {
+        handleHttpDropped('Connection error', 1006)
+        return
+      }
+      const frames = Array.isArray(body.frames) ? body.frames : []
+      for (const frame of frames) {
+        if (gen !== httpGeneration) return
+        if (!frame || typeof frame !== 'object') continue
+        markFrameReceived()
+        if (frame.t === 'text') {
+          if (typeof frame.d === 'string') handleServerText(frame.d)
+        } else if (frame.t === 'bin') {
+          if (typeof frame.d === 'string') {
+            try {
+              dispatchBinaryFrame(b64DecodeToArrayBuffer(frame.d))
+            } catch {
+              /* ignore malformed base64 */
+            }
+          }
+        } else if (frame.t === 'close') {
+          const code = typeof frame.code === 'number' ? frame.code : 1000
+          const reason = httpCloseReason(code, typeof frame.reason === 'string' ? frame.reason : '')
+          handleHttpDropped(reason, code)
+          return
+        }
+      }
+      if (gen !== httpGeneration) return
+      if (body.closed === true) {
+        handleHttpDropped(undefined, 1000)
+        return
+      }
+    }
+  }
+
+  // Shared JSON text-frame handler for both WS onmessage and HTTP poll frames.
+  function handleServerText(raw: string) {
+    let m: any
+    try {
+      m = JSON.parse(raw)
+    } catch {
+      return
+    }
+    if (!m || typeof m !== 'object') return
+
+    if (m.t === 'pong') {
+      clearPongTimeout()
+      const sent = typeof m.ts === 'number' ? m.ts : lastPingTs
+      if (sent > 0) rttMs = Math.max(0, Date.now() - sent)
+      for (const [, h] of subs) {
+        try {
+          h._alive?.()
+        } catch {
+          /* ignore */
+        }
+      }
+      return
+    }
+    if (m.t === 'ping') {
+      rawsend({ t: 'pong', ts: m.ts ?? Date.now() })
+      return
+    }
+
+    if (m.t === 'hello' || m.t === 'welcome') {
+      if (typeof m.proto === 'number') negotiatedProto = m.proto
+      else if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
+      const cid =
+        (typeof m.client?.id === 'string' && m.client.id) ||
+        (typeof m.client_id === 'string' && m.client_id) ||
+        ''
+      if (cid) {
+        currentClientId = cid
+        setTelemetryClientId(currentClientId)
+      }
+      if (typeof m.client?.reconnect_token === 'string' && m.client.reconnect_token) {
+        reconnectToken = m.client.reconnect_token
+      }
+      const incomingBootId = typeof m.boot_id === 'string' ? m.boot_id : ''
+      const restarted = Boolean(lastBootId && incomingBootId && incomingBootId !== lastBootId)
+      if (incomingBootId) lastBootId = incomingBootId
+      if (restarted) {
+        lastEventSeq = 0
+      } else if (typeof m.client?.next_seq === 'number' && m.client.next_seq > 1) {
+        lastEventSeq = Math.max(lastEventSeq, m.client.next_seq - 1)
+      }
+
+      if (!helloReady) {
+        helloReady = true
+        startHeartbeat()
+        flushPendingActionReplies()
+
+        // Flush terminal subscriptions only AFTER ControlWelcome completes
+        for (const [id, h] of subs) {
+          try {
+            h.onHelloReady?.(restarted)
+          } catch {
+            /* ignore */
+          }
+          sendSubFrame(id, h)
+          if (pausedSubs.has(id)) {
+            rawsend({ t: 'term_pause', id })
+          }
+          h._up?.()
+        }
+        if (lastFocusedSubId && subs.has(lastFocusedSubId)) {
+          rawsend({ t: 'focus', id: lastFocusedSubId })
+        }
+
+        if (controlSubs.size > 0) {
+          rawsend({
+            t: 'request',
+            id: `boot_${nextReqNum++}`,
+            method: 'session.bootstrap',
+            payload: { event_scope: 'all' },
+          })
+          for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
+        }
+      }
+    }
+
+    if (m.t === 'response' && typeof m.id === 'string' && m.id.startsWith('boot_')) {
+      if (!m.error && m.payload && typeof m.payload === 'object') {
+        for (const [, ch] of controlSubs) {
+          try {
+            ch.onBootstrap?.(m.payload as V21BootstrapPayload)
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
+    if (m.t === 'event') {
+      if (typeof m.seq === 'number' && m.seq > lastEventSeq) {
+        lastEventSeq = m.seq
+      }
+      const parsed = parseV21EventFrame(m)
+      if (parsed?.kind === 'client_perform_requested') {
+        handleIncomingClientPerform(parsed.data)
+      } else if (parsed?.kind === 'client_prompt_requested') {
+        handleIncomingClientPrompt(parsed.data)
+      } else if (parsed?.kind === 'client_prompt_ended') {
+        activePromptCalls.delete(parsed.data.call_id)
+        try {
+          clientPromptEndedHandler?.(parsed.data.call_id, parsed.data.reason)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    // Broadcast notifications (`ui_prompt` carries `id` in PROTOCOL_V2.md §2.3!)
+    if (m.t === 'ui_prompt' && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('kore:ui-prompt', { detail: m }))
+    }
+    if (m.t === 'open_url' && controlSubs.size === 0 && typeof window !== 'undefined') {
+      const safeUrl = safeHttpUrl(typeof m.url === 'string' ? m.url : '')
+      if (safeUrl) {
+        window.dispatchEvent(
+          new CustomEvent('kore:open-url', { detail: { url: safeUrl, ts: Date.now() } }),
+        )
+      }
+    }
+    if (m.t === 'layout_tree' && controlSubs.size === 0 && typeof window !== 'undefined' && m.tree) {
+      window.dispatchEvent(
+        new CustomEvent('kore:layout-tree-received', {
+          detail: { tree: m.tree, seq: typeof m.seq === 'number' ? m.seq : 0 },
+        }),
+      )
+    }
+
+    if (CONTROL_FRAMES.has(m.t)) {
+      for (const [, ch] of controlSubs) {
+        try {
+          ch.onFrame?.(m)
+        } catch {
+          /* ignore */
+        }
+      }
+      return
+    }
+
+    // Subscription-scoped JSON frames (`term_input_ack`, `geom`, `err`, `end`)
+    const resolvedId =
+      typeof m.id === 'string' && m.id
+        ? m.id
+        : typeof m.sub_id === 'number'
+          ? subNumToId.get(m.sub_id)
+          : undefined
+    if (!resolvedId) return
+
+    const h = subs.get(resolvedId)
+    const fn = h && (h as any)[m.t]
+    if (typeof fn === 'function') {
+      try {
+        fn(m)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function connect() {
+    wireBrowserNetworkListeners()
+    if (httpMode()) {
+      connectHttp()
+      return
+    }
+    if (ws) return
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setTransportState('offline', 'navigator_offline')
       return
@@ -841,6 +1506,7 @@ function makeKws() {
     trackTelemetry('ws_connect_start', {
       attempt: consecutiveFailures + 1,
       ever_opened: everOpened,
+      transport: 'ws',
     })
     let sock: WebSocket
     try {
@@ -851,7 +1517,12 @@ function makeKws() {
       trackTelemetry('ws_error', {
         phase: 'construct',
         message: err instanceof Error ? err.message : String(err || 'ws_construct_failed'),
+        transport: 'ws',
       })
+      if (!everOpened) {
+        enablePreferHttp()
+        backoff = HTTP_FALLBACK_BACKOFF_MS
+      }
       schedule()
       return
     }
@@ -866,7 +1537,7 @@ function makeKws() {
         /* ignore */
       }
       handleDropped(sock, 'Connection timeout', 4000)
-    }, CONNECT_HANDSHAKE_TIMEOUT_MS)
+    }, everOpened ? CONNECT_HANDSHAKE_TIMEOUT_MS : FIRST_HANDSHAKE_TIMEOUT_MS)
 
     sock.onopen = () => {
       if (ws !== sock) return
@@ -883,6 +1554,7 @@ function makeKws() {
       setTransportState('ws_open')
       trackTelemetry('ws_open', {
         handshake_ms: connectStartedAt > 0 ? openedAt - connectStartedAt : 0,
+        transport: 'ws',
       })
 
       // Mandatory v2.1 ControlHello MUST be the very first frame (strict deny_unknown_fields).
@@ -914,170 +1586,7 @@ function makeKws() {
         void ev.data.arrayBuffer().then(dispatchBinaryFrame).catch(() => {})
         return
       }
-
-      let m: any
-      try {
-        m = JSON.parse(ev.data)
-      } catch {
-        return
-      }
-      if (!m || typeof m !== 'object') return
-
-      if (m.t === 'pong') {
-        clearPongTimeout()
-        const sent = typeof m.ts === 'number' ? m.ts : lastPingTs
-        if (sent > 0) rttMs = Math.max(0, Date.now() - sent)
-        for (const [, h] of subs) {
-          try {
-            h._alive?.()
-          } catch {
-            /* ignore */
-          }
-        }
-        return
-      }
-      if (m.t === 'ping') {
-        rawsend({ t: 'pong', ts: m.ts ?? Date.now() })
-        return
-      }
-
-      if (m.t === 'hello' || m.t === 'welcome') {
-        if (typeof m.proto === 'number') negotiatedProto = m.proto
-        else if (typeof m.protocol_version === 'number') negotiatedProto = m.protocol_version
-        const cid =
-          (typeof m.client?.id === 'string' && m.client.id) ||
-          (typeof m.client_id === 'string' && m.client_id) ||
-          ''
-        if (cid) {
-          currentClientId = cid
-          setTelemetryClientId(currentClientId)
-        }
-        if (typeof m.client?.reconnect_token === 'string' && m.client.reconnect_token) {
-          reconnectToken = m.client.reconnect_token
-        }
-        const incomingBootId = typeof m.boot_id === 'string' ? m.boot_id : ''
-        const restarted = Boolean(lastBootId && incomingBootId && incomingBootId !== lastBootId)
-        if (incomingBootId) lastBootId = incomingBootId
-        if (restarted) {
-          lastEventSeq = 0
-        } else if (typeof m.client?.next_seq === 'number' && m.client.next_seq > 1) {
-          lastEventSeq = Math.max(lastEventSeq, m.client.next_seq - 1)
-        }
-
-        if (!helloReady) {
-          helloReady = true
-          startHeartbeat()
-          flushPendingActionReplies()
-
-          // Flush terminal subscriptions only AFTER ControlWelcome completes
-          for (const [id, h] of subs) {
-            try {
-              h.onHelloReady?.(restarted)
-            } catch {
-              /* ignore */
-            }
-            sendSubFrame(id, h)
-            if (pausedSubs.has(id)) {
-              rawsend({ t: 'term_pause', id })
-            }
-            h._up?.()
-          }
-          if (lastFocusedSubId && subs.has(lastFocusedSubId)) {
-            rawsend({ t: 'focus', id: lastFocusedSubId })
-          }
-
-          if (controlSubs.size > 0) {
-            rawsend({
-              t: 'request',
-              id: `boot_${nextReqNum++}`,
-              method: 'session.bootstrap',
-              payload: { event_scope: 'all' },
-            })
-            for (const [id, ch] of controlSubs) notifyControlSubUp(id, ch)
-          }
-        }
-      }
-
-      if (m.t === 'response' && typeof m.id === 'string' && m.id.startsWith('boot_')) {
-        if (!m.error && m.payload && typeof m.payload === 'object') {
-          for (const [, ch] of controlSubs) {
-            try {
-              ch.onBootstrap?.(m.payload as V21BootstrapPayload)
-            } catch {
-              /* ignore */
-            }
-          }
-        }
-      }
-
-      if (m.t === 'event') {
-        if (typeof m.seq === 'number' && m.seq > lastEventSeq) {
-          lastEventSeq = m.seq
-        }
-        const parsed = parseV21EventFrame(m)
-        if (parsed?.kind === 'client_perform_requested') {
-          handleIncomingClientPerform(parsed.data)
-        } else if (parsed?.kind === 'client_prompt_requested') {
-          handleIncomingClientPrompt(parsed.data)
-        } else if (parsed?.kind === 'client_prompt_ended') {
-          activePromptCalls.delete(parsed.data.call_id)
-          try {
-            clientPromptEndedHandler?.(parsed.data.call_id, parsed.data.reason)
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-
-      // Broadcast notifications (`ui_prompt` carries `id` in PROTOCOL_V2.md §2.3!)
-      if (m.t === 'ui_prompt' && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('kore:ui-prompt', { detail: m }))
-      }
-      if (m.t === 'open_url' && controlSubs.size === 0 && typeof window !== 'undefined') {
-        const safeUrl = safeHttpUrl(typeof m.url === 'string' ? m.url : '')
-        if (safeUrl) {
-          window.dispatchEvent(
-            new CustomEvent('kore:open-url', { detail: { url: safeUrl, ts: Date.now() } }),
-          )
-        }
-      }
-      if (m.t === 'layout_tree' && controlSubs.size === 0 && typeof window !== 'undefined' && m.tree) {
-        window.dispatchEvent(
-          new CustomEvent('kore:layout-tree-received', {
-            detail: { tree: m.tree, seq: typeof m.seq === 'number' ? m.seq : 0 },
-          }),
-        )
-      }
-
-      if (CONTROL_FRAMES.has(m.t)) {
-        for (const [, ch] of controlSubs) {
-          try {
-            ch.onFrame?.(m)
-          } catch {
-            /* ignore */
-          }
-        }
-        return
-      }
-
-      // Subscription-scoped JSON frames (`term_input_ack`, `geom`, `err`, `end`)
-      const resolvedId =
-        typeof m.id === 'string' && m.id
-          ? m.id
-          : typeof m.sub_id === 'number'
-            ? subNumToId.get(m.sub_id)
-            : undefined
-      if (!resolvedId) return
-
-      const h = subs.get(resolvedId)
-      const fn = h && (h as any)[m.t]
-      if (typeof fn === 'function') {
-        try {
-          fn(m)
-        } catch {
-          /* ignore */
-        }
-      }
+      if (typeof ev.data === 'string') handleServerText(ev.data)
     }
 
     sock.onclose = (ev) => {
@@ -1099,7 +1608,6 @@ function makeKws() {
     ) {
       return
     }
-    if (typeof WebSocket !== 'function') return
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return
     const jitter = Math.floor(Math.random() * 150)
     reconnectTimer = setTimeout(() => {
@@ -1119,6 +1627,14 @@ function makeKws() {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
+    if (httpMode()) {
+      if (httpSid || httpConnecting || httpTransportOpen) {
+        closeHttpTransport()
+        connected = false
+        helloReady = false
+      }
+      return
+    }
     if (ws) {
       const sock = ws
       ws = null
@@ -1133,6 +1649,16 @@ function makeKws() {
   }
 
   function rawsend(obj: unknown): boolean {
+    if (httpMode()) {
+      if (!connected || !httpTransportOpen || !httpSid) return false
+      let raw: string
+      try {
+        raw = JSON.stringify(obj)
+      } catch {
+        return false
+      }
+      return enqueueHttpOutbound(encodeHttpTextFrame(raw))
+    }
     if (ws && connected && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify(obj))
@@ -1145,6 +1671,15 @@ function makeKws() {
   }
 
   function sendBinary(ftype: number, subId: number, seq: number, payload: Uint8Array): boolean {
+    if (httpMode()) {
+      if (!connected || !helloReady || !httpTransportOpen || !httpSid) return false
+      try {
+        const frame = packFrame(ftype, subId, seq, payload)
+        return enqueueHttpOutbound(encodeHttpBinaryFrame(frame))
+      } catch {
+        return false
+      }
+    }
     if (ws && connected && helloReady && ws.readyState === WebSocket.OPEN) {
       try {
         const frame = packFrame(ftype, subId, seq, payload)
@@ -1226,7 +1761,7 @@ function makeKws() {
       opts?: { window?: number; pane?: number; clientSeq?: number },
     ): number {
       const clientSeq = opts?.clientSeq && opts.clientSeq > 0 ? opts.clientSeq : nextClientSeq++
-      if (!ws || !connected || !helloReady || ws.readyState !== WebSocket.OPEN) return 0
+      if (!connected || !helloReady || !transportOpen()) return 0
 
       const subId = idToSubNum.get(id) ?? 0
       if (subId > 0) {
@@ -1325,7 +1860,18 @@ function makeKws() {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
-      if (ws) {
+      if (httpMode()) {
+        if (httpSid || httpConnecting || httpTransportOpen) {
+          closeHttpTransport()
+          connected = false
+          helloReady = false
+          notifiedControlSubs.clear()
+          clearCapsDebounce()
+          clearConnectTimeout()
+          clearHeartbeat()
+          clearActivePromptsOnDisconnect()
+        }
+      } else if (ws) {
         const old = ws
         ws = null
         connected = false
@@ -1352,7 +1898,7 @@ function makeKws() {
       subs.set(id, handlers)
       const subId = allocSubNum(id)
       connect()
-      if (connected && helloReady) {
+      if (connected && helloReady && transportOpen()) {
         sendSubFrame(id, handlers)
       }
       return subId
@@ -1373,7 +1919,7 @@ function makeKws() {
       notifiedControlSubs.delete(id)
       controlSubs.set(id, handlers)
       connect()
-      if (connected && helloReady && wasEmpty) {
+      if (connected && helloReady && transportOpen() && wasEmpty) {
         rawsend({
           t: 'request',
           id: `boot_${nextReqNum++}`,
@@ -1381,7 +1927,7 @@ function makeKws() {
           payload: { event_scope: 'all' },
         })
         notifyControlSubUp(id, handlers)
-      } else if (connected && helloReady) {
+      } else if (connected && helloReady && transportOpen()) {
         notifyControlSubUp(id, handlers)
       }
     },

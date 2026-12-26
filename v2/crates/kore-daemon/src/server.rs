@@ -313,6 +313,8 @@ pub struct DaemonState {
     pub format_blobs: Arc<Mutex<FormatBlobCache>>,
     /// Bounded in-memory store of client-reported panel telemetry (browser/file health).
     pub panel_telemetry: crate::api::panel::PanelTelemetryStore,
+    /// HTTP fallback transport sessions (browsers/WebViews without WebSocket).
+    pub http_transports: crate::api::transport::HttpTransportRegistry,
 }
 
 impl DaemonState {
@@ -449,6 +451,7 @@ impl DaemonState {
             input_queues: KeyedInputQueues::new(),
             format_blobs: Arc::new(Mutex::new(FormatBlobCache::default())),
             panel_telemetry: crate::api::panel::PanelTelemetryStore::new(),
+            http_transports: crate::api::transport::HttpTransportRegistry::new(),
         };
         if !object_model_path(runtime_dir).exists() {
             let has_peers = !state.cluster.list_peers().is_empty();
@@ -1599,6 +1602,9 @@ pub async fn serve_with_lock(cfg: DaemonConfig, daemon_lock: std::fs::File) -> R
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
+            grace_state
+                .http_transports
+                .sweep_idle(Duration::from_secs(90));
             let expired = grace_state.event_bus.sweep_expired_clients();
             let mut kill_ids = Vec::new();
             for (cid, blocks) in expired {

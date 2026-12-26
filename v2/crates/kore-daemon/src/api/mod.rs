@@ -14,6 +14,7 @@ pub mod roster;
 pub mod rpc;
 pub mod schema;
 pub mod state;
+pub mod transport;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Json, Router};
@@ -192,4 +193,5 @@ pub fn v2_routes() -> Router<DaemonState> {
         .merge(rpc::routes())
         .merge(state::routes())
         .merge(panel::routes())
+        .merge(transport::routes())
 }

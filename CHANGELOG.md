@@ -40,6 +40,14 @@ All notable changes to **kore** are documented here. The format follows
   sibling block status and panel telemetry health.
 - **Browser panel telemetry reporting** from the v2 web workbench (`BrowserView`) to
   `/api/v2/blocks/:id/telemetry` on load/error.
+- **HTTP long-poll fallback transport for WebViews without WebSocket.** New daemon endpoints
+  `POST /api/v2/transport/open`, `POST /api/v2/transport/send`, `GET /api/v2/transport/poll`
+  (bounded long-poll) and `POST /api/v2/transport/close` drive the exact same v2.1 session
+  engine (`run_ws_session_bounded` + `PriorityOutbox`) as `/ws`, with sessions bound to the
+  authenticated principal and capped/TTL-swept. The workbench web client automatically falls
+  back to this transport when `WebSocket` is unavailable or the first handshake never opens
+  (e.g. the 如流/Infoflow in-app browser), keeping terminals, input, resize, layout and control
+  events fully functional.
 
 ### Changed
 - Create-RPC idempotency TTL extended from 15s to 600s.
@@ -58,6 +66,10 @@ All notable changes to **kore** are documented here. The format follows
   `execCommand` on plain-HTTP LAN origins where `navigator.clipboard` is unavailable.
 - **PWA icons.** Real PNG icons (`icon-192.png`, `icon-512.png`, `apple-touch-icon.png`) are
   embedded and served by the daemon, fixing iOS home-screen icons and Chrome installability.
+- **Mobile access in browsers without WebSocket.** The workbench no longer shows
+  "Connection timeout" forever in in-app browsers that block WebSocket handshakes: after the
+  first failed WebSocket attempt it switches to the HTTP long-poll transport and remembers the
+  preference, and the initial handshake probe is shortened to 4s.
 
 ## [0.8.1] — 2026-12-18
 
