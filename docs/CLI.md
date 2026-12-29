@@ -1,5 +1,18 @@
 # <img src="assets/kore-logo.svg" alt="kore" width="28" align="absmiddle" /> Kore CLI Reference
 
+> **ARCHIVED — legacy v0.8.1 Python-era CLI reference.** This page documents the historical Python `kore` CLI (`src/kore/cli.py`, `cli_cmds/`, `kore-bridge.py`, `koreops.py`) plus a v2.1-era snapshot added later. It is kept for historical context and links only; do not treat its command list as the current interface. The shipping CLI is the native Rust `kore` in [`v2/`](../v2/) (`v2/crates/kore-cli`), and its current refusal/exit behavior is specified in [`v2/docs/CLI_PARITY.md`](../v2/docs/CLI_PARITY.md).
+>
+> For the current CLI, run one of the generated entry points instead of relying on this file:
+>
+> - `kore --help` (grouped help, 7 command groups) and `kore <COMMAND> --help`
+> - `kore help --json` (machine-readable grouped command index)
+> - `kore schema json --format md` (generated Markdown contract reference; also `cli`, `api`, `mcp`, `ts`, `skill`)
+> - `kore guide <topic>` (offline workflow guides: `browser`, `remote`, `workspace`, `policy`, `verify`, `mcp`, `layout`, `panels`, `transport`)
+>
+> Wire and method contracts live in [`v2/PROTOCOL_V2.md`](../v2/PROTOCOL_V2.md).
+
+---
+
 The native Rust `kore` v2.1 CLI is a multi-node workspace multiplexer, live polymorphic panel layout controller, and AI agent toolkit speaking the unified v2.1 control & data protocol (`kore.control.v2`) over local `0600` UDS, HTTPS/WSS, SSH, Mosh, and Relay transports.
 
 ---

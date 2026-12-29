@@ -9,6 +9,7 @@ mod cp_cmd;
 mod exit;
 mod forward_cmds;
 mod forward_v21;
+mod guide;
 mod hooks;
 mod hosts;
 mod hosts_cmds;
@@ -17,6 +18,7 @@ mod mcp_cmd;
 mod mosh;
 mod net_cmds;
 mod policy;
+mod schema_cmd;
 mod send_key;
 mod server_cmds;
 mod skill;
@@ -37,6 +39,9 @@ use anyhow::Result;
 use clap::{ArgAction, CommandFactory, Parser, Subcommand, ValueEnum};
 use kore_daemon::{serve_with_lock as serve_daemon_with_lock, DaemonConfig};
 use kore_proto::auth::generate_token;
+use kore_proto::registry::{
+    cli_commands, group_label, group_order, CONTRACT_SCHEMA_VERSION,
+};
 use kore_proto::{
     platform_string, API_REVISION, APP_VERSION, BUILD_COMMIT, BUILD_DIRTY, BUILD_TIME,
     PROTOCOL_VERSION,
@@ -251,7 +256,7 @@ enum Command {
         action: Option<v21_cmds::WindowAction>,
     },
     /// Manage polymorphic panels/blocks (`new`, `ls`, `inspect`, `set-config`, `rename`, `close`, `float`, `unfloat`, ...)
-    #[command(visible_alias = "panel")]
+    #[command(visible_alias = "panel", visible_alias = "pane")]
     Block {
         #[command(subcommand)]
         action: Option<v21_cmds::BlockAction>,
@@ -427,9 +432,25 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show focused usage guides: browser, remote, workspace, policy, verify, mcp, layout, panels, transport
+    Guide {
+        /// Guide topic (omit to list topics)
+        topic: Option<String>,
+        /// Output the guide or topic list as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the machine-readable contract schema or check CLI/API drift
+    Schema {
+        #[command(subcommand)]
+        action: schema_cmd::SchemaAction,
+    },
     /// Help about any command
     Help {
-        /// Optional command path (unknown topics print root help and exit 0)
+        /// Output the grouped command index as JSON
+        #[arg(long)]
+        json: bool,
+        /// Optional command path (unknown topics are a usage error, exit 2)
         topic: Vec<String>,
     },
     /// [Kore-only] Bridge any ACP (Agent Client Protocol) coding agent to Kore OSC status and terminal blocks
@@ -1033,13 +1054,22 @@ fn compact_help_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// True when `KORE_OUTPUT=json` requests machine-readable output for this run.
+fn env_json_requested() -> bool {
+    std::env::var("KORE_OUTPUT")
+        .map(|v| v.trim().eq_ignore_ascii_case("json"))
+        .unwrap_or(false)
+}
+
+/// Effective JSON output mode: an explicit per-command `--json` flag OR `KORE_OUTPUT=json`.
+fn json_output(flag: bool) -> bool {
+    flag || env_json_requested()
+}
+
 /// True when the invocation asked for machine-readable JSON output, either via a
 /// per-command `--json` flag or the `KORE_OUTPUT=json` environment variable.
 fn wants_json_output(raw_args: &[String]) -> bool {
-    if std::env::var("KORE_OUTPUT")
-        .map(|v| v.trim().eq_ignore_ascii_case("json"))
-        .unwrap_or(false)
-    {
+    if env_json_requested() {
         return true;
     }
     raw_args.iter().any(|a| {
@@ -1052,6 +1082,9 @@ fn wants_json_output(raw_args: &[String]) -> bool {
 /// Compact command signature for `KORE_AGENT=1` sessions: one line per top-level
 /// command plus its first sentence of help, with no long global-options block.
 fn render_compact_help(sub_path: &[String]) -> String {
+    if sub_path.is_empty() {
+        return cobra_err::render_root_help(Cli::command(), true);
+    }
     let mut root = Cli::command();
     root.build();
     let mut resolved: Vec<String> = Vec::new();
@@ -1113,12 +1146,15 @@ fn print_help_for_args(raw_args: &[String]) {
 }
 
 /// Return the structured JSON error envelope written on stderr in `--json` /
-/// `KORE_OUTPUT=json` mode. Shape: `{"ok":false,"error":{code,message,exit_code,retryable}}`.
-fn format_json_error_envelope(code: i32, message: &str) -> String {
+/// `KORE_OUTPUT=json` mode. Shape: `{"ok":false,"command":...,"schema_version":...,
+/// "error":{code,message,exit_code,retryable}}`.
+fn format_json_error_envelope(code: i32, message: &str, command: &str) -> String {
     let err_code = exit::error_code_for_exit(code);
     let retryable = matches!(code, exit::EXIT_UNREACHABLE | exit::EXIT_RUNTIME);
     serde_json::json!({
         "ok": false,
+        "command": command,
+        "schema_version": CONTRACT_SCHEMA_VERSION,
         "error": {
             "code": err_code,
             "message": message,
@@ -1127,6 +1163,40 @@ fn format_json_error_envelope(code: i32, message: &str) -> String {
         }
     })
     .to_string()
+}
+
+/// Build the `kore help --json` document from the contract registry. When
+/// `only` names a top-level command, the document is filtered to its group and
+/// that one command.
+fn render_help_json(only: Option<&str>) -> Result<String> {
+    let mut groups = Vec::with_capacity(group_order().len());
+    for &group in group_order() {
+        let mut commands = Vec::new();
+        for spec in cli_commands().iter().filter(|cmd| cmd.group == group) {
+            if only.is_some_and(|name| name != spec.name) {
+                continue;
+            }
+            commands.push(serde_json::json!({
+                "name": spec.name,
+                "summary": spec.summary,
+                "aliases": spec.aliases,
+                "examples": spec.examples,
+            }));
+        }
+        if commands.is_empty() {
+            continue;
+        }
+        groups.push(serde_json::json!({
+            "group": serde_json::to_value(group)?,
+            "label": group_label(group),
+            "commands": commands,
+        }));
+    }
+    let doc = serde_json::json!({
+        "schema_version": CONTRACT_SCHEMA_VERSION,
+        "groups": groups,
+    });
+    Ok(format!("{}\n", serde_json::to_string_pretty(&doc)?))
 }
 
 /// `println!` panics when stdout is a closed pipe (`kore ls | head -n 1`). Convert
@@ -1168,7 +1238,10 @@ async fn main() {
                     let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
                     let err_body = format_clap_error_body(&e, &raw_args);
                     if json_mode {
-                        eprintln!("{}", format_json_error_envelope(exit::EXIT_USAGE, &err_body));
+                        eprintln!(
+                            "{}",
+                            format_json_error_envelope(exit::EXIT_USAGE, &err_body, &cmd_path)
+                        );
                     } else {
                         eprintln!(
                             "{} {err_body}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
@@ -1185,13 +1258,13 @@ async fn main() {
             std::process::exit(0);
         }
         let code = exit::classify_error(&err);
+        let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
         if json_mode {
             eprintln!(
                 "{}",
-                format_json_error_envelope(code, &format!("{err:#}"))
+                format_json_error_envelope(code, &format!("{err:#}"), &cmd_path)
             );
         } else if code == exit::EXIT_USAGE {
-            let (cmd_path, usage_line) = invoked_command_usage(&raw_args);
             eprintln!(
                 "{} {err:#}\n\nUsage:\n  {usage_line}\n\nRun \"{cmd_path} --help\" for more information.",
                 format_error_prefix()
@@ -1497,7 +1570,7 @@ async fn run_main(cli: Cli) -> Result<()> {
         Command::Actions { json } => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
             let v21 = mk_v21(c, resolved.explicit_server);
-            v21_cmds::cmd_actions(&v21, json).await
+            v21_cmds::cmd_actions(&v21, json_output(json)).await
         }
         Command::Do(args) => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
@@ -1654,7 +1727,7 @@ async fn run_main(cli: Cli) -> Result<()> {
         }
         Command::Layout { json } => {
             let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
-            layout_cmds::cmd_layout(&c, json).await
+            layout_cmds::cmd_layout(&c, json_output(json)).await
         }
         Command::Cp(args) => {
             let cfg = HostsConfig::load_default();
@@ -1763,10 +1836,10 @@ async fn run_main(cli: Cli) -> Result<()> {
                     v21_rpc::print_json_tty_aware(&resp)
                 }
                 ApiAction::List { session, quiet, json } => {
-                    net_cmds::cmd_api_list(&v21, session.as_deref(), quiet, json).await
+                    net_cmds::cmd_api_list(&v21, session.as_deref(), quiet, json_output(json)).await
                 }
                 ApiAction::Describe { method, json } => {
-                    net_cmds::cmd_api_describe(&c, &method, json).await
+                    net_cmds::cmd_api_describe(&c, &method, json_output(json)).await
                 }
                 ApiAction::Raw { method, path, data } => {
                     net_cmds::cmd_api(&c, &method, &path, data.as_deref()).await
@@ -1904,6 +1977,32 @@ async fn run_main(cli: Cli) -> Result<()> {
         Command::Config { action } => match action {
             None => print_help_and_ok(&["config"]),
             Some(act) => {
+                // Honor KORE_OUTPUT=json across every config subcommand without
+                // duplicating env handling inside config_cmds.
+                let act = if env_json_requested() {
+                    match act {
+                        config_cmds::ConfigAction::Path { .. } => {
+                            config_cmds::ConfigAction::Path { json: true }
+                        }
+                        config_cmds::ConfigAction::Show { .. } => {
+                            config_cmds::ConfigAction::Show { json: true }
+                        }
+                        config_cmds::ConfigAction::Check { path, .. } => {
+                            config_cmds::ConfigAction::Check { path, json: true }
+                        }
+                        config_cmds::ConfigAction::Reload { .. } => {
+                            config_cmds::ConfigAction::Reload { json: true }
+                        }
+                        config_cmds::ConfigAction::Get { key, .. } => {
+                            config_cmds::ConfigAction::Get { key, json: true }
+                        }
+                        config_cmds::ConfigAction::Set { key, value, .. } => {
+                            config_cmds::ConfigAction::Set { key, value, json: true }
+                        }
+                    }
+                } else {
+                    act
+                };
                 let needs_server = matches!(act, config_cmds::ConfigAction::Reload { .. });
                 let v21_opt = if needs_server {
                     let (c, resolved) =
@@ -1947,14 +2046,14 @@ async fn run_main(cli: Cli) -> Result<()> {
                 None => None,
             };
             let (c, _) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
-            net_cmds::cmd_pair(&c, name, ttl_s, addrs, transport, json).await
+            net_cmds::cmd_pair(&c, name, ttl_s, addrs, transport, json_output(json)).await
         }
         Command::Hosts { json: bare_json, action } => {
             // Rex parity: `hosts` ignores `-S` / `KORE_SERVER` and manages local hosts only.
             match action.unwrap_or(HostsAction::List { json: bare_json }) {
                 HostsAction::List { json } => {
                     let cfg = HostsConfig::load_default_strict()?;
-                    hosts_cmds::cmd_hosts_list(&cfg, json).await
+                    hosts_cmds::cmd_hosts_list(&cfg, json_output(json)).await
                 }
                 HostsAction::Add { label, endpoints, icon, alias, token: host_tok, node_ip, default, json } => {
                     let mut cfg = HostsConfig::load_default_strict()?;
@@ -1991,7 +2090,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                 }
                 HostsAction::Check { labels, json } => {
                     let cfg = HostsConfig::load_default_strict()?;
-                    hosts_cmds::cmd_hosts_check(&cfg, &labels, req_timeout, json).await
+                    hosts_cmds::cmd_hosts_check(&cfg, &labels, req_timeout, json_output(json)).await
                 }
                 HostsAction::Default { alias } => {
                     let mut cfg = HostsConfig::load_default_strict()?;
@@ -2001,7 +2100,7 @@ async fn run_main(cli: Cli) -> Result<()> {
         }
         Command::Whoami { json } => {
             let (c, resolved) = make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;
-            net_cmds::cmd_whoami(&c, &resolved, json).await
+            net_cmds::cmd_whoami(&c, &resolved, json_output(json)).await
         }
         Command::Skill { action } => match action {
             None => print_help_and_ok(&["skill"]),
@@ -2012,7 +2111,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                     home
                 };
                 let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
-                skill::status_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, json)
+                skill::status_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, json_output(json))
             }
             Some(SkillAction::Setup { agents, home, project, dry_run, force, session_naming, json }) => {
                 let effective_home = if project {
@@ -2028,7 +2127,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                     dry_run,
                     force,
                     session_naming.unwrap_or(false),
-                    json,
+                    json_output(json),
                 )
             }
             Some(SkillAction::Remove { agents, home, project, dry_run, force, json }) => {
@@ -2038,7 +2137,7 @@ async fn run_main(cli: Cli) -> Result<()> {
                     home
                 };
                 let agent_arg = if agents.is_empty() { None } else { Some(agents.join(",")) };
-                skill::remove_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, force, json)
+                skill::remove_with_opts(agent_arg.as_deref(), effective_home.as_deref(), project, dry_run, force, json_output(json))
             }
             Some(SkillAction::Show) => {
                 skill::show_with_opts(false);
@@ -2055,13 +2154,13 @@ async fn run_main(cli: Cli) -> Result<()> {
             json: false,
         }) {
             HooksAction::Status { agent, home, json } => {
-                hooks::status(agent.as_deref(), home.as_deref(), json)
+                hooks::status(agent.as_deref(), home.as_deref(), json_output(json))
             }
             HooksAction::Install { agent, home, json } => {
-                hooks::install(agent.as_deref(), home.as_deref(), json)
+                hooks::install(agent.as_deref(), home.as_deref(), json_output(json))
             }
             HooksAction::Uninstall { agent, home, json } => {
-                hooks::uninstall(agent.as_deref(), home.as_deref(), json)
+                hooks::uninstall(agent.as_deref(), home.as_deref(), json_output(json))
             }
             HooksAction::Run {
                 event,
@@ -2074,16 +2173,23 @@ async fn run_main(cli: Cli) -> Result<()> {
         },
         Command::Version { json } => {
             let vt_ver = kore_daemon::vt_engine_version();
-            if json {
+            use kore_proto::object_model::{KORE_API_MIN_REVISION, KORE_API_REVISION};
+            if json_output(json) {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "kore_version": APP_VERSION,
+                        "contract_version": APP_VERSION,
+                        "contract_schema_version": CONTRACT_SCHEMA_VERSION,
                         "platform": platform_string(),
                         "commit": BUILD_COMMIT,
                         "built_at": BUILD_TIME,
                         "dirty": BUILD_DIRTY,
+                        // Legacy alias retained for one release; rex_api_revision is canonical.
                         "api_revision": API_REVISION,
+                        "rex_api_revision": API_REVISION,
+                        "control_api_revision": KORE_API_REVISION,
+                        "min_control_api_revision": KORE_API_MIN_REVISION,
                         "protocol": PROTOCOL_VERSION,
                         "vt_engine": vt_ver,
                     }))?
@@ -2092,11 +2198,30 @@ async fn run_main(cli: Cli) -> Result<()> {
                 println!("kore {APP_VERSION}");
                 println!("commit: {BUILD_COMMIT}");
                 println!("built: {BUILD_TIME}");
+                // Legacy human line retained for 0.8.4-compatible parsers; JSON carries the
+                // rex/control/contract revision split.
                 println!("api: revision {API_REVISION} (supports 0 to {API_REVISION})");
             }
             Ok(())
         }
-        Command::Help { topic } => {
+        Command::Guide { topic, json } => guide::run(topic, json_output(json)).await,
+        Command::Schema { action } => {
+            let action = match action {
+                schema_cmd::SchemaAction::Check { json } => {
+                    schema_cmd::SchemaAction::Check {
+                        json: json_output(json),
+                    }
+                }
+                other => other,
+            };
+            schema_cmd::run(action).await
+        }
+        Command::Help { json, topic } => {
+            let want_json = json_output(json);
+            if want_json && topic.is_empty() {
+                print!("{}", render_help_json(None)?);
+                return Ok(());
+            }
             let mut root = Cli::command();
             root.build();
             let mut resolved: Vec<String> = Vec::new();
@@ -2113,11 +2238,20 @@ async fn run_main(cli: Cli) -> Result<()> {
                     }
                 }
             }
-            if matched && !resolved.is_empty() {
-                print_help_path(&resolved);
-            } else {
-                print_help_path(&[]);
+            if !matched {
+                return Err(CliExitError::usage(if topic.is_empty() {
+                    "help topic is empty".to_string()
+                } else {
+                    format!("unknown help topic {}", exit::go_quote(&topic.join(" ")))
+                })
+                .into());
             }
+            if want_json {
+                let only = resolved.first().map(String::as_str);
+                print!("{}", render_help_json(only)?);
+                return Ok(());
+            }
+            print_help_path(&resolved);
             Ok(())
         }
         Command::Acp(args) => {
@@ -2395,13 +2529,34 @@ mod tests {
         let env: serde_json::Value = serde_json::from_str(&format_json_error_envelope(
             exit::EXIT_VERIFY,
             "panel not verified",
+            "kore block verify",
         ))
         .unwrap();
         assert_eq!(env["ok"], serde_json::json!(false));
+        assert_eq!(env["command"], serde_json::json!("kore block verify"));
+        assert_eq!(env["schema_version"], CONTRACT_SCHEMA_VERSION);
         assert_eq!(env["error"]["code"], serde_json::json!("verify_failed"));
         assert_eq!(env["error"]["exit_code"], serde_json::json!(5));
         assert_eq!(env["error"]["retryable"], serde_json::json!(false));
         assert_eq!(env["error"]["message"], serde_json::json!("panel not verified"));
+    }
+
+    #[test]
+    fn kore_help_json_matches_registry_groups() {
+        let doc: serde_json::Value =
+            serde_json::from_str(&render_help_json(None).unwrap()).unwrap();
+        assert_eq!(doc["schema_version"], CONTRACT_SCHEMA_VERSION);
+        let groups = doc["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), group_order().len());
+        let names: Vec<&str> = groups
+            .iter()
+            .flat_map(|g| g["commands"].as_array().unwrap())
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), cli_commands().len());
+        for required in ["guide", "schema", "help"] {
+            assert!(names.contains(&required), "missing {required}");
+        }
     }
 
     #[test]
@@ -2420,6 +2575,78 @@ mod tests {
         assert!(compact.contains("events"));
         assert!(compact.len() < full.len());
         assert!(!compact.contains("Global options:"));
+    }
+
+    #[test]
+    fn set_config_accepts_config_json_and_legacy_json_payload() {
+        // Official form: `--config-json <JSON>` payload, `--json` is display mode.
+        let official = Cli::try_parse_from([
+            "kore",
+            "block",
+            "set-config",
+            "b1",
+            "--config-json",
+            r#"{"url":"http://127.0.0.1:5174/"}"#,
+            "--json",
+        ])
+        .expect("official --config-json");
+        match official.cmd {
+            Command::Block {
+                action: Some(v21_cmds::BlockAction::SetConfig {
+                    config_json,
+                    json,
+                    ..
+                }),
+                ..
+            } => {
+                assert_eq!(config_json.as_deref(), Some(r#"{"url":"http://127.0.0.1:5174/"}"#));
+                assert_eq!(json.as_deref(), Some("true"));
+            }
+            _ => panic!("expected set-config"),
+        }
+
+        // Legacy form still parses: `--json='{...}'` payload implies JSON display.
+        let legacy = Cli::try_parse_from([
+            "kore",
+            "block",
+            "set-config",
+            "b1",
+            r#"--json={"url":"http://127.0.0.1:5174/"}"#,
+        ])
+        .expect("legacy --json='{...}'");
+        match legacy.cmd {
+            Command::Block {
+                action: Some(v21_cmds::BlockAction::SetConfig {
+                    config_json,
+                    json,
+                    ..
+                }),
+                ..
+            } => {
+                assert!(config_json.is_none());
+                assert_eq!(json.as_deref(), Some(r#"{"url":"http://127.0.0.1:5174/"}"#));
+            }
+            _ => panic!("expected set-config"),
+        }
+
+        // Display-only form plus a path/url payload.
+        let display = Cli::try_parse_from([
+            "kore",
+            "panel",
+            "set-config",
+            "b1",
+            "--url",
+            "http://127.0.0.1:5174/",
+            "--json",
+        ])
+        .expect("display-only --json");
+        assert!(matches!(
+            display.cmd,
+            Command::Block {
+                action: Some(v21_cmds::BlockAction::SetConfig { json: Some(ref j), .. }),
+                ..
+            } if j == "true"
+        ));
     }
 
     #[test]

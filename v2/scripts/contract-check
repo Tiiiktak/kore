@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Contract drift gate: verifies the kore-proto registry, the clap command tree
+# (via `kore schema check`), and the MCP tool schemas agree.
+#
+# Runs offline; uses the ambient Cargo environment (CARGO_HOME/RUSTUP_HOME).
+# On the shared dev host, wrap with `heavy`:
+#   heavy bash v2/scripts/contract-check
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+v2_dir="$(cd "$script_dir/.." && pwd)"
+cd "$v2_dir"
+
+echo "==> Contract registry consistency (kore-proto)"
+cargo test -p kore-proto --test registry_consistency
+
+echo "==> Contract drift gate (kore-cli schema/help/guide)"
+cargo test -p kore-cli --test contract_registry
+
+echo "contract-check: ok"

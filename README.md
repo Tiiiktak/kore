@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.8.4-6366F1?style=flat-square" alt="Version v0.8.4" />
+  <img src="https://img.shields.io/badge/version-v0.8.5-6366F1?style=flat-square" alt="Version v0.8.5" />
   <img src="https://img.shields.io/badge/rust-1.78%2B%20%7C%20static%20musl-F97316?style=flat-square" alt="Rust Static musl" />
   <img src="https://img.shields.io/badge/clients-macOS%20%7C%20iOS%20%7C%20Web%20%7C%20CLI-10B981?style=flat-square" alt="macOS iOS Web CLI" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>

@@ -4,6 +4,18 @@ All 5 layers (`kore-proto`, `kore-daemon`, `kore-cli`, `v2/apple/`, `v2/web/`) M
 
 ---
 
+## Version and Revision Identity (Kore 0.8.5)
+
+The release line (0.8.4 → 0.8.5) changes CLI metadata and documentation only; it does **not** change any wire frame, method, or persisted schema in this document.
+
+- **Control API revision (`KORE_API_REVISION = 1`, minimum `KORE_API_MIN_REVISION = 1`).** The `hello`/`welcome` handshake negotiates this namespace through the existing fields `api_revision`, `api_server_revision`, and `api_min_revision` (§"Control protocol and event stream", Handshake). CLI metadata reports the same value as `control_api_revision` (and `min_control_api_revision`) in `kore version --json` and in `kore schema json --format api` (`control_revision`).
+- **Rex API revision (`API_REVISION = 31`).** This is the Rex 1.0.1 parity surface number, independent of the control namespace above. CLI metadata reports it as `rex_api_revision`; the pre-0.8.5 `api_revision` key in `kore version --json` and the human line `api: revision 31 (supports 0 to 31)` remain as legacy aliases for one release.
+- **Legacy alias `api_revision`.** In wire `hello`/`welcome` frames, `api_revision` is unchanged and still means the control revision (`1`), exactly as in §"Control protocol and event stream". The alias in `kore version --json` is a separate CLI metadata key that still carries the Rex number (`31`) for one release; it is not a wire field.
+- **Persisted object model.** `object_model.json` keeps `schema: 1` (`STORE_SCHEMA_VERSION = 1`); no migration or new field is required for 0.8.5.
+- **CLI-level JSON error envelope.** The additive `command` and `schema_version` fields in the CLI's `--json` stderr error envelope (`{"ok":false,"command":...,"schema_version":1,"error":{...}}`) exist only in the CLI. Wire and REST errors remain `{"code","message","status"}` as specified under "Errors and CLI exit codes".
+
+---
+
 ## 0. Canonical 4-Level Workspace Hierarchy & Polymorphic Panels (v2.1)
 
 Every Kore 2.1.0 client (CLI, macOS/iPad/iOS native SwiftUI/Metal apps, and Web Onyx) renders the same authoritative 4-level object hierarchy:
@@ -459,7 +471,7 @@ Removed (`REMOVED_V2_0_CLIENT_MESSAGES`, `REMOVED_V2_0_SERVER_MESSAGES`): the cl
 
 Size and ownership. Ownership is `session.own_block` and `session.disown_block` only. The `lease` field of binary `TERM_RESIZE` and the `own_block` message are removed; a `lease` value is ignored. `TERM_RESIZE` and `resize` stay as this client's size request for a block it streams, the same as `kore.terminal.resize` from this client: it applies at once if the client owns the block or no client does, and otherwise when the client becomes the owner (rex-api/api-list.txt `com.superlogical.terminal.resize`). The server answers a size change with `geom` on the data subscription and `size_changed` on the event stream.
 
-Handshake (within 5 seconds of opening, study). API revisions are Kore's own namespace, starting at 1 (`KORE_API_REVISION`); Rex's revision numbers (0 to 31) mean nothing to Kore. The server picks the lower of `hello.api_revision` and its own and closes with 1008 `no common API revision` if that is below either side's minimum (`negotiate_api_revision`). A client checks `welcome.protocol` is `kore.control.v2`. Every `/ws` connection, including one that only carries data subscriptions, must send `hello` as its first frame. Any other first frame, text or binary, or a first text frame that doesn't parse as a Kore `hello`, such as a Rex frame (`type` instead of `t`), closes the connection with 1008.
+Handshake (within 5 seconds of opening, study). API revisions are Kore's own namespace, starting at 1 (`KORE_API_REVISION`); Rex's revision numbers (0 to 31) mean nothing to Kore. The handshake's `api_revision` / `api_server_revision` is this control revision (`1`, reported by the CLI as `control_api_revision`); the Rex number (`API_REVISION = 31`) is separate CLI metadata (`rex_api_revision`, with a one-release legacy alias `api_revision` in `kore version --json`; see "Version and Revision Identity (Kore 0.8.5)"). The server picks the lower of `hello.api_revision` and its own and closes with 1008 `no common API revision` if that is below either side's minimum (`negotiate_api_revision`). A client checks `welcome.protocol` is `kore.control.v2`. Every `/ws` connection, including one that only carries data subscriptions, must send `hello` as its first frame. Any other first frame, text or binary, or a first text frame that doesn't parse as a Kore `hello`, such as a Rex frame (`type` instead of `t`), closes the connection with 1008.
 
 ```json
 {"t":"hello","api_revision":1,"api_min_revision":1,"reconnect_token":"<optional>","last_seq":41,
@@ -664,7 +676,7 @@ CLI mapping: the `kore` CLI resolves every `-s`, `-w`, `-b`, and `-C` argument t
 
 Errors are `{"code","message","status"}` (study, rex-cli-study/03 §2.1). `ErrorCode::http_status` and `ErrorCode::cli_exit_code` encode this table.
 
-CLI exit codes follow Rex 1.0.1 exactly where it was measured (rex-probe batches 1 and 2: `b_exit_codes.json`, `d_limits.json`, `e1_timeouts.json`, `e2_disconnect_and_auth.json`, `e4_cp.json`, `e5_open_and_do.json`, `e6_block_window_session.json`, `e8_env_color_suffix_ctrl.json`; the CLI spec's §1.5, `docs/CLI_PARITY.md`, gives the same table). What decides the exit is the class of failure (`CliFailure::exit_code`), not the error code alone:
+CLI exit codes follow Rex 1.0.1 exactly where it was measured (rex-probe batches 1 and 2: `b_exit_codes.json`, `d_limits.json`, `e1_timeouts.json`, `e2_disconnect_and_auth.json`, `e4_cp.json`, `e5_open_and_do.json`, `e6_block_window_session.json`, `e8_env_color_suffix_ctrl.json`; the CLI spec's §1.5, `v2/docs/CLI_PARITY.md`, gives the same table, extended by §0.4 for 0.8.5). What decides the exit is the class of failure (`CliFailure::exit_code`), not the error code alone:
 - 2: the CLI rejects its own command line, flags or argument values, before sending anything. A target with a control character is one of these: the CLI checks it (`check_cli_target`) and never sends it, so the server's `bad_request` for it never reaches the user.
 - 3: a target that `target.resolve` reports `not_found` or `ambiguous`, including `open`'s client with no app connected, and `api call` of an unknown method (`method_not_found`).
 - 4: the CLI can't reach or keep the server: nothing listening with autostart off, the global `--timeout` expiring while connecting, HTTP 401 or 403 refusing the connection whatever the body says, a close before `welcome`, or the connection lost after it opened, as when the server goes away while `events` streams.
@@ -672,8 +684,9 @@ CLI exit codes follow Rex 1.0.1 exactly where it was measured (rex-probe batches
 
 | Exit | When | Basis |
 |---|---|---|
-| 0 | success; also `help <unknown topic>`, `send-key G`, `session move` to where the session already is | measured |
+| 0 | success; also `send-key G`, `session move` to where the session already is | measured |
 | 1 | an in-band server error (`CliFailure::Server`): `bad_request` (`swap A A`, `api call session.new_window` without `layout`), `conflict` (every limit), a 403 with a code on an open connection (Rex: `server.config_reload` over TCP, `status=403 code=internal`; Kore: `refused`), a `not_found` a method returns (`cp`'s remote `not found: stat ...` and `not found: <glob> matches nothing`), and every other code in the table below | measured for `bad_request`, `conflict`, the in-band 403, and `cp`; Rex's rule for the rest |
+| 1 | a server-reported `not_found` or `session_not_found` (0.8.5; before 0.8.5 this exited `3`). `KORE_LEGACY_EXIT_CODES=1` restores the old `3` mapping for one release | Kore 0.8.5 choice (§0.4 of `v2/docs/CLI_PARITY.md`) |
 | 1 | `block call` of a method the block doesn't have: the CLI checks the block's `api.methods` first and fails with `block <short-id> has no method "<m>"; methods: ...`, and a `method_not_found` the server still returns for it exits 1 too (`CliCommand::BlockCall`) | measured |
 | 1 | a local failure (`CliFailure::Local`): `wait --for` expiry (`wait timed out after 300ms`), a missing local `cp` source, an unknown host label for `hosts edit` or `hosts remove`, a Lua error in `do`, an unimplemented command | measured |
 | 2 | the CLI rejects its own command line before sending anything (`CliFailure::Usage`): an unknown flag or shorthand, `split --ratio 0`, a 129-character label, an unknown key name, invalid JSON for `block call`, `window move --index 0`, `cp` of a directory without `-r`, a target with a control character (`target "bad\nquery" contains a control character`) | measured |
@@ -683,6 +696,8 @@ CLI exit codes follow Rex 1.0.1 exactly where it was measured (rex-probe batches
 | 4 | the connection lost after it opened, such as the server going away while `events` streams (`server went away`), after the events already received are printed (`CliFailure::ConnectionLost`) | measured |
 | 4 | Kore's `unauthorized` and `host_unreachable`; any other HTTP status that refuses the connection; a close before `welcome`; a request with no answer before its deadline | Kore choice; not measured in Rex |
 | 130 | `kore events` stopped by an interrupt, with `Error: interrupted` on stderr | measured |
+| 5 | **[Kore-only]** closed-loop verification failed (`--verify`, `kore block verify`, `kore workspace apply --verify`); JSON error code `verify_failed` | Kore 0.8.5 choice; Rex 1.0.1 has no verification level |
+| 2 | `kore help <unknown topic>` and `kore guide <unknown topic>` are usage errors (0.8.5). Rex prints root help and exits `0` for an unknown help topic | measured for Rex; Kore 0.8.5 choice |
 | the program's | `kore run --wait`, `kore split --wait`, `kore wait`: the program's exit status, with `Error: exit status <n>` on stderr when it isn't 0 | measured |
 
 The two timeouts are different classes. The global `--timeout` bounds connecting; when it expires the CLI has no server and exits 4, and no server error code is involved. `wait --for` expiry and a `timeout` a server returns (`client.perform`, a Lua action) are outcomes on a working connection and exit 1.
@@ -691,7 +706,7 @@ The phase decides 401 and 403. Over `/ws`, a 401 or 403 answering the upgrade re
 
 Target resolution and methods are separate too. The CLI resolves every target argument with `target.resolve` before calling the method, so "not found" for an argument is a result status, exit 3. A `not_found` or `session_not_found` that the method itself returns, because the target went away in between or because a block method such as a download didn't find its file, exits 1, as Rex's `cp` does. `kore open` resolves its client with `target.resolve` (kinds `client`, the empty query), so no app client is a `not_found` status and exits 3; `client_unavailable` stays for a named client that is reconnecting or gone during a call, and exits 1.
 
-Over REST the CLI reads the `{"error":{"code","message","status"}}` body; over `/ws` it uses the response's `error.code`. An unknown code exits 1. Only a REST body with no code, such as a proxy's error page or a v2.0 string error, falls back to the status (`cli_exit_code_for_status`): 401, 403, 408, 502, 503, and 504 exit 4, 404 and 410 exit 3, and any other status exits 1. Today's `exit.rs` maps by status only and maps 400 to 2, so it changes with v2.1 (agy, PR #9).
+Over REST the CLI reads the `{"error":{"code","message","status"}}` body; over `/ws` it uses the response's `error.code`. An unknown code exits 1. Only a REST body with no code, such as a proxy's error page or a v2.0 string error, falls back to the status (`cli_exit_code_for_status`): 401, 403, 408, 502, 503, and 504 exit 4, 404 and 410 exit 3, and any other status exits 1. As of 0.8.5 `exit.rs::classify_http_status` implements exactly that mapping, and `classify_error_code` maps codes first (with `KORE_LEGACY_EXIT_CODES=1` restoring `not_found`/`session_not_found` → 3 for one release).
 
 Order of checks, the same over `/ws` and REST:
 1. An unknown method or block method fails with `method_not_found`.
@@ -859,7 +874,7 @@ Every way Kore v2.1 differs from Rex, with where it is specified. Anything not l
 
 Transport and handshake
 - One endpoint, `/ws`, replaces Rex's `/api/control` and `/api/data` (study). Control frames are text frames with `t` in place of Rex's `type`, so they share `/ws` with the binary terminal frames of section 2 and the retained v2.0 messages ("Control protocol and event stream").
-- `welcome.protocol` is `kore.control.v2` (Rex `rex.control.v1`), and API revisions are a separate namespace starting at 1 (Handshake).
+- `welcome.protocol` is `kore.control.v2` (Rex `rex.control.v1`), and API revisions are a separate namespace starting at 1 (Handshake; reported by the CLI as `control_api_revision`, distinct from the Rex parity number `rex_api_revision = 31`, see "Version and Revision Identity (Kore 0.8.5)").
 - `welcome` adds `host_id`, `node_id`, and `boot_id`; `welcome.limits` adds `event_backlog_bytes` (a reader that gets none assumes 8 MiB); `welcome.client` adds `replayed` and `next_seq`; `welcome.carriers` offers `mosh-udp` where Rex offers `quic` (study). `hello` adds `last_seq` and `client.instance_id`.
 - Event replay on resume (`last_seq`, `replayed`) is Kore-only; identity on resume follows Rex (Resume), except that the presented token stays valid until the client proves it got the new one ("Lost welcome"), and a resume closes the client's older connection ("One connection per client").
 - Input dedup by principal identity, `client.instance_id` (a bad one refuses the `hello`), and one `client_seq` counter per block across every input path, including Kore's extra `client_seq` field on `block.event` and `kore.terminal.write`, with reserve and rollback, an `in_flight` answer for a duplicate of a write still running, and deduplication on both sides of a `RemoteBridge` (section 2.1.1, "Input dedup identity", "Bridged input").
@@ -881,7 +896,7 @@ Object model and events
 Methods and errors
 - REST: `POST /api/v2/call/<method>` and the read-only aliases, with a REST call acting as a short-lived `attach_all` client ("Kore surface"). Rex's HTTP surface is its two WebSocket endpoints plus `/api/help` and `/llms.txt` (study).
 - Access: `server.stop`, `hosts.put`, and `hosts.remove` are owner-only, an added restriction; `server.config_reload` is local-only as in Rex. Share-link principals may call only the share allowlist, on the shared session and block, with read-only data streams and only that session's events ("Web client"). Peer daemons may call only `server.status`, `server.version`, and `server.whoami`. A CLI in a remote block is relayed by its node as a `peer` principal with transport `relay` ("Environment of a new shell").
-- Error codes `unauthorized` and `host_unreachable` are Kore-only, and exit 4. Every other exit level is Rex's (`cli_exit_code`, "Errors and CLI exit codes").
+- Error codes `unauthorized` and `host_unreachable` are Kore-only, and exit 4; exit level 5 (`verify_failed`) is also Kore-only. Every other exit level is Rex's (`cli_exit_code`, "Errors and CLI exit codes").
 - Not provided: `server.pairing.*`, `server.tailscale.*`, `server.apple.*`, and the `com.superlogical.fs`, `com.superlogical.tunnel`, and `com.superlogical.onboarding` creators ("Not provided by Kore").
 - `client.keymap`, `client.action`, `client.key`, and `client.set_script` return `not_supported` until the mlua runtime lands (open question 6).
 - `program_resume_records` returns verified OSC 7577 program-resume records (and `program_resume_changed` emits redacted summaries without `command`).

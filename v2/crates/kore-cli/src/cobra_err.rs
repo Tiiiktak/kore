@@ -9,6 +9,7 @@
 //! - `invalid argument "purple" for "--color" flag: invalid color mode "purple" (want auto, always, or never)`
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use kore_proto::registry::{cli_command, cli_commands, group_label, group_order, CliCommandSpec};
 
 use crate::exit::go_quote;
 
@@ -76,7 +77,14 @@ pub fn resolve_invoked_command(
 }
 
 /// Render long help for a command path, replacing clap's `[OPTIONS]` with Rex's `[flags]`.
+///
+/// The root path renders the grouped contract help (see [`render_root_help`]).
+/// A top-level command path keeps clap's help and appends the registry's group
+/// label and `Examples:` section.
 pub fn render_help_for_path(mut root: clap::Command, sub_path: &[String]) -> String {
+    if sub_path.is_empty() {
+        return render_root_help(root, false);
+    }
     root.build();
     let mut valid_len = 0usize;
     {
@@ -96,9 +104,166 @@ pub fn render_help_for_path(mut root: clap::Command, sub_path: &[String]) -> Str
             .find_subcommand_mut(name)
             .expect("validated subcommand exists");
     }
-    cur.render_long_help()
+    let mut out = cur
+        .render_long_help()
         .to_string()
-        .replace("[OPTIONS]", "[flags]")
+        .replace("[OPTIONS]", "[flags]");
+    if valid_len == 1 {
+        if let Some(spec) = cli_command(&sub_path[0]) {
+            out.push_str(&format!("\nGroup: {}\n", group_label(spec.group)));
+            if !spec.examples.is_empty() {
+                out.push_str("\nExamples:\n");
+                for example in spec.examples {
+                    out.push_str(&format!("  {example}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn alias_suffix(spec: &CliCommandSpec) -> String {
+    match spec.aliases {
+        [] => String::new(),
+        [one] => format!(" [alias: {one}]"),
+        many => format!(" [aliases: {}]", many.join(", ")),
+    }
+}
+
+fn first_sentence(summary: &str) -> &str {
+    summary
+        .split_once(". ")
+        .map(|(head, _)| head)
+        .unwrap_or(summary)
+        .trim_end_matches('.')
+        .trim()
+}
+
+fn concise_global_options(root: &clap::Command) -> Vec<String> {
+    let mut opts: Vec<(String, String)> = Vec::new();
+    for arg in root.get_arguments() {
+        if arg.is_hide_set() || arg.get_id() == "help" {
+            continue;
+        }
+        if arg.get_help_heading() != Some("Global options") {
+            continue;
+        }
+        let mut flag = String::new();
+        if let Some(short) = arg.get_short() {
+            flag.push_str(&format!("-{short}"));
+            if arg.get_long().is_some() {
+                flag.push_str(", ");
+            }
+        }
+        if let Some(long) = arg.get_long() {
+            flag.push_str(&format!("--{long}"));
+        }
+        if arg.get_action().takes_values() {
+            if let Some(val) = arg.get_value_names().and_then(|v| v.first()) {
+                flag.push_str(&format!(" <{val}>"));
+            }
+        }
+        let help = arg
+            .get_help()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        opts.push((flag, help));
+    }
+    let width = opts.iter().map(|(f, _)| f.chars().count()).max().unwrap_or(0);
+    opts.into_iter()
+        .map(|(flag, help)| format!("  {flag:<width$}  {help}").trim_end().to_string())
+        .collect()
+}
+
+/// Grouped root help driven by `kore_proto::registry` (group order, labels,
+/// summaries, aliases), with a concise global-options block. `compact` renders
+/// the token-frugal `KORE_AGENT=1` form: one line per command under each group
+/// heading and no global-options block.
+pub fn render_root_help(mut root: clap::Command, compact: bool) -> String {
+    root.build();
+    let mut out = String::new();
+    if let Some(about) = root
+        .get_about()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str(&about);
+        out.push_str("\n\n");
+    }
+    out.push_str("Usage: kore [flags] <COMMAND>\n\n");
+
+    let kore_only = |name: &str| -> bool {
+        root.find_subcommand(name)
+            .and_then(|c| c.get_about())
+            .map(|a| a.to_string().contains("[Kore-only]"))
+            .unwrap_or(false)
+    };
+
+    if compact {
+        out.push_str("Commands:\n");
+        for &group in group_order() {
+            let cmds: Vec<&CliCommandSpec> = cli_commands()
+                .iter()
+                .filter(|cmd| cmd.group == group)
+                .collect();
+            if cmds.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("  {}:\n", group_label(group)));
+            for spec in cmds {
+                let marker = if kore_only(spec.name) { "[Kore-only] " } else { "" };
+                out.push_str(&format!(
+                    "    {:<12} {marker}{}\n",
+                    spec.name,
+                    first_sentence(spec.summary)
+                ));
+            }
+        }
+        out.push_str(
+            "\nUse `kore <COMMAND> --help` for flags, `kore guide` for workflows, or `kore help --json` for the machine-readable index.\n",
+        );
+        out.push_str("Use KORE_AGENT=0 or --help for full help. Prefer --json / KORE_OUTPUT=json.\n");
+        return out;
+    }
+
+    let rows: Vec<(&CliCommandSpec, String, String)> = cli_commands()
+        .iter()
+        .map(|spec| {
+            let label = format!("{}{}", spec.name, alias_suffix(spec));
+            let marker = if kore_only(spec.name) { "[Kore-only] " } else { "" };
+            (spec, label, format!("{marker}{}", spec.summary))
+        })
+        .collect();
+    let width = rows.iter().map(|(_, label, _)| label.chars().count()).max().unwrap_or(0);
+
+    out.push_str("Commands:\n\n");
+    for &group in group_order() {
+        let group_rows: Vec<&(&CliCommandSpec, String, String)> =
+            rows.iter().filter(|(spec, _, _)| spec.group == group).collect();
+        if group_rows.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{}:\n", group_label(group)));
+        for (_, label, summary) in group_rows {
+            out.push_str(&format!("  {label:<width$}  {summary}\n"));
+        }
+        out.push('\n');
+    }
+
+    let globals = concise_global_options(&root);
+    if !globals.is_empty() {
+        out.push_str("Global options:\n");
+        for line in globals {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str("Options:\n  -h, --help  Print help\n");
+    out.push_str(
+        "\nRun \"kore <COMMAND> --help\" for command flags, or \"kore guide\" for workflows.\n",
+    );
+    out
 }
 
 fn positional_bounds(cmd: &clap::Command) -> (usize, Option<usize>) {
@@ -284,7 +449,7 @@ pub fn format_clap_error_cobra(
                     go_quote(val)
                 );
             }
-            if flag == "--format" {
+            if flag == "--format" && cmd_path == "kore capture" {
                 return format!(
                     "invalid format {}: want text, html, or vt",
                     go_quote(val)

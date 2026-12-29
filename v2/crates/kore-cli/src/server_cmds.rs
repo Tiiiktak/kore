@@ -652,9 +652,10 @@ pub async fn cmd_server_logs(
     }
 
     let mut offset = content.len() as u64;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = sigint.recv() => return Ok(()),
             _ = tokio::time::sleep(Duration::from_millis(200)) => {
                 if let Ok(file) = std::fs::File::open(&log_path) {
                     if let Ok(meta) = file.metadata() {
@@ -1052,9 +1053,10 @@ pub async fn cmd_login_server(args: LoginServerArgs, timeout: Duration) -> Resul
             listen_sock.display(),
             sock_path.display()
         );
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
+                _ = sigint.recv() => break,
                 accepted = listener.accept() => {
                     if let Ok((mut client_stream, _)) = accepted {
                         let target = sock_path.clone();

@@ -6,6 +6,84 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.5] — 2026-12-30
+
+### Added
+- **Contract registry (`kore-proto::registry`).** Single pure-data source of truth for the CLI and
+  API surface: 102 API operations derived from `object_model::METHODS` (76 control) +
+  `TERMINAL_METHODS` (26), each with surface, one-line summary, risk level (`R0`–`R3`), and
+  idempotency; 49 visible top-level CLI commands grouped into 7 help groups (`workbench`, `layout`,
+  `terminal_io`, `files_transfers`, `automation_agents`, `server_mesh`, `config_diagnostics`)
+  with summaries, aliases, and examples. `CONTRACT_SCHEMA_VERSION = 1`.
+- **`kore schema` command.** `kore schema json [--format cli|api|mcp|ts|md|skill] [--out FILE]`
+  emits the machine-readable contract (`cli`, `api`, `mcp` JSON; `ts` constants; grouped Markdown
+  reference; `skill` index); `kore schema check [--json]` verifies registry ↔ clap ↔ MCP drift
+  (exit 0 clean, exit 1 drift). New `v2/scripts/contract-check` runs the registry consistency and
+  drift tests; CI (`v2-ci.yml`) runs it after the workspace suite.
+- **`kore guide [TOPIC] [--json]`.** Offline Markdown handbooks for `browser`, `remote`,
+  `workspace`, `policy`, `verify`, `mcp`, `layout`, `panels`, `transport`; bare `kore guide` lists
+  topics; unknown topic exits 2.
+- **`kore help --json` and grouped help.** Root help is now grouped by registry group and every
+  command appends `Group:` and `Examples:`; `kore help --json [COMMAND]` prints the grouped command
+  index (`schema_version`, `groups[].commands[]` with `name`, `summary`, `aliases`, `examples`).
+  `KORE_AGENT=1` root help uses a grouped compact layout. `block` gains the visible alias `pane`.
+  Unknown `kore help <topic>` is now a usage error (exit 2).
+- **Rewritten `KORE_SKILL_GUIDE` handbook.** `kore skill show` / agent-injected skill guide is now
+  a v0.8.5 decision handbook covering intent disambiguation (`$KORE_BLOCK` vs focused pane),
+  `open`/`split` semantics, exit codes, 2FA `--confirm`, `--focus=false`, anti-patterns, recipes
+  with exact JSON fields, and the new `guide`/`schema`/`help --json` surfaces.
+- **`block set-config --config-json <JSON>`.** Official raw-JSON payload flag (inline, `@file`, or
+  `-` stdin). `--json` is now a boolean display flag; the legacy `--json='{...}'` payload form is
+  still accepted as a deprecated alias for one release (using both is a usage error).
+- **`workspace apply --dry-run` and `--verify`.** `--dry-run` validates the manifest and prints the
+  creation plan without creating windows or writing the undo journal; `--verify` probes every
+  created block/panel (`POST /api/v2/blocks/:id/verify`), exits 5 with per-block diagnostics on
+  failure, and keeps the journal so `kore workspace undo` can remove the created windows.
+- **MCP tool schema parity.** MCP tools now expose the clap flags they accept:
+  `kore_capture` (`format`, `screen`, `trim`, `unwrap`, `window`), `kore_run` (`shell`,
+  `interactive`, `env`, `focus`, `ratio`, `window`, `keep_open`, `wait_timeout`), `kore_wait`
+  (`for` with legacy `timeout`, `until_exit`, `poll`, `session`, `window`, validated `until_port`),
+  `kore_split` (`up`/`down`, `ratio`, `window`), `kore_open_panel` (`panel_config`, `window`,
+  `window_label`, `bounds`, `focus`), `kore_workspace_apply` (`idempotency_key`), `kore_view`
+  (`short`). Schema properties are validated against the live clap tree in tests.
+- **`KORE_OUTPUT=json` coverage.** Success output now honors `KORE_OUTPUT=json` for `version`,
+  `help`, `guide`, `schema check`, `hosts`, `whoami`, `api list/describe`, `actions`, `layout`,
+  `pair`, `skill`, `hooks`, and all `config` subcommands.
+- **JSON error envelope additive fields.** `--json` / `KORE_OUTPUT=json` stderr envelopes now
+  include top-level `command` (invoked command path) and `schema_version`
+  (`CONTRACT_SCHEMA_VERSION`) alongside `ok` and `error{code,message,exit_code,retryable}`.
+- **`kore version --json` revision split.** Reports `contract_version`,
+  `contract_schema_version`, `rex_api_revision` (`API_REVISION = 31`),
+  `control_api_revision` / `min_control_api_revision` (`KORE_API_REVISION = 1`), while keeping
+  `api_revision` (31) as a one-release legacy alias. The human 4-line `kore version` output is
+  unchanged this release.
+- **Docs.** `docs/CLI.md` is now marked ARCHIVED (v0.8.1 Python-era) with pointers to
+  `kore --help`, `kore help --json`, `kore schema json --format md`, `kore guide`;
+  `v2/docs/CLI_PARITY.md` adds the Kore 0.8.5 contract spine (§0); `v2/PROTOCOL_V2.md` documents
+  the revision split and CLI-only envelope (no wire changes; `object_model.json` schema stays 1).
+
+### Changed
+- **Unified CLI exit codes.** Server-reported `not_found` / `session_not_found` now exit `1`
+  (domain error) instead of `3`; exit `3` is reserved for target resolution failures, ambiguous
+  targets, and `api call` of an unknown method. `KORE_LEGACY_EXIT_CODES=1` restores the pre-0.8.5
+  mapping for one release. Fixed duplicate `target not found: target not found` messages.
+- **Workspace undo journal moved host-local.** The journal now lives at
+  `$KORE_RUNTIME_DIR/workspace-undo.json` (or `$XDG_RUNTIME_DIR/kore` / `/tmp/kore-v2-<euid>`),
+  never in a network-mounted config dir; the legacy `$XDG_CONFIG_HOME/kore/workspace-undo.json` is
+  read once as a fallback when the host-local file does not exist yet.
+- **Single version source bumped to 0.8.5** across `v2/Cargo.toml`/`Cargo.lock`, both web
+  `package.json` files, Apple `MARKETING_VERSION`, `README.md` and `CLAUDE.md`.
+
+### Fixed
+- **`kore events` / `kore wait` lost the first SIGINT under load.** Long-running select loops
+  recreated `tokio::signal::ctrl_c()` on every iteration, so a signal arriving between the event
+  branch returning and the next `select!` could be dropped (worst case: `kore events` ignored the
+  first Ctrl-C and only exited on a second signal). All loops (`events`, `attach` stream, `wait`,
+  `server logs --follow`, `login-server`, `forward new -L`) now register one persistent
+  `tokio::signal::unix::Signal` for their lifetime.
+- **`--format` parse error message.** `kore schema json --format <bad>` no longer prints the
+  capture-only hint `want text, html, or vt`; that message is scoped to `kore capture`.
+
 ## [0.8.4] — 2026-12-29
 
 ### Added

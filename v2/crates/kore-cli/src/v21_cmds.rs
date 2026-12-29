@@ -359,7 +359,7 @@ pub enum BlockAction {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Update a polymorphic panel's persisted `panel_config` (`--path`, `--url`, `--config`, `--json`)
+    /// Update a polymorphic panel's persisted `panel_config` (`--path`, `--url`, `--config-json`, `--config`, `--json`)
     #[command(name = "set-config")]
     SetConfig {
         /// Target block (defaults to caller/focused block)
@@ -376,6 +376,9 @@ pub enum BlockAction {
         /// Set `panel_config.url` (for `browser` panels)
         #[arg(long = "url")]
         url: Option<String>,
+        /// Official raw JSON object payload for `panel_config` (inline JSON, `@file`, or `-` for stdin)
+        #[arg(long = "config-json", value_name = "JSON")]
+        config_json: Option<String>,
         /// Raw JSON object config (inline JSON, `@file`, or `-` for stdin)
         #[arg(long = "config", alias = "panel-config")]
         config: Option<String>,
@@ -385,7 +388,7 @@ pub enum BlockAction {
         /// Clear `panel_config` completely
         #[arg(long)]
         clear: bool,
-        /// Output response as JSON, or pass inline JSON object (`--json='{"url":"..."}'`)
+        /// Output response as JSON. Legacy `--json='{...}'` is still accepted as a deprecated alias for `--config-json`
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         json: Option<String>,
     },
@@ -2324,20 +2327,35 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             window,
             path,
             url,
+            config_json,
             config,
             merge,
             clear,
             json,
         } => {
-            let (json_config_arg, json_output) = match json.as_deref() {
-                None => (None, false),
-                Some("true") | Some("") => (None, true),
-                Some(raw) => (Some(raw), true),
+            // `--json` is the display-mode flag. For one release it still accepts the
+            // deprecated `--json='{...}'` payload form, which also implies JSON output.
+            let legacy_json_payload = match json.as_deref() {
+                None | Some("true") | Some("") => None,
+                Some(raw) => Some(raw),
             };
-            let raw_cfg = config.as_deref().or(json_config_arg);
+            let json_output = json.is_some()
+                || std::env::var("KORE_OUTPUT")
+                    .map(|v| v.trim().eq_ignore_ascii_case("json"))
+                    .unwrap_or(false);
+            if config_json.is_some() && legacy_json_payload.is_some() {
+                return Err(CliExitError::usage(
+                    "use either --config-json or the deprecated --json='{...}' payload, not both",
+                )
+                .into());
+            }
+            let raw_cfg = config_json
+                .as_deref()
+                .or(legacy_json_payload)
+                .or(config.as_deref());
             if !clear && path.is_none() && url.is_none() && raw_cfg.is_none() {
                 return Err(CliExitError::usage(
-                    "give --path, --url, --config, --json '{...}', or --clear",
+                    "give --path, --url, --config-json, --config, or --clear",
                 )
                 .into());
             }
@@ -3167,9 +3185,10 @@ async fn cmd_block_stream(
         crate::ws::connect_data_ws(v21.raw_client(), ticket, Some("rex.data.bytes.v1")).await?;
     let mut stdout = io::stdout();
 
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 return Err(CliExitError::interrupted("interrupted").into());
             }
             next = stream.next() => {
@@ -4364,6 +4383,7 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
     });
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         let timeout_fut = async {
             if let Some(dl) = deadline {
@@ -4380,7 +4400,7 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
             }
         };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 return Err(CliExitError::interrupted(format!("interrupted while waiting for '{}'", args.target)).into());
             }
             _ = timeout_fut => {
@@ -4462,6 +4482,7 @@ async fn wait_until_condition(
         args: a,
         client_seq: None,
     };
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         // 1) --until-port: scan the block's process tree for a listening TCP port.
         if let Some(port) = args.until_port {
@@ -4577,7 +4598,7 @@ async fn wait_until_condition(
             }
         }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 return Err(CliExitError::interrupted("interrupted while waiting").into());
             }
             _ = tokio::time::sleep(poll) => {}
@@ -4610,9 +4631,10 @@ pub async fn cmd_events(v21: &V21Client, args: EventsArgs) -> Result<()> {
     }
 
     let mut stdout = io::stdout();
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 return Err(CliExitError::interrupted("interrupted").into());
             }
             ev = conn.next_event() => {

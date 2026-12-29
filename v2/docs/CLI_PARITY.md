@@ -1,6 +1,16 @@
-# Kore v2 Authoritative CLI Parity Specification
+# Kore v2 CLI Parity Specification (Rex 1.0.1) & Contract Reference
 
-This document is the authoritative CLI parity specification for **Kore v2** (`kore`), a 1:1 re-implementation of the **Rex** (`rex`) terminal multiplexer and agent workbench. Agents drive the entire user surface through this CLI; therefore every command, subcommand, flag, default, targeting rule, output format, `--json` schema, and exit code must match Rex verbatim except where explicitly marked **[Kore-only]** (multi-node federation across hosts, mosh transport, bearer tokens/relay).
+This document is the authoritative **Rex 1.0.1 parity specification** for **Kore v2** (`kore`), a re-implementation of the **Rex** (`rex`) terminal multiplexer and agent workbench, plus the human-readable pointer to the generated contract reference. Agents drive the entire user surface through this CLI; therefore every command, subcommand, flag, default, targeting rule, output format, `--json` schema, and exit code is specified to match Rex verbatim except where explicitly marked **[Kore-only]** (multi-node federation across hosts, mosh transport, bearer tokens/relay) or explicitly overridden by the Kore 0.8.5 contract below.
+
+**Current reference (Kore 0.8.5, generated from source):**
+- Source of truth: `v2/crates/kore-proto/src/registry.rs` (CLI commands/groups, API operation metadata, `CONTRACT_SCHEMA_VERSION = 1`) and `v2/crates/kore-cli/src/main.rs` (clap tree).
+- `kore --help` / `kore <COMMAND> --help` — grouped help (7 groups) from the same registry.
+- `kore help --json [COMMAND]` — machine-readable grouped command index (`schema_version`, `groups[].commands[]` with `name`, `summary`, `aliases`, `examples`).
+- `kore schema json --format md` — generated Markdown reference; `cli`, `api`, `mcp`, `ts`, `skill` formats are also available. `kore schema check [--json]` exits `0` when registry/clap/MCP agree and `1` on drift.
+- `kore guide <topic>` — offline workflow handbooks for `browser`, `remote`, `workspace`, `policy`, `verify`, `mcp`, `layout`, `panels`, `transport`.
+- `v2/PROTOCOL_V2.md` — wire/protocol contract; `docs/CLI.md` — archived v0.8.1 Python-era reference (not current).
+
+The current 0.8.5 contract is specified in [§0](#0-kore-085-contract-spine). The per-command sections that follow (§1–§3) are the Rex 1.0.1 parity specification and measurement record, kept verbatim except where updated below.
 
 **Ground truth sources referenced:**
 - Rex CLI `--help` corpus: `research/rex-cli-help/*.txt` (`_index.txt`, 114 unique command help pages; crawler enum artifacts under `hosts check ...` and `skill status ...` excluded)
@@ -12,6 +22,89 @@ This document is the authoritative CLI parity specification for **Kore v2** (`ko
 Where Rex `--help` and `rex-api` are silent on an implementation detail, this specification states **"unspecified in help"** and proposes the Rex-consistent behavior.
 
 Facts taken from the probe are cited as **"(measured: rex 1.0.1 probe, `<file>:<entry>`)"**. In quoted probe output, IDs, PIDs, timestamps, paths and host names are replaced with placeholders (`<uuid>`, `<short-id>`, `<pid>`, `<state-dir>`, `<host>`). Anything neither documented nor measured is marked **"(unverified: derive from live rex)"** or **"(unverified: derive from live rex --json output)"**; treat those items as open. Facts marked "verified live" were checked against rex 1.0.1 using only `--help`, `help`, `version` and `api describe`.
+
+---
+
+## 0. Kore 0.8.5 Contract Spine
+
+This section records the CLI contract introduced in 0.8.5. It is additive to the Rex 1.0.1 parity rules below; where the two conflict, this section and the generated schema describe current Kore behavior.
+
+### 0.1 Grouped Help (7 groups)
+
+Root help is grouped from `kore_proto::registry::CliGroup` (`group_order()`). The machine-readable index (`kore help --json`) and `kore schema json` emit the same grouping.
+
+| Group label | Top-level commands |
+| --- | --- |
+| Workbench | `session`, `window` (alias `tab`), `block` (aliases `panel`, `pane`), `client`, `new`, `ls` (alias `list`), `view`, `kill`, `open`, `events`, `wait` |
+| Layout | `split`, `focus`, `zoom`, `move`, `swap`, `resize`, `layout` |
+| Terminal I/O | `run`, `attach`, `send`, `send-key`, `capture`, `wake` |
+| Files & Transfers | `cp`, `forward` (alias `fwd`) |
+| Automation & Agents | `actions`, `do`, `workspace`, `mcp`, `skill`, `hooks`, `acp` |
+| Server & Mesh | `daemon`, `relay`, `api`, `pair`, `server`, `login-server`, `hosts`, `whoami` |
+| Config & Diagnostics | `config`, `keymap`, `completion`, `terminfo`, `version`, `help`, `guide`, `schema` |
+
+Canonical aliases are `tab` → `window` and `panel`/`pane` → `block`; `list` → `ls` and `fwd` → `forward` remain accepted. Aliases are listed in `kore help --json` and `kore schema json --format cli`.
+
+`kore help [--json] [TOPIC...]`:
+- `kore help` (or `kore help <path>`) prints help for the root or named command path.
+- `kore help --json` prints `{"schema_version":1,"groups":[{"group","label","commands":[{"name","summary","aliases","examples"}]}]}`. With a top-level `COMMAND` topic the document keeps only that command's group and that command.
+- An unknown topic is a usage error: exit `2` (Rex prints root help and exits `0`; this difference is intentional).
+- `KORE_AGENT=1` selects compact, grouped help; `KORE_AGENT=0` or `--help` selects the full help.
+
+### 0.2 `kore guide` and `kore schema`
+
+| Command | Behavior |
+| --- | --- |
+| `kore guide [TOPIC] [--json]` | Omit topic to list topics. Topics: `browser`, `remote`, `workspace`, `policy`, `verify`, `mcp`, `layout`, `panels`, `transport`. `--json` emits `{"topics":[{"name","summary"}]}` when no topic is given, or `{"topic","summary","markdown"}` for a topic; an unknown topic is a usage error (exit `2`). Guides are offline Markdown — no server required. |
+| `kore schema json [--format cli\|api\|mcp\|ts\|md\|skill] [--out PATH]` | Emit the deterministic contract schema. Default format is `cli`. `api` includes `control_revision` (`KORE_API_REVISION = 1`) and `rex_api_revision` (`API_REVISION = 31`). `--out` writes the file instead of stdout. |
+| `kore schema check [--json]` | Verify the registry, clap command tree, and MCP tool schemas agree. Clean: exit `0` (`contract check ok: N CLI commands, M API methods, K MCP tools`). Drift: lists problems, exit `1`. `--json` emits `{ok, schema_version, cli_commands, api_methods, mcp_tools}` or `{ok:false, errors}`. |
+
+### 0.3 Version and revision split
+
+`kore version [--json]` reports the contract version and two separate revision numbers:
+
+| Field (JSON) | Value | Meaning |
+| --- | --- | --- |
+| `kore_version`, `contract_version` | `APP_VERSION` | CLI/contract package version |
+| `contract_schema_version` | `1` | `CONTRACT_SCHEMA_VERSION` of `kore schema` / `kore help --json` documents |
+| `control_api_revision` | `1` | `KORE_API_REVISION` — the control API revision negotiated by the `hello`/`welcome` handshake |
+| `min_control_api_revision` | `1` | `KORE_API_MIN_REVISION` |
+| `rex_api_revision` | `31` | `API_REVISION` — the Rex 1.0.1 parity/API surface number |
+| `api_revision` | `31` | **Legacy alias** of `rex_api_revision`, retained for one release (pre-0.8.5 output) |
+| `protocol` | `2` | `PROTOCOL_VERSION` |
+| `platform`, `commit`, `built_at`, `dirty`, `vt_engine` | build metadata | Unchanged |
+
+Human `kore version` keeps the 0.8.4-compatible lines (`kore <version>`, `commit:`, `built:`, `api: revision 31 (supports 0 to 31)`) for one release; the JSON output is canonical. `-V/--version` remains disabled to match Rex (`unknown flag: --version`, exit `2`).
+
+### 0.4 Unified exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | Server/domain/runtime error: `bad_request`, `conflict`, `not_supported`, `revision_too_low`, `refused`, `internal`, `timeout`, `too_large`, `client_unavailable`, **server-returned `not_found` and `session_not_found`**, `wait --for` expiry, policy/verification-script failures, local failures, MCP tool failure. |
+| `2` | CLI usage error: unknown flag/subcommand, malformed JSON/duration, invalid argument value, control character in a target, unknown `help`/`guide` topic. |
+| `3` | Target not found or ambiguous during CLI-side target resolution; `method_not_found` (e.g. `api call` of an unknown method). |
+| `4` | Server unreachable, connect-time timeout, authentication/authorization failure (`401`/`403`), unknown `-S` host, connection lost mid-stream (`unauthorized`, `host_unreachable`). |
+| `5` | Closed-loop verification failed (`--verify`, `kore block verify`, `kore workspace apply --verify`); JSON error code `verify_failed`. |
+| `130` | Interrupted streaming command (`kore events`, `Ctrl-C`); JSON error code `interrupted`. |
+| child status | `kore run --wait`, `kore split --wait`, and `kore wait` pass through the child exit code modulo `256` (negative/unknown → `1`). |
+
+`KORE_LEGACY_EXIT_CODES=1` (also `true`/`yes`, case-insensitive `TRUE`) restores the pre-0.8.5 mapping for one release: a **server-returned** `not_found` / `session_not_found` exits `3` instead of `1`. CLI target-resolution failures and `ambiguous`/`method_not_found` stay at `3` either way.
+
+### 0.5 JSON error envelope
+
+In `--json`/`KORE_OUTPUT=json` mode, CLI errors are written to stderr as one JSON object:
+
+```json
+{"ok":false,"command":"kore block verify","schema_version":1,
+ "error":{"code":"verify_failed","message":"...","exit_code":5,"retryable":false}}
+```
+
+`code` is derived from the exit code (`usage`, `not_found`, `unreachable`, `verify_failed`, `interrupted`, otherwise `runtime`); `retryable` is true for `1`/`4`. `command` (invoked command path) and `schema_version` (`CONTRACT_SCHEMA_VERSION = 1`) are additive 0.8.5 fields — they are CLI-envelope-only and do not change wire error objects `{code,message,status}`.
+
+### 0.6 Panel config canonical flags
+
+`kore block|panel set-config [BLOCK]` accepts `--path DIR`, `--url URL`, `--config-json JSON` (inline JSON, `@file`, or `-` for stdin), `--config JSON` (alias `--panel-config`), `--merge`, `--clear`, and `--json` (display mode). The legacy `--json='{...}'` payload is accepted as a deprecated alias for `--config-json`; passing both is a usage error.
 
 ---
 
@@ -196,6 +289,7 @@ Rex help, the API docs and the agent guide have no general exit-code table. The 
 | | The server goes away while `events` streams: the events already received stay on stdout, then `Error: server went away: reading API control: ...: EOF`. | measured: rex 1.0.1 probe, `e2_disconnect_and_auth.json:events_midstream_server_kill` |
 | | `server stop --if-idle` against a server too old to support it. | `rex_server_stop.txt` |
 | **`130`** | `events` (human or `--json`) stopped by an interrupt; stderr `Error: interrupted`. | measured: rex 1.0.1 probe, `a_commands.json:events_3s_human`, `events_3s_json` |
+| **`5`** | **[Kore-only]** Closed-loop verification failed (`--verify`, `kore block verify`, `kore workspace apply --verify`); JSON error code `verify_failed`. Rex 1.0.1 has no verification level. | Kore choice (§0.4) |
 | **child status** | `run --wait` returns the child's status (`exit 7` gives `7`, `exit 44` gives `44`) after writing the creation result to stdout, and prints `Error: exit status <n>` to stderr when it is not `0`. `wait` on a terminal block whose child exited `5` exits `5`, with `Error: exit status 5` on stderr. Rex documents the same for `split --wait`, even when the status matches one Rex uses for its own errors, and reduces `wait` statuses above 255 modulo 256 (the modulo rule was not measured). | measured: rex 1.0.1 probe, `a_commands.json:run_wait_exit7_json`, `run_wait_exit300_human`, `wait_json`; `rex_run.txt`, `rex_split.txt`, `rex_wait.txt` |
 
 **`wait --for` expiry exits `1`.** The first batch's `wait --for 200ms` cases exited `3`, but only because their target block had already ended, so they measured not-found (`b_exit_codes.json:timeout_wait_for_200ms`, `timeout_wait_for_200ms_json`). The second batch waited on a live block: `wait --for 300ms` exited `1` after about 370 ms, with and without `--json`, and the block was still open afterwards (measured: rex 1.0.1 probe, `e1_timeouts.json:wait_for_300ms_human`, `wait_for_300ms_json`, `wait_block_still_alive`).
@@ -225,7 +319,7 @@ Rex help, the API docs and the agent guide have no general exit-code table. The 
 | Error without a code: HTTP 404, 410 | `3` | not triggered | Kore choice |
 | Error without a code: any other status | `1` | not triggered | Kore choice |
 
-**Kore status (`exit.rs::classify_error`):** Strictly type-driven (`CliExitError`, `HttpStatusError`, `reqwest::Error`, `std::io::Error`) with zero fragile message-substring heuristics, aligned to the Q16 / Rex 1.0.1 contract above: `2` for CLI usage/parse/control-char errors, `3` for `not_found`/`session_not_found`/`method_not_found`/`ambiguous` targets, `4` for unreachable/connect-timeout/401/403/mid-stream server drop and unknown `-S` host addresses, `1` for server runtime errors (`bad_request`, `conflict`, `internal`), `wait --for` expiry, missing local `cp` source, and unknown `hosts remove`/`hosts edit` labels, `130` for interrupted `events`, and `exit_code % 256` (with negative/unknown → `1`) for `run --wait` and `wait`.
+**Kore status (0.8.5, `exit.rs::classify_error`):** Strictly type-driven (`CliExitError`, `HttpStatusError`, `reqwest::Error`, `std::io::Error`) with zero fragile message-substring heuristics: `2` for CLI usage/parse/control-char errors, `3` for CLI target-resolution `not_found`/`ambiguous` and server `method_not_found`, `4` for unreachable/connect-timeout/401/403/mid-stream server drop and unknown `-S` host addresses, `5` for closed-loop verification failure (`verify_failed`), `1` for server/domain/runtime errors (`bad_request`, `conflict`, `internal`, and server-returned `not_found`/`session_not_found`), `wait --for` expiry, missing local `cp` source, and unknown `hosts remove`/`hosts edit` labels, `130` for interrupted `events`, and `exit_code % 256` (with negative/unknown → `1`) for `run --wait`, `split --wait`, and `wait`. Set `KORE_LEGACY_EXIT_CODES=1` to restore the pre-0.8.5 mapping where server-returned `not_found`/`session_not_found` exits `3` for one release (§0.4).
 
 ### 1.6 Server Limits
 
@@ -2378,7 +2472,7 @@ All help pages in this group list the standard global options block (§1.1). A b
 - **Error Cases & Exit Codes:** Success → `0`. An unknown topic also exits `0`: verified live, `rex help <nonexistent>` prints the root help to stdout, writes nothing to stderr, and exits `0` (measured: rex 1.0.1 probe, `b_exit_codes.json:help_unknown`).
 - **Rex API Method(s):** None.
 - **Kore Equivalent:** `kore help`
-- **Kore Status:** `matches` (`kore help` and `kore help <unknown topic>` both print help to stdout and exit `0`, matching Rex 1.0.1).
+- **Kore Status:** `exists-but-differs` (0.8.5: `kore help` prints grouped help and `kore help --json` emits the grouped command index; an unknown topic is a usage error and exits `2`, whereas Rex prints root help and exits `0`; see §0.1).
 
 ---
 
@@ -2411,7 +2505,7 @@ All help pages in this group list the standard global options block (§1.1). A b
 - **Error Cases & Exit Codes:** Unknown flag → `2`; success → `0`.
 - **Rex API Method(s):** None (local CLI metadata).
 - **Kore Equivalent:** `kore version`
-- **Kore Status:** `matches` (`-V/--version` root flag is disabled and exits `2` with `Error: unknown flag: --version`; `kore version` prints Rex's 4 lines and `kore version --json` prints `{ kore_version, platform, commit, built_at, dirty, api_revision, ... }`).
+- **Kore Status:** `exists-but-differs` (0.8.5: `-V/--version` root flag stays disabled and exits `2` with `Error: unknown flag: --version`; `kore version` prints the 4 legacy lines; `kore version --json` adds `kore_version`, `contract_version`, `contract_schema_version`, `rex_api_revision` (31), `control_api_revision` (1), `min_control_api_revision` (1), `protocol` and `vt_engine` alongside the legacy `api_revision: 31` alias; see §0.3).
 
 ---
 
@@ -2554,8 +2648,8 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 | 109 | `rex skill setup` | `kore skill setup` | `exists-but-differs` | `server/CLI` | Add `--agent`, `--project`, `--dry-run`, `--session-naming`, `--json`, shared `~/.agents/skills` fallback |
 | 110 | `rex skill remove` | `kore skill remove` | `exists-but-differs` | `server/CLI` | Match the flags in `rex_skill_remove.txt`. Kore's `--force` also deletes foreign files |
 | 111 | `rex skill show` | `kore skill show` | `exists-but-differs` | `server/CLI` | Update embedded guide to full Rex-parity session/window/block CLI |
-| 112 | `rex help` | `kore help` | `exists-but-differs` | `server/CLI` | Rex: `rex help [command]`; an unknown topic prints root help and exits `0` (verified live). clap's default `help` rejects an unknown topic as an error (expected exit `2`; not checked against a built kore binary) |
-| 113 | `rex version` | `kore version` | `missing` | `shared` | Add `version` subcommand + `--json` (`rex_version`, `platform`, `commit`, `built_at`, `dirty`, `api_revision`, verified live). Kore has clap `-V/--version` instead, which Rex rejects |
+| 112 | `rex help` | `kore help` | `exists-but-differs` | `server/CLI` | 0.8.5: grouped help from the registry; `kore help --json [COMMAND]` adds a machine-readable index. Remaining difference: an unknown topic exits `2` (usage error), while Rex prints root help and exits `0` (§0.1) |
+| 113 | `rex version` | `kore version` | `exists-but-differs` | `shared` | 0.8.5: `version` subcommand + `--json` exist, with `kore_version`, `rex_api_revision` 31, `control_api_revision` 1, and a legacy `api_revision` alias for one release (§0.3). Key names differ from Rex's `rex_version`; `-V/--version` remains rejected like Rex |
 | — | *(Kore-only)* | `kore daemon` | `kore-only` | `server/CLI` | Multi-node federation + relay daemon flags (align with `server run`) |
 | — | *(Kore-only)* | `kore relay` | `kore-only` | `shared` | Stateless zero-knowledge edge relay |
 | — | *(Kore-only)* | `kore attach` | `kore-only` | `shared` | Raw TTY attach over WS v2 (`--relay-host`, `--node`). Mosh / `--transport` is a proposal and does not exist |
@@ -2567,6 +2661,6 @@ Commands and capabilities with **no Rex counterpart**. They must be marked **[Ko
 
 ### Summary Counts (113 Rex Commands/Subcommands)
 - **`exists-and-matches`:** `0`
-- **`exists-but-differs`:** `30` (`new`, `ls`, `run`, `split`, `send`, `send-key`, `capture`, `kill`, `open`, `cp`, `forward`, `forward ls`, `focus`, `zoom`, `move`, `swap`, `resize`, `events`, `wait`, `api`, `hosts`, `hosts list`, `hosts add`, `whoami`, `skill`, `skill status`, `skill setup`, `skill remove`, `skill show`, `help`)
-- **`missing`:** `83` (primarily `session *`, `window *`, `block *`, `client *`, `do`, `actions`, `api call/list/describe`, `forward new/open/share/ssh-agent/close`, `server *`, `config *`, `keymap`, `login-server`, `hosts edit/remove/check`, `completion *`, `terminfo *`, `version`)
+- **`exists-but-differs`:** `31` (`new`, `ls`, `run`, `split`, `send`, `send-key`, `capture`, `kill`, `open`, `cp`, `forward`, `forward ls`, `focus`, `zoom`, `move`, `swap`, `resize`, `events`, `wait`, `api`, `hosts`, `hosts list`, `hosts add`, `whoami`, `skill`, `skill status`, `skill setup`, `skill remove`, `skill show`, `help`, `version`)
+- **`missing`:** `82` (primarily `session *`, `window *`, `block *`, `client *`, `do`, `actions`, `api call/list/describe`, `forward new/open/share/ssh-agent/close`, `server *`, `config *`, `keymap`, `login-server`, `hosts edit/remove/check`, `completion *`, `terminfo *`)
 - **`kore-only` extensions:** `8` existing commands (`daemon`, `relay`, `attach`, `wake`, `layout`, `hosts default`, `__internal`, hidden `skill hook-env`) plus root-level `-T/--token` and per-subcommand `--node`. `cluster`, `--transport` and `--mosh-port` are proposals only.

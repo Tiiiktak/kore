@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use kore_proto::object_model::{
-    check_cli_target, check_explicit_cli_target, cli_exit_code_for_status, short_id, CliCommand,
-    CliFailure, ClientFrame, ClientKind, ClientSelfInfo, ConfirmationChallenge, ConnectFailure,
+    check_cli_target, check_explicit_cli_target, short_id, CliCommand, CliFailure, ClientFrame,
+    ClientKind, ClientSelfInfo, ConfirmationChallenge,
     ControlHello, ControlWelcome, ErrorCode, EventFrame, Platform, RequestFrame, ResolveResult,
     ResolveStatus, RpcError, ServerFrame, TargetContext, TargetKind, TargetRef,
     TargetResolveRequest, TargetResolveResponse, TargetScope, KORE_API_MIN_REVISION,
@@ -764,15 +764,14 @@ fn map_rest_rpc_error(err: anyhow::Error, cmd: CliCommand) -> anyhow::Error {
                 .unwrap_or(ErrorCode::Internal)
         });
         let exit_code = match (he.status, he.code.as_deref(), parsed_code) {
-            (401, _, _) => CliFailure::Connect(ConnectFailure::HttpStatus(401)).exit_code(),
-            (403, Some("refused"), _) => ErrorCode::Refused.cli_exit_code(),
-            (403, _, _) => CliFailure::Connect(ConnectFailure::HttpStatus(403)).exit_code(),
-            (_, _, Some(c)) => CliFailure::Server {
-                code: c,
-                command: cmd,
+            (401, _, _) => crate::exit::EXIT_UNREACHABLE,
+            (403, Some("refused"), _) => crate::exit::EXIT_RUNTIME,
+            (403, _, _) => crate::exit::EXIT_UNREACHABLE,
+            (_, _, Some(ErrorCode::MethodNotFound)) if cmd == CliCommand::BlockCall => {
+                crate::exit::EXIT_RUNTIME
             }
-            .exit_code(),
-            (_, _, None) => cli_exit_code_for_status(he.status),
+            (_, Some(code_str), _) => crate::exit::classify_error_code(code_str),
+            (_, None, _) => crate::exit::classify_http_status(he.status),
         };
         let message = if let Some(ref code_str) = he.code {
             format!("{} (status={} code={code_str})", he.message, he.status)
@@ -832,7 +831,10 @@ fn format_not_found(kinds: &[TargetKind], res: &ResolveResult) -> String {
         format!("{:?}", res.query)
     };
     if let Some(ref reason) = res.reason {
-        if !reason.is_empty() {
+        let reason = reason.trim();
+        // The daemon's generic resolution reason repeats the prefix (`target not found`);
+        // avoid rendering `block target "x" not found: target not found`.
+        if !reason.is_empty() && reason != "target not found" {
             return format!("{noun} target {q_disp} not found: {reason}");
         }
     }
@@ -1083,6 +1085,32 @@ mod tests {
         assert_eq!(
             classify_error(&rpc_error_to_cli("control-3", &unauth, CliCommand::Api)),
             EXIT_UNREACHABLE
+        );
+    }
+
+    #[test]
+    fn not_found_reason_does_not_repeat_target_not_found() {
+        let res = ResolveResult {
+            query: "zz".into(),
+            status: ResolveStatus::NotFound,
+            target: None,
+            candidates: vec![],
+            reason: Some("target not found".into()),
+        };
+        assert_eq!(
+            format_not_found(&[TargetKind::Block], &res),
+            r#"block target "zz" not found"#
+        );
+        let res_reason = ResolveResult {
+            query: "zz".into(),
+            status: ResolveStatus::NotFound,
+            target: None,
+            candidates: vec![],
+            reason: Some("several windows match".into()),
+        };
+        assert_eq!(
+            format_not_found(&[TargetKind::Window], &res_reason),
+            r#"window target "zz" not found: several windows match"#
         );
     }
 

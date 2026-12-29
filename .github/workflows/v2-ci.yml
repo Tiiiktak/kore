@@ -69,6 +69,11 @@ jobs:
           LIBGHOSTTY_VT_LIB_DIR: "${{ env.LIBGHOSTTY_VT_PREFIX }}/lib"
         run: cargo test --workspace
 
+      - name: Contract drift gate
+        env:
+          LIBGHOSTTY_VT_LIB_DIR: "${{ env.LIBGHOSTTY_VT_PREFIX }}/lib"
+        run: bash v2/scripts/contract-check
+
       - name: Leak gate over the whole tree
         run: python3 scripts/leakscan --tree HEAD --no-local
 

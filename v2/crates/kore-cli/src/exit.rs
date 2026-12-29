@@ -294,18 +294,44 @@ pub fn parse_duration(raw: &str) -> anyhow::Result<Duration> {
     Ok(Duration::new(secs, nanos))
 }
 
-/// Map a machine-readable API `error.code` to its CLI exit code (Q16 / Rex 1.0.1 measured).
+/// True when `KORE_LEGACY_EXIT_CODES=1` restores the pre-0.8.5 mapping where a
+/// server-reported `not_found` / `session_not_found` exited 3 instead of 1.
+pub fn legacy_exit_codes_enabled() -> bool {
+    matches!(
+        std::env::var("KORE_LEGACY_EXIT_CODES").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+/// Pure mapping from a machine-readable API `error.code` to its CLI exit code.
 ///
-/// Server errors NEVER exit 2 (exit 2 is reserved strictly for CLI command-line usage errors).
-pub fn classify_error_code(code: &str) -> i32 {
+/// Server errors (`not_found`, `session_not_found`, `bad_request`, `conflict`,
+/// `timeout`, ...) exit 1: exit 3 is reserved for a target that does not
+/// resolve, an ambiguous target, or `api call` of an unknown method. `legacy`
+/// restores the pre-0.8.5 `not_found` -> 3 behavior for one release.
+pub fn classify_error_code_with_legacy(code: &str, legacy: bool) -> i32 {
     match code {
-        "not_found" | "session_not_found" | "method_not_found" | "ambiguous" => EXIT_NOT_FOUND,
+        "not_found" | "session_not_found" => {
+            if legacy {
+                EXIT_NOT_FOUND
+            } else {
+                EXIT_RUNTIME
+            }
+        }
+        "method_not_found" | "ambiguous" => EXIT_NOT_FOUND,
         "unauthorized" | "host_unreachable" => EXIT_UNREACHABLE,
         "verify_failed" => EXIT_VERIFY,
         // bad_request, conflict, not_supported, revision_too_low, refused,
         // client_unavailable, too_large, timeout, internal, and unknown codes.
         _ => EXIT_RUNTIME,
     }
+}
+
+/// Map a machine-readable API `error.code` to its CLI exit code (Q16 / Rex 1.0.1 measured).
+///
+/// Server errors NEVER exit 2 (exit 2 is reserved strictly for CLI command-line usage errors).
+pub fn classify_error_code(code: &str) -> i32 {
+    classify_error_code_with_legacy(code, legacy_exit_codes_enabled())
 }
 
 /// Fallback HTTP status classification when the response body carries no `error.code`
@@ -402,9 +428,9 @@ mod tests {
             ("revision_too_low", 400, EXIT_RUNTIME),
             ("unauthorized", 401, EXIT_UNREACHABLE),
             ("refused", 403, EXIT_RUNTIME),
-            ("not_found", 404, EXIT_NOT_FOUND),
+            ("not_found", 404, EXIT_RUNTIME),
             ("method_not_found", 404, EXIT_NOT_FOUND),
-            ("session_not_found", 404, EXIT_NOT_FOUND),
+            ("session_not_found", 404, EXIT_RUNTIME),
             ("ambiguous", 409, EXIT_NOT_FOUND),
             ("conflict", 409, EXIT_RUNTIME),
             ("client_unavailable", 409, EXIT_RUNTIME),
@@ -425,6 +451,16 @@ mod tests {
             .into();
             assert_eq!(classify_error(&e), *want, "code={code} status={status}");
         }
+
+        // Legacy opt-in restores the pre-0.8.5 server not_found -> 3 mapping.
+        assert_eq!(classify_error_code_with_legacy("not_found", true), EXIT_NOT_FOUND);
+        assert_eq!(classify_error_code_with_legacy("session_not_found", true), EXIT_NOT_FOUND);
+        assert_eq!(classify_error_code_with_legacy("not_found", false), EXIT_RUNTIME);
+        assert_eq!(classify_error_code_with_legacy("session_not_found", false), EXIT_RUNTIME);
+        assert_eq!(classify_error_code_with_legacy("method_not_found", true), EXIT_NOT_FOUND);
+        assert_eq!(classify_error_code_with_legacy("ambiguous", true), EXIT_NOT_FOUND);
+        assert_eq!(classify_error_code_with_legacy("verify_failed", true), EXIT_VERIFY);
+        assert_eq!(classify_error_code_with_legacy("unauthorized", true), EXIT_UNREACHABLE);
 
         assert_eq!(classify_error(&CliExitError::usage("bad flag").into()), EXIT_USAGE);
         assert_eq!(classify_error(&CliExitError::not_found("gone").into()), EXIT_NOT_FOUND);

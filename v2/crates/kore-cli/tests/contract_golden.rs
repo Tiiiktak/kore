@@ -314,28 +314,22 @@ fn assert_golden_json(path: &Path, actual: &Value) {
     }
 }
 
-/// Visible top-level command names from the root help `Commands:` section.
-fn parse_top_level_commands(root_help: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_commands = false;
-    for line in root_help.lines() {
-        if line.trim_end() == "Commands:" {
-            in_commands = true;
-            continue;
-        }
-        if !in_commands {
-            continue;
-        }
-        if line.trim().is_empty() {
-            break;
-        }
-        if let Some(rest) = line.strip_prefix("  ") {
-            if let Some(name) = rest.split_whitespace().next() {
-                out.push(name.to_string());
-            }
-        }
-    }
-    out
+/// Visible top-level command names in registry order from `kore help --json`.
+fn parse_top_level_commands(help_json: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(help_json)
+        .unwrap_or_else(|e| panic!("kore help --json is not valid JSON: {e}\n{help_json}"));
+    v["groups"]
+        .as_array()
+        .expect("help --json groups array")
+        .iter()
+        .flat_map(|group| group["commands"].as_array().expect("commands array"))
+        .map(|cmd| {
+            cmd["name"]
+                .as_str()
+                .expect("command name")
+                .to_string()
+        })
+        .collect()
 }
 
 #[test]
@@ -354,7 +348,9 @@ fn contract_golden_help_snapshots() {
     );
 
     let root = normalize_paths(root_stdout, &env);
-    let names = parse_top_level_commands(&root);
+    let (help_rc, help_json, help_err) = run(&env, &["help", "--json"]);
+    assert_eq!(help_rc, 0, "kore help --json must exit 0; stderr={help_err}");
+    let names = parse_top_level_commands(&help_json);
     assert!(
         names.len() >= 40,
         "expected to parse >= 40 visible top-level commands, got {}: {names:?}",
@@ -508,9 +504,9 @@ fn contract_golden_local_command_outputs() {
     // `kore schema` is not a top-level command at the 0.8.4 baseline. If a
     // future CLI adds it, its help is already snapshotted via root help
     // discovery and its plain output is captured below.
-    let (help_rc, help_out, _) = run(&env, &["--help"]);
+    let (help_rc, help_json, _) = run(&env, &["help", "--json"]);
     assert_eq!(help_rc, 0);
-    let has_schema_command = parse_top_level_commands(&help_out)
+    let has_schema_command = parse_top_level_commands(&help_json)
         .iter()
         .any(|name| name == "schema");
 
@@ -566,6 +562,88 @@ fn contract_golden_local_command_outputs() {
     assert_golden_json(&golden_dir().join("cli_outputs.json"), &golden);
 }
 
+#[test]
+fn kore_output_json_env_enables_json_success_output() {
+    let env = TestEnv::new("output-json-env");
+
+    // `KORE_OUTPUT=json kore version` must emit the same JSON as `--json`.
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["version"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let env_ver: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("KORE_OUTPUT=json version is not JSON: {e}\n{stdout}"));
+    let flag_stdout = env.cmd().args(["version", "--json"]).output().unwrap();
+    assert_eq!(flag_stdout.status.code(), Some(0));
+    let flag_ver: Value = serde_json::from_str(&String::from_utf8_lossy(&flag_stdout.stdout)).unwrap();
+    assert_eq!(env_ver, flag_ver, "KORE_OUTPUT=json must match --json");
+
+    // `KORE_OUTPUT=json kore hosts list` works offline without a daemon.
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["hosts", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let hosts: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+        .expect("KORE_OUTPUT=json hosts list is JSON");
+    assert!(hosts["hosts"].is_array(), "hosts list JSON: {hosts}");
+
+    // `KORE_OUTPUT=json kore help` emits the registry-backed help index.
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["help"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let help: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+        .expect("KORE_OUTPUT=json help is JSON");
+    assert!(help["groups"].is_array(), "help JSON: {help}");
+    assert_eq!(help["schema_version"], 1);
+
+    // `KORE_OUTPUT=json kore config path` and `config check` honor the env too.
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["config", "path"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let cfg_path: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+        .expect("KORE_OUTPUT=json config path is JSON");
+    assert!(
+        cfg_path["path"].as_str().is_some_and(|p| p.ends_with("kore.toml")),
+        "config path JSON: {cfg_path}"
+    );
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let _: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+        .expect("KORE_OUTPUT=json config check is JSON");
+
+    // Error envelopes honor KORE_OUTPUT=json too.
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["--autostart=false", "ls"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let env_err = assert_json_error_envelope(&stderr, "unreachable", 4, true);
+    assert_eq!(env_err["command"], "kore ls");
+}
+
 fn assert_json_error_envelope(
     stderr: &str,
     expected_code: &str,
@@ -583,10 +661,21 @@ fn assert_json_error_envelope(
     let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
-        BTreeSet::from(["ok", "error"]),
+        BTreeSet::from(["ok", "error", "command", "schema_version"]),
         "error envelope top-level keys: {v}"
     );
     assert_eq!(v["ok"], false, "error envelope ok must be false: {v}");
+    assert!(
+        v["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("kore") && !c.is_empty()),
+        "error envelope command must be the invoked command path: {v}"
+    );
+    assert_eq!(
+        v["schema_version"],
+        serde_json::json!(1),
+        "error envelope schema_version: {v}"
+    );
     let err = v["error"].as_object().expect("error must be an object");
     let err_keys: BTreeSet<&str> = err.keys().map(String::as_str).collect();
     assert_eq!(
@@ -622,6 +711,9 @@ fn contract_exit_codes_and_error_shapes() {
         (&["version"], 0),
         (&["version", "--json"], 0),
         (&["help"], 0),
+        (&["help", "ls"], 0),
+        (&["help", "--json"], 0),
+        (&["help", "nosuchtopic"], 2),
         (&["hosts", "list", "--json"], 0),
         (&["--version"], 2),
         (&["nosuchcmd"], 2),
@@ -666,15 +758,25 @@ fn contract_exit_codes_and_error_shapes() {
             "api_revision",
             "built_at",
             "commit",
+            "contract_schema_version",
+            "contract_version",
+            "control_api_revision",
             "dirty",
             "kore_version",
+            "min_control_api_revision",
             "platform",
             "protocol",
+            "rex_api_revision",
             "vt_engine"
         ]),
         "version --json keys: {ver}"
     );
     assert_eq!(ver["api_revision"], 31);
+    assert_eq!(ver["rex_api_revision"], 31);
+    assert_eq!(ver["control_api_revision"], 1);
+    assert_eq!(ver["min_control_api_revision"], 1);
+    assert_eq!(ver["contract_schema_version"], 1);
+    assert_eq!(ver["contract_version"], ver["kore_version"]);
     assert_eq!(ver["protocol"], 2);
     assert!(ver["kore_version"].is_string());
     assert!(ver["platform"].is_string());

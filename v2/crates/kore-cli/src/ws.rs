@@ -597,6 +597,7 @@ pub async fn wait_block_on_conn(
     let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         let timeout_fut = async {
             if let Some(dl) = deadline {
@@ -607,7 +608,7 @@ pub async fn wait_block_on_conn(
         };
 
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 return Err(crate::exit::CliExitError::interrupted(
                     format!("interrupted while waiting for '{}'", block_id)
                 ).into());
@@ -675,6 +676,7 @@ pub async fn wait_block_rest_poll(
     let mut poll_tick = tokio::time::interval(Duration::from_millis(200));
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         let timeout_fut = async {
             if let Some(dl) = deadline {
@@ -684,7 +686,7 @@ pub async fn wait_block_rest_poll(
             }
         };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = sigint.recv() => {
                 return Err(crate::exit::CliExitError::interrupted(
                     format!("interrupted while waiting for '{}'", block_id)
                 ).into());

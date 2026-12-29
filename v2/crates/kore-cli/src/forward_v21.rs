@@ -836,8 +836,17 @@ async fn cmd_forward_new(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sigint =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     loop {
+        let int_fut = async {
+            if let Some(ref mut s) = sigint {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let term_fut = async {
             if let Some(ref mut s) = sigterm {
                 s.recv().await;
@@ -846,7 +855,7 @@ async fn cmd_forward_new(
             }
         };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = int_fut => break,
             _ = term_fut => break,
             _ = poll.tick(), if !created_blocks.is_empty() => {
                 match v21
