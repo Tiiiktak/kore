@@ -1,8 +1,8 @@
 # CLAUDE.md
 
-**Kore 2.1.0** is a native Rust multi-node workspace multiplexer (`v2/crates/`), single-file Web Onyx workbench (`v2/web/`), and native Apple macOS/iPad/iOS client (`v2/apple/`) sharing one authoritative v2.1 control & data protocol ([v2/PROTOCOL_V2.md](v2/PROTOCOL_V2.md)). Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/CLI.md](docs/CLI.md) for the full design; this file is the canonical fast path for engineers and agents working in this repository.
+**Kore 0.8.4** is a native Rust multi-node workspace multiplexer (`v2/crates/`), single-file Web workbench (`src/kore/workbench/web/`, embedded from the committed `src/kore/workbench/index.html`; `v2/web/` is frozen), and native Apple macOS/iPad/iOS client (`v2/apple/`) sharing one authoritative v2.1 control & data protocol ([v2/PROTOCOL_V2.md](v2/PROTOCOL_V2.md)). Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/CLI.md](docs/CLI.md) for the full design; this file is the canonical fast path for engineers and agents working in this repository.
 
-## Canonical Global Architecture Contract (Kore 2.1.0 — Mandatory)
+## Canonical Global Architecture Contract (Kore 0.8.4 — Mandatory)
 
 1. **Unified 4-Level Hierarchy (`Host Node → Session → Tab → Polymorphic Panel`)**:
    - Every surface (Rust daemon, CLI, macOS/iPad/iOS native apps, Web Onyx) MUST model the workspace identically:
@@ -29,11 +29,13 @@
    - Converge behavior into shared protocol types (`v2/crates/kore-proto/src/object_model.rs`), daemon state-machine ops (`v2/crates/kore-daemon/src/object_ops.rs`), and polymorphic panel renderers rather than ad-hoc branching.
    - Verification commands:
      - Rust workspace (zero warnings): `cd v2 && RUSTFLAGS="-D warnings" cargo test --workspace`
-     - Web Onyx: `cd v2/web && npm run typecheck && npm test && npm run build`
+     - Canonical Web workbench: `cd src/kore/workbench/web && npm run lint && npm test && npm run build`, then `cmp dist/index.html ../index.html`
+     - Reproducible static-musl release: `bash v2/scripts/build-release.sh`
+     - Frozen Web Onyx (until unique features are ported): `cd v2/web && npm run typecheck && npm test && npm run build`
      - Apple SwiftPM + Xcode: `cd v2/apple && swift test` (+ macOS Release & iOS Simulator `xcodebuild`)
      - Secret hygiene: `python3 scripts/leakscan --staged` (never bypass `scripts/leakscan` hooks).
 
-## Common Commands (Kore 2.1.0)
+## Common Commands (Kore 0.8.4)
 
 ```bash
 # Rust Workspace (kore-proto, kore-vt, kore-pty, kore-daemon, kore-relay, kore-cli)
@@ -55,14 +57,15 @@ cd v2/web && npm run typecheck && npm test && npm run build
 cd v2/apple && swift test
 ```
 
-## Module Map (v2.1.0)
+## Module Map (v0.8.4)
 
 - `v2/crates/kore-proto/` — Single source of truth for v2.1 object model (`object_model.rs`), polymorphic panel flavors & `panel_config`, `session.set_block_config`, ordered events, binary `!BBHQ` wire codec, TLS pinning, and `kore://pair`.
 - `v2/crates/kore-vt/` & `v2/crates/kore-pty/` — `libghostty-vt` engine, C99 immortal PTY shim (`0600` UDS + ring buffer), `VtStore` checkpoints, OSC 7501/7577/133/9;4, and universal 3-layer Agent Skill/Hook injection (`agent_inject.rs`).
 - `v2/crates/kore-daemon/` — Authoritative `ObjectModelStore` (`model_store.rs`, `object_ops.rs`), unified `/ws` + `/api/v2/call/*` RPC dispatcher (`api/rpc.rs`, `api/schema.rs`), 4-Tier `WsOutbox`, multi-host federation, and `/ws/data` tunnel/file streams.
 - `v2/crates/kore-cli/` — Rex-parity & polymorphic panel CLI (`kore open|split|view|window|tab|block|panel|session|api|skill|acp|daemon|relay`).
 - `v2/apple/` — Native macOS/iPad/iOS SwiftUI + Metal (`libghostty-vt`) workspace implementing `Host Node → Session → Tab → Panel` with bilingual `zh-Hans`/`en` localization and zero-Keychain `0600` auth.
-- `v2/web/` — Antigravity Onyx Web workbench embedded into `kore-daemon`, implementing the same 4-level polymorphic panel hierarchy and bilingual i18n.
+- `src/kore/workbench/web/` — **canonical** Web workbench served by `kore-daemon` (embedded from committed `src/kore/workbench/index.html`; mobile Infoflow HTTP long-poll + Chrome 97 CSS downlevel).
+- `v2/web/` — frozen Web Onyx workbench (bilingual i18n, PWA, profiles/pairing, ACP launcher, BrowserView telemetry source for porting); not embedded by default.
 
 ## Critical Gotchas
 

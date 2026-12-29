@@ -1,0 +1,7 @@
+[toolchain]
+# The repository is verified with rustc 1.100.1 (stable channel, 2026-11-25).
+# Local dev machines and CI install/track the channel named `stable`; pin the
+# exact "1.100.1" channel here only once that toolchain name is installed
+# everywhere (rustup would otherwise attempt a network download on every
+# invocation). Keep the toolchain channel value as a literal string.
+channel = "stable"

@@ -6,6 +6,44 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.4] — 2026-12-29
+
+### Added
+- **Baseline + golden harness (no CLI/daemon/wire behavior change).** New golden tests snapshot
+  CLI help, success/error JSON shapes and exit codes (`v2/crates/kore-cli/tests/contract_golden.rs`)
+  and daemon protocol constants / `object_model.json` v1 wire shapes
+  (`v2/crates/kore-daemon/tests/wire_golden.rs`), with `KORE_UPDATE_GOLDEN=1` to regenerate.
+- **Bounded baseline bench.** `v2/scripts/bench-baseline.sh` runs an isolated daemon and records
+  CLI/RPC latency, daemon RSS, mutation latency, and a 15-terminal soak into
+  `v2/docs/baselines/baseline-0.8.3-p0.json` (metrics requiring new instrumentation are recorded
+  as `null` with a reason).
+- **Reproducible static-musl release build.** `v2/scripts/build-release.sh` builds
+  `libghostty-vt` for musl when needed, builds the CLI with `x86_64-unknown-linux-musl` via a zig
+  CC/AR/linker wrapper, pins the embedded workbench HTML to the committed
+  `src/kore/workbench/index.html`, sets deterministic build metadata
+  (`KORE_BUILD_COMMIT`/`TIME`/`DIRTY`, `SOURCE_DATE_EPOCH` support in `kore-proto/build.rs`),
+  asserts a static ELF, and writes a JSON manifest (version, commit, dirty, built_at, target,
+  sha256, size, embedded-UI hash, tool versions). `v2/rust-toolchain.toml` pins the toolchain.
+- **Install rollback + probes.** `v2/scripts/install-v2.sh` gains `--dry-run`, `--rollback`, a
+  `kore.prev` backup on swap, and an optional post-restart health/version probe that restores
+  `kore.prev` on failure. `v2/scripts/rollback-drill.sh` exercises the swap/rollback flow in an
+  isolated temp directory.
+- **CI gates.** `.github/workflows/v2-ci.yml` adds a canonical web workbench job (lint, test,
+  build, and `dist/index.html` byte-equality against `src/kore/workbench/index.html`) and a
+  static-musl release job, alongside the existing Rust workspace and frozen `v2/web` jobs.
+- **ADR 0001** (`docs/adr/0001-kore-084-baseline.md`): canonical UI = `src/kore/workbench/web`,
+  `v2/web` frozen pending feature port; version line stays on 0.8.x; control vs Rex revision
+  names split; wire/shim/snapshot formats frozen; hub-first rollout with per-node rollback.
+
+### Changed
+- **Deterministic workbench embed.** `kore-daemon/build.rs` now embeds the committed
+  `src/kore/workbench/index.html` by default (or an explicit `KORE_V2_WEB_HTML` path) and fails
+  the build if it is missing or empty instead of silently serving placeholder HTML.
+- **Single version source bumped to 0.8.4** across `v2/Cargo.toml`/`Cargo.lock`, both web
+  `package.json` files, Apple `MARKETING_VERSION`, `README.md` and `CLAUDE.md`.
+- Removed host-specific `/var/lib/dshok-hot` library/zig hardcodes from `kore-vt/build.rs`,
+  `kore-proto/build.rs` (env-driven discovery only) and `v2/scripts/build-libghostty-vt.sh`.
+
 ## [0.8.3] — 2026-12-26
 
 ### Added

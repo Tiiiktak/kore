@@ -7,10 +7,12 @@ VER="${LIBGHOSTTY_VT_VERSION:-1.1.0}"
 ROOT="${LIBGHOSTTY_VT_ROOT:-${TMPDIR:-/tmp}/libghostty-vt-build}"
 if [ -n "${ZIG_BIN:-}" ]; then
   ZIG="$ZIG_BIN"
-elif [ -x /var/lib/dshok-hot/zig/zig017/zig ]; then
-  ZIG="/var/lib/dshok-hot/zig/zig017/zig"
 else
-  ZIG="$(command -v zig)"
+  ZIG="$(command -v zig || true)"
+fi
+if [ -z "$ZIG" ] || [ ! -x "$ZIG" ]; then
+  echo "error: zig not found; set ZIG_BIN=/path/to/zig or add zig to PATH" >&2
+  exit 1
 fi
 TARGET="${1:-x86_64-linux-musl}"
 PREFIX="${2:-$ROOT/install-${TARGET##*-}}"

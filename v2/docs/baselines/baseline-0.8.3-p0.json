@@ -1,0 +1,269 @@
+{
+  "cli_local_latency": {
+    "command": "kore version --json",
+    "failures": 0,
+    "max_ms": 7.516,
+    "mean_ms": 6.206,
+    "median_ms": 6.293,
+    "min_ms": 4.395,
+    "p95_method": "linear interpolation between sorted samples",
+    "p95_ms": 7.436,
+    "runs": 20,
+    "samples_ms": [
+      6.239,
+      4.616,
+      6.537,
+      6.757,
+      5.589,
+      7.01,
+      7.091,
+      7.432,
+      4.395,
+      6.072,
+      5.908,
+      7.516,
+      6.115,
+      6.346,
+      6.417,
+      5.373,
+      7.3,
+      5.892,
+      6.674,
+      4.838
+    ]
+  },
+  "daemon_rss_kb": {
+    "after_15_terminals_closed_kb": 18512,
+    "after_15_terminals_kb": 21052,
+    "after_modelstore_blocks_kb": 20172,
+    "after_modelstore_close_kb": 20680,
+    "notes": "VmRSS sampled from /proc/<daemon pid>/status after 0.2-0.3s settle. startup/modelstore/after_15_terminals values are from the initial daemon process; after_15_terminals_closed_kb is sampled on the restarted daemon after closing all soak blocks. A fresh isolated daemon includes its bootstrap default session/block.",
+    "startup_kb": 14092
+  },
+  "eventbus_publish": {
+    "count": null,
+    "median_ms": null,
+    "notes": "no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
+    "p95_ms": null
+  },
+  "meta": {
+    "binary": {
+      "path": "v2/target/release/kore",
+      "sha256": "602526c77779b83dbe966726d4c24e7763ca49400da9ca59e03527776bbf024d",
+      "version_json": {
+        "api_revision": 31,
+        "built_at": "2026-12-26T03:54:18Z",
+        "commit": "0240f7482ba997812297a7f3296759e83c249490",
+        "dirty": false,
+        "kore_version": "0.8.3",
+        "platform": "linux_amd64",
+        "protocol": 2,
+        "vt_engine": "1.1.0"
+      }
+    },
+    "commit": "0240f7482ba997812297a7f3296759e83c249490",
+    "cpu_count": 4,
+    "host_timestamp_utc": "2026-12-29T12:32:09Z",
+    "hostname": "<redacted>",
+    "isolation": {
+      "cleared_env": [
+        "KORE_SERVER",
+        "KORE_TOKEN",
+        "KORE_BLOCK",
+        "KORE_HOST",
+        "KORE_CLIENT",
+        "KORE_TLS_FP"
+      ],
+      "daemon_args": [
+        "daemon",
+        "--runtime-dir",
+        "<isolated mktemp dir>/runtime",
+        "--allow-root"
+      ],
+      "home": "<isolated mktemp dir>/home (removed on exit)",
+      "kore_allow_root": true,
+      "runtime_dir": "<isolated mktemp dir>/runtime (removed on exit)",
+      "transport": "unix"
+    },
+    "kore_version": "0.8.3",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "uname": "Linux 5.15.0-72-generic x86_64"
+  },
+  "modelstore_write": {
+    "mutation_latency_proxy": {
+      "block_close": {
+        "count": 20,
+        "max_ms": 16.229,
+        "median_ms": 9.267,
+        "min_ms": 8.329,
+        "p95_ms": 12.707,
+        "samples_ms": [
+          12.522,
+          11.167,
+          16.229,
+          9.31,
+          8.888,
+          9.122,
+          9.483,
+          10.259,
+          8.742,
+          9.703,
+          8.329,
+          8.484,
+          8.384,
+          8.692,
+          9.007,
+          8.765,
+          9.224,
+          9.457,
+          12.04,
+          9.636
+        ],
+        "total_ms": 197.443
+      },
+      "block_create": {
+        "count": 20,
+        "max_ms": 101.597,
+        "median_ms": 41.34,
+        "min_ms": 18.191,
+        "p95_ms": 100.198,
+        "samples_ms": [
+          73.868,
+          44.725,
+          23.696,
+          18.412,
+          39.854,
+          36.872,
+          31.748,
+          38.55,
+          38.574,
+          85.244,
+          43.546,
+          25.669,
+          28.417,
+          18.191,
+          44.716,
+          48.97,
+          42.827,
+          45.213,
+          100.124,
+          101.597
+        ],
+        "total_ms": 930.813
+      },
+      "notes": "CLI round-trip mutation latency proxy: includes local process spawn, UDS RPC, and terminal/PTY shim creation for terminal blocks. It is NOT a direct flush/fsync latency measurement.",
+      "session_create": {
+        "count": 1,
+        "max_ms": 17.122,
+        "median_ms": 17.122,
+        "min_ms": 17.122,
+        "p95_ms": 17.122,
+        "samples_ms": [
+          17.122
+        ],
+        "total_ms": 17.122
+      },
+      "window_create": {
+        "count": 5,
+        "max_ms": 56.746,
+        "median_ms": 15.129,
+        "min_ms": 14.407,
+        "p95_ms": 50.307,
+        "samples_ms": [
+          14.75,
+          14.407,
+          15.129,
+          24.552,
+          56.746
+        ],
+        "total_ms": 125.584
+      }
+    },
+    "notes": "Mutation latency is a proxy only; actual flush/fsync instrumentation lands in 0.8.7.",
+    "object_model_json": {
+      "exists_after_close": true,
+      "exists_after_mutations": true,
+      "notes": "Observed file metadata only. object_model.json uses atomic temp-write + fsync + rename on synchronous/unrevisioned changes and background flushes at revision thresholds; per-flush/fsync duration and count are not instrumented in 0.8.3 (tracked for 0.8.7).",
+      "path": "<isolated runtime_dir>/object_model.json",
+      "size_bytes_after_close": 528,
+      "size_bytes_after_mutations": 19173
+    }
+  },
+  "outbox_drops": {
+    "drops": null,
+    "notes": "no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7"
+  },
+  "rpc_latency": {
+    "command": "kore ls --json (isolated UDS daemon)",
+    "failures": 0,
+    "max_ms": 9.665,
+    "mean_ms": 5.571,
+    "median_ms": 4.879,
+    "min_ms": 3.706,
+    "p95_method": "linear interpolation between sorted samples",
+    "p95_ms": 9.318,
+    "runs": 20,
+    "samples_ms": [
+      6.947,
+      9.3,
+      9.665,
+      6.414,
+      8.843,
+      6.879,
+      5.829,
+      4.628,
+      5.464,
+      5.34,
+      4.76,
+      4.365,
+      4.152,
+      4.042,
+      3.863,
+      4.998,
+      3.706,
+      4.161,
+      4.134,
+      3.931
+    ],
+    "transport": "unix"
+  },
+  "schema": "kore-bench-baseline/1",
+  "soak_15_shims": {
+    "blocks_created": 15,
+    "blocks_existing_after_restart": 15,
+    "blocks_existing_before_restart": 15,
+    "bytes_after_total": 1965,
+    "bytes_before_total": 1965,
+    "bytes_intact": true,
+    "markers_resent": false,
+    "markers_verified_after_restart": 15,
+    "markers_verified_before_restart": 15,
+    "markers_written": 15,
+    "notes": "restart_ms is measured from SIGTERM until the restarted daemon accepts server.status and lists all soak block ids in block ls. This is the standalone process-level hot restart path used by install-v2.sh; `kore server reload` only reloads configuration and does not restart the daemon process. bytes_intact requires byte-identical trimmed text captures (and marker presence) for all soak blocks before/after restart.",
+    "restart_detail": {
+      "sigkill_used": false,
+      "sigterm_to_exit_ms": 2.605,
+      "socket_ready_ms": 70.152
+    },
+    "restart_mode": "graceful SIGTERM to the isolated daemon pid, then a fresh daemon process on the same runtime dir; immortal kore-pty-shim PTYs reattach",
+    "restart_ms": 104.109,
+    "shims_alive_after_restart": 15,
+    "shims_alive_after_sigterm": 15,
+    "shims_alive_before_sigterm": 15
+  },
+  "summary": {
+    "failures": [],
+    "pass": true,
+    "phases_completed": [
+      "cli_local_latency",
+      "rpc_latency",
+      "modelstore_write",
+      "soak_15_shims"
+    ],
+    "unresolved_instrumented_items": [
+      "eventbus_publish: no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
+      "outbox_drops: no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
+      "modelstore flush/fsync latency and flush counts: mutation latency proxy only in 0.8.3; direct instrumentation tracked for 0.8.7"
+    ]
+  }
+}

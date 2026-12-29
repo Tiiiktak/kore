@@ -4,26 +4,54 @@ use std::path::PathBuf;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let env_ui = env::var("KORE_V2_WEB_HTML").ok().map(PathBuf::from);
-    let full_ui = manifest_dir.join("../../web/dist/index.html");
-    let v1_ui = manifest_dir.join("../../../src/kore/workbench/web/dist/index.html");
+    // Canonical workbench UI is `src/kore/workbench/web`; its build output is committed
+    // at `src/kore/workbench/index.html` (see docs/adr/0001-kore-084-baseline.md).
+    // Embed the committed bundle by default for deterministic builds; allow an explicit
+    // `KORE_V2_WEB_HTML` override (e.g. a fresh local build) and fail loudly otherwise.
+    let override_ui = env::var("KORE_V2_WEB_HTML")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let committed_ui = manifest_dir.join("../../../src/kore/workbench/index.html");
 
     println!("cargo:rerun-if-env-changed=KORE_V2_WEB_HTML");
-    println!("cargo:rerun-if-changed={}", v1_ui.display());
-    println!("cargo:rerun-if-changed={}", full_ui.display());
+    println!("cargo:rerun-if-changed={}", committed_ui.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target = out_dir.join("embedded_workbench.html");
 
-    // Default to the full 1:1 v0.8.2 workbench UI (`src/kore/workbench/web/dist/index.html`)
-    // when built, with `KORE_V2_WEB_HTML` override and `v2/web/dist/index.html` fallback.
-    let chosen = env_ui
-        .filter(|p| p.is_file())
-        .or_else(|| v1_ui.is_file().then_some(v1_ui))
-        .or_else(|| full_ui.is_file().then_some(full_ui));
-    let html = match chosen {
-        Some(p) => fs::read_to_string(&p).expect("read embedded workbench HTML"),
-        None => "<!doctype html><html><head><meta charset=\"utf-8\"><title>Kore v2.1</title></head><body><h1>Kore v2.1 Daemon</h1><p>Build <code>v2/web</code> for the full web workbench UI.</p></body></html>".to_string(),
+    let chosen = match override_ui {
+        Some(p) => {
+            if !p.is_file() {
+                panic!(
+                    "KORE_V2_WEB_HTML={} does not exist (set it to a built workbench index.html)",
+                    p.display()
+                );
+            }
+            p
+        }
+        None => {
+            if !committed_ui.is_file() {
+                panic!(
+                    "missing committed workbench bundle at {}; build src/kore/workbench/web \
+                     (npm run build) and copy dist/index.html to src/kore/workbench/index.html, \
+                     or set KORE_V2_WEB_HTML",
+                    committed_ui.display()
+                );
+            }
+            committed_ui
+        }
     };
-    fs::write(&target, html).expect("write embedded_workbench.html");
+
+    let bytes = fs::read(&chosen).unwrap_or_else(|e| {
+        panic!("read embedded workbench HTML {}: {e}", chosen.display())
+    });
+    if bytes.is_empty() {
+        panic!(
+            "embedded workbench HTML {} is empty",
+            chosen.display()
+        );
+    }
+    fs::write(&target, bytes).expect("write embedded_workbench.html");
 }

@@ -1,0 +1,1068 @@
+{
+  "block_method_entry_keys": {
+    "com.superlogical.fs": {
+      "download_begin": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "upload_begin": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ]
+    },
+    "com.superlogical.tunnel": {
+      "info": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ]
+    },
+    "kore.browser": {},
+    "kore.file": {},
+    "kore.terminal": {
+      "blob_read": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "capture": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "clear": [
+        "actions",
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "clipboard_read": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "command_history": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "download_begin": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "format": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "input_mode": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "list_dir": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "modes": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "ports": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "process": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "program_resume_records": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "program_status": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "pwd": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "rename": [
+        "actions",
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "reset": [
+        "actions",
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "resize": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "send_key": [
+        "actions",
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "set_ephemeral": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "set_theme": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "size": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "title": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "upload_begin": [
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "wake": [
+        "actions",
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ],
+      "write": [
+        "actions",
+        "args_schema",
+        "description",
+        "input_schema",
+        "invoke",
+        "name",
+        "output_schema"
+      ]
+    }
+  },
+  "block_type_entry_keys": {
+    "com.superlogical.fs": [
+      "creator",
+      "description",
+      "events",
+      "flavors",
+      "methods",
+      "title"
+    ],
+    "com.superlogical.tunnel": [
+      "creator",
+      "description",
+      "events",
+      "flavors",
+      "methods",
+      "title"
+    ],
+    "kore.browser": [
+      "creator",
+      "description",
+      "events",
+      "flavors",
+      "methods",
+      "title"
+    ],
+    "kore.file": [
+      "creator",
+      "description",
+      "events",
+      "flavors",
+      "methods",
+      "title"
+    ],
+    "kore.terminal": [
+      "creator",
+      "description",
+      "events",
+      "flavors",
+      "methods",
+      "title"
+    ]
+  },
+  "block_type_names": [
+    "com.superlogical.fs",
+    "com.superlogical.tunnel",
+    "kore.browser",
+    "kore.file",
+    "kore.terminal"
+  ],
+  "format": 1,
+  "method_entry_keys": {
+    "block.close": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "block.event": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "block.method": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "block_creator.list": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.action": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.inspect": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.key": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.keymap": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.list": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.perform": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.reply": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.set_label": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.set_script": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "client.undo_close": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "data.connect": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "focus_history.reverse": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "help.all": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "hosts.list": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "hosts.put": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "hosts.remove": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.config_reload": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.pairing.close": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.pairing.confirm": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.pairing.open": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.pairing.reject": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.pairing.remove": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.status": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.stop": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.version": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "server.whoami": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.attach": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.attach_all": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.bootstrap": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.close_layer": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.close_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.create": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.describe_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.destroy": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.detach": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.detach_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.disown_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.float_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_direction": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_next_pane": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_next_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_previous_pane": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_previous_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.focus_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.help": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.list": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.list_blocks": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.list_clients": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.lower_layer": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.move": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.move_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.move_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.new_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.new_layer": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.new_split": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.new_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.own_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.raise_layer": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.resize_layer": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.resize_pane": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.set_block_config": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.set_block_label": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.set_label": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.set_layer_state": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.set_window_label": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.swap_blocks": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.transfer_window": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.view": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "session.zoom_block": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "target.complete": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
+    "target.resolve": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ]
+  },
+  "method_names": [
+    "block.close",
+    "block.event",
+    "block.method",
+    "block_creator.list",
+    "client.action",
+    "client.inspect",
+    "client.key",
+    "client.keymap",
+    "client.list",
+    "client.perform",
+    "client.reply",
+    "client.set_label",
+    "client.set_script",
+    "client.undo_close",
+    "data.connect",
+    "focus_history.reverse",
+    "help.all",
+    "hosts.list",
+    "hosts.put",
+    "hosts.remove",
+    "server.config_reload",
+    "server.pairing.close",
+    "server.pairing.confirm",
+    "server.pairing.open",
+    "server.pairing.reject",
+    "server.pairing.remove",
+    "server.status",
+    "server.stop",
+    "server.version",
+    "server.whoami",
+    "session.attach",
+    "session.attach_all",
+    "session.bootstrap",
+    "session.close_layer",
+    "session.close_window",
+    "session.create",
+    "session.describe_block",
+    "session.destroy",
+    "session.detach",
+    "session.detach_block",
+    "session.disown_block",
+    "session.float_block",
+    "session.focus_block",
+    "session.focus_direction",
+    "session.focus_next_pane",
+    "session.focus_next_window",
+    "session.focus_previous_pane",
+    "session.focus_previous_window",
+    "session.focus_window",
+    "session.help",
+    "session.list",
+    "session.list_blocks",
+    "session.list_clients",
+    "session.lower_layer",
+    "session.move",
+    "session.move_block",
+    "session.move_window",
+    "session.new_block",
+    "session.new_layer",
+    "session.new_split",
+    "session.new_window",
+    "session.own_block",
+    "session.raise_layer",
+    "session.resize_layer",
+    "session.resize_pane",
+    "session.set_block_config",
+    "session.set_block_label",
+    "session.set_label",
+    "session.set_layer_state",
+    "session.set_window_label",
+    "session.swap_blocks",
+    "session.transfer_window",
+    "session.view",
+    "session.zoom_block",
+    "target.complete",
+    "target.resolve"
+  ],
+  "root_keys": [
+    "block_types",
+    "methods"
+  ]
+}

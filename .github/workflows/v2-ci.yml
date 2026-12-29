@@ -5,12 +5,18 @@ on:
     branches: ["**"]
     paths:
       - "v2/**"
+      - "src/kore/workbench/web/**"
+      - "src/kore/workbench/index.html"
       - "scripts/leakscan"
+      - "scripts/ship"
       - ".github/workflows/v2-ci.yml"
   pull_request:
     paths:
       - "v2/**"
+      - "src/kore/workbench/web/**"
+      - "src/kore/workbench/index.html"
       - "scripts/leakscan"
+      - "scripts/ship"
       - ".github/workflows/v2-ci.yml"
 
 concurrency:
@@ -67,7 +73,7 @@ jobs:
         run: python3 scripts/leakscan --tree HEAD --no-local
 
   web:
-    name: Web workbench (TypeScript & Vite build)
+    name: Web workbench v2 (frozen/legacy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,3 +89,118 @@ jobs:
           npm install --no-audit --no-fund
           npx tsc --noEmit
           npm run build
+
+  canonical-web:
+    name: Canonical web workbench (lint, test, build, bundle parity)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/kore/workbench/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/kore/workbench/web/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          if [[ -f package-lock.json ]]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Assert committed index.html matches fresh build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f dist/index.html ]]; then
+            echo "error: src/kore/workbench/web/dist/index.html was not produced" >&2
+            exit 1
+          fi
+          if ! cmp --silent dist/index.html ../index.html; then
+            echo "error: fresh dist/index.html differs from committed src/kore/workbench/index.html" >&2
+            echo "rebuild and copy: command cp -f dist/index.html ../index.html" >&2
+            cmp -l ../index.html dist/index.html | head -n 5 || true
+            exit 1
+          fi
+          echo "bundle parity ok: $(sha256sum ../index.html | awk '{print $1}')"
+
+  rust-musl-static:
+    name: Static musl release (reproducible build)
+    runs-on: ubuntu-latest
+    env:
+      LIBGHOSTTY_VT_VERSION: "1.1.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Rust stable with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2
+          key: musl-release
+
+      - name: Build libghostty-vt 1.1.0 for x86_64-linux-musl
+        run: bash v2/scripts/build-libghostty-vt.sh x86_64-linux-musl "$RUNNER_TEMP/ghostty-musl"
+
+      - name: Build reproducible static kore release
+        run: |
+          set -euo pipefail
+          export ZIG_BIN="$(command -v zig)"
+          export LIBGHOSTTY_VT_LIB_DIR="$RUNNER_TEMP/ghostty-musl/lib"
+          v2/scripts/build-release.sh --out "$RUNNER_TEMP/release"
+
+      - name: Verify static binary, version output, and manifest
+        working-directory: ${{ runner.temp }}/release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x ./kore
+          test -f ./manifest.json
+          desc="$(file -b ./kore)"
+          echo "$desc"
+          [[ "$desc" == *"statically linked"* ]] || { echo "error: not static: $desc" >&2; exit 1; }
+          if command -v readelf >/dev/null 2>&1; then
+            if readelf -l ./kore 2>/dev/null | grep -q INTERP; then
+              echo "error: ELF contains PT_INTERP" >&2
+              exit 1
+            fi
+            if readelf -d ./kore 2>/dev/null | grep -q '(NEEDED)'; then
+              echo "error: ELF has dynamic NEEDED entries" >&2
+              exit 1
+            fi
+          fi
+          ./kore version --json > version.json
+          ./kore version
+          python3 -c 'import hashlib,json,pathlib; m=json.loads(pathlib.Path("manifest.json").read_text()); d=pathlib.Path("kore").read_bytes(); assert m["target"]=="x86_64-unknown-linux-musl", m; assert m["sha256"]==hashlib.sha256(d).hexdigest(), m; assert m["size"]==len(d), m; print("manifest ok:", m["version"], m["sha256"])'
+
+  leakscan:
+    name: Leak gate (whole tree)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan tracked tree for leaks
+        run: python3 scripts/leakscan --tree HEAD --no-local

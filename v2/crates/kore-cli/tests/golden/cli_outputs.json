@@ -1,0 +1,570 @@
+{
+  "cases": {
+    "bare_kore": {
+      "argv": [],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "Kore v2 — Native Rust multi-host terminal multiplexer",
+        "",
+        "Usage: kore [flags] <COMMAND>",
+        "",
+        "Commands:",
+        "  daemon        [Kore-only] Run the native Rust kore-daemon (default: local 0600 UDS only; pass --bind for TCP)",
+        "  relay         [Kore-only] Run the stateless zero-knowledge kore-relay edge server",
+        "  session       Manage sessions (`new`, `ls`, `inspect`, `rename`, `move`, `focus`, `kill`)",
+        "  window        Manage windows/tabs (`new`, `ls`, `inspect`, `focus`, `move`, `rename`, `close`) [alias: tab]",
+        "  block         Manage polymorphic panels/blocks (`new`, `ls`, `inspect`, `set-config`, `rename`, `close`, `float`, `unfloat`, ...) [alias: panel]",
+        "  client        Manage connected clients (`ls`, `inspect`, `actions`)",
+        "  actions       List available server/block actions (or client actions with -C/--client)",
+        "  do            Dispatch a block/client/server action or script (`ACTION | SCRIPT | -e CODE`)",
+        "  new           Create a new session with an initial terminal window (alias of `session new`)",
+        "  ls            List sessions on the server (alias of `session ls`) [alias: list]",
+        "  view          [Kore-only] Show the Host Node -> Session -> Tab -> Panel hierarchy with flavors & panel_config",
+        "  run           Run a command in a new window or split (`--wait` exits with child status)",
+        "  attach        [Kore-only] Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)",
+        "  send          Send text input to a terminal block (exact text, reads stdin if omitted)",
+        "  send-key      Send named Rex keys (e.g. `ctrl+c`, `shift+left`, `enter`, `ctrl+[KeyQ]`)",
+        "  capture       Capture screen and scrollback output from a terminal block",
+        "  wake          [Kore-only] Wake a dormant block restored from VtStore checkpoint",
+        "  kill          Close one or more terminal/panel blocks (use `kore session kill` to destroy an entire session)",
+        "  split         Split a pane in the layout tree",
+        "  focus         Focus a block, window, or direction (`left|right|up|down|next|prev`)",
+        "  zoom          Toggle or set zoom on a block (`--on` / `--off`)",
+        "  move          Move a block beside an anchor block (`[BLOCK] DIRECTION ANCHOR`)",
+        "  swap          Swap two blocks in place",
+        "  resize        Resize a split border containing a block",
+        "  layout        [Kore-only] Print the authoritative split layout tree (--json for raw JSON)",
+        "  cp            Copy files or directories between local and remote (`[-r] SOURCE... DEST`)",
+        "  forward       Forward ports and sockets between this machine and the server (`new -L/-R`, `ls`, `close`, `open`, `share`) [alias: fwd]",
+        "  open          Open URLs/files on the connected app, OR open a polymorphic panel tab/layer (`--flavor terminal|file|browser`)",
+        "  events        Stream live v2.1 control events (`-s`, `--all`, `--json`) until Ctrl-C",
+        "  wait          Wait for a terminal block, window, or session to exit/close",
+        "  workspace     Declarative workspace orchestration (`apply`, `snapshot`, `diff`, `undo`)",
+        "  mcp           Run a Model Context Protocol (MCP) server over stdio exposing Kore tools",
+        "  api           Inspect and call the Kore server API (`api call`, `api list`, `api describe`, or `api raw`)",
+        "  pair          [Kore-only] Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code",
+        "  server        Manage the Kore server (`run`, `start`, `stop`, `status`, `reload`, `logs`, `pairing`, `tailscale`, `apple`)",
+        "  config        Work with Kore's config file (`path`, `show`, `check`, `reload`, `get`, `set`)",
+        "  keymap        Show, check, or export what each key does (`client.keymap` / `kore.toml`)",
+        "  login-server  Run the multi-account login server or SSH remote server bootstrap helper",
+        "  completion    Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `nu`)",
+        "  terminfo      Set up and report Kore's terminal type (`xterm-kore` / `xterm-ghostty`)",
+        "  hosts         Manage saved hosts in ~/.config/kore/hosts.json (ignores -S and KORE_SERVER)",
+        "  whoami        Show caller identity, server status, and live terminal location",
+        "  skill         Install, inspect, or remove agent skills and lifecycle hooks",
+        "  hooks         [Kore-only] Inspect, install, uninstall, or run agent lifecycle hooks (claude, codex, agy)",
+        "  version       Print CLI version and supported API revision",
+        "  help          Help about any command",
+        "  acp           [Kore-only] Bridge any ACP (Agent Client Protocol) coding agent to Kore OSC status and terminal blocks",
+        "",
+        "Options:",
+        "  -h, --help",
+        "          Print help",
+        "",
+        "Global options:",
+        "  -S, --server <SERVER>",
+        "          Connect to SERVER, a host label or server address",
+        "",
+        "  -N, --node <NODE>",
+        "          Target cluster node (label, IP, hostname, host_id, or node_id) routed via local Hub",
+        "",
+        "      --confirm <CONFIRM>",
+        "          Single-use 2FA confirmation token for high-blast-radius destructive commands",
+        "",
+        "  -C, --client <CLIENT>",
+        "          Act on client CLIENT, given as a label or ID",
+        "          ",
+        "          [env: KORE_CLIENT=]",
+        "",
+        "  -T, --token <TOKEN>",
+        "          [Kore-only] Bearer authentication token (optional over local 0600 UDS; falls back to KORE_TOKEN env)",
+        "",
+        "      --fp <TLS_FP>",
+        "          Expected SHA-256 TLS certificate or SPKI fingerprint pin (sha256:... or spki-sha256:...)",
+        "          ",
+        "          [env: KORE_TLS_FP=]",
+        "",
+        "      --autostart[=<AUTOSTART>]",
+        "          Start a missing local server automatically when connecting locally (default true)",
+        "          ",
+        "          [default: true]",
+        "          [possible values: true, false]",
+        "",
+        "      --timeout <TIMEOUT>",
+        "          Limit each connection and non-streaming request (e.g. 10s, 500ms, 1m)",
+        "          ",
+        "          [default: 10s]",
+        "",
+        "      --color <COLOR>",
+        "          Set color WHEN to auto, always, or never",
+        "          ",
+        "          [default: auto]",
+        "          [possible values: auto, always, never]",
+        "",
+        "  -v, --verbose...",
+        "          Increase diagnostic verbosity (repeatable)",
+        ""
+      ]
+    },
+    "config_check_json": {
+      "argv": [
+        "config",
+        "check",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "{",
+        "  \"actions\": 0,",
+        "  \"bindings\": 0,",
+        "  \"diagnostics\": [],",
+        "  \"exists\": false,",
+        "  \"ok\": true,",
+        "  \"path\": \"<HOME>/.config/kore/kore.toml\",",
+        "  \"settings\": 0",
+        "}",
+        ""
+      ]
+    },
+    "config_path": {
+      "argv": [
+        "config",
+        "path"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "<HOME>/.config/kore/kore.toml",
+        ""
+      ]
+    },
+    "help": {
+      "argv": [
+        "help"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "Kore v2 — Native Rust multi-host terminal multiplexer",
+        "",
+        "Usage: kore [flags] <COMMAND>",
+        "",
+        "Commands:",
+        "  daemon        [Kore-only] Run the native Rust kore-daemon (default: local 0600 UDS only; pass --bind for TCP)",
+        "  relay         [Kore-only] Run the stateless zero-knowledge kore-relay edge server",
+        "  session       Manage sessions (`new`, `ls`, `inspect`, `rename`, `move`, `focus`, `kill`)",
+        "  window        Manage windows/tabs (`new`, `ls`, `inspect`, `focus`, `move`, `rename`, `close`) [alias: tab]",
+        "  block         Manage polymorphic panels/blocks (`new`, `ls`, `inspect`, `set-config`, `rename`, `close`, `float`, `unfloat`, ...) [alias: panel]",
+        "  client        Manage connected clients (`ls`, `inspect`, `actions`)",
+        "  actions       List available server/block actions (or client actions with -C/--client)",
+        "  do            Dispatch a block/client/server action or script (`ACTION | SCRIPT | -e CODE`)",
+        "  new           Create a new session with an initial terminal window (alias of `session new`)",
+        "  ls            List sessions on the server (alias of `session ls`) [alias: list]",
+        "  view          [Kore-only] Show the Host Node -> Session -> Tab -> Panel hierarchy with flavors & panel_config",
+        "  run           Run a command in a new window or split (`--wait` exits with child status)",
+        "  attach        [Kore-only] Attach interactively to a terminal block over unified WS v2 or mosh (Ctrl-] to detach)",
+        "  send          Send text input to a terminal block (exact text, reads stdin if omitted)",
+        "  send-key      Send named Rex keys (e.g. `ctrl+c`, `shift+left`, `enter`, `ctrl+[KeyQ]`)",
+        "  capture       Capture screen and scrollback output from a terminal block",
+        "  wake          [Kore-only] Wake a dormant block restored from VtStore checkpoint",
+        "  kill          Close one or more terminal/panel blocks (use `kore session kill` to destroy an entire session)",
+        "  split         Split a pane in the layout tree",
+        "  focus         Focus a block, window, or direction (`left|right|up|down|next|prev`)",
+        "  zoom          Toggle or set zoom on a block (`--on` / `--off`)",
+        "  move          Move a block beside an anchor block (`[BLOCK] DIRECTION ANCHOR`)",
+        "  swap          Swap two blocks in place",
+        "  resize        Resize a split border containing a block",
+        "  layout        [Kore-only] Print the authoritative split layout tree (--json for raw JSON)",
+        "  cp            Copy files or directories between local and remote (`[-r] SOURCE... DEST`)",
+        "  forward       Forward ports and sockets between this machine and the server (`new -L/-R`, `ls`, `close`, `open`, `share`) [alias: fwd]",
+        "  open          Open URLs/files on the connected app, OR open a polymorphic panel tab/layer (`--flavor terminal|file|browser`)",
+        "  events        Stream live v2.1 control events (`-s`, `--all`, `--json`) until Ctrl-C",
+        "  wait          Wait for a terminal block, window, or session to exit/close",
+        "  workspace     Declarative workspace orchestration (`apply`, `snapshot`, `diff`, `undo`)",
+        "  mcp           Run a Model Context Protocol (MCP) server over stdio exposing Kore tools",
+        "  api           Inspect and call the Kore server API (`api call`, `api list`, `api describe`, or `api raw`)",
+        "  pair          [Kore-only] Generate a short-lived single-use kore://pair pairing code, URI, and terminal QR code",
+        "  server        Manage the Kore server (`run`, `start`, `stop`, `status`, `reload`, `logs`, `pairing`, `tailscale`, `apple`)",
+        "  config        Work with Kore's config file (`path`, `show`, `check`, `reload`, `get`, `set`)",
+        "  keymap        Show, check, or export what each key does (`client.keymap` / `kore.toml`)",
+        "  login-server  Run the multi-account login server or SSH remote server bootstrap helper",
+        "  completion    Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`, `nu`)",
+        "  terminfo      Set up and report Kore's terminal type (`xterm-kore` / `xterm-ghostty`)",
+        "  hosts         Manage saved hosts in ~/.config/kore/hosts.json (ignores -S and KORE_SERVER)",
+        "  whoami        Show caller identity, server status, and live terminal location",
+        "  skill         Install, inspect, or remove agent skills and lifecycle hooks",
+        "  hooks         [Kore-only] Inspect, install, uninstall, or run agent lifecycle hooks (claude, codex, agy)",
+        "  version       Print CLI version and supported API revision",
+        "  help          Help about any command",
+        "  acp           [Kore-only] Bridge any ACP (Agent Client Protocol) coding agent to Kore OSC status and terminal blocks",
+        "",
+        "Options:",
+        "  -h, --help",
+        "          Print help",
+        "",
+        "Global options:",
+        "  -S, --server <SERVER>",
+        "          Connect to SERVER, a host label or server address",
+        "",
+        "  -N, --node <NODE>",
+        "          Target cluster node (label, IP, hostname, host_id, or node_id) routed via local Hub",
+        "",
+        "      --confirm <CONFIRM>",
+        "          Single-use 2FA confirmation token for high-blast-radius destructive commands",
+        "",
+        "  -C, --client <CLIENT>",
+        "          Act on client CLIENT, given as a label or ID",
+        "          ",
+        "          [env: KORE_CLIENT=]",
+        "",
+        "  -T, --token <TOKEN>",
+        "          [Kore-only] Bearer authentication token (optional over local 0600 UDS; falls back to KORE_TOKEN env)",
+        "",
+        "      --fp <TLS_FP>",
+        "          Expected SHA-256 TLS certificate or SPKI fingerprint pin (sha256:... or spki-sha256:...)",
+        "          ",
+        "          [env: KORE_TLS_FP=]",
+        "",
+        "      --autostart[=<AUTOSTART>]",
+        "          Start a missing local server automatically when connecting locally (default true)",
+        "          ",
+        "          [default: true]",
+        "          [possible values: true, false]",
+        "",
+        "      --timeout <TIMEOUT>",
+        "          Limit each connection and non-streaming request (e.g. 10s, 500ms, 1m)",
+        "          ",
+        "          [default: 10s]",
+        "",
+        "      --color <COLOR>",
+        "          Set color WHEN to auto, always, or never",
+        "          ",
+        "          [default: auto]",
+        "          [possible values: auto, always, never]",
+        "",
+        "  -v, --verbose...",
+        "          Increase diagnostic verbosity (repeatable)",
+        ""
+      ]
+    },
+    "help_ls": {
+      "argv": [
+        "help",
+        "ls"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "List sessions on the server (alias of `session ls`)",
+        "",
+        "Usage: kore ls [flags]",
+        "",
+        "Options:",
+        "      --json",
+        "          Output sessions as JSON",
+        "",
+        "  -q, --quiet",
+        "          Print full session IDs only, one per line",
+        "",
+        "      --short[=<SHORT>]",
+        "          Show short IDs (--short=false shows full IDs)",
+        "          ",
+        "          [default: true]",
+        "          [possible values: true, false]",
+        "",
+        "  -h, --help",
+        "          Print help",
+        "",
+        "Global options:",
+        "  -S, --server <SERVER>",
+        "          Connect to SERVER, a host label or server address",
+        "",
+        "  -N, --node <NODE>",
+        "          Target cluster node (label, IP, hostname, host_id, or node_id) routed via local Hub",
+        "",
+        "      --confirm <CONFIRM>",
+        "          Single-use 2FA confirmation token for high-blast-radius destructive commands",
+        "",
+        "  -C, --client <CLIENT>",
+        "          Act on client CLIENT, given as a label or ID",
+        "          ",
+        "          [env: KORE_CLIENT=]",
+        "",
+        "  -T, --token <TOKEN>",
+        "          [Kore-only] Bearer authentication token (optional over local 0600 UDS; falls back to KORE_TOKEN env)",
+        "",
+        "      --fp <TLS_FP>",
+        "          Expected SHA-256 TLS certificate or SPKI fingerprint pin (sha256:... or spki-sha256:...)",
+        "          ",
+        "          [env: KORE_TLS_FP=]",
+        "",
+        "      --autostart[=<AUTOSTART>]",
+        "          Start a missing local server automatically when connecting locally (default true)",
+        "          ",
+        "          [default: true]",
+        "          [possible values: true, false]",
+        "",
+        "      --timeout <TIMEOUT>",
+        "          Limit each connection and non-streaming request (e.g. 10s, 500ms, 1m)",
+        "          ",
+        "          [default: 10s]",
+        "",
+        "      --color <COLOR>",
+        "          Set color WHEN to auto, always, or never",
+        "          ",
+        "          [default: auto]",
+        "          [possible values: auto, always, never]",
+        "",
+        "  -v, --verbose...",
+        "          Increase diagnostic verbosity (repeatable)",
+        ""
+      ]
+    },
+    "hosts_check_json": {
+      "argv": [
+        "hosts",
+        "check",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "{",
+        "  \"hosts\": []",
+        "}",
+        ""
+      ]
+    },
+    "hosts_list_json": {
+      "argv": [
+        "hosts",
+        "list",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "{",
+        "  \"home\": {",
+        "    \"label\": \"\",",
+        "    \"endpoint\": \"unix://<RUNTIME>/daemon.sock\",",
+        "    \"this_machine\": true,",
+        "    \"reached\": false",
+        "  },",
+        "  \"hosts\": [],",
+        "  \"warnings\": []",
+        "}",
+        ""
+      ]
+    },
+    "json_usage_error": {
+      "argv": [
+        "ls",
+        "--json",
+        "--no-such-flag"
+      ],
+      "exit_code": 2,
+      "stderr": [
+        "{\"error\":{\"code\":\"usage\",\"exit_code\":2,\"message\":\"unknown flag: --no-such-flag\",\"retryable\":false},\"ok\":false}",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "unknown_command": {
+      "argv": [
+        "nosuchcmd"
+      ],
+      "exit_code": 2,
+      "stderr": [
+        "Error: unknown command \"nosuchcmd\" for \"kore\"",
+        "",
+        "Usage:",
+        "  kore [flags] <COMMAND>",
+        "",
+        "Run \"kore --help\" for more information.",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "unknown_flag": {
+      "argv": [
+        "ls",
+        "--no-such-flag"
+      ],
+      "exit_code": 2,
+      "stderr": [
+        "Error: unknown flag: --no-such-flag",
+        "",
+        "Usage:",
+        "  kore ls [flags]",
+        "",
+        "Run \"kore ls --help\" for more information.",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "unreachable_api_describe_no_daemon": {
+      "argv": [
+        "--autostart=false",
+        "api",
+        "describe",
+        "does.not.exist"
+      ],
+      "exit_code": 4,
+      "stderr": [
+        "Error: no Kore server is running at <RUNTIME>/daemon.sock, and autostart is disabled",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "unreachable_json_no_daemon": {
+      "argv": [
+        "--autostart=false",
+        "ls",
+        "--json"
+      ],
+      "exit_code": 4,
+      "stderr": [
+        "{\"error\":{\"code\":\"unreachable\",\"exit_code\":4,\"message\":\"no Kore server is running at <RUNTIME>/daemon.sock, and autostart is disabled\",\"retryable\":true},\"ok\":false}",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "unreachable_text_no_daemon": {
+      "argv": [
+        "--autostart=false",
+        "block",
+        "inspect",
+        "nope"
+      ],
+      "exit_code": 4,
+      "stderr": [
+        "Error: no Kore server is running at <RUNTIME>/daemon.sock, and autostart is disabled",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "usage_missing_argument": {
+      "argv": [
+        "wait"
+      ],
+      "exit_code": 2,
+      "stderr": [
+        "Error: accepts 1 arg(s), received 0",
+        "",
+        "Usage:",
+        "  kore wait [flags] <TARGET>",
+        "",
+        "Run \"kore wait --help\" for more information.",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "usage_run_command_required": {
+      "argv": [
+        "run"
+      ],
+      "exit_code": 2,
+      "stderr": [
+        "Error: command is required after --",
+        "",
+        "Usage:",
+        "  kore run [flags] <COMMAND>...",
+        "",
+        "Run \"kore run --help\" for more information.",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "version": {
+      "argv": [
+        "version"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "kore 0.8.4",
+        "commit: <commit>",
+        "built: <built_at>",
+        "api: revision 31 (supports 0 to 31)",
+        ""
+      ]
+    },
+    "version_flag_rejected": {
+      "argv": [
+        "--version"
+      ],
+      "exit_code": 2,
+      "stderr": [
+        "Error: unknown flag: --version",
+        "",
+        "Usage:",
+        "  kore [flags] <COMMAND>",
+        "",
+        "Run \"kore --help\" for more information.",
+        ""
+      ],
+      "stdout": [
+        ""
+      ]
+    },
+    "version_json": {
+      "argv": [
+        "version",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stderr": [
+        ""
+      ],
+      "stdout": [
+        "{",
+        "  \"api_revision\": 31,",
+        "  \"built_at\": \"<built_at>\",",
+        "  \"commit\": \"<commit>\",",
+        "  \"dirty\": \"<dirty>\",",
+        "  \"kore_version\": \"0.8.4\",",
+        "  \"platform\": \"linux_amd64\",",
+        "  \"protocol\": 2,",
+        "  \"vt_engine\": \"1.1.0\"",
+        "}",
+        ""
+      ]
+    }
+  },
+  "format": 1
+}

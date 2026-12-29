@@ -1,0 +1,152 @@
+{
+  "control_messages": {
+    "envelope_tags": {
+      "client_hello": "hello",
+      "client_request": "request",
+      "server_event": "event",
+      "server_response": "response",
+      "server_welcome": "welcome"
+    },
+    "removed_v2_0_client_messages": [
+      "own_block",
+      "roster_sub",
+      "roster_unsub",
+      "events_sub",
+      "layout_sync"
+    ],
+    "removed_v2_0_server_messages": [
+      "hello",
+      "roster",
+      "layout_sync",
+      "layout_tree",
+      "undo_close",
+      "activity",
+      "ui_prompt",
+      "open_url"
+    ],
+    "retained_v2_0_server_messages": [
+      "term_input_ack",
+      "pong",
+      "geom",
+      "err"
+    ]
+  },
+  "creators": {
+    "BROWSER_CREATOR": "kore.browser",
+    "BROWSER_FLAVOR": "browser",
+    "FILE_CREATOR": "kore.file",
+    "FILE_FLAVOR": "file",
+    "PANEL_CREATOR": "kore.panel",
+    "REX_TERMINAL_CREATOR": "com.superlogical.terminal",
+    "TERMINAL_CREATOR": "kore.terminal",
+    "TERMINAL_SHELL_FLAVOR": "kore.terminal.shell"
+  },
+  "features": {
+    "FEATURE_FEDERATION": "federation",
+    "FEATURE_SNAPSHOT_GHOSTTY_V1": "snapshot.ghostty.v1"
+  },
+  "format": 1,
+  "limits": {
+    "BOOTSTRAP_DATA_TICKET_KINDS_MAX": 8,
+    "CLIENT_GRACE_SECS": 60,
+    "CLIENT_LABEL_MAX_BYTES": 64,
+    "DATA_TICKET_TTL_MS": 60000,
+    "EVENT_BACKLOG_MAX_BYTES": 8388608,
+    "IDEMPOTENCY_KEY_MAX_BYTES": 128,
+    "IDEMPOTENCY_TTL_SECS": 600,
+    "ID_SUFFIX_MAX_HEX": 32,
+    "ID_SUFFIX_MIN_HEX": 4,
+    "INSTANCE_ID_MAX_BYTES": 64,
+    "LABEL_MAX_CHARS": 128,
+    "MAX_MESSAGE_BYTES": 1048576,
+    "PANEL_CONFIG_MAX_BYTES": 65536,
+    "REVISION_FLUSH_EVERY": 512,
+    "REVISION_RESTORE_JUMP": 1024,
+    "SHORT_ID_HEX_DIGITS": 6,
+    "UNDO_HOLD_SECS": 60
+  },
+  "subprotocols": {
+    "bytes": "kore.data.bytes.v1",
+    "data_ref_terminal": "terminal",
+    "terminal_ssp": "kore.data.terminal.ssp1",
+    "terminal_ws": "kore.data.terminal.v2"
+  },
+  "version": {
+    "API_REVISION": 31,
+    "CONTROL_PROTOCOL": "kore.control.v2",
+    "KORE_API_MIN_REVISION": 1,
+    "KORE_API_REVISION": 1,
+    "PROTOCOL_VERSION": 2,
+    "STORE_SCHEMA_VERSION": 1
+  },
+  "wire": {
+    "HEADER_LEN": 12,
+    "WIRE_VERSION": 1,
+    "bytes_frame": {
+      "CREDIT": 12,
+      "DATA": 10,
+      "END": 11,
+      "INITIAL_CREDIT": 262144,
+      "MAX_CHUNK": 65536
+    },
+    "daemon_ws_ftypes": {
+      "FTYPE_BYTES_CREDIT": 12,
+      "FTYPE_BYTES_DATA": 10,
+      "FTYPE_BYTES_END": 11,
+      "FTYPE_PING_PONG": 9,
+      "FTYPE_TERM_DATA": 1,
+      "FTYPE_TERM_EVENT": 8,
+      "FTYPE_TERM_INPUT": 3,
+      "FTYPE_TERM_RESIZE": 4,
+      "FTYPE_TERM_RESUME_ACK": 5,
+      "FTYPE_TERM_SCROLLBACK": 6,
+      "FTYPE_TERM_SCROLLBACK_REQ": 7,
+      "FTYPE_TERM_VIEWPORT": 2,
+      "HEADER_LEN": 12,
+      "WIRE_VERSION": 1
+    },
+    "frame_flags": {
+      "NONE": 0,
+      "PONG_REPLY": 2,
+      "ZLIB_COMPRESSED": 1
+    },
+    "frame_types": [
+      {
+        "name": "TermData",
+        "value": 1
+      },
+      {
+        "name": "TermViewport",
+        "value": 2
+      },
+      {
+        "name": "TermInput",
+        "value": 3
+      },
+      {
+        "name": "TermResize",
+        "value": 4
+      },
+      {
+        "name": "TermResumeAck",
+        "value": 5
+      },
+      {
+        "name": "TermScrollback",
+        "value": 6
+      },
+      {
+        "name": "TermScrollbackReq",
+        "value": 7
+      },
+      {
+        "name": "TermEvent",
+        "value": 8
+      },
+      {
+        "name": "PingPong",
+        "value": 9
+      }
+    ]
+  }
+}

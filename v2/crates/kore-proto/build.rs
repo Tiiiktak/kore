@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() {
     println!("cargo:rerun-if-env-changed=KORE_BUILD_COMMIT");
     println!("cargo:rerun-if-env-changed=KORE_BUILD_TIME");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=KORE_BUILD_DIRTY");
 
     let commit = std::env::var("KORE_BUILD_COMMIT")
@@ -36,6 +37,19 @@ fn main() {
     let built_at = std::env::var("KORE_BUILD_TIME")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            // Reproducible-builds convention: when KORE_BUILD_TIME is unset,
+            // derive the timestamp from SOURCE_DATE_EPOCH (seconds since epoch).
+            let raw = std::env::var("SOURCE_DATE_EPOCH").ok()?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let secs: u64 = trimmed.parse().unwrap_or_else(|_| {
+                panic!("SOURCE_DATE_EPOCH must be an integer number of seconds, got {raw:?}")
+            });
+            Some(rfc3339_from_unix(secs))
+        })
         .unwrap_or_else(|| {
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

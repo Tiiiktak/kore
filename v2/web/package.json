@@ -1,7 +1,7 @@
 {
   "name": "kore-web-v2",
   "private": true,
-  "version": "2.1.0",
+  "version": "0.8.4",
   "type": "module",
   "scripts": {
     "dev": "vite",

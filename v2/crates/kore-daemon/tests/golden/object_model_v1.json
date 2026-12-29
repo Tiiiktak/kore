@@ -1,0 +1,220 @@
+{
+  "canonical_ids": {
+    "host_id": "00000000-0000-4000-8000-000000000001",
+    "node_id": "01960000-0000-7000-8000-000000000001"
+  },
+  "canonical_session_view": {
+    "active_window_id": "window:01960000-0000-7000-8000-000000000020",
+    "label": "dev",
+    "revision": 1,
+    "session_id": "session:01960000-0000-7000-8000-000000000010",
+    "windows": [
+      {
+        "focused_block_id": "block:01960000-0000-7000-8000-000000000031",
+        "label": "main",
+        "layers": [
+          {
+            "blocks": [
+              {
+                "block_id": "block:01960000-0000-7000-8000-000000000031",
+                "creator_name": "kore.terminal",
+                "flavor": "kore.terminal.shell",
+                "host_id": "00000000-0000-4000-8000-000000000001",
+                "label": "shell",
+                "node_id": "01960000-0000-7000-8000-000000000001"
+              },
+              {
+                "block_id": "block:01960000-0000-7000-8000-000000000032",
+                "creator_name": "kore.file",
+                "flavor": "file",
+                "host_id": "00000000-0000-4000-8000-000000000001",
+                "label": "preview",
+                "node_id": "01960000-0000-7000-8000-000000000001",
+                "panel_config": {
+                  "path": "/srv/demo"
+                }
+              }
+            ],
+            "bounds": [
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ],
+            "kind": "tiled",
+            "layer_id": "layer:01960000-0000-7000-8000-000000000021",
+            "layout": {
+              "rect": [
+                0.0,
+                0.0,
+                1.0,
+                1.0
+              ],
+              "split": {
+                "after": {
+                  "block_id": "block:01960000-0000-7000-8000-000000000032",
+                  "rect": [
+                    0.0,
+                    0.6,
+                    1.0,
+                    0.4
+                  ]
+                },
+                "before": {
+                  "block_id": "block:01960000-0000-7000-8000-000000000031",
+                  "rect": [
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.6
+                  ]
+                },
+                "direction": "vertical",
+                "ratio": 0.6,
+                "split_id": "split:01960000-0000-7000-8000-000000000022"
+              }
+            }
+          }
+        ],
+        "window_id": "window:01960000-0000-7000-8000-000000000020"
+      }
+    ]
+  },
+  "canonical_store": {
+    "blocks": [
+      {
+        "block_id": "block:01960000-0000-7000-8000-000000000031",
+        "created_at_ms": 1700000000000,
+        "creator_name": "kore.terminal",
+        "flavor": "kore.terminal.shell",
+        "host_id": "00000000-0000-4000-8000-000000000001",
+        "label": "shell",
+        "node_id": "01960000-0000-7000-8000-000000000001",
+        "session_id": "session:01960000-0000-7000-8000-000000000010"
+      },
+      {
+        "block_id": "block:01960000-0000-7000-8000-000000000032",
+        "created_at_ms": 1700000000001,
+        "creator_name": "kore.file",
+        "flavor": "file",
+        "host_id": "00000000-0000-4000-8000-000000000001",
+        "label": "preview",
+        "node_id": "01960000-0000-7000-8000-000000000001",
+        "panel_config": {
+          "path": "/srv/demo"
+        },
+        "session_id": "session:01960000-0000-7000-8000-000000000010"
+      }
+    ],
+    "host_id": "00000000-0000-4000-8000-000000000001",
+    "node_id": "01960000-0000-7000-8000-000000000001",
+    "schema": 1,
+    "sessions": [
+      {
+        "active_window_id": "window:01960000-0000-7000-8000-000000000020",
+        "auto_label": "Session 00000010",
+        "label": "dev",
+        "revision": 1,
+        "session_id": "session:01960000-0000-7000-8000-000000000010",
+        "windows": [
+          {
+            "focused_block_id": "block:01960000-0000-7000-8000-000000000031",
+            "label": "main",
+            "layer_focus_order": [
+              "layer:01960000-0000-7000-8000-000000000021"
+            ],
+            "layers": [
+              {
+                "bounds": [
+                  0.0,
+                  0.0,
+                  1.0,
+                  1.0
+                ],
+                "kind": "tiled",
+                "last_focused_block_id": "block:01960000-0000-7000-8000-000000000031",
+                "layer_id": "layer:01960000-0000-7000-8000-000000000021",
+                "root": {
+                  "split": {
+                    "after": {
+                      "block": {
+                        "block_id": "block:01960000-0000-7000-8000-000000000032"
+                      }
+                    },
+                    "before": {
+                      "block": {
+                        "block_id": "block:01960000-0000-7000-8000-000000000031"
+                      }
+                    },
+                    "direction": "vertical",
+                    "ratio": 0.6,
+                    "split_id": "split:01960000-0000-7000-8000-000000000022"
+                  }
+                }
+              }
+            ],
+            "window_id": "window:01960000-0000-7000-8000-000000000020"
+          }
+        ]
+      }
+    ]
+  },
+  "control_frames": {
+    "client_hello": {
+      "api_min_revision": 1,
+      "api_revision": 1,
+      "client": {
+        "instance_id": "golden-instance-0001",
+        "kind": "cli",
+        "label": "golden-client",
+        "name": "kore-golden",
+        "platform": "linux",
+        "version": "0.8.4"
+      },
+      "features": [
+        "snapshot.ghostty.v1"
+      ],
+      "t": "hello",
+      "vt_abi": "libghostty-vt-1.1"
+    },
+    "server_response": {
+      "id": "req-1",
+      "payload": {
+        "ok": true
+      },
+      "seq": 1,
+      "t": "response"
+    },
+    "server_welcome": {
+      "api_min_revision": 1,
+      "api_revision": 1,
+      "api_server_revision": 1,
+      "boot_id": "boot-golden",
+      "client": {
+        "id": "<client_id>",
+        "reconnect_token": "<reconnect_token>",
+        "resumed": false
+      },
+      "features": [
+        "federation",
+        "snapshot.ghostty.v1"
+      ],
+      "host_id": "00000000-0000-4000-8000-000000000001",
+      "limits": {
+        "event_backlog_bytes": 8388608,
+        "max_message_bytes": 1048576
+      },
+      "node_id": "01960000-0000-7000-8000-000000000001",
+      "protocol": "kore.control.v2",
+      "t": "welcome"
+    }
+  },
+  "format": 1,
+  "fresh_store": {
+    "blocks": [],
+    "host_id": "00000000-0000-4000-8000-000000000001",
+    "node_id": "01960000-0000-7000-8000-000000000001",
+    "schema": 1,
+    "sessions": []
+  }
+}

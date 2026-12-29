@@ -29,25 +29,38 @@ fn pkg_config_libdir() -> Option<PathBuf> {
 }
 
 fn find_lib_dir(target_env: &str, dynamic: bool) -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("LIBGHOSTTY_VT_LIB_DIR") {
-        let p = PathBuf::from(&explicit);
-        if has_lib(&p, dynamic) {
-            return Some(p);
+    // Explicit overrides win. On musl, `LIBGHOSTTY_VT_MUSL_LIB_DIR` is checked
+    // first so a host-side GNU install cannot shadow the static musl archive.
+    let explicit_vars: &[&str] = if target_env == "musl" {
+        &["LIBGHOSTTY_VT_MUSL_LIB_DIR", "LIBGHOSTTY_VT_LIB_DIR"]
+    } else {
+        &["LIBGHOSTTY_VT_LIB_DIR"]
+    };
+    for var in explicit_vars {
+        if let Ok(explicit) = env::var(var) {
+            let trimmed = explicit.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            if has_lib(&p, dynamic) {
+                return Some(p);
+            }
+            panic!(
+                "{var}={explicit} does not contain {}",
+                if dynamic { "libghostty-vt.{so,dylib}" } else { "libghostty-vt.a" }
+            );
         }
-        panic!(
-            "LIBGHOSTTY_VT_LIB_DIR={explicit} does not contain {}",
-            if dynamic { "libghostty-vt.{so,dylib}" } else { "libghostty-vt.a" }
-        );
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     if target_env == "musl" {
-        candidates.push(PathBuf::from("/var/lib/dshok-hot/libghostty-vt/install-musl/lib"));
         if let Ok(home) = env::var("HOME") {
             candidates.push(PathBuf::from(&home).join(".local/lib/libghostty-vt-musl"));
+            candidates.push(PathBuf::from(&home).join(".local/lib"));
         }
+        candidates.push(PathBuf::from("/usr/local/lib"));
     } else {
-        candidates.push(PathBuf::from("/var/lib/dshok-hot/libghostty-vt/install-gnu/lib"));
         if let Ok(home) = env::var("HOME") {
             candidates.push(PathBuf::from(&home).join(".local/lib/libghostty-vt"));
             candidates.push(PathBuf::from(&home).join(".local/lib"));
@@ -64,6 +77,7 @@ fn find_lib_dir(target_env: &str, dynamic: bool) -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_MUSL_LIB_DIR");
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_DYNAMIC");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -73,7 +87,8 @@ fn main() {
     let Some(lib_dir) = find_lib_dir(&target_env, dynamic) else {
         panic!(
             "Could not locate libghostty-vt for target_env={target_env:?}. \
-             Build it via `v2/scripts/build-libghostty-vt.sh` or set LIBGHOSTTY_VT_LIB_DIR."
+             Build it via `v2/scripts/build-libghostty-vt.sh` or set \
+             LIBGHOSTTY_VT_LIB_DIR (or LIBGHOSTTY_VT_MUSL_LIB_DIR for musl)."
         );
     };
 
