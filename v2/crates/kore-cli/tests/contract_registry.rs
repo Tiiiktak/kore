@@ -112,7 +112,7 @@ fn schema_check_json_reports_ok_and_registry_counts() {
         "expected >= 49 CLI commands, got {cli_count}"
     );
     assert_eq!(cli_count, cli_commands().len());
-    assert_eq!(api_count, 102);
+    assert_eq!(api_count, 103);
     assert_eq!(api_count, api_operations().len());
     assert_eq!(api_count, METHODS.len() + TERMINAL_METHODS.len());
     assert!(mcp_count >= 13, "expected >= 13 MCP tools, got {mcp_count}");
@@ -205,7 +205,7 @@ fn schema_json_cli_api_mcp_are_valid_and_complete() {
         .as_array()
         .expect("operations array");
     assert_eq!(ops.len(), api_operations().len());
-    assert_eq!(ops.len(), 102);
+    assert_eq!(ops.len(), 103);
     let op_names: BTreeSet<&str> = ops
         .iter()
         .map(|op| op["name"].as_str().expect("operation name"))
@@ -291,7 +291,7 @@ fn schema_json_text_formats_and_determinism() {
         "`schema`",
         "## API methods",
         "MCP tools",
-        "102 API methods",
+        "103 API methods",
     ] {
         assert!(skill.contains(needle), "skill schema missing {needle:?}");
     }

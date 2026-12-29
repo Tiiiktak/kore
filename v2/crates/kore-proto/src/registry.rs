@@ -510,6 +510,12 @@ const CONTROL_OPERATION_META: &[(&str, RiskLevel, bool, &str)] = &[
         "Remove a host from the server's host list.",
     ),
     (
+        "batch.apply",
+        RiskLevel::R2,
+        true,
+        "Apply several synchronous control method calls in order, optionally stopping at the first failure.",
+    ),
+    (
         "help.all",
         RiskLevel::R0,
         true,

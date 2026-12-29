@@ -5950,6 +5950,9 @@ pub const METHODS: &[MethodSpec] = &[
     m("hosts.list", false, N, B, true),
     restricted(m("hosts.put", false, N, B, true), Access::Owner),
     restricted(m("hosts.remove", false, N, B, true), Access::Owner),
+    // batch
+    m("batch.apply", false, N, B, false),
+    // discovery
     m("help.all", false, N, B, true),
 ];
 

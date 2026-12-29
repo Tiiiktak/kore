@@ -10,6 +10,7 @@ pub mod fs;
 pub mod layout;
 pub mod net;
 pub mod panel;
+pub mod panel_driver;
 pub mod roster;
 pub mod rpc;
 pub mod schema;

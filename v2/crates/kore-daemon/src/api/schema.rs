@@ -46,7 +46,7 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
                 json!({
                     "label": { "type": "string", "description": "Optional session label." },
                     "initial_windows": { "type": "array", "items": { "type": "object" }, "description": "Initial windows and layouts to create." },
-                    "idempotency_key": { "type": "string", "description": "Optional 15s idempotency key." }
+                    "idempotency_key": { "type": "string", "description": "Optional idempotency key (600s TTL)." }
                 }),
                 &[],
             ),
@@ -970,6 +970,46 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
             obj_schema(
                 json!({ "removed": { "type": "boolean" }, "hash": { "type": "string" } }),
                 &["removed", "hash"],
+            ),
+        ),
+        "batch.apply" => (
+            "Apply several synchronous control method calls in order.",
+            obj_schema(
+                json!({
+                    "ops": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "description": "Operations to apply in order.",
+                        "items": obj_schema(
+                            json!({
+                                "method": { "type": "string", "description": "Synchronous control method name." },
+                                "args": { "type": ["object", "null"], "description": "Arguments for the method." }
+                            }),
+                            &["method"],
+                        )
+                    },
+                    "on_error": {
+                        "type": "string",
+                        "enum": ["abort", "continue"],
+                        "description": "Stop at the first failing operation (default) or run all of them."
+                    },
+                    "idempotency_key": { "type": "string", "description": "Optional idempotency key (600s TTL)." }
+                }),
+                &["ops"],
+            ),
+            obj_schema(
+                json!({
+                    "ok": { "type": "boolean", "description": "True when every operation succeeded." },
+                    "results": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Per-operation results in the order they ran."
+                    },
+                    "applied": { "type": "integer", "minimum": 0 },
+                    "failed": { "type": "integer", "minimum": 0 }
+                }),
+                &["ok", "results", "applied"],
             ),
         ),
         "help.all" => (

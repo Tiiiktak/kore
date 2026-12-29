@@ -13,6 +13,7 @@ pub mod data_stream;
 pub mod event_bus;
 pub mod fs_api;
 pub mod hosts_store;
+pub mod idempotency;
 pub mod identity;
 pub mod keymap;
 pub mod layout_tree;

@@ -298,6 +298,15 @@
   ],
   "format": 1,
   "method_entry_keys": {
+    "batch.apply": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
     "block.close": [
       "description",
       "input_schema",
@@ -984,6 +993,7 @@
     ]
   },
   "method_names": [
+    "batch.apply",
     "block.close",
     "block.event",
     "block.method",

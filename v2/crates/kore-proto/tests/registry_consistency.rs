@@ -77,7 +77,7 @@ fn schema_version_is_one() {
 fn api_operations_match_object_model_exactly() {
     let ops = api_operations();
     assert_eq!(ops.len(), METHODS.len() + TERMINAL_METHODS.len());
-    assert_eq!(ops.len(), 102);
+    assert_eq!(ops.len(), 103);
 
     let names: BTreeSet<&str> = ops.iter().map(|op| op.name).collect();
     assert_eq!(names.len(), ops.len(), "API operation names must be unique");
@@ -164,6 +164,11 @@ fn api_operation_risk_classification_is_sensible() {
     let label = get("session.set_label");
     assert_eq!(label.risk, RiskLevel::R2);
     assert!(label.idempotent);
+
+    let batch = get("batch.apply");
+    assert_eq!(batch.surface, ApiSurface::Control);
+    assert_eq!(batch.risk, RiskLevel::R2);
+    assert!(batch.idempotent);
 
     for destructive in [
         "session.destroy",

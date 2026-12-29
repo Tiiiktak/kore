@@ -42,6 +42,7 @@ use crate::cluster::{spawn_hub_join_task, ClusterRegistry};
 use crate::data_stream::DataTicketStore;
 use crate::event_bus::EventBus;
 use crate::hosts_store::HostsStore;
+use crate::idempotency::{IdempotencyStore, RecentStartsMap};
 use crate::identity::NodeIdentity;
 use crate::keymap::KeymapStore;
 use crate::layout_tree::LayoutTree;
@@ -274,7 +275,10 @@ pub struct DaemonState {
     pub model_store: Arc<ModelStore>,
     /// Ordered v2.1 control-plane client registry and event bus.
     pub event_bus: EventBus,
-    /// Short-lived 15s idempotency cache for v2.1 create RPCs.
+    /// Unified persisted idempotency store (`<runtime_dir>/idempotency.json`)
+    /// shared by RPC create methods, `batch.apply`, and `client_request_id`.
+    pub idempotency: Arc<IdempotencyStore>,
+    /// Persisted idempotency cache for v2.1 create RPCs and `batch.apply`.
     pub rpc_idempotency: RpcIdempotencyCache,
     /// Runtime-only v2.1 state (ownership, focus history, undo holds, perform broker).
     pub runtime: RuntimeState,
@@ -302,8 +306,9 @@ pub struct DaemonState {
     pub broadcast_tx: broadcast::Sender<BroadcastEvent>,
     /// Authoritative server-side split layout tree.
     pub layout_tree: Arc<Mutex<LayoutTree>>,
-    /// Short-lived 15s idempotency cache (`client_request_id` -> `(created_at, response_json)`).
-    pub recent_starts: Arc<Mutex<HashMap<String, (Instant, serde_json::Value)>>>,
+    /// Legacy REST `client_request_id` replay cache (`client_request_id` ->
+    /// `(created_at, response_json)`), backed by the unified `idempotency` store.
+    pub recent_starts: Arc<Mutex<RecentStartsMap>>,
     /// Bounded `(client_id, block_id)` input sequence deduplication cache for `TERM_INPUT`.
     pub input_dedup: Arc<Mutex<InputDedupCache>>,
     /// Daemon-scoped `(client_id, block_id)` FIFO input queues preserving order across
@@ -412,6 +417,9 @@ impl DaemonState {
             identity.host_id.clone(),
             identity.node_id.clone(),
         ));
+        let idempotency = Arc::new(IdempotencyStore::new(
+            runtime_dir.join(crate::idempotency::IDEMPOTENCY_FILENAME),
+        ));
         let state = Self {
             host_id,
             label,
@@ -425,7 +433,8 @@ impl DaemonState {
             identity,
             model_store,
             event_bus: EventBus::new(),
-            rpc_idempotency: RpcIdempotencyCache::new(),
+            idempotency: Arc::clone(&idempotency),
+            rpc_idempotency: RpcIdempotencyCache::new(Arc::clone(&idempotency)),
             runtime: RuntimeState::new(),
             runtime_dir: runtime_dir.to_path_buf(),
             hosts_store: HostsStore::open(runtime_dir),
@@ -446,7 +455,7 @@ impl DaemonState {
             roster_tx,
             broadcast_tx,
             layout_tree,
-            recent_starts: Arc::new(Mutex::new(HashMap::new())),
+            recent_starts: Arc::new(Mutex::new(RecentStartsMap::new(idempotency))),
             input_dedup: Arc::new(Mutex::new(InputDedupCache::new())),
             input_queues: KeyedInputQueues::new(),
             format_blobs: Arc::new(Mutex::new(FormatBlobCache::default())),

@@ -6,6 +6,51 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.6] — 2026-12-30
+
+### Added
+- **`batch.apply` control method.** Applies an ordered list of 1–64 synchronous control
+  operations in one RPC: `{"ops":[{"method","args"}…],"on_error":"abort"|"continue","idempotency_key"?}`
+  (sequential, **not** transactional). Each op is validated up front (control method only, not
+  `batch.apply` itself, not one of the 10 async/PTY-spawning methods, not risk `R3`, caller access
+  and REST/WS surface rules enforced) and executed through the normal control dispatch. `abort`
+  (default) stops at the first failure with `batch op <index> (<method>): …` preserving the
+  original error code; `continue` returns per-op `{ok,result|error}` plus `applied`/`failed`.
+  Supports `idempotency_key` (only fully successful batches are cached). Inner ops carry a
+  response-suppressed origin so a WS caller receives exactly one response frame. `METHODS`
+  grows to 77 control methods (103 API operations total); `object_model.json` and the control
+  API revision are unchanged.
+- **`PanelDriver` abstraction.** New `kore-daemon/src/api/panel_driver.rs` centralizes per-flavor
+  panel behavior (`PanelKind::{Terminal,File,Browser,Custom}`, `resolve`, `validate_config`,
+  `verify`) and owns the verification logic formerly inlined in `api_verify_block`. The
+  `POST /api/v2/blocks/:id/verify` response shape is unchanged.
+- **Registry-driven dispatch table.** New `api/rpc/dispatch_table.rs` classifies every control
+  method as `Async`, `Mutate`, or `ReadOnly` (10 / 31 / 36), `dispatch_control_method` routes by
+  class, and `tests/registry_dispatch.rs` guards that the table matches
+  `registry::api_operations()` exactly.
+- **Legacy REST alias adapters.** The six read-only REST aliases
+  (`/api/v2/sessions`, `/api/v2/sessions/:id/view`, `/api/v2/sessions/:id/blocks`,
+  `/api/v2/clients`, `/api/v2/help`, `/api/v2/status`) now flow through a single adapter table
+  (`api/rpc/rest_adapters.rs`) and `dispatch_rpc` with the same auth, access checks and error
+  mapping as `POST /api/v2/call/:method`; routes and response shapes are unchanged.
+
+### Changed
+- **Split `api/rpc.rs` into `api/rpc/` modules.** The 6646-line monolith is now `mod.rs` (667),
+  `remote.rs` (443), `input.rs` (354), `terminal.rs` (1422), `control.rs` (947), `create.rs` (994),
+  `client.rs` (806), `projection.rs` (1078) — a pure mechanical split with no behavior change.
+- **Unified persisted idempotency.** New `kore-daemon/src/idempotency.rs` backs the create-method
+  cache and the legacy `client_request_id` cache with one store persisted to
+  `<runtime_dir>/idempotency.json` (0600, temp-file + fsync + atomic rename, 1024-entry cap,
+  wall-clock TTL `IDEMPOTENCY_TTL_SECS` = 600s, `KORE_IDEMPOTENCY_TTL_SECS` override clamped
+  1..=3600). Entries survive a daemon restart within TTL; corrupt or unsafe files warn and start
+  empty. The legacy `client_request_id` replay window remains 15s.
+- **Single version source bumped to 0.8.6** across `v2/Cargo.toml`/`Cargo.lock`, both web
+  `package.json` files, Apple `MARKETING_VERSION`, `README.md` and `CLAUDE.md`.
+
+### Fixed
+- Stale `15s` idempotency comments in the daemon schema/help catalog now state the actual 600s
+  TTL; the protocol doc's reconnect retry list includes `batch.apply`.
+
 ## [0.8.5] — 2026-12-30
 
 ### Added

@@ -16,6 +16,80 @@ The release line (0.8.4 → 0.8.5) changes CLI metadata and documentation only; 
 
 ---
 
+## Daemon Convergence (Kore 0.8.6)
+
+0.8.6 changes daemon internals and adds one control method. The control API revision (`KORE_API_REVISION = 1`, minimum `1`), the `hello`/`welcome` handshake, every existing binary and text wire frame, the REST route paths and response shapes, and `object_model.json` (`schema: 1`) are unchanged. `METHODS` now has **77** control methods (was 76) and `kore_proto::registry::api_operations()` has **103** operations (77 control plus 26 `TERMINAL_METHODS`).
+
+### `batch.apply`
+
+A synchronous, non-transactional batch of control method calls. `MethodSpec`: surface `Both` (WS request frame and `POST /api/v2/call/batch.apply`), not ordered, access `Any`. Registry metadata: `ApiSurface::Control`, `RiskLevel::R2`, idempotent. Request parsing uses `deny_unknown_fields` on both the request and each op.
+
+```json
+{"ops":[{"method":"session.set_label","args":{"session_id":"session:...","label":"x"}},
+        {"method":"session.set_window_label","args":{"session_id":"session:...","window_id":"window:...","label":"y"}}],
+ "on_error":"abort","idempotency_key":"<optional>"}
+```
+
+- `ops` is required and must contain `1..=64` entries. Each entry is `{method, args?}`; `args` must be a JSON object, `null`, or absent (an absent or `null` `args` is passed as no payload).
+- `on_error` is `"abort"` (default) or `"continue"`.
+- `idempotency_key` is optional and obeys the same rule as the create methods: 1..=128 bytes (`IDEMPOTENCY_KEY_MAX_BYTES`) with no control characters, else `bad_request`.
+
+Constraint preflight. Every op is validated before any op runs; any rejection fails the whole call with `bad_request` and applies nothing. Each op must:
+- name a method in `kore_proto::object_model::METHODS` (terminal-creator names such as `kore.terminal.write` are rejected as `not a control method`);
+- not be `batch.apply` (`batch.apply cannot call itself`, no recursion);
+- not be in the `Async` dispatch class (`api/rpc/dispatch_table.rs`), the asynchronous / PTY-spawning methods: `session.create`, `session.new_window`, `session.new_split`, `session.new_layer`, `session.new_block`, `client.perform`, `client.action`, `client.key`, `block.event`, `block.method`;
+- not have registry risk `RiskLevel::R3` (`destructive R3 methods cannot run inside batch.apply`);
+- be allowed for the caller (`MethodSpec::access.allows`);
+- not have surface `Surface::WsOnly` when the batch itself was called over REST (`<method> is only callable over /ws`).
+
+A request with `ops` outside `1..=64` fails with `bad_request` (`ops must contain 1..=64 entries`). An invalid `on_error`, non-object `args`, unknown field, or invalid `idempotency_key` also fails with `bad_request`.
+
+Sequential, non-transactional semantics. Operations run in array order through `dispatch_control_method`, each as its own synchronous mutation under `ModelStore::mutate_and_commit`. The batch is **not** transactional: when a later op fails, earlier successful ops stay applied (and their events are published). Inner ops run with a derived `RpcOrigin` that keeps the caller's WS identity (attachment checks, undoable holds, confirm token) but suppresses per-op WS responses, so a WS caller receives one response frame for the batch request.
+
+- `on_error: "abort"`: the first failing op stops the batch. The call fails with that op's error code and status, and its message prefixed `batch op <index> (<method>): <message>` (0-based index), e.g. `batch op 1 (session.set_label): no session session:...`. Later ops do not run and the result is not idempotently cached. A fully successful batch returns the abort response shape below.
+- `on_error: "continue"`: every op runs and the call succeeds (HTTP 200 on REST). A failed op contributes `{"method","ok":false,"error":{"code","message","status"}}` to `results`.
+
+Abort (all ops succeeded) response:
+
+```json
+{"ok":true,"results":[{"method":"session.set_label","ok":true,"result":{"revision":2}},
+                      {"method":"session.set_window_label","ok":true,"result":{"revision":3}}],
+ "applied":2}
+```
+
+Continue response (`failed` is present only for `on_error: "continue"`; `ok` is `true` only when `failed == 0`):
+
+```json
+{"ok":false,"results":[{"method":"session.set_label","ok":true,"result":{"revision":4}},
+                       {"method":"session.set_label","ok":false,"error":{"code":"session_not_found","message":"no session session:...","status":404}}],
+ "applied":1,"failed":1}
+```
+
+Only a batch with `failed == 0` is stored under `idempotency_key`; a partial `continue` result stays retryable. A replay returns the stored JSON verbatim without re-running ops, even if the repeated request body differs, and the key is checked before op preflight.
+
+### Persisted unified idempotency
+
+The daemon now keeps one host-local persist store, `IdempotencyStore`, at `<runtime_dir>/idempotency.json` (mode `0600`, checked on load with `verify_private_file`). It is not part of `object_model.json`. The file is JSON `{version: 1, entries: [{namespace, key, created_at_unix_ms, value}]}`; every insert rewrites it atomically (same-directory temp file with `0600`, `fsync`, rename, directory `fsync`). The store is bounded to `MAX_ENTRIES = 1024`, evicting the oldest entry first.
+
+- **Shared caches.** It backs the v2.1 RPC idempotency cache (`RpcIdempotencyCache`: `session.create`, `session.new_window`, `session.new_split`, `session.new_block`, `session.new_layer`, and `batch.apply`) and the legacy REST `POST /api/v2/blocks` `client_request_id` replay cache (`RecentStartsMap`, namespace `client_request_id`).
+- **Wall-clock TTL.** Entries expire by wall clock (`created_at_unix_ms`) after `IDEMPOTENCY_TTL_SECS = 600` seconds (10 minutes). `KORE_IDEMPOTENCY_TTL_SECS` overrides it, clamped to `1..=3600`; an unparsable value warns and falls back to the default. Expired entries are pruned on load and on lookup/insert. The legacy `client_request_id` handler keeps its 15-second replay window (`recent_starts` retains `ts.elapsed() < 15s`), reconstructing entry age from the persisted timestamp after restart.
+- **Restart replay semantics.** Because entries carry their creation timestamp on disk, a daemon restart on the same runtime directory within the TTL still replays previously acknowledged keyed create calls, `batch.apply`, and `client_request_id` responses instead of repeating the work. Keys are not payload hashes; a repeated key returns the stored result.
+- **Namespaces.** RPC entries are keyed by a namespace derived from the principal and method, `p:<hex>|<method>`, where `<hex>` is the first 16 bytes of SHA-256 over length-prefixed principal identity fields (`PrincipalIdentity`: peer uid, token id, share id, node id, relayed node+uid, or anonymous). Distinct principals, methods, and the `client_request_id` namespace never collide. Legacy REST keys use namespace `client_request_id` with the raw `client_request_id` as key.
+- **Failure tolerance.** A corrupt, unreadable, wrong-version, or non-`0600` file warns and loads empty; serialization or write failures warn and never fail the RPC.
+
+### Registry-driven dispatch and REST alias adapters
+
+- **Dispatch classification.** `CONTROL_DISPATCH_TABLE` (`api/rpc/dispatch_table.rs`) assigns every control method in `kore_proto::registry::api_operations()` (surface `Control`; 77 entries for 0.8.6) to a `DispatchClass`: `Async` for the 10 PTY-spawning / blocking methods (the same `BATCH_FORBIDDEN_METHODS` list), `Mutate` for synchronous state mutations under `ModelStore::mutate_and_commit` (including `batch.apply`), and `ReadOnly` for reads, runtime-only operations, hosts, and server methods served under `read_locked`. `dispatch_control_method` routes by `control_dispatch_class(spec.name)`; an unclassified method fails with `method_not_found`. `tests/registry_dispatch.rs` guards exact coverage, so a new registry method cannot be added without a class.
+- **Legacy read-only REST aliases.** `REST_ALIASES` (`api/rpc/rest_adapters.rs`) defines the six aliases once and serves them through one handler: `GET /api/v2/sessions` (`session.list`), `GET /api/v2/sessions/:session_id/view` (`session.view` with `{"session_id"}`), `GET /api/v2/sessions/:session_id/blocks` (`session.list_blocks` with `{"session_id"}`), `GET /api/v2/clients` (`client.list`), `GET /api/v2/help` (`help.all`), and `GET /api/v2/status` (`server.status`). Route paths and response shapes are unchanged. Each alias now runs through the same `authenticate_request` → `dispatch_rpc(RpcOrigin::Rest, method, payload)` → `rpc_http_response` path as `POST /api/v2/call/:method`: the method's result is returned verbatim, and an error is `{"error":{"code","message","status"}}` with the same HTTP status.
+
+### PanelDriver
+
+`api/panel_driver.rs` replaces the inline per-flavor probing in `api/panel.rs` with a `PanelDriver` trait and four drivers: `TerminalDriver`, `FileDriver`, `BrowserDriver`, and `CustomDriver`, selected by `PanelKind` resolved from the block flavor (`terminal`, `file`, `browser`, `custom`; resolution delegates to `object_ops::validate_flavor`, and unrecognized or non-panel flavors fall back to `custom`). `panel_config` validation delegates to `validate_panel_config`.
+
+There is no wire change. `POST /api/v2/blocks/:id/verify` (auth, `node_ip` proxy, 404 body) and its response shape are unchanged: `{ok: true, block_id, verified, verify: {verified, source, flavor?, panel_kind, diagnostics, hint}}`, with a top-level `hint` added only when `verified` is false. `verify.source` is `daemon-state` or `server-probe`; `panel_kind` is one of `terminal`, `file`, `browser`, `custom`, or `unknown` (block vanished); `flavor` is present only on `terminal` and `custom` reports. Legacy PTY-only blocks absent from the object model are adapted as terminal blocks so verification still probes daemon state.
+
+---
+
 ## 0. Canonical 4-Level Workspace Hierarchy & Polymorphic Panels (v2.1)
 
 Every Kore 2.1.0 client (CLI, macOS/iPad/iOS native SwiftUI/Metal apps, and Web Onyx) renders the same authoritative 4-level object hierarchy:
@@ -540,7 +614,7 @@ Resume. Identity follows Rex; replay is a separate Kore-only optimization (`deci
 - Lost welcome (Kore-only tolerance). A connection can drop after the server used a token and before the client read the welcome carrying the new one. So the token the client presented stays valid beside the new one until the client proves it holds the new one: by sending any frame on the connection that got the latest welcome (a frame on a replaced connection proves nothing, `ReconnectTokens::confirm`), or by presenting the new token. At most one predecessor is kept, and only within the grace period. Until then, "already used" means a token older than that predecessor. A Rex client sees no difference.
 - Replay (Kore-only). For each client, Kore keeps a ring of the events assigned to it, bounded by `event_backlog_bytes`: every event queued to its connection, whether or not it was written or arrived, and, while the client is lost, every event produced for it during the grace period. `seq` keeps advancing during the gap. If the ring would exceed its bound during the gap, it is discarded, but `seq` still advances (`EventRing { first_seq: None, next_seq }`). If the resumed `hello` has `last_seq` and the ring still holds `last_seq + 1`, or nothing came after `last_seq`, the welcome has `replayed: true` and `next_seq = last_seq + 1`: the server re-sends every ringed event above `last_seq`, including ones it had written to the dead connection, and then `seq` continues. Otherwise, as after a backlog overflow, it has `replayed: false`, `seq` restarts at 1, and the client calls `session.bootstrap` as a Rex client does after every reconnect (`decide_resume`). A Rex client that sends no `last_seq` always gets `replayed: false`.
 - Snapshots in flight. A client that reconnects with a snapshot in flight sends `hello.last_seq` = the highest `seq` it observed, deferred events included (`SeqTracker::applied`), and keeps those events. Responses aren't replayed, so after `replayed: true` it sends every in-flight snapshot request again before it reads a replayed event, and goes on with `SeqTracker::resumed`: the held events stay held until the new responses arrive.
-- In-flight requests. The ring holds events, not responses. The server finishes every request it already read from the dropped connection, but their responses are lost and are not sent on the new connection. Waiting `client_*_requested` calls addressed to the client fail with `client_unavailable` for their callers (rex-api/client.perform.txt). When one fails, the server replaces its `client_*_requested` event in the client's ring, at the same `seq`, with `event_dropped` `{event_type, size_bytes: 0, reason: "call_ended"}` (`Event::call_ended`), so a replaying client doesn't open the URL or show the prompt after its caller was told it failed, and `seq` stays gapless. After a reconnect, the client retries only methods that take an `idempotency_key` (`session.create`, `session.new_window`, `session.new_split`, `session.new_block`, `session.new_layer`), with the same key, and input with the same `client_seq`. For everything else it re-reads state (`session.view`, `session.list_blocks`) to learn whether the call took effect.
+- In-flight requests. The ring holds events, not responses. The server finishes every request it already read from the dropped connection, but their responses are lost and are not sent on the new connection. Waiting `client_*_requested` calls addressed to the client fail with `client_unavailable` for their callers (rex-api/client.perform.txt). When one fails, the server replaces its `client_*_requested` event in the client's ring, at the same `seq`, with `event_dropped` `{event_type, size_bytes: 0, reason: "call_ended"}` (`Event::call_ended`), so a replaying client doesn't open the URL or show the prompt after its caller was told it failed, and `seq` stays gapless. After a reconnect, the client retries only methods that take an `idempotency_key` (`session.create`, `session.new_window`, `session.new_split`, `session.new_block`, `session.new_layer`, and the Kore-only `batch.apply`), with the same key, and input with the same `client_seq`. For everything else it re-reads state (`session.view`, `session.list_blocks`) to learn whether the call took effect.
 
 Event scope (rex-api/session.attach_all.txt, rex-api/session.bootstrap.txt; `Event::delivered_to`):
 
