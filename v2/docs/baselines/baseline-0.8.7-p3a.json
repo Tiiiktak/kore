@@ -1,0 +1,445 @@
+{
+  "cli_local_latency": {
+    "command": "kore version --json",
+    "failures": 0,
+    "max_ms": 5.333,
+    "mean_ms": 4.106,
+    "median_ms": 4.099,
+    "min_ms": 2.995,
+    "p95_method": "linear interpolation between sorted samples",
+    "p95_ms": 5.203,
+    "runs": 20,
+    "samples_ms": [
+      5.333,
+      4.956,
+      4.399,
+      4.715,
+      3.682,
+      4.766,
+      3.785,
+      3.873,
+      2.995,
+      3.466,
+      4.505,
+      4.492,
+      3.47,
+      5.196,
+      4.326,
+      3.126,
+      3.085,
+      3.532,
+      5.111,
+      3.303
+    ]
+  },
+  "daemon_rss_kb": {
+    "after_15_terminals_closed_kb": 17544,
+    "after_15_terminals_kb": 80520,
+    "after_modelstore_blocks_kb": 126376,
+    "after_modelstore_close_kb": 18568,
+    "notes": "VmRSS sampled from /proc/<daemon pid>/status after 0.2-0.3s settle. startup/modelstore/after_15_terminals values are from the initial daemon process; after_15_terminals_closed_kb is sampled on the restarted daemon after closing all soak blocks. A fresh isolated daemon includes its bootstrap default session/block.",
+    "startup_kb": 12796
+  },
+  "eventbus_publish": {
+    "available": true,
+    "avg_ms": 0.0017,
+    "count": 112,
+    "duration_histogram": {
+      "avg_ms": 0.0017,
+      "buckets": [
+        {
+          "count": 112,
+          "le_seconds": 5e-05
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.0001
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.00025
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.0005
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.001
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.0025
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.005
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.01
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.025
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.05
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.1
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.25
+        },
+        {
+          "count": 112,
+          "le_seconds": 0.5
+        },
+        {
+          "count": 112,
+          "le_seconds": 1.0
+        }
+      ],
+      "count": 112,
+      "histogram_quantile_estimate_ms": {
+        "method": "linear interpolation inside cumulative Prometheus histogram buckets (histogram_quantile style); approximate bucket bounds, not per-event percentiles",
+        "p50_ms": 0.025,
+        "p95_ms": 0.0475
+      },
+      "sum_seconds": 0.000195771,
+      "total_ms": 0.196
+    },
+    "median_ms": null,
+    "notes": "Measured from GET /metrics?format=json deltas: kore_eventbus_publish_total, kore_eventbus_publish_recipients_total, and kore_eventbus_publish_duration_seconds {count,sum,buckets} on the initial daemon (start snapshot -> snapshot immediately before SIGTERM restart). publish_batch counts as one publish operation whose recipients total sums deliveries across its events; recipients include internal client_* notifications emitted on overflow. median_ms and p95_ms stay null because per-event percentiles are not observable from a Prometheus histogram; see duration_histogram.histogram_quantile_estimate_ms for clearly labeled bucket approximations.",
+    "p95_ms": null,
+    "recipients_total": 0,
+    "total_ms": 0.196
+  },
+  "meta": {
+    "binary": {
+      "path": "/tmp/kore-release-087/kore",
+      "sha256": "888dfdbfc7af8204ffb368b45c81dfd24155dd379eeba663633b9905d2a47285",
+      "version_json": {
+        "api_revision": 31,
+        "built_at": "2026-12-30T00:49:50Z",
+        "commit": "b16bad31797cf3a4c4c9a0c72601bea5c5e7c369",
+        "contract_schema_version": 1,
+        "contract_version": "0.8.7",
+        "control_api_revision": 1,
+        "dirty": false,
+        "kore_version": "0.8.7",
+        "min_control_api_revision": 1,
+        "platform": "linux_amd64",
+        "protocol": 2,
+        "rex_api_revision": 31,
+        "vt_engine": "1.1.0"
+      }
+    },
+    "commit": "b16bad31797cf3a4c4c9a0c72601bea5c5e7c369",
+    "cpu_count": 4,
+    "host_timestamp_utc": "2026-12-30T00:57:57Z",
+    "hostname": "<redacted>",
+    "isolation": {
+      "cleared_env": [
+        "KORE_SERVER",
+        "KORE_TOKEN",
+        "KORE_BLOCK",
+        "KORE_HOST",
+        "KORE_CLIENT",
+        "KORE_TLS_FP"
+      ],
+      "daemon_args": [
+        "daemon",
+        "--runtime-dir",
+        "<isolated mktemp dir>/runtime",
+        "--allow-root"
+      ],
+      "home": "<isolated mktemp dir>/home (removed on exit)",
+      "kore_allow_root": true,
+      "runtime_dir": "<isolated mktemp dir>/runtime (removed on exit)",
+      "transport": "unix"
+    },
+    "kore_version": "0.8.7",
+    "rustc": null,
+    "uname": "Linux 5.15.0-72-generic x86_64"
+  },
+  "modelstore_write": {
+    "flush_stats": {
+      "available": true,
+      "bytes_total": 608050,
+      "coalesced_total": 0,
+      "flush_count": 52,
+      "flush_duration": {
+        "avg_ms": 3.8402,
+        "buckets": [
+          {
+            "count": 0,
+            "le_seconds": 0.0001
+          },
+          {
+            "count": 0,
+            "le_seconds": 0.00025
+          },
+          {
+            "count": 0,
+            "le_seconds": 0.0005
+          },
+          {
+            "count": 0,
+            "le_seconds": 0.001
+          },
+          {
+            "count": 10,
+            "le_seconds": 0.0025
+          },
+          {
+            "count": 47,
+            "le_seconds": 0.005
+          },
+          {
+            "count": 48,
+            "le_seconds": 0.01
+          },
+          {
+            "count": 52,
+            "le_seconds": 0.025
+          },
+          {
+            "count": 52,
+            "le_seconds": 0.05
+          },
+          {
+            "count": 52,
+            "le_seconds": 0.1
+          },
+          {
+            "count": 52,
+            "le_seconds": 0.25
+          },
+          {
+            "count": 52,
+            "le_seconds": 0.5
+          },
+          {
+            "count": 52,
+            "le_seconds": 1.0
+          },
+          {
+            "count": 52,
+            "le_seconds": 2.5
+          },
+          {
+            "count": 52,
+            "le_seconds": 5.0
+          }
+        ],
+        "count": 52,
+        "histogram_quantile_estimate_ms": {
+          "method": "linear interpolation inside cumulative Prometheus histogram buckets (histogram_quantile style); approximate bucket bounds, not per-event percentiles",
+          "p50_ms": 3.5811,
+          "p95_ms": 15.25
+        },
+        "sum_seconds": 0.199692691,
+        "total_ms": 199.693
+      },
+      "flushes_by_kind": {
+        "background": 0,
+        "shutdown": 0,
+        "sync": 52
+      },
+      "mutations_by_kind": {
+        "sync_revision": 31,
+        "unrevisioned": 21
+      },
+      "notes": "Measured from GET /metrics?format=json deltas over the modelstore_write window (start snapshot -> snapshot after the phase). kore_modelstore_flushes_total{kind} covers sync, background, and shutdown; shutdown flushes are recorded during graceful process exit after this snapshot, so their delta is 0 here. kore_modelstore_flush_duration_seconds is an aggregate histogram across all flush kinds (not per kind). mutations_by_kind uses kore_modelstore_mutations_total{kind}: revision, sync_revision, unrevisioned, plus 'grouped' for background flush requests folded into an in-flight background flush.",
+      "revisions_total": 31
+    },
+    "mutation_latency_proxy": {
+      "block_close": {
+        "count": 20,
+        "max_ms": 35.001,
+        "median_ms": 8.661,
+        "min_ms": 7.437,
+        "p95_ms": 17.979,
+        "samples_ms": [
+          35.001,
+          12.688,
+          9.299,
+          12.023,
+          12.369,
+          9.4,
+          9.169,
+          7.985,
+          8.879,
+          7.65,
+          7.946,
+          7.516,
+          7.437,
+          8.398,
+          8.784,
+          8.067,
+          8.328,
+          17.083,
+          8.497,
+          8.538
+        ],
+        "total_ms": 215.057
+      },
+      "block_create": {
+        "count": 20,
+        "max_ms": 81.298,
+        "median_ms": 45.977,
+        "min_ms": 21.681,
+        "p95_ms": 79.08,
+        "samples_ms": [
+          81.298,
+          45.361,
+          78.963,
+          51.744,
+          49.513,
+          55.698,
+          46.592,
+          71.245,
+          67.643,
+          47.829,
+          37.924,
+          25.762,
+          45.274,
+          29.406,
+          37.452,
+          32.578,
+          28.469,
+          21.681,
+          76.186,
+          30.448
+        ],
+        "total_ms": 961.066
+      },
+      "notes": "CLI round-trip mutation latency proxy: includes local process spawn, UDS RPC, and terminal/PTY shim creation for terminal blocks. It is NOT a direct flush/fsync latency measurement.",
+      "session_create": {
+        "count": 1,
+        "max_ms": 17.002,
+        "median_ms": 17.002,
+        "min_ms": 17.002,
+        "p95_ms": 17.002,
+        "samples_ms": [
+          17.002
+        ],
+        "total_ms": 17.002
+      },
+      "window_create": {
+        "count": 5,
+        "max_ms": 34.815,
+        "median_ms": 17.67,
+        "min_ms": 16.039,
+        "p95_ms": 31.401,
+        "samples_ms": [
+          16.039,
+          16.912,
+          17.747,
+          17.67,
+          34.815
+        ],
+        "total_ms": 103.183
+      }
+    },
+    "notes": "Mutation latency is a proxy only; flush_stats records per-flush metrics measured from GET /metrics?format=json over the modelstore_write window.",
+    "object_model_json": {
+      "exists_after_close": true,
+      "exists_after_mutations": true,
+      "notes": "Observed file metadata only. object_model.json uses atomic temp-write + fsync + rename on synchronous/unrevisioned changes and background flushes at revision thresholds; per-flush/fsync duration and count are not instrumented in 0.8.3 (tracked for 0.8.7).",
+      "path": "<isolated runtime_dir>/object_model.json",
+      "size_bytes_after_close": 527,
+      "size_bytes_after_mutations": 19172
+    }
+  },
+  "outbox_drops": {
+    "available": true,
+    "drops": {
+      "kore_eventbus_dropped_total": {
+        "backlog_overflow": 0,
+        "oversize": 0,
+        "queue_overflow": 0
+      },
+      "kore_longpoll_overflow_total": 0,
+      "kore_outbox_dropped_total": {
+        "evict": 0,
+        "overflow": 0
+      }
+    },
+    "notes": "Measured from GET /metrics?format=json deltas on the initial daemon (start snapshot -> snapshot immediately before SIGTERM restart). kore_outbox_dropped_total and kore_eventbus_dropped_total are keyed by their reason label; 'closed' can appear under kore_outbox_dropped_total when frames are rejected after a session closed. kore_longpoll_overflow_total counts HTTP long-poll queues that overflowed their byte budget. 0 means measured zero."
+  },
+  "rpc_latency": {
+    "command": "kore ls --json (isolated UDS daemon)",
+    "failures": 0,
+    "max_ms": 6.502,
+    "mean_ms": 4.164,
+    "median_ms": 3.683,
+    "min_ms": 2.845,
+    "p95_method": "linear interpolation between sorted samples",
+    "p95_ms": 6.384,
+    "runs": 20,
+    "samples_ms": [
+      4.386,
+      3.598,
+      3.401,
+      3.455,
+      3.237,
+      3.652,
+      3.337,
+      4.126,
+      4.913,
+      3.713,
+      6.502,
+      4.663,
+      6.378,
+      3.818,
+      5.648,
+      6.163,
+      3.404,
+      3.162,
+      2.877,
+      2.845
+    ],
+    "transport": "unix"
+  },
+  "schema": "kore-bench-baseline/1",
+  "soak_15_shims": {
+    "blocks_created": 15,
+    "blocks_existing_after_restart": 15,
+    "blocks_existing_before_restart": 15,
+    "bytes_after_total": 1965,
+    "bytes_before_total": 1965,
+    "bytes_intact": true,
+    "markers_resent": false,
+    "markers_verified_after_restart": 15,
+    "markers_verified_before_restart": 15,
+    "markers_written": 15,
+    "notes": "restart_ms is measured from SIGTERM until the restarted daemon accepts server.status and lists all soak block ids in block ls. This is the standalone process-level hot restart path used by install-v2.sh; `kore server reload` only reloads configuration and does not restart the daemon process. bytes_intact requires byte-identical trimmed text captures (and marker presence) for all soak blocks before/after restart.",
+    "restart_detail": {
+      "sigkill_used": false,
+      "sigterm_to_exit_ms": 57.7,
+      "socket_ready_ms": 129.14
+    },
+    "restart_mode": "graceful SIGTERM to the isolated daemon pid, then a fresh daemon process on the same runtime dir; immortal kore-pty-shim PTYs reattach",
+    "restart_ms": 166.424,
+    "shims_alive_after_restart": 15,
+    "shims_alive_after_sigterm": 15,
+    "shims_alive_before_sigterm": 15
+  },
+  "summary": {
+    "failures": [],
+    "pass": true,
+    "phases_completed": [
+      "cli_local_latency",
+      "rpc_latency",
+      "modelstore_write",
+      "soak_15_shims"
+    ],
+    "unresolved_instrumented_items": []
+  }
+}
