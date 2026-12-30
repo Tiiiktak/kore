@@ -108,11 +108,11 @@ fn schema_check_json_reports_ok_and_registry_counts() {
     let mcp_count = v["mcp_tools"].as_u64().expect("mcp_tools") as usize;
 
     assert!(
-        cli_count >= 49,
-        "expected >= 49 CLI commands, got {cli_count}"
+        cli_count >= 50,
+        "expected >= 50 CLI commands, got {cli_count}"
     );
     assert_eq!(cli_count, cli_commands().len());
-    assert_eq!(api_count, 103);
+    assert_eq!(api_count, 104);
     assert_eq!(api_count, api_operations().len());
     assert_eq!(api_count, METHODS.len() + TERMINAL_METHODS.len());
     assert!(mcp_count >= 13, "expected >= 13 MCP tools, got {mcp_count}");
@@ -205,7 +205,7 @@ fn schema_json_cli_api_mcp_are_valid_and_complete() {
         .as_array()
         .expect("operations array");
     assert_eq!(ops.len(), api_operations().len());
-    assert_eq!(ops.len(), 103);
+    assert_eq!(ops.len(), 104);
     let op_names: BTreeSet<&str> = ops
         .iter()
         .map(|op| op["name"].as_str().expect("operation name"))
@@ -291,7 +291,7 @@ fn schema_json_text_formats_and_determinism() {
         "`schema`",
         "## API methods",
         "MCP tools",
-        "103 API methods",
+        "104 API methods",
     ] {
         assert!(skill.contains(needle), "skill schema missing {needle:?}");
     }
@@ -450,4 +450,54 @@ fn schema_unknown_format_is_a_usage_error() {
         err.contains("yaml") || err.to_lowercase().contains("invalid value"),
         "expected a clear clap error naming the invalid format; stderr={err}"
     );
+}
+
+#[test]
+fn shell_init_lists_shells_emits_scripts_and_rejects_unknown_shells() {
+    let env = TestEnv::new("shell-init");
+
+    // Bare `kore shell init` lists supported shells and exits 0.
+    let (code, out, err) = env.run(&["shell", "init"]);
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    assert!(out.contains("Supported shells:"), "out={out}");
+    for shell in ["sh", "bash", "zsh", "fish"] {
+        assert!(out.contains(shell), "shell list missing {shell}: {out}");
+    }
+
+    let (code, out, err) = env.run(&["shell", "init", "--json"]);
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    let listed: Value = serde_json::from_str(&out).expect("shell init --json valid JSON");
+    assert_eq!(listed["shells"], serde_json::json!(["sh", "bash", "zsh", "fish"]));
+
+    // Text and JSON forms of a concrete shell agree.
+    let (code, text, err) = env.run(&["shell", "init", "bash"]);
+    assert_eq!(code, 0, "stdout={text}\nstderr={err}");
+    for needle in ["133;A", "133;B", "133;C", "133;D", "PROMPT_COMMAND", "PS0"] {
+        assert!(text.contains(needle), "bash snippet missing {needle}");
+    }
+    let (code, out, err) = env.run(&["shell", "init", "bash", "--json"]);
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    let parsed: Value = serde_json::from_str(&out).expect("shell init bash --json valid JSON");
+    assert_eq!(parsed["shell"], "bash");
+    assert_eq!(parsed["script"].as_str(), Some(text.as_str()));
+
+    // KORE_OUTPUT=json applies to shell init like every other command.
+    let out = env
+        .cmd()
+        .env("KORE_OUTPUT", "json")
+        .args(["shell", "init", "fish"])
+        .output()
+        .expect("run shell init fish");
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: Value =
+        serde_json::from_slice(&out.stdout).expect("KORE_OUTPUT=json shell init fish valid JSON");
+    assert_eq!(parsed["shell"], "fish");
+    assert!(parsed["script"]
+        .as_str()
+        .is_some_and(|s| s.contains("fish_prompt") && s.contains("fish_preexec")));
+
+    // Unknown shells are usage errors (exit 2).
+    let (code, _out, err) = env.run(&["shell", "init", "tcsh"]);
+    assert_eq!(code, 2, "unknown shell must exit 2; stderr={err}");
+    assert!(err.contains("unknown shell"), "stderr={err}");
 }

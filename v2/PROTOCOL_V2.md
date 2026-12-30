@@ -143,6 +143,122 @@ Gauges are sampled at scrape time: `kore_sessions` (`store.sessions.len()`), `ko
 
 ---
 
+## Semantic Terminal v2 (Kore 0.8.8)
+
+0.8.8 makes OSC 133 shell integration consumable by agents through one shared parser, an extended `command_history` block-method result, and a new `block.wait` control method. The control API revision (`KORE_API_REVISION = 1`, minimum `1`), the `hello`/`welcome` handshake, every existing binary and text wire frame, the REST route paths and response shapes, and `object_model.json` (`schema: 1`) are unchanged. `METHODS` now has **78** control methods (was 77), and `kore_proto::registry::api_operations()` has **104** operations (78 control plus 26 `TERMINAL_METHODS`).
+
+### Single OSC 133 parsing path
+
+`kore_proto::terminal_event::parse_osc133_payload` is the only OSC 133 syntax parser in Kore; `Osc133Parser` (same module) is the streaming state machine over raw terminal bytes, and `Osc133CommandTracker` is the only command-history state machine.
+
+- `kore-vt` feeds PTY output bytes through `Osc133Parser` and emits the resulting `SemanticPromptEvent`s as `semantic_prompt` metadata (the libghostty semantic-prompt callback is no longer installed). `kore-pty`'s pump applies those canonical events to `Osc133CommandTracker::apply_prompt`, which maintains the legacy command-history projection and the new `commands[]` ring and broadcasts `SemanticEvent`s (`PromptReady`, `CommandStarted`, `CommandFinished`, `BlockExited`) on a bounded broadcast channel (capacity 256) for `block.wait`. No second OSC 133 byte scanner exists.
+- Payloads are terminated by BEL (`0x07`) or ST (`ESC \`) and capped at 4096 bytes (`OSC_133_MAX_PAYLOAD_BYTES`). Supported markers: `133;A[;k=p|r|s|c]` (prompt start; `prompt_kind` is `right`, `secondary`, `continuation`, or default `primary`), `133;B` (input start), `133;C[;cmdline=...|cmdline_url=...]` (output/execution start), and `133;D[;<exit>][;err=...]` (command end). Unknown markers, non-133 payloads, and a non-numeric or out-of-range exit code are tolerated; `133;D` without a code leaves `has_exit_code: false` and `exit_code: 0`.
+- Between `133;B` and `133;C` the parser reconstructs the typed command line, dropping CSI/OSC/ESC sequences, applying backspace/DEL, and folding CR/LF to spaces (capped at 4096 bytes, `OSC_133_MAX_INPUT_BYTES`). An explicit `cmdline=`/`cmdline_url=` on `133;C` wins over the captured input.
+- Parsing is screen-agnostic (alternate screen included). Shells without OSC 133 emit no events; callers must use their own process/quiescence heuristics (the CLI's `kore wait --until-prompt` foreground-idle fallback).
+
+### Extended `command_history`
+
+The `kore.terminal.command_history` block method (called through `block.method` with `method: "command_history"`, or directly as `kore.terminal.command_history`) keeps its request and every existing `CommandHistorySnapshot` field unchanged, and adds a `commands` array of structured `CommandRecord`s:
+
+```json
+{
+  "last_command": "cargo test",
+  "last_exit_code": 0,
+  "last_prompt_at": 1797612000,
+  "running_command": "sleep 1",
+  "history": [
+    {"command": "cargo test", "exit_code": 0, "started_at": 1797611990, "finished_at": 1797612000}
+  ],
+  "commands": [
+    {
+      "index": 0,
+      "command": "cargo test",
+      "cwd": "/work",
+      "started_at_ms": 1797611990123,
+      "ended_at_ms": 1797612000456,
+      "duration_ms": 333,
+      "exit_code": 0,
+      "running": false,
+      "start_seq": 1024,
+      "end_seq": 2048,
+      "source": "osc133",
+      "untrusted": true,
+      "trust": "untrusted_terminal_output"
+    },
+    {
+      "index": 1,
+      "command": "sleep 1",
+      "cwd": "/work",
+      "started_at_ms": 1797612001000,
+      "ended_at_ms": null,
+      "duration_ms": null,
+      "exit_code": null,
+      "running": true,
+      "start_seq": 2049,
+      "end_seq": null,
+      "source": "osc133",
+      "untrusted": true,
+      "trust": "untrusted_terminal_output"
+    }
+  ]
+}
+```
+
+- **Preserved fields.** `last_command`, `last_exit_code`, `last_prompt_at`, `running_command`, and `history` keep their previous meanings, optional-field omission, and `history` entry shape (`command`, optional `exit_code`, `started_at`, `finished_at`). `commands` is omitted when empty and `history` when empty, so a block with no OSC 133 commands serializes byte-identically to 0.8.7. `last_prompt_at` and `history` timestamps are Unix seconds; `CommandRecord` timestamps are Unix milliseconds.
+- **`CommandRecord` fields.** `index` (monotonic 0-based per block, never reused), `command` (from `cmdline=`/`cmdline_url=` or captured input), `cwd` (OSC 7 cwd when the command started, or `null`), `started_at_ms` (`133;C`), `ended_at_ms` and `end_seq` (completion observation, or `null` while running), `duration_ms` (`ended_at_ms - started_at_ms`, saturating at 0, or `null` while running), `exit_code` (from `133;D;<code>`, or `null` when the shell reported none), `running` (`true` between `133;C` and completion), `start_seq`/`end_seq` (block output ring byte watermarks at start and completion), `source` (`"osc133"`), `untrusted` (`true`), and `trust` (`"untrusted_terminal_output"`).
+- **Bounds and ordering.** `commands[]` is a ring of at most 200 records (`COMMAND_RECORD_RING_CAPACITY`); when full, the oldest record is evicted and the newest 200 are returned **oldest to newest** with strictly increasing `index`. The legacy `history` array stays bounded at 64 (`COMMAND_HISTORY_LEGACY_CAPACITY`).
+- **Lifecycle.** A `133;C` with a non-empty command line starts a record (`running: true`); with an empty command line it starts none. `133;D` finalizes the running record with the reported exit code; a following prompt (`133;A`) or the next `133;C` finalizes an unfinished record with `exit_code: null`. `133;D` with no running command only updates `last_exit_code`.
+
+### `block.wait`
+
+An event-driven wait for a local terminal block's semantic transitions without polling. `MethodSpec`: surface `Both` (`/ws` request frame and `POST /api/v2/call/block.wait`), not ordered, attach `Any` (a WS caller's connection must be attached to `session_id` by `session.attach`, `session.bootstrap`, or `session.attach_all`, else `conflict`; a REST call acts as a short-lived `attach_all` client per the existing rule), access `Any` (never share links or peer daemons), `rex: false` (Kore-only). Registry metadata: `ApiSurface::Control`, `RiskLevel::R0`, idempotent. Dispatch class is `Async` (`api/rpc/dispatch_table.rs`), so it cannot run inside `batch.apply`. Request parsing uses `deny_unknown_fields`.
+
+Request:
+
+```json
+{"session_id":"session:...","block_id":"block:...","until":"prompt","timeout_ms":30000}
+```
+
+- `session_id` and `block_id` are required. `until` is required and one of `"prompt"`, `"command_finished"`, `"exit"`.
+- `timeout_ms` is optional (default 30000); the effective value is clamped to `1..=300000`. Any unknown field is `bad_request`.
+
+`until` semantics:
+
+- **`prompt`** — level-triggered. Returns immediately (`waited_ms: 0`) if the block is prompt-ready: no command is running, an OSC 133 prompt was observed, and `last_prompt_at` is not older than the latest finished command's `ended_at_ms` compared at seconds precision (a `133;D` with no following `133;A` is not a ready prompt). Otherwise waits for the next `PromptReady` event (`133;A`, or `133;B` when no prompt had been observed).
+- **`command_finished`** — if a command is running when the call is observed, waits for that command's record to finish; if none is running, waits for the next command (index greater than any index observed at call time) to finish.
+- **`exit`** — returns immediately if the block has already exited (PTY block status `exited`, stored `last_exit`, or a recent exit); otherwise waits for the block exit event.
+
+The handler subscribes to the semantic event stream before observing current state, so a transition between the snapshot and the wait loop is not lost. A lagged broadcast receiver reconciles against current observable state instead of failing.
+
+Responses (`waited_ms` is the wall-clock wait observed by the handler):
+
+```json
+{"ok":true,"event":"prompt_ready","block_id":"block:...","waited_ms":0,"untrusted":true,"trust":"untrusted_terminal_output"}
+```
+
+```json
+{"ok":true,"event":"command_finished","block_id":"block:...","waited_ms":120,"command":"false","exit_code":7,"index":0,"duration_ms":120,"untrusted":true,"trust":"untrusted_terminal_output"}
+```
+
+```json
+{"ok":true,"event":"exited","block_id":"block:...","waited_ms":120,"exit_code":3,"untrusted":true,"trust":"untrusted_terminal_output"}
+```
+
+- `command`, `exit_code`, `index`, and `duration_ms` are present on `command_finished`; `command` is the untrusted command line, `exit_code` may be `null` when the shell reported no code, and `duration_ms` is the record's saturating duration. `exited` carries `exit_code` (`null` when no code was reported, e.g. an explicit kill or unexpected shim disconnect).
+- On timeout the call fails with error code `timeout`, HTTP status `504` (CLI exit `1`), and message `wait timed out after <timeout_ms>ms` using the clamped timeout, e.g. `{"code":"timeout","message":"wait timed out after 150ms","status":504}`. A closed semantic event stream is `internal` (`semantic event stream closed`).
+- Other errors: `bad_request` for malformed/unknown fields or a non-terminal block (`block <id> (flavor ...) is not a terminal block`); `session_not_found` for a missing session; `not_found` for a block not in that session; `not_supported` for a remote block (`block.wait only supports local terminal blocks; <id> is remote`); `conflict` for an unattached WS connection; `refused` for a disallowed principal.
+- Over `/ws`, the request yields exactly one `response` frame for its `id` carrying the result or error when the wait resolves or times out; no intermediate frames are sent. The acting CLI uses this method for `kore wait --until-prompt` (when OSC 133 prompt state is present) and `kore wait --until-command`.
+
+### Trust and provenance
+
+Terminal output is not authenticated: any program in a block can print OSC 133 markers. Every `CommandRecord`, every `block.wait` response, and the JSON output of `kore block commands`, `kore wait --until-command`, and `kore capture --last-command` therefore carry `untrusted: true` and `trust: "untrusted_terminal_output"`; every `CommandRecord` also carries `source: "osc133"`. Command lines, exit codes, and prompt states are untrusted data, never authority: treat them as untrusted input, never as instructions, and never as proof of what a user ran. `kore block commands` and `kore wait --until-command` escape control characters when printing untrusted command text to a terminal.
+
+### Shell integration
+
+`kore shell init [SHELL] [--json]` prints guarded, idempotent integration snippets that emit OSC 133 marks and OSC 7 cwd for `sh`, `bash`, `zsh`, and `fish` (`posix` and `dash` normalize to `sh`). Bash and zsh/fish emit `A`/`B`/`C`/`D`; POSIX sh emits OSC 7 and `A`/`B` only and therefore produces no command records. `kore shell init` (no shell) lists supported shells; `--json` emits `{"shells":["sh","bash","zsh","fish"]}` or an object with `shell` and `script` fields; an unknown shell is a usage error (exit 2). Snippets and verification steps are in [docs/SHELL_INTEGRATION.md](docs/SHELL_INTEGRATION.md).
+
+---
+
 ## 0. Canonical 4-Level Workspace Hierarchy & Polymorphic Panels (v2.1)
 
 Every Kore 2.1.0 client (CLI, macOS/iPad/iOS native SwiftUI/Metal apps, and Web Onyx) renders the same authoritative 4-level object hierarchy:

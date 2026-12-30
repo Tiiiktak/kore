@@ -95,6 +95,7 @@ pub const CONTROL_DISPATCH_TABLE: &[(&str, DispatchClass)] = &[
     ("block.close", DispatchClass::Mutate),
     ("block.event", DispatchClass::Async),
     ("block.method", DispatchClass::Async),
+    ("block.wait", DispatchClass::Async),
     ("block_creator.list", DispatchClass::ReadOnly),
     ("data.connect", DispatchClass::ReadOnly),
     // clients

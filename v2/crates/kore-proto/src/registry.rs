@@ -348,6 +348,12 @@ const CONTROL_OPERATION_META: &[(&str, RiskLevel, bool, &str)] = &[
         "Call a method that a block provides and return its result.",
     ),
     (
+        "block.wait",
+        RiskLevel::R0,
+        true,
+        "Wait until a block reaches a semantic prompt, command, or exit transition, without polling.",
+    ),
+    (
         "block_creator.list",
         RiskLevel::R0,
         true,
@@ -862,6 +868,17 @@ const CLI_COMMANDS: &[CliCommandSpec] = &[
         summary: "Wake a dormant block restored from a VtStore checkpoint.",
         aliases: &[],
         examples: &["kore wake %1"],
+    },
+    CliCommandSpec {
+        name: "shell",
+        group: CliGroup::TerminalIo,
+        summary: "Print shell integration snippets that emit OSC 133 semantic marks",
+        aliases: &[],
+        examples: &[
+            "kore shell init bash",
+            "kore shell init zsh",
+            "kore shell init fish",
+        ],
     },
     CliCommandSpec {
         name: "kill",

@@ -668,6 +668,33 @@ fn control_method_meta(name: &str) -> (&'static str, Value, Value) {
             ),
             json!({ "description": "The block method's own result." }),
         ),
+        "block.wait" => (
+            "Wait until a block reaches a semantic prompt, command, or exit transition, without polling.",
+            obj_schema(
+                json!({
+                    "session_id": { "type": "string" },
+                    "block_id": { "type": "string" },
+                    "until": { "type": "string", "enum": ["prompt", "command_finished", "exit"] },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 300000, "description": "Maximum wait in milliseconds (default 30000)." }
+                }),
+                &["session_id", "block_id", "until"],
+            ),
+            obj_schema(
+                json!({
+                    "ok": { "type": "boolean" },
+                    "event": { "type": "string", "enum": ["prompt_ready", "command_finished", "exited"] },
+                    "block_id": { "type": "string" },
+                    "waited_ms": { "type": "integer", "minimum": 0 },
+                    "command": { "type": "string" },
+                    "exit_code": { "type": ["integer", "null"] },
+                    "index": { "type": "integer", "minimum": 0 },
+                    "duration_ms": { "type": "integer", "minimum": 0 },
+                    "untrusted": { "type": "boolean" },
+                    "trust": { "type": "string" }
+                }),
+                &["ok", "event", "block_id", "waited_ms", "untrusted", "trust"],
+            ),
+        ),
         "block_creator.list" => (
             "List the creators the server can make blocks with, and their flavors.",
             empty_obj_schema(),

@@ -23,6 +23,7 @@ const ASYNC_METHODS: &[&str] = &[
     "client.key",
     "block.event",
     "block.method",
+    "block.wait",
 ];
 
 fn registry_control_names() -> BTreeSet<&'static str> {
@@ -43,7 +44,7 @@ fn dispatch_table_covers_registry_control_methods_exactly() {
         "CONTROL_DISPATCH_TABLE must cover every registry control method exactly"
     );
     assert_eq!(CONTROL_DISPATCH_TABLE.len(), registry_control.len());
-    assert_eq!(registry_control.len(), 77, "control method count changed; update the table");
+    assert_eq!(registry_control.len(), 78, "control method count changed; update the table");
 
     for (name, class) in CONTROL_DISPATCH_TABLE {
         assert_eq!(
@@ -76,9 +77,9 @@ fn async_dispatch_set_is_exact() {
 
     assert_eq!(
         async_table, expected,
-        "Async class must be exactly the 10 async / PTY-spawning control methods"
+        "Async class must be exactly the 11 async / PTY-spawning control methods"
     );
-    assert_eq!(expected.len(), 10);
+    assert_eq!(expected.len(), 11);
     let registry_control = registry_control_names();
     for name in ASYNC_METHODS {
         assert!(

@@ -25,9 +25,9 @@ Facts taken from the probe are cited as **"(measured: rex 1.0.1 probe, `<file>:<
 
 ---
 
-## 0. Kore 0.8.5 Contract Spine
+## 0. Kore 0.8.x Contract Spine
 
-This section records the CLI contract introduced in 0.8.5. It is additive to the Rex 1.0.1 parity rules below; where the two conflict, this section and the generated schema describe current Kore behavior.
+This section records the CLI contract introduced in 0.8.5 and extended through 0.8.8. It is additive to the Rex 1.0.1 parity rules below; where the two conflict, this section and the generated schema describe current Kore behavior.
 
 ### 0.1 Grouped Help (7 groups)
 
@@ -37,7 +37,7 @@ Root help is grouped from `kore_proto::registry::CliGroup` (`group_order()`). Th
 | --- | --- |
 | Workbench | `session`, `window` (alias `tab`), `block` (aliases `panel`, `pane`), `client`, `new`, `ls` (alias `list`), `view`, `kill`, `open`, `events`, `wait` |
 | Layout | `split`, `focus`, `zoom`, `move`, `swap`, `resize`, `layout` |
-| Terminal I/O | `run`, `attach`, `send`, `send-key`, `capture`, `wake` |
+| Terminal I/O | `run`, `attach`, `send`, `send-key`, `capture`, `wake`, `shell` |
 | Files & Transfers | `cp`, `forward` (alias `fwd`) |
 | Automation & Agents | `actions`, `do`, `workspace`, `mcp`, `skill`, `hooks`, `acp` |
 | Server & Mesh | `daemon`, `relay`, `api`, `pair`, `server`, `login-server`, `hosts`, `whoami` |
@@ -105,6 +105,19 @@ In `--json`/`KORE_OUTPUT=json` mode, CLI errors are written to stderr as one JSO
 ### 0.6 Panel config canonical flags
 
 `kore block|panel set-config [BLOCK]` accepts `--path DIR`, `--url URL`, `--config-json JSON` (inline JSON, `@file`, or `-` for stdin), `--config JSON` (alias `--panel-config`), `--merge`, `--clear`, and `--json` (display mode). The legacy `--json='{...}'` payload is accepted as a deprecated alias for `--config-json`; passing both is a usage error.
+
+### 0.7 Semantic terminal CLI surfaces (Kore 0.8.8)
+
+0.8.8 adds OSC 133 shell integration and event-driven semantic waits. These surfaces are additive; §0.1 gains `shell` in Terminal I/O, and the existing `block` and `wait` flags remain valid.
+
+| Command | Flags / arguments | Behavior |
+| --- | --- | --- |
+| `kore shell init [SHELL] [--json]` | optional positional `SHELL`: `sh`, `bash`, `zsh`, `fish` (`posix` and `dash` normalize to `sh`; names are trimmed, case-insensitive); `--json` | Print the guarded OSC 133 + OSC 7 integration snippet for one shell. Omit `SHELL` to list supported shells and usage. `--json` emits `{"shells":["sh","bash","zsh","fish"]}` (list) or `{"shell":"<canonical>","script":"<snippet>"}` (one shell). No server required; unknown shells are a usage error (exit `2`). |
+| `kore block commands [BLOCK] [-s SESSION] [-w WINDOW] [--json]` | optional `BLOCK` (defaults to caller/focused block), `-s/--session`, `-w/--window`, `--json` | List OSC 133 command records from the block's `command_history` block method. Human output is a table `INDEX COMMAND EXIT DURATION` with control characters in the command line escaped. `--json` (or `KORE_OUTPUT=json`) emits `{"ok":true,"block_id":"...","commands":[...],"untrusted":true,"trust":"untrusted_terminal_output"}`; each record carries `index`, `command`, `cwd`, `started_at_ms`, `ended_at_ms`, `duration_ms`, `exit_code`, `running`, `start_seq`, `end_seq`, `source`, `untrusted`, and `trust`. Empty history prints `no commands recorded`. |
+| `kore wait ... --until-command` | `--until-command` with the existing `target`, `-s/--session`, `-w/--window`, `--for` (alias `--wait-timeout`), `--json`, `--poll` flags | Wait for an OSC 133 command completion through the server-side `block.wait` control method (`until: "command_finished"`). `--json` emits `{"block_id":"...","event":"command_finished","command":"...","exit_code":N,"waited_ms":N,"untrusted":true,"trust":"untrusted_terminal_output"}`; human output prints the sanitized command line and `exit code: <N>` (or `unknown`). Timeout exits `1`; a server without `block.wait` fails with `server does not support block.wait; upgrade the server`. |
+| `kore wait ... --until-prompt` | existing `--until-prompt` with `--for`, `--json` | Uses `block.wait` (`until: "prompt"`) when OSC 133 prompt state is present and keeps the existing `{"matched":"prompt","confidence":...,"block_id":"...","elapsed_ms":N}` JSON shape where `confidence` is `"osc133"` or `"heuristic"`. Shells without OSC 133, and servers without `block.wait`, keep the existing polling fallback (OSC 133 check, then foreground-idle heuristic with `confidence` `"heuristic"`). |
+
+The underlying control method is `block.wait`: request fields `session_id`, `block_id`, `until` (`prompt`, `command_finished`, or `exit`), and optional `timeout_ms`; expiry returns the `timeout` error (`504`, message `wait timed out after <timeout_ms>ms`). It is an `Async`-class, non-batched, Kore-only method requiring session attachment over `/ws`; see `v2/PROTOCOL_V2.md` §"Semantic Terminal v2 (Kore 0.8.8)". Raw calls remain available through `kore api call block.wait`, and the shell snippets and integration verification steps are in `v2/docs/SHELL_INTEGRATION.md`.
 
 ---
 

@@ -6,6 +6,55 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.8] — 2026-12-30
+
+### Added
+- **Single OSC 133 parsing path.** `kore_proto::terminal_event` now owns the only OSC 133
+  parser/state machine (`Osc133Parser::feed`, `Osc133CommandTracker`): A/B/C/D marks with
+  `k=p|r|s|c` prompt kinds, `D` without an exit code, `cmdline=`, `err=`, BEL/ST terminators,
+  chunk splits, cursor-aware multi-line input reconstruction (CSI C/D/A/B/E/G/F, DCH, EL,
+  backspace/DEL, CRLF vs standalone-CR redraw, bracketed-paste echo de-duplication). `kore-vt`
+  feeds raw bytes through it (libghostty semantic-prompt callback removed); `kore-pty` no longer
+  scans OSC 133 itself. No fallback heuristic for shells without OSC 133.
+- **Command history records + trust/provenance.** Each terminal block keeps a bounded ring
+  (200) of `CommandRecord` (`index`, `command`, `cwd` from OSC 7, `started_at_ms`,
+  `ended_at_ms`, `duration_ms`, `exit_code`, `running`, `start_seq`/`end_seq` ring watermarks,
+  `source: "osc133"`, `untrusted: true`, `trust: "untrusted_terminal_output"`). The
+  `command_history` block-method response gains `commands[]` (oldest→newest; omitted when empty)
+  and keeps every pre-existing field unchanged. New `kore block commands [BLOCK] [--json]` lists
+  the history.
+- **Server-side event-driven `block.wait` control method.** New control method (`METHODS` 78,
+  `api_operations` 104): request `{session_id, block_id, until: "prompt"|"command_finished"|"exit",
+  timeout_ms?}` (default 30000, clamp 1..=300000); subscribes to `PtyManager` semantic events
+  (`PromptReady`, `CommandStarted`, `CommandFinished`, `BlockExited`) before reading state, with
+  no polling loop; timeout returns `ErrorCode::Timeout` (HTTP 504) `wait timed out after <ms>ms`;
+  response carries `event`, `waited_ms`, `command`/`exit_code`/`index`/`duration_ms` as
+  applicable plus `untrusted: true`, `trust: "untrusted_terminal_output"`. WS callers receive
+  exactly one response frame; classified `Async` in the dispatch table (not batchable).
+- **Shell integration.** New `kore shell init [sh|bash|zsh|fish] [--json]` prints idempotent
+  OSC 133 + OSC 7 snippets (bash: chained `PROMPT_COMMAND` + `PS0`; zsh: `precmd`/`preexec`
+  hooks; fish: prompt/preexec/postexec handlers; POSIX sh: PS1 A/B with documented C/D limits).
+  New `v2/docs/SHELL_INTEGRATION.md` documents installation, marks, limitations and verification.
+- **Event-driven CLI `kore wait`.** `kore wait --until-prompt` and the new `--until-command`
+  call `block.wait` first (long-lived transport client for waits longer than the global
+  `--timeout`), falling back to the existing polling loop for `--until-prompt` on older servers;
+  `--until-command` fails clearly on servers without `block.wait`.
+
+### Changed
+- **Event-driven/CLI surface updates.** New top-level `shell` CLI command (TerminalIo group;
+  CLI commands 50); `block commands`; `wait --until-command`; `contract_registry`/goldens
+  updated (104 API methods, 50 CLI commands). `v2/PROTOCOL_V2.md` adds the "Semantic Terminal v2
+  (Kore 0.8.8)" section; `v2/docs/CLI_PARITY.md` §0 updated. Control API revision, wire frames
+  and `object_model.json` schema are unchanged.
+- **Single version source bumped to 0.8.8** across `v2/Cargo.toml`/`Cargo.lock`, both web
+  `package.json` files, Apple `MARKETING_VERSION`, `README.md` and `CLAUDE.md`.
+
+### Fixed
+- **Bracketed-paste/redraw duplicated OSC 133 command text.** Bash/readline echoes a bracketed
+  paste once and re-echoes the full line after CR/cursor-forward redraw sequences; the parser
+  previously appended both copies (`cmd cmd`). Input capture now reconstructs the line on a
+  cursor-aware buffer (redraw overwrites, genuine commands and multi-line pastes preserved).
+
 ## [0.8.7] — 2026-12-30
 
 ### Added

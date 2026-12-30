@@ -5920,6 +5920,9 @@ pub const METHODS: &[MethodSpec] = &[
     m("block.close", true, A, B, true),
     m("block.event", true, A, B, true),
     restricted(m("block.method", false, A, B, true), Access::Share),
+    // Kore-only: await semantic terminal transitions (prompt ready, command
+    // started/finished, block exited) without polling. Read-only observation.
+    m("block.wait", false, A, B, false),
     m("block_creator.list", false, N, B, true),
     restricted(m("data.connect", false, J, W, true), Access::Share),
     // clients

@@ -389,6 +389,7 @@ mod tests {
         kore_proto::fs_sec::ensure_private_dir(&dir).unwrap();
         let store = VtStore::open(&dir).unwrap();
         let (global_tx, _) = broadcast::channel(64);
+        let (semantic_tx, _) = broadcast::channel(64);
         let mgr = PtyManager {
             host_id: "host-init".into(),
             runtime_dir: dir.clone(),
@@ -402,6 +403,7 @@ mod tests {
             }),
             blocks: Mutex::new(HashMap::new()),
             global_tx,
+            semantic_tx,
         };
         (mgr, dir)
     }

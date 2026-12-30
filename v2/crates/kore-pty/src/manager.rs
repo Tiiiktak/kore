@@ -32,7 +32,7 @@ use crate::shim::{
 use crate::store::VtStore;
 pub use crate::types::{
     BlockAttach, BlockEvent, ClipboardEntry, CommandHistoryEntry, CommandHistorySnapshot,
-    CreateBlockOpts, GlobalBlockEvent,
+    CommandRecord, CreateBlockOpts, GlobalBlockEvent, SemanticEvent,
 };
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
@@ -40,6 +40,9 @@ use crate::types::{
     ManagedBlock, Osc133CommandTracker, Osc52Scanner, ResizeLease, ServerEnv, ShimCtrl, ShimInput,
     DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
 };
+
+/// Capacity of the additive [`SemanticEvent`] broadcast channel.
+pub(crate) const SEMANTIC_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Process-wide PTY input bytes accepted by shim writers (reported by
 /// [`PtyManager::pty_stats`]; a daemon process owns a single `PtyManager`).
@@ -138,6 +141,8 @@ pub struct PtyManager {
     /// drop the registry guard, and then lock just the target block.
     pub(crate) blocks: Mutex<HashMap<String, Arc<BlockSlot>>>,
     pub(crate) global_tx: broadcast::Sender<GlobalBlockEvent>,
+    /// Additive semantic transition feed for server-side waits (`block.wait`).
+    pub(crate) semantic_tx: broadcast::Sender<SemanticEvent>,
 }
 
 impl PtyManager {
@@ -150,6 +155,7 @@ impl PtyManager {
     ) -> Result<Self> {
         let store = VtStore::open(&runtime_dir)?;
         let (global_tx, _) = broadcast::channel(256);
+        let (semantic_tx, _) = broadcast::channel(SEMANTIC_EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             host_id: host_id.clone(),
             runtime_dir,
@@ -163,6 +169,7 @@ impl PtyManager {
             }),
             blocks: Mutex::new(HashMap::new()),
             global_tx,
+            semantic_tx,
         })
     }
 
@@ -181,6 +188,7 @@ impl PtyManager {
             node_ip: String::new(),
         };
         let (global_tx, _) = broadcast::channel(256);
+        let (semantic_tx, _) = broadcast::channel(SEMANTIC_EVENT_CHANNEL_CAPACITY);
         let mgr = Arc::new(Self {
             host_id,
             runtime_dir,
@@ -189,6 +197,7 @@ impl PtyManager {
             server_env: Mutex::new(server_env),
             blocks: Mutex::new(HashMap::new()),
             global_tx,
+            semantic_tx,
         });
         mgr.recover_on_startup().await?;
         Ok(mgr)
@@ -296,6 +305,15 @@ impl PtyManager {
 
     pub fn subscribe_global_events(&self) -> broadcast::Receiver<GlobalBlockEvent> {
         self.global_tx.subscribe()
+    }
+
+    /// Subscribe to additive block semantic transitions (prompt ready, command
+    /// started/finished, block exited) for server-side waits without polling.
+    ///
+    /// Lagged receivers get `RecvError::Lagged`; callers should re-read
+    /// [`command_history`](Self::command_history) and reconcile.
+    pub fn subscribe_semantic_events(&self) -> broadcast::Receiver<SemanticEvent> {
+        self.semantic_tx.subscribe()
     }
 
     pub fn program_status(&self, block_id: &str) -> Option<ProgramStatusState> {
@@ -1219,6 +1237,10 @@ impl PtyManager {
         // Checkpoint file I/O happens outside any registry or block lock.
         self.store.remove(block_id);
         self.store.remove_rekey_aliases_for(block_id);
+        let _ = self.semantic_tx.send(SemanticEvent::BlockExited {
+            block_id: block_id.to_string(),
+            exit_code: None,
+        });
         Ok(())
     }
 
@@ -1240,6 +1262,10 @@ impl PtyManager {
         self.store.remove(block_id);
         self.store.remove_rekey_aliases_for(block_id);
         let _ = hangup_shim_socket(&sock_path).await;
+        let _ = self.semantic_tx.send(SemanticEvent::BlockExited {
+            block_id: block_id.to_string(),
+            exit_code: None,
+        });
         Ok(())
     }
 

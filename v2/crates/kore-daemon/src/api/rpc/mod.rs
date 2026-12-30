@@ -21,6 +21,7 @@ mod projection;
 mod batch;
 pub mod dispatch_table;
 mod rest_adapters;
+mod wait;
 
 use std::sync::Arc;
 use axum::body::Bytes;

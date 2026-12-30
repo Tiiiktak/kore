@@ -6,21 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kore_proto::terminal_event::{
     DesktopNotificationEvent, ProgramStatusEvent, ProgramStatusRecord, ProgressEvent,
-    ProgressState, SemanticPromptEvent, SemanticPromptKind, SemanticPromptPromptKind,
-    TerminalMetadataEvent,
+    ProgressState, TerminalMetadataEvent,
 };
 
 use crate::sys::{
     ghostty_terminal_get, GhosttyString, GhosttyTerminal, GhosttyTerminalDesktopNotification,
-    GhosttyTerminalProgramStatus, GhosttyTerminalProgressReport, GhosttyTerminalSemanticPrompt,
+    GhosttyTerminalProgramStatus, GhosttyTerminalProgressReport,
     GHOSTTY_PROGRAM_STATUS_KIND_AUTH, GHOSTTY_PROGRAM_STATUS_KIND_PERMISSION,
     GHOSTTY_PROGRAM_STATUS_KIND_QUESTION, GHOSTTY_PROGRAM_STATUS_STATE_BLOCKED,
     GHOSTTY_PROGRAM_STATUS_STATE_CLEAR, GHOSTTY_PROGRAM_STATUS_STATE_DONE,
     GHOSTTY_PROGRAM_STATUS_STATE_ERROR, GHOSTTY_PROGRAM_STATUS_STATE_IDLE,
-    GHOSTTY_PROGRAM_STATUS_STATE_WORKING, GHOSTTY_SEMANTIC_PROMPT_COMMAND_END,
-    GHOSTTY_SEMANTIC_PROMPT_INPUT_START, GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START,
-    GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION, GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT,
-    GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY, GHOSTTY_SEMANTIC_PROMPT_PROMPT_START,
+    GHOSTTY_PROGRAM_STATUS_STATE_WORKING,
     GHOSTTY_SUCCESS, GHOSTTY_TERMINAL_DATA_PWD, GHOSTTY_TERMINAL_DATA_TITLE,
     GHOSTTY_TERMINAL_PROGRESS_STATE_ERROR, GHOSTTY_TERMINAL_PROGRESS_STATE_INDETERMINATE,
     GHOSTTY_TERMINAL_PROGRESS_STATE_PAUSE, GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE,
@@ -35,7 +31,6 @@ const MAX_EVENT_ID_CHARS: usize = 128;
 const MAX_EVENT_APP_CHARS: usize = 64;
 const MAX_EVENT_TITLE_CHARS: usize = 256;
 const MAX_EVENT_MESSAGE_CHARS: usize = 1024;
-const MAX_EVENT_COMMAND_CHARS: usize = 4096;
 const MAX_NOTIFICATION_TITLE_CHARS: usize = 256;
 const MAX_NOTIFICATION_BODY_CHARS: usize = 2048;
 
@@ -172,27 +167,6 @@ fn program_status_kind(value: crate::sys::GhosttyProgramStatusKind) -> &'static 
     }
 }
 
-fn semantic_prompt_kind(value: crate::sys::GhosttySemanticPromptKind) -> SemanticPromptKind {
-    match value {
-        GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => SemanticPromptKind::PromptStart,
-        GHOSTTY_SEMANTIC_PROMPT_INPUT_START => SemanticPromptKind::InputStart,
-        GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => SemanticPromptKind::OutputStart,
-        GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => SemanticPromptKind::CommandEnd,
-        _ => SemanticPromptKind::PromptStart,
-    }
-}
-
-fn semantic_prompt_prompt_kind(
-    value: crate::sys::GhosttySemanticPromptPromptKind,
-) -> SemanticPromptPromptKind {
-    match value {
-        GHOSTTY_SEMANTIC_PROMPT_PROMPT_RIGHT => SemanticPromptPromptKind::Right,
-        GHOSTTY_SEMANTIC_PROMPT_PROMPT_CONTINUATION => SemanticPromptPromptKind::Continuation,
-        GHOSTTY_SEMANTIC_PROMPT_PROMPT_SECONDARY => SemanticPromptPromptKind::Secondary,
-        _ => SemanticPromptPromptKind::Primary,
-    }
-}
-
 fn progress_state(value: crate::sys::GhosttyTerminalProgressState) -> ProgressState {
     match value {
         GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE => ProgressState::Remove,
@@ -235,26 +209,6 @@ pub(crate) extern "C" fn on_program_status(
     };
     state.push_event(TerminalMetadataEvent::ProgramStatus(ProgramStatusEvent {
         record,
-    }));
-}
-
-pub(crate) extern "C" fn on_semantic_prompt(
-    _terminal: GhosttyTerminal,
-    userdata: *mut c_void,
-    event: *const GhosttyTerminalSemanticPrompt,
-) {
-    if userdata.is_null() || event.is_null() {
-        return;
-    }
-    let event = unsafe { &*event };
-    let state = unsafe { &mut *(userdata as *mut CallbackState) };
-    state.push_event(TerminalMetadataEvent::SemanticPrompt(SemanticPromptEvent {
-        kind: semantic_prompt_kind(event.kind),
-        prompt_kind: semantic_prompt_prompt_kind(event.prompt_kind),
-        has_exit_code: event.has_exit_code,
-        exit_code: event.exit_code,
-        command: unsafe { ghostty_string_lossy(event.command, MAX_EVENT_COMMAND_CHARS) },
-        error: unsafe { ghostty_string_lossy(event.error, MAX_EVENT_MESSAGE_CHARS) },
     }));
 }
 

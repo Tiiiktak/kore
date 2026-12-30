@@ -10,7 +10,8 @@ use bytes::Bytes;
 use kore_proto::model::{BlockInfo, BlockStatus};
 use kore_proto::snapshot::ViewportSnapshot;
 use kore_proto::terminal_event::{
-    ProcessOwner, ProgramStatusDelta, SemanticPromptKind, TerminalMetadataEvent,
+    CommandHistoryContext, CommandTransition, ProcessOwner, ProgramStatusDelta,
+    SemanticPromptKind, TerminalMetadataEvent,
 };
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc};
@@ -25,8 +26,9 @@ use crate::shim::{
 };
 use crate::store::StoredBlockMeta;
 use crate::types::{
-    bound_meta_command, bound_meta_cwd, bound_meta_name, unix_now, BlockEvent, GlobalBlockEvent,
-    ShimCtrl, ShimInput, DEFAULT_RING_BYTES, SHIM_INPUT_CHUNK, SHIM_INPUT_QUEUE_CAP,
+    bound_meta_command, bound_meta_cwd, bound_meta_name, unix_now, unix_now_ms, BlockEvent,
+    GlobalBlockEvent, SemanticEvent, ShimCtrl, ShimInput, DEFAULT_RING_BYTES, SHIM_INPUT_CHUNK,
+    SHIM_INPUT_QUEUE_CAP,
 };
 
 /// Intermediate result of the locked first phase of [`PtyManager::handle_shim_data`].
@@ -197,11 +199,18 @@ impl PtyManager {
                                 None
                             }
                         };
+                        let exited_block = exit_event.is_some();
                         for event in global_events {
                             let _ = mgr.global_tx.send(event);
                         }
                         if let Some((tx, event)) = exit_event {
                             let _ = tx.send(event);
+                        }
+                        if exited_block {
+                            let _ = mgr.semantic_tx.send(SemanticEvent::BlockExited {
+                                block_id: block_id.clone(),
+                                exit_code: Some(exit_code),
+                            });
                         }
                         // Cleanly exited blocks must not resurrect as Dormant on the next daemon boot.
                         mgr.store.remove(&block_id);
@@ -269,7 +278,6 @@ impl PtyManager {
             let prev_title = blk.vt.title().to_string();
             let prev_cwd = blk.vt.cwd().to_string();
             let saw_bell = blk.bell_scanner.feed(&bytes);
-            blk.command_history.feed(&bytes);
             blk.vt.feed(&bytes);
             let seq = blk.ring.push(&bytes);
             blk.info.seq = seq;
@@ -374,10 +382,12 @@ impl PtyManager {
         // collect events; broadcast them after dropping the lock. The registry
         // is re-checked so a concurrently killed block drops this frame.
         let mut global_events: Vec<GlobalBlockEvent> = Vec::new();
-        let (checkpoint, block_events, event_tx): (
+        let mut semantic_events: Vec<SemanticEvent> = Vec::new();
+        let (checkpoint, block_events, event_tx, semantic_events): (
             _,
             Vec<BlockEvent>,
             Option<broadcast::Sender<BlockEvent>>,
+            Vec<SemanticEvent>,
         ) = {
             let slot = self.block_slot(block_id)?;
             let mut blk = slot.lock();
@@ -482,6 +492,34 @@ impl PtyManager {
                         }
                     }
                     TerminalMetadataEvent::SemanticPrompt(sp) => {
+                        // Drive the shared OSC 133 command state machine from the
+                        // VT engine's canonical semantic events (single parse path).
+                        let cwd = blk.vt.cwd().to_string();
+                        let history_ctx = CommandHistoryContext {
+                            now_ms: unix_now_ms(),
+                            seq: ctx.seq,
+                            cwd: (!cwd.is_empty()).then_some(cwd.as_str()),
+                        };
+                        for transition in blk.command_history.apply_prompt(sp, &history_ctx) {
+                            semantic_events.push(match transition {
+                                CommandTransition::PromptReady => SemanticEvent::PromptReady {
+                                    block_id: block_id.clone(),
+                                },
+                                CommandTransition::CommandStarted { index, command } => {
+                                    SemanticEvent::CommandStarted {
+                                        block_id: block_id.clone(),
+                                        index,
+                                        command,
+                                    }
+                                }
+                                CommandTransition::CommandFinished { record } => {
+                                    SemanticEvent::CommandFinished {
+                                        block_id: block_id.clone(),
+                                        record,
+                                    }
+                                }
+                            });
+                        }
                         global_events.push(GlobalBlockEvent::SemanticPrompt {
                             block_id: block_id.clone(),
                             event: sp.clone(),
@@ -522,10 +560,18 @@ impl PtyManager {
                     event,
                 });
             }
-            (cp_out, block_events, Some(blk.tx.clone()))
+            (
+                cp_out,
+                block_events,
+                Some(blk.tx.clone()),
+                semantic_events,
+            )
         };
         for event in global_events {
             let _ = self.global_tx.send(event);
+        }
+        for event in semantic_events {
+            let _ = self.semantic_tx.send(event);
         }
         if let Some(tx) = event_tx {
             for event in block_events {
@@ -574,6 +620,12 @@ impl PtyManager {
         };
         for event in global_events {
             let _ = self.global_tx.send(event);
+        }
+        if exit_event.is_some() {
+            let _ = self.semantic_tx.send(SemanticEvent::BlockExited {
+                block_id: block_id.to_string(),
+                exit_code: None,
+            });
         }
         if let Some((tx, event)) = exit_event {
             let _ = tx.send(event);
@@ -1059,6 +1111,123 @@ mod tests {
             .expect("block A operation must resume once its state lock is released");
         assert!(a.is_ok());
         let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn osc133_semantic_events_and_command_history_flow_through_pump() {
+        let (mgr, dir) = test_manager("osc133-events");
+        mgr.insert_block_slot(
+            "block:00000020".into(),
+            BlockSlot::new(test_block("block:00000020", 6001)),
+        );
+        let mut rx = mgr.subscribe_semantic_events();
+
+        let payload = Bytes::from_static(
+            b"\x1b]7;file://host/work\x07\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07",
+        );
+        let len = payload.len() as u64;
+        mgr.handle_shim_data("block:00000020", len, payload, true, &|_| None);
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(events.len(), 3, "got {events:?}");
+        assert!(matches!(
+            &events[0],
+            SemanticEvent::PromptReady { block_id } if block_id == "block:00000020"
+        ));
+        assert!(matches!(
+            &events[1],
+            SemanticEvent::CommandStarted { block_id, index: 0, command }
+                if block_id == "block:00000020" && command == "echo hi"
+        ));
+        assert!(matches!(
+            &events[2],
+            SemanticEvent::CommandFinished { block_id, record }
+                if block_id == "block:00000020"
+                    && record.index == 0
+                    && record.command == "echo hi"
+                    && record.exit_code == Some(0)
+                    && record.cwd.as_deref() == Some("/work")
+                    && !record.running
+        ));
+        // Second command start then prompt finalizes the missing `D`.
+        let payload2 = Bytes::from_static(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 1\x1b]133;C\x07",
+        );
+        let len2 = payload2.len() as u64;
+        mgr.handle_shim_data("block:00000020", len2, payload2, true, &|_| None);
+
+        let snap = mgr.command_history("block:00000020").unwrap();
+        assert_eq!(snap.last_command.as_deref(), Some("echo hi"));
+        assert_eq!(snap.running_command.as_deref(), Some("sleep 1"));
+        assert_eq!(snap.commands.len(), 2);
+        assert_eq!(snap.commands[0].command, "echo hi");
+        assert_eq!(snap.commands[0].cwd.as_deref(), Some("/work"));
+        assert!(snap.commands[0].duration_ms.is_some());
+        assert_eq!(snap.commands[1].command, "sleep 1");
+        assert!(snap.commands[1].running);
+        assert_eq!(snap.commands[1].cwd.as_deref(), Some("/work"));
+        assert!(snap.commands[1].untrusted);
+        assert_eq!(snap.commands[1].trust, "untrusted_terminal_output");
+        assert_eq!(snap.commands[1].source, "osc133");
+
+        // Unexpected shim disconnect emits BlockExited with no exit code.
+        mgr.mark_unexpected_exit("block:00000020");
+        let mut exit_events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            exit_events.push(event);
+        }
+        assert!(exit_events.iter().any(|event| matches!(
+            event,
+            SemanticEvent::BlockExited { block_id, exit_code: None }
+                if block_id == "block:00000020"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osc133_bracketed_paste_echo_does_not_duplicate_command_through_pump() {
+        let (mgr, dir) = test_manager("osc133-paste");
+        mgr.insert_block_slot(
+            "block:00000021".into(),
+            BlockSlot::new(test_block("block:00000021", 6002)),
+        );
+        let mut rx = mgr.subscribe_semantic_events();
+
+        // Real bash 5.1 readline echo for `\x1b[200~echo hello-world\x1b[201~`
+        // followed by Enter: paste echoed once, then readline redraws the line
+        // after CR + prompt-width cursor-forward CSIs.
+        let payload = Bytes::from_static(
+            concat!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07",
+                "\x1b[7mecho hello-world\x1b[27m",
+                "\r\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C",
+                "echo hello-world\r\n\x1b[?2004l\r\x1b]133;C\x07",
+            )
+            .as_bytes(),
+        );
+        let len = payload.len() as u64;
+        mgr.handle_shim_data("block:00000021", len, payload, true, &|_| None);
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SemanticEvent::CommandStarted { command, .. } if command == "echo hello-world"
+            )),
+            "got {events:?}"
+        );
+        let snap = mgr.command_history("block:00000021").unwrap();
+        assert_eq!(snap.running_command.as_deref(), Some("echo hello-world"));
+        assert_eq!(snap.commands.len(), 1);
+        assert_eq!(snap.commands[0].command, "echo hello-world");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

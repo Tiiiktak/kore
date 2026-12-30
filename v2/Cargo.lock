@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "kore-cli"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "kore-daemon"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "kore-proto"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "kore-pty"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "kore-relay"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "kore-vt"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "kore-proto",
 ]

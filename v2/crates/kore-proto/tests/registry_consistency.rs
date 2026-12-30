@@ -24,6 +24,7 @@ const EXPECTED_CLI_COMMANDS: &[&str] = &[
     "send-key",
     "capture",
     "wake",
+    "shell",
     "kill",
     "split",
     "focus",
@@ -77,7 +78,8 @@ fn schema_version_is_one() {
 fn api_operations_match_object_model_exactly() {
     let ops = api_operations();
     assert_eq!(ops.len(), METHODS.len() + TERMINAL_METHODS.len());
-    assert_eq!(ops.len(), 103);
+    assert_eq!(METHODS.len(), 78, "control method count");
+    assert_eq!(ops.len(), 104);
 
     let names: BTreeSet<&str> = ops.iter().map(|op| op.name).collect();
     assert_eq!(names.len(), ops.len(), "API operation names must be unique");
@@ -200,7 +202,7 @@ fn api_operation_risk_classification_is_sensible() {
 #[test]
 fn cli_commands_cover_visible_top_level_commands() {
     let commands = cli_commands();
-    assert_eq!(commands.len(), 49);
+    assert_eq!(commands.len(), 50);
     assert_eq!(commands.len(), EXPECTED_CLI_COMMANDS.len());
 
     let names: BTreeSet<&str> = commands.iter().map(|cmd| cmd.name).collect();

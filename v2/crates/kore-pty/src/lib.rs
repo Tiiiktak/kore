@@ -33,7 +33,9 @@ pub use agent_inject::{
 pub use kore_vt::{CaptureFormat, CaptureOptions};
 pub use manager::{BlockAttach, BlockEvent, CreateBlockOpts, PtyManager, ResolveBlockError};
 pub use osc7577::{ProgramResumeRecord, ProgramResumeSummary};
-pub use types::{CommandHistoryEntry, CommandHistorySnapshot, GlobalBlockEvent};
+pub use types::{
+    CommandHistoryEntry, CommandHistorySnapshot, CommandRecord, GlobalBlockEvent, SemanticEvent,
+};
 
 /// Runtime version string of the statically linked `libghostty-vt` engine.
 pub fn vt_engine_version() -> &'static str {

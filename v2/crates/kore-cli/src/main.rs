@@ -21,6 +21,7 @@ mod policy;
 mod schema_cmd;
 mod send_key;
 mod server_cmds;
+mod shell_init;
 mod skill;
 mod ssh_tunnel;
 mod tls_client;
@@ -347,6 +348,11 @@ enum Command {
     Events(v21_cmds::EventsArgs),
     /// Wait for a terminal block, window, or session to exit/close
     Wait(v21_cmds::WaitArgs),
+    /// Print shell integration snippets that emit OSC 133 semantic marks
+    Shell {
+        #[command(subcommand)]
+        action: shell_init::ShellAction,
+    },
     /// Declarative workspace orchestration (`apply`, `snapshot`, `diff`, `undo`)
     Workspace {
         #[command(subcommand)]
@@ -1797,6 +1803,11 @@ async fn run_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Shell { action } => match action {
+            shell_init::ShellAction::Init { shell, json } => {
+                shell_init::run(shell, json_output(json)).await
+            }
+        },
         Command::Workspace { action } => {
             let (c, resolved) =
                 make_client(srv, cli_tgt, tok, fp, gnode, req_timeout, autostart)?;

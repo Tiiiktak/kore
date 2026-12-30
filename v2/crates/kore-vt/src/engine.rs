@@ -8,13 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kore_proto::model::{mode_bits, CursorState, PaneSize};
 use kore_proto::snapshot::ViewportSnapshot;
-use kore_proto::terminal_event::TerminalMetadataEvent;
+use kore_proto::terminal_event::{Osc133Parser, TerminalMetadataEvent};
 use kore_proto::wire::ScrollbackChunk;
 
 use crate::callbacks::{
     on_desktop_notification, on_program_status, on_progress_report, on_pwd_changed, on_reset,
-    on_semantic_prompt, on_title_changed, on_write_pty, trim_trailing_empty_lines, CallbackState,
-    MAX_CWD_CHARS, MAX_TITLE_CHARS,
+    on_title_changed, on_write_pty, trim_trailing_empty_lines, CallbackState, MAX_CWD_CHARS,
+    MAX_TITLE_CHARS,
 };
 use crate::format::{
     format_capture, format_range_lines, format_restore_ansi, format_selection_with_options,
@@ -160,6 +160,9 @@ pub struct GhosttyVtEngine {
     size: PaneSize,
     max_scrollback: usize,
     decscusr: DecscusrTracker,
+    /// Authoritative OSC 133 semantic prompt parser from `kore-proto` (shared
+    /// with `kore-pty`'s command history tracker).
+    osc133: Osc133Parser,
     /// Monotonic scrollback coordinate epoch (starts at 1; bumps on cols reflow,
     /// clear scrollback, RIS/reset, checkpoint restore, or full-buffer eviction).
     scrollback_epoch: u64,
@@ -235,6 +238,7 @@ impl GhosttyVtEngine {
             size: sz,
             max_scrollback,
             decscusr: DecscusrTracker::default(),
+            osc133: Osc133Parser::new(),
             scrollback_epoch: next_scrollback_epoch_base(),
             scrollback_base_line: 0,
             scrollback_anchor: None,
@@ -286,11 +290,6 @@ impl GhosttyVtEngine {
                 self.raw,
                 GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
                 on_progress_report as GhosttyTerminalProgressReportFn as *const c_void,
-            );
-            ghostty_terminal_set(
-                self.raw,
-                GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
-                on_semantic_prompt as GhosttyTerminalSemanticPromptFn as *const c_void,
             );
             ghostty_terminal_set(
                 self.raw,
@@ -606,7 +605,6 @@ impl Drop for GhosttyVtEngine {
                 ptr::null(),
             );
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, ptr::null());
-            ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_RESET, ptr::null());
             ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
@@ -626,6 +624,11 @@ impl VtEngine for GhosttyVtEngine {
     fn feed(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
             self.decscusr.feed(bytes);
+            // OSC 133 semantic prompt events come from the single shared parser
+            // in `kore-proto` (not libghostty's semantic prompt callback).
+            for event in self.osc133.feed(bytes) {
+                self.cb_mut().push_event(TerminalMetadataEvent::SemanticPrompt(event));
+            }
             let before_len = if self.is_alt_screen() { 0 } else { self.scrollback_len() };
             unsafe {
                 ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
@@ -1047,6 +1050,7 @@ impl VtEngine for GhosttyVtEngine {
         }
         self.apply_scrollback_limits();
         self.decscusr.reset();
+        self.osc133.reset();
         {
             let cb = self.cb_mut();
             cb.title.clear();
@@ -1600,5 +1604,59 @@ mod tests {
         unsafe { ghostty_snapshot_decoder_free(dec) };
         assert!(!decoded_term.is_null());
         unsafe { ghostty_terminal_free(decoded_term) };
+    }
+
+    #[test]
+    fn semantic_prompt_parser_captures_command_and_edge_cases() {
+        let mut engine = engine();
+
+        // Prompt kinds from `k=p|r|s|c`, command captured from typed input.
+        let events = feed_str(
+            &mut engine,
+            "\x1b]133;A;k=r\x07$ \x1b]133;B\x07echo \x1b[32mhi\x1b[0m\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;3\x07",
+        );
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::SemanticPrompt(e)
+                if e.kind == SemanticPromptKind::PromptStart
+                    && e.prompt_kind == SemanticPromptPromptKind::Right
+        ));
+        assert!(matches!(
+            &events[2],
+            TerminalMetadataEvent::SemanticPrompt(e)
+                if e.kind == SemanticPromptKind::OutputStart && e.command == "echo hi"
+        ));
+        assert!(matches!(
+            &events[3],
+            TerminalMetadataEvent::SemanticPrompt(e)
+                if e.kind == SemanticPromptKind::CommandEnd
+                    && e.has_exit_code
+                    && e.exit_code == 3
+        ));
+
+        // Explicit `cmdline=` wins and `D` without a code reports none.
+        let events = feed_str(
+            &mut engine,
+            "\x1b]133;C;cmdline=make%20test\x07\x1b]133;D\x07",
+        );
+        assert!(matches!(
+            &events[0],
+            TerminalMetadataEvent::SemanticPrompt(e)
+                if e.kind == SemanticPromptKind::OutputStart && e.command == "make%20test"
+        ));
+        assert!(matches!(
+            &events[1],
+            TerminalMetadataEvent::SemanticPrompt(e)
+                if e.kind == SemanticPromptKind::CommandEnd && !e.has_exit_code
+        ));
+
+        // Alt-screen does not suppress OSC 133 parsing; unknown OSC is ignored.
+        let events = feed_str(
+            &mut engine,
+            "\x1b[?1049h\x1b]7;file://host/tmp\x07\x1b]133;A\x07\x1b]133;D;0\x07\x1b[?1049l",
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(engine.cwd(), "/tmp");
     }
 }

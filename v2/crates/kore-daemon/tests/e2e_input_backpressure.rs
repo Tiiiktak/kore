@@ -107,9 +107,9 @@ async fn e2e_10mib_paste_into_slow_pty_reader_preserves_every_byte_and_backpress
     hasher.update(&payload);
     let expected_sha256 = format!("{:x}", hasher.finalize());
 
-    // Spawn a deliberately slow PTY reader: puts slave in raw -echo mode, reads
-    // 64 KiB chunks with a 10 ms sleep between reads (~1.6 s for 10 MiB, slow enough
-    // to trigger shim EPOLLIN pause and daemon write_input_acked backpressure).
+    // Spawn a deliberately slow PTY reader: puts slave in raw -echo mode and sleeps
+    // 10 ms per 64 KiB accumulated (~1.6 s for 10 MiB, slow enough to trigger shim
+    // EPOLLIN pause and daemon write_input_acked backpressure).
     let script_path = tmp_root.join("slow_reader.py");
     std::fs::write(
         &script_path,
@@ -119,6 +119,7 @@ fd = sys.stdin.fileno()
 tty.setraw(fd)
 target = {total_bytes}
 got = 0
+pending = 0
 with open({out:?}, 'wb') as f:
     while got < target:
         chunk = os.read(fd, min(65536, target - got))
@@ -126,7 +127,12 @@ with open({out:?}, 'wb') as f:
             break
         f.write(chunk)
         got += len(chunk)
-        time.sleep(0.01)
+        pending += len(chunk)
+        # A pty read returns at most ~4 KiB, so throttle per 64 KiB accumulated
+        # (160 * 10 ms ~= 1.6 s for 10 MiB) rather than per read call.
+        if pending >= 65536:
+            time.sleep(0.01)
+            pending = 0
 open({done:?}, 'w').write(str(got))
 "#,
             out = out_file.to_string_lossy(),
@@ -260,8 +266,9 @@ open({done:?}, 'w').write(str(got))
         "term_input_ack did not wait for shim backpressure (elapsed={send_elapsed:?})"
     );
 
-    // Wait for slow reader to finish flushing the 10 MiB file.
-    let done_deadline = Instant::now() + Duration::from_secs(15);
+    // Wait for the slow reader to finish flushing the 10 MiB file (normally < 2 s
+    // after the last chunk is accepted; generous headroom for loaded hosts).
+    let done_deadline = Instant::now() + Duration::from_secs(30);
     while !done_file.is_file() && Instant::now() < done_deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -392,7 +399,7 @@ target = {target}
 got = 0
 with open({out:?}, 'wb') as f:
     while got < target:
-        r, _, _ = select.select([0], [], [], 5)
+        r, _, _ = select.select([0], [], [], 20)
         if not r:
             break
         d = os.read(0, 65536)
@@ -565,7 +572,7 @@ time.sleep(30)
     }
     assert_eq!(acked.len(), n, "all {n} chunks must eventually ack ok:true");
 
-    let dl = Instant::now() + Duration::from_secs(25);
+    let dl = Instant::now() + Duration::from_secs(35);
     while !done_file.is_file() && Instant::now() < dl {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

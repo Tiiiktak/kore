@@ -22,6 +22,7 @@ use super::projection::dispatch_readonly_or_runtime;
 use super::remote::cleanup_killed_ptys;
 use super::dispatch_table::{control_dispatch_class, DispatchClass};
 use super::terminal::handle_block_method_rpc;
+use super::wait::handle_block_wait;
 use super::{RpcOrigin, check_session_and_attach, is_ws_attached_to_session, to_json};
 
 /// Route one control method by its registry-driven [`DispatchClass`].
@@ -72,6 +73,7 @@ async fn dispatch_async_method(
         "client.key" => return handle_client_key(st, auth, origin, spec, payload).await,
         "block.event" => return handle_block_event(st, auth, origin, spec, payload).await,
         "block.method" => return handle_block_method_rpc(st, auth, origin, spec, payload).await,
+        "block.wait" => return handle_block_wait(st, auth, origin, spec, payload).await,
         _ => return Err(unhandled_control_method(name)),
     }
 }

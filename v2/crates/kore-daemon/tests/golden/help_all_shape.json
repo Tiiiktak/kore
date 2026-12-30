@@ -334,6 +334,15 @@
       "output_schema",
       "surface"
     ],
+    "block.wait": [
+      "description",
+      "input_schema",
+      "invoke",
+      "name",
+      "ordered",
+      "output_schema",
+      "surface"
+    ],
     "block_creator.list": [
       "description",
       "input_schema",
@@ -997,6 +1006,7 @@
     "block.close",
     "block.event",
     "block.method",
+    "block.wait",
     "block_creator.list",
     "client.action",
     "client.inspect",

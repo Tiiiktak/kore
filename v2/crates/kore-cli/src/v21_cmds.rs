@@ -435,6 +435,20 @@ pub enum BlockAction {
         #[arg(long)]
         json: bool,
     },
+    /// List OSC 133 command records for a block (untrusted terminal output)
+    Commands {
+        /// Target block (defaults to caller/focused block)
+        block: Option<String>,
+        /// Use session SESSION
+        #[arg(short = 's', long = "session")]
+        session: Option<String>,
+        /// Use window WINDOW
+        #[arg(short = 'w', long = "window")]
+        window: Option<String>,
+        /// Output command records as JSON (marked untrusted)
+        #[arg(long)]
+        json: bool,
+    },
     /// Closed-loop verify a panel (browser/file/terminal) and exit 5 on failure
     Verify {
         /// Target block (defaults to caller/focused block)
@@ -944,6 +958,9 @@ pub struct WaitArgs {
     /// Wait until the shell is idle at a prompt (OSC 133, heuristic fallback)
     #[arg(long = "until-prompt")]
     pub until_prompt: bool,
+    /// Wait until the next OSC 133 command finishes (reports command + exit code)
+    #[arg(long = "until-command")]
+    pub until_command: bool,
     /// Wait until the block exits (default behavior)
     #[arg(long = "until-exit")]
     pub until_exit: bool,
@@ -2673,6 +2690,15 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             }
             Ok(None)
         }
+        BlockAction::Commands {
+            block,
+            session,
+            window,
+            json,
+        } => {
+            cmd_block_commands(v21, block, session, window, json).await?;
+            Ok(None)
+        }
         BlockAction::Verify {
             block,
             session,
@@ -3133,6 +3159,84 @@ pub async fn dispatch_block(v21: &V21Client, action: BlockAction) -> Result<Opti
             Ok(None)
         }
     }
+}
+
+async fn cmd_block_commands(
+    v21: &V21Client,
+    block: Option<String>,
+    session: Option<String>,
+    window: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let bt = v21
+        .resolve_block_opt_explicit(session.as_deref(), window.as_deref(), block.as_deref())
+        .await?;
+    let sid = bt
+        .session_id
+        .ok_or_else(|| CliExitError::not_found("session target not found"))?;
+    let bid = bt
+        .block_id
+        .ok_or_else(|| CliExitError::not_found("block target not found"))?;
+    let req = BlockMethodRequest {
+        session_id: sid,
+        block_id: bid.clone(),
+        method: "command_history".into(),
+        args: None,
+        client_seq: None,
+    };
+    let resp = v21
+        .call_raw(
+            "block.method",
+            Some(&serde_json::to_value(&req)?),
+            CliCommand::BlockCall,
+        )
+        .await?;
+    let commands: Vec<Value> = resp
+        .get("commands")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if json || env_json_requested() {
+        print_json_pretty(&json!({
+            "ok": true,
+            "block_id": bid,
+            "commands": commands,
+            "untrusted": true,
+            "trust": "untrusted_terminal_output",
+        }))?;
+        return Ok(());
+    }
+    if commands.is_empty() {
+        println!("no commands recorded");
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = commands
+        .iter()
+        .map(|rec| {
+            let index = rec["index"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into());
+            let command = sanitize_untrusted_text(rec["command"].as_str().unwrap_or(""));
+            let running = rec["running"].as_bool().unwrap_or(false);
+            let exit = match rec["exit_code"].as_i64() {
+                Some(code) => code.to_string(),
+                None if running => "running".into(),
+                None => "-".into(),
+            };
+            let duration = match rec["duration_ms"].as_u64() {
+                Some(ms) => format!("{ms}ms"),
+                None if running => "running".into(),
+                None => "-".into(),
+            };
+            vec![index, command, exit, duration]
+        })
+        .collect();
+    print!(
+        "{}",
+        format_table(&["INDEX", "COMMAND", "EXIT", "DURATION"], &rows)
+    );
+    Ok(())
 }
 
 async fn cmd_block_stream(
@@ -4334,7 +4438,11 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
         let sid = resolved
             .session_id
             .ok_or_else(|| CliExitError::not_found("session target not found"))?;
-        if args.until_port.is_some() || args.until_match.is_some() || args.until_prompt {
+        if args.until_port.is_some()
+            || args.until_match.is_some()
+            || args.until_prompt
+            || args.until_command
+        {
             return wait_until_condition(v21, sid.as_str(), bid.as_str(), &args, wait_dur).await;
         }
         let outcome = crate::ws::wait_block_v21(v21, &sid, &bid, wait_dur).await?;
@@ -4460,9 +4568,217 @@ pub async fn cmd_wait(v21: &V21Client, args: WaitArgs) -> Result<WaitResult> {
     }
 }
 
-/// Poll a block until one of the semantic conditions holds:
-/// `--until-port`, `--until-match`, or `--until-prompt` (OSC 133, with a
+/// Default server-side `block.wait` timeout when `--for` is omitted.
+const DEFAULT_BLOCK_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// True when a server error means the `block.wait` control method is not
+/// available on this server (older daemon).
+fn is_block_wait_unsupported(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("code=method_not_found") || msg.contains("code=not_supported")
+}
+
+/// True when a server error or client transport error represents a wait timeout.
+fn is_wait_timeout_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("code=timeout") || msg.contains("timed out")
+}
+
+fn wait_timeout_duration(wait_dur: Option<Duration>) -> Duration {
+    wait_dur.unwrap_or_else(|| Duration::from_millis(DEFAULT_BLOCK_WAIT_TIMEOUT_MS))
+}
+
+fn wait_timeout_error(effective: Duration) -> anyhow::Error {
+    CliExitError::runtime(format!(
+        "wait timed out after {:?}: condition not met",
+        effective
+    ))
+    .into()
+}
+
+fn wait_response_timed_out(resp: &Value) -> bool {
+    resp["timed_out"].as_bool() == Some(true)
+        || resp["event"].as_str().is_some_and(|e| {
+            e.eq_ignore_ascii_case("timeout") || e.eq_ignore_ascii_case("timed_out")
+        })
+}
+
+fn emit_wait_prompt_matched(
+    bid: &str,
+    confidence: &str,
+    elapsed_ms: u64,
+    json: bool,
+) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "matched": "prompt",
+                "confidence": confidence,
+                "block_id": bid,
+                "elapsed_ms": elapsed_ms,
+            }))?
+        );
+    }
+    Ok(())
+}
+
+/// Sanitize untrusted terminal-derived text for human output so command lines
+/// cannot inject terminal escape sequences.
+fn sanitize_untrusted_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn env_json_requested() -> bool {
+    std::env::var("KORE_OUTPUT")
+        .map(|v| v.trim().eq_ignore_ascii_case("json"))
+        .unwrap_or(false)
+}
+
+/// Result of probing a block's current prompt state before waiting.
+enum PromptProbe {
+    /// The block is already idle at a ready prompt with this confidence label.
+    Ready(&'static str),
+    /// OSC 133 prompt data is present; `block.wait` can observe the next prompt.
+    WaitOsc133,
+    /// No OSC 133 prompt has been observed (e.g. a shell without integration);
+    /// preserve the legacy foreground-idle polling heuristic.
+    NoIntegration,
+    /// Probe failed; fall through to `block.wait` and let it report errors.
+    Unknown,
+}
+
+/// Probe whether a block is already idle at a ready prompt, mirroring the
+/// daemon's `is_prompt_ready` check (an OSC 133;D without a following 133;A is
+/// a finished command awaiting the next prompt, not a ready prompt) and the
+/// legacy foreground-idle heuristic for shells without OSC 133.
+async fn probe_prompt(v21: &V21Client, sid: &str, bid: &str) -> PromptProbe {
+    let sid_owned = kore_proto::object_model::SessionId::new(sid);
+    let bid_owned = kore_proto::object_model::BlockId::new(bid);
+    let method = |name: &str| BlockMethodRequest {
+        session_id: sid_owned.clone(),
+        block_id: bid_owned.clone(),
+        method: name.into(),
+        args: None,
+        client_seq: None,
+    };
+    let req = method("command_history");
+    let Ok(req_val) = serde_json::to_value(&req) else {
+        return PromptProbe::Unknown;
+    };
+    let Ok(resp) = v21
+        .call_raw("block.method", Some(&req_val), CliCommand::BlockCall)
+        .await
+    else {
+        return PromptProbe::Unknown;
+    };
+    let running = resp["running_command"].as_str().unwrap_or("");
+    let Some(prompt_at) = resp["last_prompt_at"].as_u64() else {
+        // No OSC 133 prompt yet: legacy heuristic (no foreground child).
+        let preq = method("process");
+        let Ok(preq_val) = serde_json::to_value(&preq) else {
+            return PromptProbe::NoIntegration;
+        };
+        let Ok(pr) = v21
+            .call_raw("block.method", Some(&preq_val), CliCommand::BlockCall)
+            .await
+        else {
+            return PromptProbe::NoIntegration;
+        };
+        let fg = pr["foreground"].as_str().unwrap_or("");
+        if fg.is_empty() || fg == "bash" || fg == "zsh" || fg == "sh" {
+            return PromptProbe::Ready("heuristic");
+        }
+        return PromptProbe::NoIntegration;
+    };
+    if !running.is_empty() {
+        return PromptProbe::WaitOsc133;
+    }
+    let last_ended_secs = resp["commands"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|c| c["ended_at_ms"].as_u64())
+                .max()
+        })
+        .map(|ms| ms / 1000);
+    match last_ended_secs {
+        Some(ended_secs) if prompt_at < ended_secs => PromptProbe::WaitOsc133,
+        _ => PromptProbe::Ready("osc133"),
+    }
+}
+
+/// Invoke `block.wait` with a transport timeout long enough to cover the wait
+/// window (the global `--timeout` default is 10s, while event waits may run up
+/// to 30s or more).
+async fn call_block_wait(
+    v21: &V21Client,
+    sid: &str,
+    bid: &str,
+    until: &str,
+    wait_dur: Option<Duration>,
+) -> Result<Value> {
+    let timeout_ms = wait_timeout_duration(wait_dur)
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let effective = Duration::from_millis(timeout_ms);
+    let payload = json!({
+        "session_id": sid,
+        "block_id": bid,
+        "until": until,
+        "timeout_ms": timeout_ms,
+    });
+    let request = async {
+        let raw = v21.raw_client();
+        if raw.timeout >= effective.saturating_add(Duration::from_secs(1)) {
+            v21.call_raw("block.wait", Some(&payload), CliCommand::Api)
+                .await
+        } else {
+            let pin = raw.tls_pin.as_ref().map(|p| p.canonical());
+            let long_client = crate::client::KoreClient::with_transport(
+                raw.base_url.clone(),
+                raw.token.clone(),
+                raw.default_node.clone(),
+                raw.client_target.clone(),
+                pin.as_deref(),
+                effective + Duration::from_secs(2),
+                raw.autostart,
+            )
+            .map_err(|e| {
+                CliExitError::unreachable(format!("prepare block.wait request: {e:#}"))
+            })?;
+            let long_v21 = V21Client::new(long_client, true);
+            long_v21
+                .call_raw("block.wait", Some(&payload), CliCommand::Api)
+                .await
+        }
+    };
+    match tokio::time::timeout(effective, request).await {
+        Ok(result) => result,
+        Err(_) => Err(wait_timeout_error(effective)),
+    }
+}
+
+/// Wait on a block until one of the semantic conditions holds:
+/// `--until-port`, `--until-match`, `--until-command` (OSC 133 command
+/// completion), or `--until-prompt` (OSC 133 prompt idle, with a
 /// silence+foreground heuristic fallback flagged as `confidence: "heuristic"`).
+///
+/// `--until-prompt` and `--until-command` use the server-side event-driven
+/// `block.wait` control method first; `--until-prompt` falls back to the legacy
+/// polling loop when an older server answers `method_not_found`, while
+/// `--until-command` fails clearly because polling has no command-completion
+/// signal.
 async fn wait_until_condition(
     v21: &V21Client,
     sid: &str,
@@ -4471,8 +4787,156 @@ async fn wait_until_condition(
     wait_dur: Option<Duration>,
 ) -> Result<WaitResult> {
     let poll = crate::exit::parse_duration(&args.poll).unwrap_or(Duration::from_millis(250));
-    let deadline = wait_dur.map(|d| tokio::time::Instant::now() + d);
     let started = tokio::time::Instant::now();
+    let deadline = wait_dur.map(|d| started + d);
+
+    // --- Event-driven `block.wait` for a single semantic condition ---
+    if args.until_command && args.until_port.is_none() && args.until_match.is_none() {
+        let effective = wait_timeout_duration(wait_dur);
+        let resp = match call_block_wait(v21, sid, bid, "command_finished", wait_dur).await {
+            Ok(resp) => resp,
+            Err(err) if is_block_wait_unsupported(&err) => {
+                return Err(CliExitError::runtime(
+                    "server does not support block.wait; upgrade the server",
+                )
+                .into());
+            }
+            Err(err) if is_wait_timeout_error(&err) => return Err(wait_timeout_error(effective)),
+            Err(err) => return Err(err),
+        };
+        if wait_response_timed_out(&resp) {
+            return Err(wait_timeout_error(effective));
+        }
+        let event = resp["event"].as_str().unwrap_or("");
+        if event == "block_exited" {
+            return Err(CliExitError::runtime(
+                "block exited while waiting for a command to finish",
+            )
+            .into());
+        }
+        if !event.is_empty() && event != "command_finished" && event != "command" {
+            return Err(CliExitError::runtime(format!(
+                "block.wait returned unexpected event {event:?} while waiting for a command"
+            ))
+            .into());
+        }
+        // Accept the CommandRecord fields at the top level, nested under
+        // `record`/`command_record`, or nested under `command` as an object.
+        let record = resp.get("record").or_else(|| resp.get("command_record"));
+        let object = resp.get("command").filter(|v| v.is_object());
+        let command = resp["command"]
+            .as_str()
+            .or_else(|| object.and_then(|o| o["command"].as_str()))
+            .or_else(|| record.and_then(|r| r["command"].as_str()))
+            .unwrap_or("")
+            .to_string();
+        let exit_code = resp["exit_code"]
+            .as_i64()
+            .or_else(|| object.and_then(|o| o["exit_code"].as_i64()))
+            .or_else(|| record.and_then(|r| r["exit_code"].as_i64()));
+        let waited_ms = resp["waited_ms"]
+            .as_u64()
+            .or_else(|| resp["elapsed_ms"].as_u64())
+            .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "block_id": bid,
+                    "event": "command_finished",
+                    "command": command,
+                    "exit_code": exit_code,
+                    "waited_ms": waited_ms,
+                    "untrusted": true,
+                    "trust": "untrusted_terminal_output",
+                }))?
+            );
+        } else {
+            if !command.is_empty() {
+                println!("$ {}", sanitize_untrusted_text(&command));
+            }
+            match exit_code {
+                Some(code) => println!("exit code: {code}"),
+                None => println!("exit code: unknown"),
+            }
+        }
+        return Ok(WaitResult::from_raw(Some(0)));
+    }
+
+    if args.until_prompt
+        && !args.until_command
+        && args.until_port.is_none()
+        && args.until_match.is_none()
+    {
+        let effective = wait_timeout_duration(wait_dur);
+        // Preserve interactive semantics: a block already idle at a ready
+        // prompt returns immediately. An OSC 133 prompt is answered by
+        // `block.wait` itself (level-triggered server-side); the foreground-idle
+        // heuristic is CLI-only, so it returns without a server round trip.
+        let mut use_event_wait = true;
+        match probe_prompt(v21, sid, bid).await {
+            PromptProbe::Ready("heuristic") => {
+                emit_wait_prompt_matched(
+                    bid,
+                    "heuristic",
+                    started.elapsed().as_millis() as u64,
+                    args.json,
+                )?;
+                return Ok(WaitResult::from_raw(Some(0)));
+            }
+            PromptProbe::Ready(_) | PromptProbe::WaitOsc133 => {}
+            // Shells without OSC 133 never emit prompt transitions, so the
+            // foreground-idle polling loop is the only way to observe readiness.
+            PromptProbe::NoIntegration => use_event_wait = false,
+            PromptProbe::Unknown => {}
+        }
+        if use_event_wait {
+            match call_block_wait(v21, sid, bid, "prompt", wait_dur).await {
+                Ok(resp) => {
+                    if wait_response_timed_out(&resp) {
+                        return Err(wait_timeout_error(effective));
+                    }
+                    let event = resp["event"].as_str().unwrap_or("");
+                    if !event.is_empty() && !event.starts_with("prompt") {
+                        return Err(CliExitError::runtime(format!(
+                            "block.wait returned unexpected event {event:?} while waiting for a prompt"
+                        ))
+                        .into());
+                    }
+                    let confidence = resp["confidence"]
+                        .as_str()
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or("osc133");
+                    let elapsed_ms = resp["elapsed_ms"]
+                        .as_u64()
+                        .or_else(|| resp["waited_ms"].as_u64())
+                        .unwrap_or_else(|| started.elapsed().as_millis() as u64);
+                    emit_wait_prompt_matched(bid, confidence, elapsed_ms, args.json)?;
+                    return Ok(WaitResult::from_raw(Some(0)));
+                }
+                Err(err) if is_block_wait_unsupported(&err) => {
+                    // Older server: fall through to the legacy polling loop.
+                }
+                Err(err) if is_wait_timeout_error(&err) => {
+                    // The prompt may have become ready right at the deadline.
+                    if let PromptProbe::Ready(confidence) = probe_prompt(v21, sid, bid).await {
+                        emit_wait_prompt_matched(
+                            bid,
+                            confidence,
+                            started.elapsed().as_millis() as u64,
+                            args.json,
+                        )?;
+                        return Ok(WaitResult::from_raw(Some(0)));
+                    }
+                    return Err(wait_timeout_error(effective));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    // --- Legacy polling loop (--until-port, --until-match, combined
+    // conditions, and --until-prompt fallback on older servers) ---
     let sid_owned = kore_proto::object_model::SessionId::new(sid);
     let bid_owned = kore_proto::object_model::BlockId::new(bid);
     let method = |name: &str, a: Option<Value>| BlockMethodRequest {
@@ -4542,49 +5006,13 @@ async fn wait_until_condition(
         }
         // 3) --until-prompt: OSC 133 prompt idle; heuristic fallback otherwise.
         if args.until_prompt {
-            let req = method("command_history", None);
-            let mut prompt_ready = false;
-            let mut confidence = "osc133";
-            if let Ok(resp) = v21
-                .call_raw(
-                    "block.method",
-                    Some(&serde_json::to_value(&req)?),
-                    CliCommand::BlockCall,
-                )
-                .await
-            {
-                let running = resp["running_command"].as_str().unwrap_or("");
-                let has_prompt = resp["last_prompt_at"].as_u64().is_some();
-                if has_prompt && running.is_empty() {
-                    prompt_ready = true;
-                } else if !has_prompt {
-                    // Heuristic: no foreground child process and output quiet.
-                    let preq = method("process", None);
-                    if let Ok(pr) = v21
-                        .call_raw(
-                            "block.method",
-                            Some(&serde_json::to_value(&preq)?),
-                            CliCommand::BlockCall,
-                        )
-                        .await
-                    {
-                        let fg = pr["foreground"].as_str().unwrap_or("");
-                        if fg.is_empty() || fg == "bash" || fg == "zsh" || fg == "sh" {
-                            prompt_ready = true;
-                            confidence = "heuristic";
-                        }
-                    }
-                }
-            }
-            if prompt_ready {
-                if args.json {
-                    println!("{}", serde_json::to_string(&json!({
-                        "matched": "prompt",
-                        "confidence": confidence,
-                        "block_id": bid,
-                        "elapsed_ms": started.elapsed().as_millis() as u64,
-                    }))?);
-                }
+            if let PromptProbe::Ready(confidence) = probe_prompt(v21, sid, bid).await {
+                emit_wait_prompt_matched(
+                    bid,
+                    confidence,
+                    started.elapsed().as_millis() as u64,
+                    args.json,
+                )?;
                 return Ok(WaitResult::from_raw(Some(0)));
             }
         }
@@ -5607,5 +6035,35 @@ mod tests {
         assert_eq!(b, [0.1, 0.2, 0.5, 0.6]);
         let bad = parse_float_bounds(Some("0.1,0.2"), None, None, None, None).unwrap_err();
         assert_eq!(classify_error(&bad), EXIT_USAGE);
+    }
+
+    #[test]
+    fn wait_helpers_map_timeouts_and_sanitize_untrusted_command_lines() {
+        assert_eq!(
+            wait_timeout_duration(None),
+            Duration::from_millis(DEFAULT_BLOCK_WAIT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            wait_timeout_duration(Some(Duration::from_secs(3))),
+            Duration::from_secs(3)
+        );
+        assert!(wait_response_timed_out(&json!({ "event": "timeout" })));
+        assert!(wait_response_timed_out(&json!({ "timed_out": true })));
+        assert!(wait_response_timed_out(&json!({ "event": "timed_out" })));
+        assert!(!wait_response_timed_out(&json!({ "event": "command_finished" })));
+
+        let unsupported: anyhow::Error =
+            anyhow::anyhow!("no handler (status=404 code=method_not_found)");
+        assert!(is_block_wait_unsupported(&unsupported));
+        let timeout: anyhow::Error = anyhow::anyhow!("wait (status=504 code=timeout)");
+        assert!(is_wait_timeout_error(&timeout));
+        assert!(!is_wait_timeout_error(&unsupported));
+        assert!(!is_block_wait_unsupported(&timeout));
+
+        assert_eq!(
+            sanitize_untrusted_text("echo \x1b[31mhi\x07\n"),
+            "echo \\u{1b}[31mhi\\u{7}\\n"
+        );
+        assert_eq!(sanitize_untrusted_text("plain-cmd"), "plain-cmd");
     }
 }
