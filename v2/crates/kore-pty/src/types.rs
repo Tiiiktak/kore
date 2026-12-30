@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -125,8 +125,8 @@ pub struct BlockAttach {
     /// Present when client cannot delta-resume (`since_seq == 0` or evicted).
     pub viewport: Option<ViewportSnapshot>,
     /// Optional raw libghostty-vt snapshot bytes captured atomically under the
-    /// exact same `blocks` lock as `viewport` so `GHOSTSNP` metadata `seq` and
-    /// raw VT bytes can never diverge.
+    /// exact same per-block state lock as `viewport` so `GHOSTSNP` metadata `seq`
+    /// and raw VT bytes can never diverge.
     pub ghostty_raw: Option<Vec<u8>>,
     /// Present when client delta-resumes cleanly from `since_seq` with zero wipe!
     pub resume_delta: Option<(u64, Bytes)>,
@@ -632,6 +632,31 @@ pub(crate) struct ManagedBlock {
     pub(crate) osc52: Osc52Scanner,
     pub(crate) clipboard: ClipboardRing,
     pub(crate) command_history: Osc133CommandTracker,
+}
+
+/// One block's isolated mutable state.
+///
+/// `PtyManager::blocks` is a registry of `Arc<BlockSlot>` and its mutex is only
+/// ever held for lookup / insert / remove / list of those `Arc`s. Every
+/// per-block operation clones the `Arc` out, drops the registry guard, and then
+/// locks this slot, so VT feed/capture/checkpoint work (and any blocking I/O)
+/// on one block never serializes pumps or client operations for other blocks.
+pub(crate) struct BlockSlot {
+    state: Mutex<ManagedBlock>,
+}
+
+impl BlockSlot {
+    pub(crate) fn new(blk: ManagedBlock) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(blk),
+        })
+    }
+
+    /// Lock this block's state. Poison is ignored so one panicking handler can
+    /// never wedge every other block's operations.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ManagedBlock> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub(crate) fn unix_now() -> u64 {

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,20 @@ pub use crate::types::{
 };
 use crate::types::{
     apply_shim_canonical_echo, bound_meta_command, bound_meta_cwd, bound_meta_name,
-    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, BellScanner, ClipboardRing,
+    default_shell_cmd, resolve_cwd, sock_path_for, unix_now, BellScanner, BlockSlot, ClipboardRing,
     ManagedBlock, Osc133CommandTracker, Osc52Scanner, ResizeLease, ServerEnv, ShimCtrl, ShimInput,
     DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, RESIZE_LEASE_TTL, SHIM_INPUT_QUEUE_CAP,
 };
+
+/// Process-wide PTY input bytes accepted by shim writers (reported by
+/// [`PtyManager::pty_stats`]; a daemon process owns a single `PtyManager`).
+static TOTAL_BYTES_IN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_pty_bytes_in(n: u64) {
+    if n > 0 {
+        TOTAL_BYTES_IN.fetch_add(n, Ordering::Relaxed);
+    }
+}
 
 /// Send a geometry change to a block's shim. While input is backpressured on
 /// the attached socket, also deliver `C2S_RESIZE` out-of-band so the PTY's
@@ -120,7 +130,13 @@ pub struct PtyManager {
     pub(crate) shim_bin: PathBuf,
     pub(crate) store: VtStore,
     pub(crate) server_env: Mutex<ServerEnv>,
-    pub(crate) blocks: Arc<Mutex<HashMap<String, ManagedBlock>>>,
+    /// Block registry: ID -> isolated per-block state slot.
+    ///
+    /// This mutex guards ONLY the map of `Arc<BlockSlot>`; it is never held
+    /// across VT work, checkpoint builds, or blocking I/O. Callers clone the
+    /// `Arc` out via [`PtyManager::block_slot`] / [`PtyManager::block_slots`],
+    /// drop the registry guard, and then lock just the target block.
+    pub(crate) blocks: Mutex<HashMap<String, Arc<BlockSlot>>>,
     pub(crate) global_tx: broadcast::Sender<GlobalBlockEvent>,
 }
 
@@ -145,7 +161,7 @@ impl PtyManager {
                 node_label: String::new(),
                 node_ip: String::new(),
             }),
-            blocks: Arc::new(Mutex::new(HashMap::new())),
+            blocks: Mutex::new(HashMap::new()),
             global_tx,
         })
     }
@@ -171,7 +187,7 @@ impl PtyManager {
             shim_bin,
             store,
             server_env: Mutex::new(server_env),
-            blocks: Arc::new(Mutex::new(HashMap::new())),
+            blocks: Mutex::new(HashMap::new()),
             global_tx,
         });
         mgr.recover_on_startup().await?;
@@ -184,6 +200,44 @@ impl PtyManager {
 
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    /// Clone the `Arc` for one block out of the registry. The registry guard is
+    /// dropped before returning, so callers can lock that block's state (VT
+    /// feed, capture, checkpoint build, blocking I/O) without blocking lookups
+    /// or any operation on another block.
+    ///
+    /// Lock ordering rule: a block slot lock is never held while acquiring the
+    /// registry lock or another block's slot lock.
+    pub(crate) fn block_slot(&self, block_id: &str) -> Option<Arc<BlockSlot>> {
+        self.blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(block_id)
+            .map(Arc::clone)
+    }
+
+    /// Snapshot every `(id, slot)` pair; the registry guard is dropped before
+    /// any block state lock is taken.
+    pub(crate) fn block_slots(&self) -> Vec<(String, Arc<BlockSlot>)> {
+        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .map(|(id, slot)| (id.clone(), Arc::clone(slot)))
+            .collect()
+    }
+
+    pub(crate) fn insert_block_slot(&self, block_id: String, slot: Arc<BlockSlot>) {
+        self.blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(block_id, slot);
+    }
+
+    pub(crate) fn remove_block_slot(&self, block_id: &str) -> Option<Arc<BlockSlot>> {
+        self.blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(block_id)
     }
 
     /// Configure `KORE_SERVER` and `KORE_HOST` injected into every spawned or woken PTY shell.
@@ -245,13 +299,15 @@ impl PtyManager {
     }
 
     pub fn program_status(&self, block_id: &str) -> Option<ProgramStatusState> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(block_id).map(|b| b.program_status.clone())
+        let slot = self.block_slot(block_id)?;
+        let blk = slot.lock();
+        Some(blk.program_status.clone())
     }
 
     pub fn program_resume_records(&self, block_id: &str) -> Option<Vec<ProgramResumeRecord>> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(block_id).map(|b| b.osc7577.records().to_vec())
+        let slot = self.block_slot(block_id)?;
+        let blk = slot.lock();
+        Some(blk.osc7577.records().to_vec())
     }
 
     /// Read an OSC 52 clipboard entry for `block_id` (`None` or `Some(0)` selects the newest copy).
@@ -260,19 +316,19 @@ impl PtyManager {
         block_id: &str,
         id: Option<u64>,
     ) -> Result<Option<ClipboardEntry>> {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut blk = slot.lock();
         Ok(blk.clipboard.get(id))
     }
 
     /// Query terminal input mode flags `(echo, canonical, signals)` derived from live shim termios bits.
     pub fn terminal_input_mode(&self, block_id: &str) -> Result<(bool, bool, bool)> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         // kore_pty_shim.c MODE_CANONICAL_ECHO = 0x20 (bit 5 = ICANON|ECHO).
         let cooked = (blk.shim_mode_bits & 0x20) != 0;
         let signals = cooked || (blk.vt.mode_bits() & kore_proto::model::mode_bits::ALT_SCREEN) == 0;
@@ -281,10 +337,10 @@ impl PtyManager {
 
     /// Subscribe directly to a block's live `BlockEvent` stream (used by `/ws/data`).
     pub fn subscribe_block_events(&self, block_id: &str) -> Result<broadcast::Receiver<BlockEvent>> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok(blk.tx.subscribe())
     }
 
@@ -296,12 +352,7 @@ impl PtyManager {
                     Ok((IdKind::Block, _)) => {}
                     _ => bail!("bad_request: invalid block_id {custom:?}"),
                 }
-                if self
-                    .blocks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(custom)
-                {
+                if self.block_slot(custom).is_some() {
                     bail!("conflict: block_id already exists: {custom}");
                 }
                 custom.to_string()
@@ -477,10 +528,7 @@ impl PtyManager {
         } else {
             None
         };
-        self.blocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), blk);
+        self.insert_block_slot(id.clone(), BlockSlot::new(blk));
         if let Some((cp_meta, cp_snap)) = initial_cp {
             self.save_checkpoint_pair(&cp_meta, &cp_snap);
         }
@@ -488,7 +536,9 @@ impl PtyManager {
         Ok(info)
     }
 
-    /// Snapshot live blocks without holding `self.blocks` lock across `/proc` or `.jsonl` I/O!
+    /// Snapshot live blocks without holding the registry lock across per-block
+    /// state locks, `/proc` probes, or `.jsonl` I/O: each block's state is
+    /// locked alone and released before the next one.
     pub fn list_blocks(&self) -> Vec<BlockInfo> {
         struct ProbeTarget {
             id: String,
@@ -499,37 +549,37 @@ impl PtyManager {
         }
 
         let now_inst = Instant::now();
-        let probe_targets: Vec<ProbeTarget> = {
-            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .filter_map(|blk| {
-                    if blk.info.status != BlockStatus::Running {
-                        return None;
-                    }
-                    let pid = blk.info.pid?;
-                    let is_busy = blk
-                        .last_output_at
-                        .map(|t| now_inst.duration_since(t) < Duration::from_secs(4))
-                        .unwrap_or(false);
-                    let cached = blk.info.agent.as_ref().and_then(|a| {
-                        if !a.transcript_path.is_empty() && !a.first_prompt.is_empty() {
-                            Some((a.transcript_path.clone(), a.first_prompt.clone()))
-                        } else {
-                            None
-                        }
-                    });
-                    Some(ProbeTarget {
-                        id: blk.info.id.clone(),
-                        pid,
-                        fg_pgid: blk.fg_pgid,
-                        is_busy,
-                        cached,
-                    })
-                })
-                .collect()
-        };
+        let slots = self.block_slots();
+        let mut probe_targets: Vec<ProbeTarget> = Vec::new();
+        for (_, slot) in &slots {
+            let blk = slot.lock();
+            if blk.info.status != BlockStatus::Running {
+                continue;
+            }
+            let Some(pid) = blk.info.pid else {
+                continue;
+            };
+            let is_busy = blk
+                .last_output_at
+                .map(|t| now_inst.duration_since(t) < Duration::from_secs(4))
+                .unwrap_or(false);
+            let cached = blk.info.agent.as_ref().and_then(|a| {
+                if !a.transcript_path.is_empty() && !a.first_prompt.is_empty() {
+                    Some((a.transcript_path.clone(), a.first_prompt.clone()))
+                } else {
+                    None
+                }
+            });
+            probe_targets.push(ProbeTarget {
+                id: blk.info.id.clone(),
+                pid,
+                fg_pgid: blk.fg_pgid,
+                is_busy,
+                cached,
+            });
+        }
 
-        // Run all /proc + transcript probes OUTSIDE the mutex!
+        // Run all /proc + transcript probes OUTSIDE any block or registry lock!
         let probes: Vec<_> = probe_targets
             .into_iter()
             .map(|t| {
@@ -539,29 +589,36 @@ impl PtyManager {
             })
             .collect();
 
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        for (id, probe) in probes {
-            if let Some(blk) = map.get_mut(&id) {
-                if let Some(c) = probe.cwd {
-                    blk.info.cwd = c;
-                }
-                if probe.fg_pgid > 1 {
-                    blk.fg_pgid = probe.fg_pgid;
-                }
-                blk.info.fg_process = probe.fg_process;
-                blk.info.fg_pid = probe.fg_pid;
-                blk.info.agent = probe.agent;
+        let by_id: HashMap<&str, &Arc<BlockSlot>> =
+            slots.iter().map(|(id, slot)| (id.as_str(), slot)).collect();
+        for (id, probe) in &probes {
+            let Some(slot) = by_id.get(id.as_str()) else {
+                continue;
+            };
+            let mut blk = slot.lock();
+            if let Some(c) = &probe.cwd {
+                blk.info.cwd = c.clone();
             }
+            if probe.fg_pgid > 1 {
+                blk.fg_pgid = probe.fg_pgid;
+            }
+            blk.info.fg_process = probe.fg_process.clone();
+            blk.info.fg_pid = probe.fg_pid.clone();
+            blk.info.agent = probe.agent.clone();
         }
-        let mut out: Vec<BlockInfo> = map.values().map(|b| b.info.clone()).collect();
+        let mut out: Vec<BlockInfo> = slots
+            .iter()
+            .map(|(_, slot)| slot.lock().info.clone())
+            .collect();
         out.sort_by_key(|b| b.created_at);
         out
     }
 
     pub fn get_block(&self, block_id: &str) -> Option<BlockInfo> {
         let resolved = self.resolve_block_id(block_id)?;
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&resolved).map(|b| b.info.clone())
+        let slot = self.block_slot(&resolved)?;
+        let info = slot.lock().info.clone();
+        Some(info)
     }
 
     /// Update a block's ephemeral flag and synchronize its persisted `VtStore` checkpoint
@@ -570,15 +627,15 @@ impl PtyManager {
         let resolved = self
             .resolve_block_id(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let slot = self
+            .block_slot(&resolved)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
         let (info, checkpoint, live_shim) = {
-            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            let blk = map
-                .get_mut(&resolved)
-                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            let mut blk = slot.lock();
             blk.info.ephemeral = ephemeral;
             blk.info.updated_at = unix_now();
             let cp = if !ephemeral && blk.info.status != BlockStatus::Exited {
-                Some(Self::build_checkpoint(blk))
+                Some(Self::build_checkpoint(&blk))
             } else {
                 None
             };
@@ -622,11 +679,15 @@ impl PtyManager {
 
     /// Opportunistically compress scrollback pages on blocks that have been idle
     /// for at least `idle_secs` seconds (bounding RSS for long-running sessions).
+    ///
+    /// Compresses one block per critical section (that block's own state lock)
+    /// so pumps for other blocks can interleave instead of waiting behind one
+    /// global `compress_scrollback` pass.
     pub fn compress_idle_scrollbacks(&self, idle_secs: u64) -> u64 {
         let now = Instant::now();
         let mut compressed = 0u64;
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        for blk in map.values_mut() {
+        for (_, slot) in self.block_slots() {
+            let mut blk = slot.lock();
             let idle = blk
                 .last_output_at
                 .is_none_or(|t| now.saturating_duration_since(t).as_secs() >= idle_secs);
@@ -645,10 +706,10 @@ impl PtyManager {
         let resolved = self
             .resolve_block_id(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(&resolved)
+        let slot = self
+            .block_slot(&resolved)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut blk = slot.lock();
         blk.info.custom_title = title.clone();
         if !title.is_empty() {
             blk.info.title = title;
@@ -659,9 +720,11 @@ impl PtyManager {
     }
 
     pub fn is_block_busy(&self, block_id: &str) -> bool {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(block_id)
-            .and_then(|b| b.last_output_at)
+        let Some(slot) = self.block_slot(block_id) else {
+            return false;
+        };
+        let blk = slot.lock();
+        blk.last_output_at
             .map(|t| Instant::now().duration_since(t) < Duration::from_secs(4))
             .unwrap_or(false)
     }
@@ -673,28 +736,33 @@ impl PtyManager {
         }
         let q_lower = q.to_ascii_lowercase();
         let stripped = q.strip_prefix("kore-").unwrap_or(q);
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(q) {
+        // Snapshot the registry (Arcs only), then lock one block at a time.
+        let slots = self.block_slots();
+        if slots.iter().any(|(id, _)| id == q) {
             return Ok(q.to_string());
         }
         // Exact ID match (case-insensitive for hex IDs)
-        let exact_id: Vec<&ManagedBlock> = map
-            .values()
-            .filter(|b| b.info.id.eq_ignore_ascii_case(q))
+        let exact_id: Vec<BlockInfo> = slots
+            .iter()
+            .filter_map(|(_, slot)| {
+                let blk = slot.lock();
+                blk.info.id.eq_ignore_ascii_case(q).then(|| blk.info.clone())
+            })
             .collect();
         if exact_id.len() == 1 {
-            return Ok(exact_id[0].info.id.clone());
+            return Ok(exact_id[0].id.clone());
         }
         // Name / stripped-label / session_id match (case-insensitive, must be unique!)
-        let mut by_name: Vec<BlockInfo> = map
-            .values()
-            .filter(|b| {
-                let b_stripped = b.info.name.strip_prefix("kore-").unwrap_or(&b.info.name);
-                b.info.name.eq_ignore_ascii_case(q)
+        let mut by_name: Vec<BlockInfo> = slots
+            .iter()
+            .filter_map(|(_, slot)| {
+                let blk = slot.lock();
+                let b_stripped = blk.info.name.strip_prefix("kore-").unwrap_or(&blk.info.name);
+                let hit = blk.info.name.eq_ignore_ascii_case(q)
                     || b_stripped.eq_ignore_ascii_case(stripped)
-                    || b.info.session_id.eq_ignore_ascii_case(q)
+                    || blk.info.session_id.eq_ignore_ascii_case(q);
+                hit.then(|| blk.info.clone())
             })
-            .map(|b| b.info.clone())
             .collect();
         by_name.sort_by(|a, b| a.id.cmp(&b.id));
         match by_name.len() {
@@ -708,10 +776,16 @@ impl PtyManager {
             _ => {}
         }
         // Case-insensitive ID suffix match (must be unique!)
-        let mut by_suffix: Vec<BlockInfo> = map
-            .values()
-            .filter(|b| b.info.id.to_ascii_lowercase().ends_with(&q_lower))
-            .map(|b| b.info.clone())
+        let mut by_suffix: Vec<BlockInfo> = slots
+            .iter()
+            .filter_map(|(_, slot)| {
+                let blk = slot.lock();
+                blk.info
+                    .id
+                    .to_ascii_lowercase()
+                    .ends_with(&q_lower)
+                    .then(|| blk.info.clone())
+            })
             .collect();
         by_suffix.sort_by(|a, b| a.id.cmp(&b.id));
         match by_suffix.len() {
@@ -734,18 +808,19 @@ impl PtyManager {
     }
 
     /// Attach to `block_id`, optionally capturing raw `libghostty-vt` snapshot
-    /// bytes atomically under the exact same `blocks` lock as `viewport_snapshot(head)`
-    /// so `GHOSTSNP` `meta.seq` and raw VT state are always at the identical seq.
+    /// bytes atomically under the exact same per-block state lock as
+    /// `viewport_snapshot(head)` so `GHOSTSNP` `meta.seq` and raw VT state are
+    /// always at the identical seq. Only this block's lock is taken.
     pub fn attach_for_sub(
         &self,
         block_id: &str,
         since_seq: u64,
         capture_ghostty_raw: bool,
     ) -> Result<BlockAttach> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         let rx = blk.tx.subscribe();
         let head = blk.ring.head_seq();
         let resume = attach_resume_plan(&blk.ring, since_seq);
@@ -781,7 +856,7 @@ impl PtyManager {
     /// present AND the compressed payload fits within `MAX_GHOSTSNP_BYTES`
     /// (512 KiB), otherwise falls back seamlessly to `KORESNP1` (`PROTOCOL_V2.md` §2.5).
     ///
-    /// Never re-locks `self.blocks` or re-reads live VT state, guaranteeing
+    /// Never re-locks the registry or re-reads live VT state, guaranteeing
     /// `meta.seq` and `raw_ghostty` are always from the exact same instant.
     pub fn encode_viewport_snapshot(
         vp: &kore_proto::snapshot::ViewportSnapshot,
@@ -817,18 +892,18 @@ impl PtyManager {
         count: usize,
         req_epoch: Option<u64>,
     ) -> Result<kore_proto::wire::ScrollbackChunk> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok(blk.vt.scrollback_slice(before_line, count, req_epoch))
     }
 
     pub fn capture(&self, block_id: &str, lines: usize, ansi: bool, screen_only: bool) -> Result<String> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok(if ansi {
             blk.vt.ansi_text_tail(lines, screen_only)
         } else {
@@ -837,10 +912,10 @@ impl PtyManager {
     }
 
     pub fn capture_opts(&self, block_id: &str, opts: kore_vt::CaptureOptions) -> Result<String> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok(blk.vt.capture(opts))
     }
 
@@ -854,26 +929,26 @@ impl PtyManager {
         unwrap: bool,
         extras: u32,
     ) -> Result<String> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok(blk.vt.format_content(format, trim, unwrap, extras))
     }
 
     pub fn terminal_size(&self, block_id: &str) -> Result<PaneSize> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok(blk.info.size)
     }
 
     pub fn terminal_title(&self, block_id: &str) -> Result<String> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         let t = blk.vt.title();
         if !t.is_empty() {
             Ok(t.to_string())
@@ -883,10 +958,10 @@ impl PtyManager {
     }
 
     pub fn terminal_pwd(&self, block_id: &str) -> Result<String> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         let c = blk.vt.cwd();
         if !c.is_empty() {
             Ok(c.to_string())
@@ -896,10 +971,10 @@ impl PtyManager {
     }
 
     pub fn terminal_modes(&self, block_id: &str) -> Result<u32> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         let mut bits = blk.vt.mode_bits();
         if (blk.shim_mode_bits & 0x20) != 0 {
             bits |= kore_proto::model::mode_bits::CANONICAL_ECHO;
@@ -907,39 +982,46 @@ impl PtyManager {
         Ok(bits)
     }
 
-    /// Return `(status, child_pid, fg_pgid)` without performing `/proc` I/O under `self.blocks`.
+    /// Return `(status, child_pid, fg_pgid)` without performing `/proc` I/O.
     pub fn terminal_process_snapshot(&self, block_id: &str) -> Result<(BlockStatus, Option<u32>, u32)> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         Ok((blk.info.status, blk.info.pid, blk.fg_pgid))
     }
 
     pub fn clear_terminal(&self, block_id: &str) -> Result<()> {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut blk = slot.lock();
         blk.vt.feed(b"\x1b[2J\x1b[3J\x1b[H");
         Ok(())
     }
 
     pub fn reset_terminal(&self, block_id: &str) -> Result<()> {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        blk.vt.reset();
-        let removed = blk.program_status.clear_with_ids();
-        if !removed.is_empty() {
-            let _ = self.global_tx.send(GlobalBlockEvent::ProgramStatusRemoved {
-                block_id: block_id.to_string(),
-                block_name: blk.info.name.clone(),
-                ids: removed,
-                reason: "reset",
-                state: blk.program_status.clone(),
-            });
+        let removed_event = {
+            let mut blk = slot.lock();
+            blk.vt.reset();
+            let removed = blk.program_status.clear_with_ids();
+            if removed.is_empty() {
+                None
+            } else {
+                Some(GlobalBlockEvent::ProgramStatusRemoved {
+                    block_id: block_id.to_string(),
+                    block_name: blk.info.name.clone(),
+                    ids: removed,
+                    reason: "reset",
+                    state: blk.program_status.clone(),
+                })
+            }
+        };
+        if let Some(event) = removed_event {
+            let _ = self.global_tx.send(event);
         }
         Ok(())
     }
@@ -947,10 +1029,10 @@ impl PtyManager {
     /// Force-apply a resize directly (used by v2.1 `kore.terminal.resize` after
     /// checking authoritative v2.1 `RuntimeState` ownership). Returns `(applied, new_size)`.
     pub fn apply_v2_1_resize(&self, block_id: &str, size: PaneSize) -> Result<(bool, PaneSize)> {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut blk = slot.lock();
         let clamped = PaneSize::clamped(size.cols, size.rows, size.pixel_w, size.pixel_h);
         let geom_changed = clamped.cols != blk.info.size.cols
             || clamped.rows != blk.info.size.rows
@@ -959,7 +1041,7 @@ impl PtyManager {
         if geom_changed {
             blk.info.size = clamped;
             blk.vt.resize(clamped);
-            send_shim_resize(blk, clamped);
+            send_shim_resize(&blk, clamped);
             let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
         }
         Ok((geom_changed, blk.info.size))
@@ -969,10 +1051,10 @@ impl PtyManager {
     /// completion. Returns an error if the bounded input queue is full so callers never
     /// experience silent drops.
     pub fn write_input(&self, block_id: &str, data: Bytes) -> Result<()> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let blk = slot.lock();
         let Some(tx) = &blk.input_tx else {
             bail!("block {block_id} is dormant/exited; wake it first");
         };
@@ -992,10 +1074,10 @@ impl PtyManager {
             return Ok(PendingShimWrite { done_rx: None });
         }
         let tx = {
-            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            let blk = map
-                .get(block_id)
+            let slot = self
+                .block_slot(block_id)
                 .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            let blk = slot.lock();
             blk.input_tx
                 .clone()
                 .ok_or_else(|| anyhow!("block {block_id} is dormant/exited; wake it first"))?
@@ -1029,10 +1111,10 @@ impl PtyManager {
         action: ResizeLeaseAction,
         size: Option<PaneSize>,
     ) -> Result<PaneSize> {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut blk = slot.lock();
         let now = Instant::now();
         if let Some(l) = &blk.lease {
             if l.expires_at <= now {
@@ -1065,7 +1147,7 @@ impl PtyManager {
             if geom_changed {
                 blk.info.size = clamped;
                 blk.vt.resize(clamped);
-                send_shim_resize(blk, clamped);
+                send_shim_resize(&blk, clamped);
                 let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
             } else {
                 blk.info.size.pixel_w = clamped.pixel_w;
@@ -1084,10 +1166,10 @@ impl PtyManager {
         client_id: &str,
         size: PaneSize,
     ) -> Result<PaneSize> {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .get_mut(block_id)
+        let slot = self
+            .block_slot(block_id)
             .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+        let mut blk = slot.lock();
         let now = Instant::now();
         if let Some(l) = &blk.lease {
             if l.expires_at <= now {
@@ -1104,7 +1186,7 @@ impl PtyManager {
         if geom_changed {
             blk.info.size = clamped;
             blk.vt.resize(clamped);
-            send_shim_resize(blk, clamped);
+            send_shim_resize(&blk, clamped);
             let _ = blk.tx.send(BlockEvent::Resized { size: clamped });
         } else {
             blk.info.size.pixel_w = clamped.pixel_w;
@@ -1115,16 +1197,18 @@ impl PtyManager {
 
     pub fn kill_block(&self, block_id: &str) -> Result<()> {
         tracing::warn!(block_id = %block_id, "pty kill_block invoked");
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        let blk = map
-            .remove(block_id)
-            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
-        if let Some(tx) = &blk.ctrl_tx {
-            let _ = tx.send(ShimCtrl::KillAndExit(350));
-        }
+        let sock_path = {
+            let slot = self
+                .remove_block_slot(block_id)
+                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            let blk = slot.lock();
+            if let Some(tx) = &blk.ctrl_tx {
+                let _ = tx.send(ShimCtrl::KillAndExit(350));
+            }
+            blk.sock_path.clone()
+        };
         // Out-of-band kill over a fresh non-attached UDS connection so killing a block
         // whose attached connection is EPOLLIN-paused (wedged PTY reader) still succeeds.
-        let sock_path = blk.sock_path.clone();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::spawn(async move {
                 if let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await {
@@ -1132,6 +1216,7 @@ impl PtyManager {
                 }
             });
         }
+        // Checkpoint file I/O happens outside any registry or block lock.
         self.store.remove(block_id);
         self.store.remove_rekey_aliases_for(block_id);
         Ok(())
@@ -1143,14 +1228,14 @@ impl PtyManager {
     pub async fn kill_block_and_wait(&self, block_id: &str) -> Result<()> {
         tracing::warn!(block_id = %block_id, "pty kill_block_and_wait invoked");
         let sock_path = {
-            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            let blk = map
-                .remove(block_id)
+            let slot = self
+                .remove_block_slot(block_id)
                 .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            let blk = slot.lock();
             if let Some(tx) = &blk.ctrl_tx {
                 let _ = tx.send(ShimCtrl::KillAndExit(350));
             }
-            blk.sock_path
+            blk.sock_path.clone()
         };
         self.store.remove(block_id);
         self.store.remove_rekey_aliases_for(block_id);
@@ -1162,9 +1247,9 @@ impl PtyManager {
     /// exact `BTreeMap<BlockId, LocalPty>` shape expected by
     /// `ObjectModelStore::reconcile_boot` and `BootedStore::reconcile_home_list`.
     pub fn local_pty_inventory(&self) -> BTreeMap<BlockId, LocalPty> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = BTreeMap::new();
-        for blk in map.values() {
+        for (_, slot) in self.block_slots() {
+            let blk = slot.lock();
             let home = blk.home_node_id.as_deref().map(NodeId::from);
             let entry = match blk.info.status {
                 BlockStatus::Running => LocalPty::Live { home },
@@ -1182,11 +1267,11 @@ impl PtyManager {
     /// (`C2S_SET_META`). Must complete BEFORE removing a given-up block from
     /// the peer's store.
     pub async fn rewrite_home_node_id(&self, block_id: &str, home: &NodeId) -> Result<()> {
+        let slot = self
+            .block_slot(block_id)
+            .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
         let (sock_path, is_running, shim_meta, cp_meta, snap) = {
-            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            let blk = map
-                .get_mut(block_id)
-                .ok_or_else(|| anyhow!("block not found: {block_id}"))?;
+            let mut blk = slot.lock();
             blk.home_node_id = Some(home.0.clone());
             let shim_meta = ShimStoredMeta {
                 id: blk.info.id.clone(),
@@ -1204,7 +1289,7 @@ impl PtyManager {
                 home_node_id: blk.home_node_id.clone(),
                 ephemeral: blk.info.ephemeral,
             };
-            let (cp_meta, snap) = Self::build_checkpoint(blk);
+            let (cp_meta, snap) = Self::build_checkpoint(&blk);
             (
                 blk.sock_path.clone(),
                 blk.info.status == BlockStatus::Running,
@@ -1242,13 +1327,13 @@ impl PtyManager {
 
         // Phase 1: validate and build bounded shim metadata WITHOUT mutating state yet.
         let (sock_path, is_running, shim_meta) = {
-            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            if map.contains_key(new_id) {
+            if self.block_slot(new_id).is_some() {
                 bail!("conflict: rekey target block_id already exists: {new_id}");
             }
-            let blk = map
-                .get(old_id)
+            let slot = self
+                .block_slot(old_id)
                 .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
+            let blk = slot.lock();
             let shim_meta = ShimStoredMeta {
                 id: new_id.to_string(),
                 name: bound_meta_name(&blk.info.name),
@@ -1299,21 +1384,27 @@ impl PtyManager {
 
         // Phase 3: move in-memory entry to `new_id`, capture fresh checkpoint+snapshot
         // pair (matching `blk.info.seq` so no output is skipped on restart), and
-        // re-attach the shim pump under `new_id`.
+        // re-attach the shim pump under `new_id`. The registry guard is held only
+        // for the remove+insert of the `Arc`; the block state lock is taken after
+        // it is released (never nested).
         let (since_seq, old_cmd_tx, cp_meta, snap) = {
-            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            if map.contains_key(new_id) {
-                bail!("conflict: rekey target block_id already exists: {new_id}");
-            }
-            let mut blk = map
-                .remove(old_id)
-                .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
+            let slot = {
+                let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                if map.contains_key(new_id) {
+                    bail!("conflict: rekey target block_id already exists: {new_id}");
+                }
+                let slot = map
+                    .remove(old_id)
+                    .ok_or_else(|| anyhow!("block not found for rekey: {old_id}"))?;
+                map.insert(new_id.to_string(), Arc::clone(&slot));
+                slot
+            };
+            let mut blk = slot.lock();
             let old_tx = blk.ctrl_tx.take();
             blk.input_tx = None;
             let since_seq = blk.ring.head_seq();
             blk.info.id = new_id.to_string();
             let (cp_meta, snap) = Self::build_checkpoint(&blk);
-            map.insert(new_id.to_string(), blk);
             (since_seq, old_tx, cp_meta, snap)
         };
 
@@ -1326,13 +1417,11 @@ impl PtyManager {
             let (input_tx, input_rx) = mpsc::channel::<ShimInput>(SHIM_INPUT_QUEUE_CAP);
             let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<ShimCtrl>();
             let input_writing = Arc::new(AtomicBool::new(false));
-            {
-                let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(blk) = map.get_mut(new_id) {
-                    blk.input_tx = Some(input_tx);
-                    blk.ctrl_tx = Some(ctrl_tx);
-                    blk.input_writing = Arc::clone(&input_writing);
-                }
+            if let Some(slot) = self.block_slot(new_id) {
+                let mut blk = slot.lock();
+                blk.input_tx = Some(input_tx);
+                blk.ctrl_tx = Some(ctrl_tx);
+                blk.input_writing = Arc::clone(&input_writing);
             }
             self.spawn_shim_pump(
                 new_id.to_string(),
@@ -1351,15 +1440,13 @@ impl PtyManager {
     /// Hang up a running shim and remove its socket & checkpoint (used by boot
     /// step 4 `plan.reap()` and `reap_foreign_home`).
     pub async fn reap_block(&self, block_id: &str) -> Result<()> {
-        let sock_opt = {
-            let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(block_id).map(|blk| {
-                if let Some(tx) = &blk.ctrl_tx {
-                    let _ = tx.send(ShimCtrl::KillAndExit(350));
-                }
-                blk.sock_path
-            })
-        };
+        let sock_opt = self.remove_block_slot(block_id).map(|slot| {
+            let blk = slot.lock();
+            if let Some(tx) = &blk.ctrl_tx {
+                let _ = tx.send(ShimCtrl::KillAndExit(350));
+            }
+            blk.sock_path.clone()
+        });
         if let Some(sp) = sock_opt {
             let _ = hangup_shim_socket(&sp).await;
         }
@@ -1370,12 +1457,22 @@ impl PtyManager {
 
     /// Remove a dormant block's checkpoint from memory and disk (`plan.delete_checkpoints()`).
     pub fn delete_checkpoint(&self, block_id: &str) {
-        let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(blk) = map.get(block_id) {
-            if blk.info.status != BlockStatus::Running {
-                map.remove(block_id);
+        if let Some(slot) = self.block_slot(block_id) {
+            // Inspect the block under its own lock, then (only if it is not
+            // running) remove that exact slot from the registry. The two locks
+            // are never held at the same time.
+            let removable = slot.lock().info.status != BlockStatus::Running;
+            if removable {
+                let mut map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                if map
+                    .get(block_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &slot))
+                {
+                    map.remove(block_id);
+                }
             }
         }
+        // Checkpoint file I/O happens outside any registry or block lock.
         self.store.remove(block_id);
         self.store.remove_rekey_aliases_for(block_id);
     }
@@ -1398,10 +1495,10 @@ impl PtyManager {
             bail!("bad_request: refusing to reap this daemon's own node_id ({target})");
         }
         let (live_ids, cp_ids): (Vec<String>, Vec<String>) = {
-            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             let mut live = Vec::new();
             let mut cps = Vec::new();
-            for blk in map.values() {
+            for (_, slot) in self.block_slots() {
+                let blk = slot.lock();
                 if protected.contains(&blk.info.id) {
                     continue;
                 }
@@ -1497,23 +1594,85 @@ impl PtyManager {
 
     /// Return the OSC 133 command history snapshot for a local block.
     pub fn command_history(&self, block_id: &str) -> Option<CommandHistorySnapshot> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(block_id).map(|blk| blk.command_history.snapshot())
+        let slot = self.block_slot(block_id)?;
+        let blk = slot.lock();
+        Some(blk.command_history.snapshot())
     }
 
     /// Snapshot `(block_id, child_pid, fg_pgid)` for all currently running local blocks
     /// so background monitors can probe foreground processes and listening ports outside locks.
     pub fn running_block_pids(&self) -> Vec<(String, u32, u32)> {
-        let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-        map.iter()
-            .filter_map(|(id, blk)| {
-                if blk.info.status == BlockStatus::Running {
-                    blk.info.pid.map(|pid| (id.clone(), pid, blk.fg_pgid))
-                } else {
-                    None
+        let mut out = Vec::new();
+        for (id, slot) in self.block_slots() {
+            let blk = slot.lock();
+            if blk.info.status == BlockStatus::Running {
+                if let Some(pid) = blk.info.pid {
+                    out.push((id, pid, blk.fg_pgid));
                 }
-            })
-            .collect()
+            }
+        }
+        out
+    }
+
+    /// Per-block and aggregate PTY counters for observability (`/metrics` can
+    /// expose these without reaching into `PtyManager` internals).
+    ///
+    /// `bytes_out` is the monotonic per-block PTY output byte counter kept by
+    /// the block's `ByteRing` (bytes since creation/wake or checkpoint
+    /// watermark); `bytes_in` is the process-wide PTY input byte counter
+    /// (the daemon owns a single `PtyManager`).
+    pub fn pty_stats(&self) -> serde_json::Value {
+        let now = Instant::now();
+        let (running, dormant, exited, active, bytes_out, mut per_block) = {
+            let slots = self.block_slots();
+            let mut running = 0usize;
+            let mut dormant = 0usize;
+            let mut exited = 0usize;
+            let mut active = 0usize;
+            let mut bytes_out = 0u64;
+            let mut per_block: Vec<serde_json::Value> = Vec::with_capacity(slots.len());
+            for (_, slot) in slots {
+                let blk = slot.lock();
+                let is_active = blk
+                    .last_output_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(4));
+                if is_active {
+                    active += 1;
+                }
+                match blk.info.status {
+                    BlockStatus::Running => running += 1,
+                    BlockStatus::Dormant => dormant += 1,
+                    BlockStatus::Exited => exited += 1,
+                }
+                let out = blk.ring.head_seq();
+                bytes_out = bytes_out.saturating_add(out);
+                per_block.push(serde_json::json!({
+                    "block_id": blk.info.id,
+                    "name": blk.info.name,
+                    "status": blk.info.status,
+                    "active": is_active,
+                    "bytes_out": out,
+                    "seq": blk.info.seq,
+                    "input_queue_free": blk.input_tx.as_ref().map(|tx| tx.capacity()),
+                }));
+            }
+            (running, dormant, exited, active, bytes_out, per_block)
+        };
+        per_block.sort_by(|a, b| {
+            let ka = a.get("block_id").and_then(|v| v.as_str());
+            let kb = b.get("block_id").and_then(|v| v.as_str());
+            ka.cmp(&kb)
+        });
+        serde_json::json!({
+            "blocks": per_block.len(),
+            "running_blocks": running,
+            "dormant_blocks": dormant,
+            "exited_blocks": exited,
+            "active_blocks": active,
+            "bytes_in": TOTAL_BYTES_IN.load(Ordering::Relaxed),
+            "bytes_out": bytes_out,
+            "per_block": per_block,
+        })
     }
 }
 

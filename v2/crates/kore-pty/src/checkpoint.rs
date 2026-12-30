@@ -20,7 +20,7 @@ use crate::ring::ByteRing;
 use crate::shim::probe_shim_meta;
 use crate::store::StoredBlockMeta;
 use crate::types::{
-    apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, BellScanner,
+    apply_shim_canonical_echo, default_shell_cmd, sock_path_for, unix_now, BellScanner, BlockSlot,
     ClipboardRing, ManagedBlock, Osc133CommandTracker, Osc52Scanner, ShimCtrl, ShimInput,
     DEFAULT_RING_BYTES, DEFAULT_SCROLLBACK_LINES, SHIM_INPUT_QUEUE_CAP,
 };
@@ -149,10 +149,7 @@ impl PtyManager {
                             command_history: Osc133CommandTracker::default(),
                         };
                         // Insert BEFORE spawning pump so initial AttachAck/Data never race `None`!
-                        self.blocks
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(effective_id.clone(), blk);
+                        self.insert_block_slot(effective_id.clone(), BlockSlot::new(blk));
                         self.spawn_shim_pump(
                             effective_id.clone(),
                             sp,
@@ -267,10 +264,7 @@ impl PtyManager {
                 clipboard: ClipboardRing::default(),
                 command_history: Osc133CommandTracker::default(),
             };
-            self.blocks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, blk);
+            self.insert_block_slot(id, BlockSlot::new(blk));
         }
         Ok(())
     }
@@ -310,20 +304,22 @@ impl PtyManager {
         }
     }
 
-    /// Persist CRC32 checkpoints one block at a time (dropping lock before zlib + disk I/O!).
+    /// Persist CRC32 checkpoints one block at a time, locking only that block's
+    /// own state (never the registry) and dropping the lock before zlib + disk I/O!
     pub fn flush_checkpoints(&self) {
-        let ids: Vec<String> = {
-            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .filter(|b| !b.info.ephemeral && b.info.status != BlockStatus::Exited)
-                .map(|b| b.info.id.clone())
-                .collect()
-        };
+        let ids: Vec<String> = self
+            .block_slots()
+            .into_iter()
+            .filter_map(|(id, slot)| {
+                let blk = slot.lock();
+                (!blk.info.ephemeral && blk.info.status != BlockStatus::Exited).then_some(id)
+            })
+            .collect();
         for id in ids {
-            let item = {
-                let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&id).map(Self::build_checkpoint)
-            };
+            let item = self.block_slot(&id).map(|slot| {
+                let blk = slot.lock();
+                Self::build_checkpoint(&blk)
+            });
             if let Some((meta, snap)) = item {
                 self.save_checkpoint_pair(&meta, &snap);
             }
@@ -337,30 +333,29 @@ impl PtyManager {
         F: Fn(&BlockInfo) -> bool,
     {
         let now = unix_now();
-        let stale: Vec<String> = {
-            let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .filter(|b| {
-                    b.info.status == BlockStatus::Exited
-                        && now.saturating_sub(b.info.updated_at) >= grace_secs
-                        && pred(&b.info)
-                })
-                .map(|b| b.info.id.clone())
-                .collect()
-        };
+        let stale: Vec<String> = self
+            .block_slots()
+            .into_iter()
+            .filter_map(|(id, slot)| {
+                let blk = slot.lock();
+                (blk.info.status == BlockStatus::Exited
+                    && now.saturating_sub(blk.info.updated_at) >= grace_secs
+                    && pred(&blk.info))
+                .then_some(id)
+            })
+            .collect();
         let mut reaped = Vec::new();
         for id in stale {
-            // Re-verify under lock before killing so a concurrent `wake_block` transitioning
-            // the block back to `Running` is never killed by a stale sweep candidate.
-            let still_eligible = {
-                let map = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&id).is_some_and(|b| {
-                    b.info.status == BlockStatus::Exited
-                        && !b.waking
-                        && unix_now().saturating_sub(b.info.updated_at) >= grace_secs
-                        && pred(&b.info)
-                })
-            };
+            // Re-verify under that block's own lock before killing so a concurrent
+            // `wake_block` transitioning it back to `Running` is never killed by a
+            // stale sweep candidate.
+            let still_eligible = self.block_slot(&id).is_some_and(|slot| {
+                let blk = slot.lock();
+                blk.info.status == BlockStatus::Exited
+                    && !blk.waking
+                    && unix_now().saturating_sub(blk.info.updated_at) >= grace_secs
+                    && pred(&blk.info)
+            });
             if still_eligible && self.kill_block(&id).is_ok() {
                 reaped.push(id);
             }
@@ -405,7 +400,7 @@ mod tests {
                 node_label: String::new(),
                 node_ip: String::new(),
             }),
-            blocks: Arc::new(Mutex::new(HashMap::new())),
+            blocks: Mutex::new(HashMap::new()),
             global_tx,
         };
         (mgr, dir)
@@ -548,7 +543,7 @@ mod tests {
             clipboard: ClipboardRing::default(),
             command_history: Osc133CommandTracker::default(),
         };
-        mgr.blocks.lock().unwrap().insert("block:ephem001".into(), blk);
+        mgr.insert_block_slot("block:ephem001".into(), BlockSlot::new(blk));
         assert!(mgr.store.load_all().is_empty());
 
         let promoted = mgr.set_ephemeral("kore-ephem", false).unwrap();

@@ -35,6 +35,21 @@ pub const MAX_LIFECYCLE_PER_SUB: usize = 96;
 /// Deficit Round Robin quantum (64 KiB) shared between `BytesQueue` (`0x0A BYTES_DATA`)
 /// and Tiers 2+3 (`Background` + `Bulk`) per PROTOCOL_V2.md §Byte transfer.
 pub const DRR_QUANTUM_BYTES: isize = 64 * 1024;
+/// Close reason emitted with WebSocket status `1008` whenever the event backlog
+/// exceeds its byte budget. Shared by the `/ws` Control Lane and the HTTP
+/// long-poll outbound queue so both transports report an identical overflow close.
+pub const BACKLOG_EXCEEDED_REASON: &str = "event backlog exceeded";
+
+/// Record `count` dropped outbox frames in the daemon metrics registry.
+fn note_outbox_drops(reason: &'static str, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let metrics = crate::metrics::global();
+    for _ in 0..count {
+        metrics.inc_outbox_drop(reason);
+    }
+}
 
 /// Error returned when enqueueing onto the non-evicting Control Lane fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,15 +288,18 @@ impl PriorityOutbox {
         let res = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", 1);
                 return Err(ControlSendError::Closed);
             }
             let sz = frame.byte_len();
             if g.control_bytes.saturating_add(sz) > g.event_backlog_max_bytes {
+                let dropped = g.control_queue.len() as u64 + 1;
                 g.control_queue.clear();
                 g.control_bytes = 0;
                 g.closed = true;
                 g.aborted = true;
-                g.pending_close = Some((close_code::POLICY, "event backlog exceeded".into()));
+                g.pending_close = Some((close_code::POLICY, BACKLOG_EXCEEDED_REASON.into()));
+                note_outbox_drops("overflow", dropped);
                 Err(ControlSendError::BacklogExceeded)
             } else {
                 g.control_bytes = g.control_bytes.saturating_add(sz);
@@ -304,15 +322,18 @@ impl PriorityOutbox {
         let res = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", frames.len() as u64);
                 return Err(ControlSendError::Closed);
             }
             let total: usize = frames.iter().map(WsFrame::byte_len).fold(0usize, |a, b| a.saturating_add(b));
             if g.control_bytes.saturating_add(total) > g.event_backlog_max_bytes {
+                let dropped = g.control_queue.len() as u64 + frames.len() as u64;
                 g.control_queue.clear();
                 g.control_bytes = 0;
                 g.closed = true;
                 g.aborted = true;
-                g.pending_close = Some((close_code::POLICY, "event backlog exceeded".into()));
+                g.pending_close = Some((close_code::POLICY, BACKLOG_EXCEEDED_REASON.into()));
+                note_outbox_drops("overflow", dropped);
                 Err(ControlSendError::BacklogExceeded)
             } else {
                 g.control_bytes = g.control_bytes.saturating_add(total);
@@ -345,6 +366,7 @@ impl PriorityOutbox {
         let res = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", replay.len() as u64 + 1);
                 return Err(ControlSendError::Closed);
             }
             let replay_bytes: usize = replay
@@ -352,11 +374,13 @@ impl PriorityOutbox {
                 .map(WsFrame::byte_len)
                 .fold(0usize, |a, b| a.saturating_add(b));
             if g.control_bytes.saturating_add(replay_bytes) > g.event_backlog_max_bytes {
+                let dropped = g.control_queue.len() as u64 + replay.len() as u64 + 1;
                 g.control_queue.clear();
                 g.control_bytes = 0;
                 g.closed = true;
                 g.aborted = true;
-                g.pending_close = Some((close_code::POLICY, "event backlog exceeded".into()));
+                g.pending_close = Some((close_code::POLICY, BACKLOG_EXCEEDED_REASON.into()));
+                note_outbox_drops("overflow", dropped);
                 Err(ControlSendError::BacklogExceeded)
             } else {
                 // Track queued replay bytes; welcome is exempt from backlog budget.
@@ -383,6 +407,7 @@ impl PriorityOutbox {
         {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", 1);
                 return false;
             }
             g.bytes_queue.push_back(WsFrame::Binary(bytes));
@@ -528,10 +553,12 @@ impl PriorityOutbox {
                         });
                         let extra_purged = (before - g.queues[idx].len()) as u64;
                         g.dropped[idx] = g.dropped[idx].saturating_add(extra_purged);
+                        note_outbox_drops("overflow", 1 + extra_purged);
                         g.pending_resync.insert(ev_sub);
                         g.resync_edge.insert(ev_sub);
                         return (Some(ev_sub), true, true);
                     }
+                    note_outbox_drops("overflow", 1);
                     return (None, false, true);
                 }
             }
@@ -543,6 +570,7 @@ impl PriorityOutbox {
             {
                 let _ = g.queues[idx].remove(pos);
                 g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                note_outbox_drops("overflow", 1);
                 return (None, false, true);
             }
 
@@ -562,10 +590,12 @@ impl PriorityOutbox {
                         });
                         let extra_purged = (before - g.queues[idx].len()) as u64;
                         g.dropped[idx] = g.dropped[idx].saturating_add(extra_purged);
+                        note_outbox_drops("overflow", 1 + extra_purged);
                         g.pending_resync.insert(ev_sub);
                         g.resync_edge.insert(ev_sub);
                         return (Some(ev_sub), true, true);
                     }
+                    note_outbox_drops("overflow", 1);
                     return (None, false, true);
                 }
             }
@@ -592,6 +622,7 @@ impl PriorityOutbox {
             {
                 if let Some(evicted) = g.queues[idx].remove(first_pos) {
                     g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                    note_outbox_drops("overflow", 1);
                     if let Some(ev_sub) = evicted.sub_id {
                         g.pending_resync.insert(ev_sub);
                         g.resync_edge.insert(ev_sub);
@@ -621,6 +652,7 @@ impl PriorityOutbox {
                 .unwrap_or(0);
             if let Some(evicted) = g.queues[idx].remove(evict_pos) {
                 g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                note_outbox_drops("overflow", 1);
                 if let Some(ev_sub) = evicted.sub_id {
                     g.pending_resync.insert(ev_sub);
                     g.resync_edge.insert(ev_sub);
@@ -640,6 +672,7 @@ impl PriorityOutbox {
             return (None, false, false);
         };
         g.dropped[idx] = g.dropped[idx].saturating_add(1);
+        note_outbox_drops("overflow", 1);
         (evicted.sub_id, false, true)
     }
 
@@ -683,6 +716,7 @@ impl PriorityOutbox {
             };
             let _ = g.queues[idx].remove(evict_pos);
             g.dropped[idx] = g.dropped[idx].saturating_add(1);
+            note_outbox_drops("overflow", 1);
             g.pending_resync.insert(sub_id);
             g.resync_edge.insert(sub_id);
             trig = true;
@@ -749,6 +783,7 @@ impl PriorityOutbox {
             // If we just evicted this same sub's stream frames and the incoming
             // frame is discardable, do NOT enqueue a post-gap stream frame.
             if kind == FrameKind::Discardable && ev_sub.is_some() && ev_sub == sub_id {
+                note_outbox_drops("overflow", 1);
                 return (false, trigger_resync);
             }
             if !evicted_any {
@@ -771,6 +806,7 @@ impl PriorityOutbox {
         let (enqueued, trigger_resync) = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", 1);
                 return false;
             }
             let kind = frame_kind_for(&frame);
@@ -805,11 +841,13 @@ impl PriorityOutbox {
         let (enqueued, trigger_resync) = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", 1);
                 return false;
             }
             let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
             if kind == FrameKind::Discardable && g.pending_resync.contains(&sub_id) {
                 g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                note_outbox_drops("overflow", 1);
                 return false;
             }
             Self::push_locked(&mut g, idx, Some(sub_id), kind, coalesce, critical, frame)
@@ -876,11 +914,13 @@ impl PriorityOutbox {
         let (enqueued, trigger_resync) = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", frames.len() as u64);
                 return false;
             }
             let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
             if g.pending_resync.contains(&sub_id) {
                 g.dropped[idx] = g.dropped[idx].saturating_add(frames.len() as u64);
+                note_outbox_drops("overflow", frames.len() as u64);
                 return false;
             }
             let mut trig = false;
@@ -890,6 +930,7 @@ impl PriorityOutbox {
                 trig |= t;
                 if ev_sub == Some(sub_id) {
                     g.dropped[idx] = g.dropped[idx].saturating_add(frames.len() as u64);
+                    note_outbox_drops("overflow", frames.len() as u64);
                     drop(g);
                     if trig {
                         self.shared.resync_notify.notify_waiters();
@@ -928,6 +969,7 @@ impl PriorityOutbox {
         let trigger_resync = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", frames.len() as u64);
                 return false;
             }
             g.pending_resync.remove(&sub_id);
@@ -978,6 +1020,7 @@ impl PriorityOutbox {
         let trigger_resync = {
             let mut g = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.closed {
+                note_outbox_drops("closed", frames.len() as u64);
                 return false;
             }
             let idx = Self::tier_idx_for_sub(g.focused_sub, sub_id);
@@ -1015,6 +1058,7 @@ impl PriorityOutbox {
                 };
                 let _ = g.queues[idx].remove(evict_pos);
                 g.dropped[idx] = g.dropped[idx].saturating_add(1);
+                note_outbox_drops("evict", 1);
             }
             let mut trig = false;
             let target_len = TIER_CAPS[idx].saturating_sub(take_n);
@@ -1337,6 +1381,52 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         tx.close();
         assert_eq!(handle.await.unwrap(), None);
+    }
+
+    fn labeled_metric(name: &str, label: &str, value: &str) -> u64 {
+        crate::metrics::global().render_json(&[], &[])["counters"][name][label][value]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn overflow_evictions_and_backlog_close_increment_drop_metrics() {
+        let overflow_before = labeled_metric("kore_outbox_dropped_total", "reason", "overflow");
+
+        // Tier cap overflow: 7 frames evicted from Background.
+        let (tx, _rx) = PriorityOutbox::new();
+        let bg_cap = TIER_CAPS[OutboxTier::Background as usize];
+        for i in 0..(bg_cap + 7) {
+            assert!(tx.send(OutboxTier::Background, WsFrame::Text(format!("bg-{i}"))));
+        }
+        assert_eq!(tx.dropped_counts()[OutboxTier::Background as usize], 7);
+        let overflow_after = labeled_metric("kore_outbox_dropped_total", "reason", "overflow");
+        assert!(
+            overflow_after >= overflow_before + 7,
+            "expected at least 7 overflow evictions counted, {overflow_before}->{overflow_after}"
+        );
+
+        // Control Lane backlog overflow clears + rejects frames and closes 1008.
+        let (tx2, mut rx2) = PriorityOutbox::with_backlog_limit(10);
+        assert_eq!(tx2.send_control(WsFrame::Text("12345".into())), Ok(()));
+        let before_backlog = labeled_metric("kore_outbox_dropped_total", "reason", "overflow");
+        assert_eq!(
+            tx2.send_control(WsFrame::Text("abcdefgh".into())),
+            Err(ControlSendError::BacklogExceeded)
+        );
+        assert_eq!(
+            rx2.recv().await,
+            Some(WsFrame::Close {
+                code: close_code::POLICY,
+                reason: BACKLOG_EXCEEDED_REASON.into(),
+            })
+        );
+        let after_backlog = labeled_metric("kore_outbox_dropped_total", "reason", "overflow");
+        assert!(
+            after_backlog >= before_backlog + 2,
+            "cleared queued frame + rejected frame must both be counted: {before_backlog}->{after_backlog}"
+        );
+        assert_eq!(BACKLOG_EXCEEDED_REASON, "event backlog exceeded");
     }
 }
 

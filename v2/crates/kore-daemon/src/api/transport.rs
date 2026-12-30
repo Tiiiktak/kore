@@ -25,14 +25,16 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use bytes::Bytes;
-use kore_proto::object_model::PrincipalIdentity;
+use kore_proto::object_model::{close_code, PrincipalIdentity};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
 use crate::auth::{authenticate_request, AuthContext, UdsPeerCred};
 use crate::server::{DaemonState, IsLocalUds};
-use crate::ws::outbox::{OutboxReceiver, PriorityOutbox, WsFrame};
+use crate::ws::outbox::{
+    OutboxReceiver, PriorityOutbox, WsFrame, BACKLOG_EXCEEDED_REASON,
+};
 use crate::ws::session::run_ws_session_bounded;
 
 /// Maximum concurrent HTTP transport sessions.
@@ -45,7 +47,8 @@ pub const MAX_SEND_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SEND_FRAMES: usize = 512;
 /// Bounded inbound channel capacity (same as `/ws`).
 const INBOUND_CAPACITY: usize = 512;
-/// Maximum bytes buffered in a session's outbound HTTP queue.
+/// Maximum bytes buffered in a session's outbound HTTP queue. Overflow closes
+/// the session with `1008` and `BACKLOG_EXCEEDED_REASON`, matching `/ws`.
 pub const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 /// Defaults / clamps for `poll`.
 const POLL_DEFAULT_WAIT_MS: u64 = 20_000;
@@ -100,6 +103,7 @@ pub struct HttpTransportSession {
     identity: PrincipalIdentity,
     in_tx: Mutex<Option<mpsc::Sender<WsFrame>>>,
     queue: Mutex<OutQueue>,
+    max_queued_bytes: usize,
     notify: Notify,
     last_seen: Mutex<Instant>,
     finished_at: Mutex<Option<Instant>>,
@@ -107,6 +111,14 @@ pub struct HttpTransportSession {
 
 impl HttpTransportSession {
     fn new(identity: PrincipalIdentity, in_tx: mpsc::Sender<WsFrame>) -> Self {
+        Self::with_queue_limit(identity, in_tx, MAX_QUEUED_BYTES)
+    }
+
+    fn with_queue_limit(
+        identity: PrincipalIdentity,
+        in_tx: mpsc::Sender<WsFrame>,
+        max_queued_bytes: usize,
+    ) -> Self {
         Self {
             identity,
             in_tx: Mutex::new(Some(in_tx)),
@@ -115,6 +127,7 @@ impl HttpTransportSession {
                 bytes: 0,
                 finished: false,
             }),
+            max_queued_bytes,
             notify: Notify::new(),
             last_seen: Mutex::new(Instant::now()),
             finished_at: Mutex::new(None),
@@ -179,30 +192,41 @@ impl HttpTransportSession {
 
     /// Push an outbound frame. Returns `false` when the session is finished
     /// (including the 32 MiB backlog-overflow close path).
+    ///
+    /// Overflow mirrors the `/ws` Control Lane backlog rule: queued frames are
+    /// discarded, the poller receives `Close { 1008, "event backlog exceeded" }`
+    /// (the same code/reason as `PriorityOutbox`), and the drop is counted in
+    /// `kore_outbox_dropped_total{reason="overflow"}` plus
+    /// `kore_longpoll_overflow_total`.
     fn push(&self, frame: OutFrame) -> bool {
-        let mut overflow = false;
+        let mut overflow_dropped = 0u64;
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.finished {
                 return false;
             }
             let len = frame.byte_len();
-            if q.bytes.saturating_add(len) > MAX_QUEUED_BYTES {
+            if q.bytes.saturating_add(len) > self.max_queued_bytes {
+                overflow_dropped = q.frames.len() as u64 + 1;
                 q.frames.clear();
                 let close = OutFrame::Close {
-                    code: 1008,
-                    reason: "http transport backlog exceeded".into(),
+                    code: close_code::POLICY,
+                    reason: BACKLOG_EXCEEDED_REASON.into(),
                 };
                 q.bytes = close.byte_len();
                 q.frames.push_back(close);
                 q.finished = true;
-                overflow = true;
             } else {
                 q.bytes += len;
                 q.frames.push_back(frame);
             }
         }
-        if overflow {
+        if overflow_dropped > 0 {
+            let metrics = crate::metrics::global();
+            metrics.inc_longpoll_overflow();
+            for _ in 0..overflow_dropped {
+                metrics.inc_outbox_drop("overflow");
+            }
             self.mark_finished();
             false
         } else {
@@ -677,4 +701,105 @@ async fn api_transport_close(
     }
     session.finish();
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ws::outbox::ControlSendError;
+    use kore_proto::object_model::PrincipalIdentity;
+
+    fn counter(name: &str) -> u64 {
+        crate::metrics::global().render_json(&[], &[])["counters"][name]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    fn labeled_counter(name: &str, label: &str, value: &str) -> u64 {
+        crate::metrics::global().render_json(&[], &[])["counters"][name][label][value]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    fn test_identity() -> PrincipalIdentity {
+        PrincipalIdentity::Token {
+            token_id: "transport-test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_queue_overflow_closes_1008_with_shared_reason_and_counts_metrics() {
+        let (in_tx, _in_rx) = mpsc::channel::<WsFrame>(1);
+        let session = HttpTransportSession::with_queue_limit(test_identity(), in_tx, 64);
+
+        let longpoll_before = counter("kore_longpoll_overflow_total");
+        let outbox_before = labeled_counter("kore_outbox_dropped_total", "reason", "overflow");
+
+        assert!(session.push(OutFrame::Text("a".repeat(32))));
+        assert!(session.push(OutFrame::Text("b".repeat(20))));
+        // 32 + 20 + 20 = 72 > 64: overflow clears the 2 queued frames and rejects this one.
+        assert!(!session.push(OutFrame::Text("c".repeat(20))));
+        assert!(session.is_finished());
+
+        let batch = session
+            .take_batch(128, 1_048_576)
+            .expect("overflow must leave the close frame for the poller");
+        assert_eq!(batch["ok"], true);
+        assert_eq!(batch["closed"], true);
+        assert_eq!(batch["more"], false);
+        let frames = batch["frames"].as_array().expect("frames array");
+        assert_eq!(frames.len(), 1, "overflow must clear queued frames: {batch}");
+        assert_eq!(frames[0]["t"], "close");
+        assert_eq!(frames[0]["code"], 1008);
+        assert_eq!(frames[0]["reason"], BACKLOG_EXCEEDED_REASON);
+        assert_eq!(frames[0]["reason"], "event backlog exceeded");
+
+        assert!(counter("kore_longpoll_overflow_total") >= longpoll_before + 1);
+        assert!(
+            labeled_counter("kore_outbox_dropped_total", "reason", "overflow")
+                >= outbox_before + 3,
+            "2 cleared queued frames + 1 rejected incoming frame must be counted"
+        );
+
+        // A finished session rejects further pushes without counting another overflow.
+        let longpoll_after = counter("kore_longpoll_overflow_total");
+        assert!(!session.push(OutFrame::Text("d".into())));
+        assert_eq!(counter("kore_longpoll_overflow_total"), longpoll_after);
+    }
+
+    #[tokio::test]
+    async fn http_and_ws_backlog_overflow_report_identical_1008_close() {
+        // /ws Control Lane overflow.
+        let (ws_tx, mut ws_rx) = PriorityOutbox::with_backlog_limit(8);
+        assert_eq!(
+            ws_tx.send_control(WsFrame::Text("0123456789".into())),
+            Err(ControlSendError::BacklogExceeded)
+        );
+        let ws_close = ws_rx.recv().await.expect("ws close frame");
+        let (ws_code, ws_reason) = match ws_close {
+            WsFrame::Close { code, reason } => (code, reason),
+            other => panic!("expected ws Close, got {other:?}"),
+        };
+
+        // HTTP outbound queue overflow.
+        let (in_tx, _in_rx) = mpsc::channel::<WsFrame>(1);
+        let session = HttpTransportSession::with_queue_limit(test_identity(), in_tx, 16);
+        assert!(session.push(OutFrame::Text("x".repeat(10))));
+        assert!(!session.push(OutFrame::Bin(Bytes::from(vec![7u8; 10]))));
+        let batch = session.take_batch(16, 1_048_576).expect("overflow batch");
+        let frame = &batch["frames"][0];
+        assert_eq!(frame["t"], "close");
+        assert_eq!(frame["code"].as_u64(), Some(ws_code as u64));
+        assert_eq!(frame["code"], 1008);
+        assert_eq!(frame["reason"].as_str(), Some(ws_reason.as_str()));
+        assert_eq!(ws_reason, "event backlog exceeded");
+        assert_eq!(batch["closed"], true);
+
+        // Once the close frame drains, the finished session still reports `closed`.
+        let drained = session
+            .take_batch(16, 1_048_576)
+            .expect("finished session still reports closed");
+        assert_eq!(drained["frames"].as_array().map(Vec::len), Some(0));
+        assert_eq!(drained["closed"], true);
+    }
 }

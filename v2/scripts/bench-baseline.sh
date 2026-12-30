@@ -7,6 +7,8 @@
 #   - daemon VmRSS across terminal creation / close
 #   - object-model mutation latency proxy (sessions/windows/blocks)
 #   - 15-terminal immortal-shim restart soak (SIGTERM daemon + restart)
+#   - daemon /metrics deltas (EventBus publish, outbox drops, ModelStore flushes)
+#     when the target binary serves GET /metrics?format=json (0.8.7+)
 #
 # Isolation contract:
 #   - All state lives under a fresh mktemp root (0700), with unique HOME,
@@ -124,6 +126,7 @@ ISOLATED_STATE="$ROOT/state"
 ISOLATED_DATA="$ROOT/data"
 ISOLATED_TMP="$ROOT/tmp"
 RESULTS_DIR="$ROOT/results"
+METRICS_DIR="$RESULTS_DIR/metrics"
 
 mkdir -p "$ISOLATED_HOME" "$ISOLATED_RUNTIME" "$ISOLATED_XDG" "$ISOLATED_CONFIG" \
          "$ISOLATED_STATE" "$ISOLATED_DATA" "$ISOLATED_TMP" "$RESULTS_DIR"
@@ -286,6 +289,39 @@ file_size_or_null() {
   else
     echo "__NULL__"
   fi
+}
+
+# Snapshot GET /metrics?format=json from the isolated daemon via the CLI's
+# local-UDS client (no token is read, passed on a command line, or printed).
+# Returns non-zero when the endpoint is absent (pre-0.8.7 binaries) or the
+# response is not the expected metrics JSON object.
+validate_metrics_json() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+for key in ("counters", "histograms", "gauges", "info"):
+    if not isinstance(data.get(key), dict):
+        sys.exit(1)
+PY
+}
+
+snapshot_metrics() {
+  local label="$1" dest="$METRICS_DIR/$1.json" err="$METRICS_DIR/$1.err"
+  mkdir -p "$METRICS_DIR"
+  if kc api raw GET "/metrics?format=json" >"$dest" 2>"$err" \
+     && validate_metrics_json "$dest"; then
+    return 0
+  fi
+  rm -f "$dest"
+  return 1
 }
 
 start_daemon() {
@@ -513,6 +549,15 @@ if ! start_daemon; then
 fi
 scalar rss_startup_kb "$(daemon_rss_kb)"
 
+# --- metrics baseline snapshot ---------------------------------------------
+
+METRICS_AVAILABLE=false
+if snapshot_metrics start; then
+  METRICS_AVAILABLE=true
+else
+  echo "kore-bench: GET /metrics?format=json unavailable on this binary; metric fields stay null" >&2
+fi
+
 # --- cli_local_latency ------------------------------------------------------
 
 python3 "$RESULTS_DIR/latency.py" \
@@ -612,6 +657,9 @@ sleep 0.3
 scalar rss_after_modelstore_close_kb "$(daemon_rss_kb)"
 scalar om_exists_after_close "$(file_exists_bool "$OM_PATH")"
 scalar om_size_after_close "$(file_size_or_null "$OM_PATH")"
+if [[ "$METRICS_AVAILABLE" == "true" ]] && ! snapshot_metrics after_modelstore; then
+  add_failure "metrics: GET /metrics?format=json failed after modelstore_write"
+fi
 add_phase "modelstore_write"
 
 # --- soak_15_shims ----------------------------------------------------------
@@ -724,6 +772,12 @@ scalar soak_markers_resent "$(if [[ "$SOAK_RESENT" == "1" ]]; then echo true; el
 SOAK_SHIM_PIDS=()
 mapfile -t SOAK_SHIM_PIDS < <(session_shim_pids "$SOAK_SID")
 scalar soak_shims_before_restart "${#SOAK_SHIM_PIDS[@]}"
+
+# Process-wide counters reset when the daemon restarts below, so the full
+# initial-daemon metrics window ends here.
+if [[ "$METRICS_AVAILABLE" == "true" ]] && ! snapshot_metrics before_restart; then
+  add_failure "metrics: GET /metrics?format=json failed before restart"
+fi
 
 # --- soak restart: SIGTERM daemon, restart with same runtime dir -------------
 
@@ -946,6 +1000,315 @@ with open(os.path.join(results_dir, "failures.txt"), encoding="utf-8") as fh:
 with open(os.path.join(results_dir, "phases.txt"), encoding="utf-8") as fh:
     phases = [line.strip() for line in fh if line.strip()]
 
+# --- /metrics deltas (0.8.7+) -----------------------------------------------
+
+METRICS_UNAVAILABLE_NOTE = (
+    "no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7"
+)
+
+
+def load_metrics_snapshot(label):
+    path = os.path.join(results_dir, "metrics", label + ".json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not isinstance(data.get("counters"), dict):
+        return None
+    if not isinstance(data.get("histograms"), dict):
+        return None
+    return data
+
+
+def counter_value(snapshot, name):
+    if snapshot is None:
+        return None
+    value = snapshot["counters"].get(name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def counter_delta(before, after, name):
+    a = counter_value(before, name)
+    b = counter_value(after, name)
+    if a is None or b is None:
+        return None
+    return max(0, b - a)
+
+
+def labeled_series(snapshot, name):
+    if snapshot is None:
+        return None
+    spec = snapshot["counters"].get(name)
+    if not isinstance(spec, dict):
+        return None
+    for label in ("reason", "kind"):
+        series = spec.get(label)
+        if isinstance(series, dict):
+            return {
+                str(key): int(value)
+                for key, value in series.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            }
+    return None
+
+
+def labeled_delta(before, after, name, preseeded=()):
+    a = labeled_series(before, name)
+    b = labeled_series(after, name)
+    if a is None or b is None:
+        return None
+    keys = sorted(set(a) | set(b) | set(preseeded))
+    return {key: max(0, b.get(key, 0) - a.get(key, 0)) for key in keys}
+
+
+def histogram_delta(before, after, name):
+    if before is None or after is None:
+        return None
+    ha = before["histograms"].get(name)
+    hb = after["histograms"].get(name)
+    if not isinstance(ha, dict) or not isinstance(hb, dict):
+        return None
+    try:
+        count = max(0, int(hb["count"]) - int(ha["count"]))
+        sum_seconds = max(0.0, float(hb["sum"]) - float(ha["sum"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    ba = ha.get("buckets")
+    bb = hb.get("buckets")
+    if not isinstance(ba, list) or not isinstance(bb, list) or len(ba) != len(bb):
+        return None
+    buckets = []
+    for x, y in zip(ba, bb):
+        if not isinstance(x, dict) or not isinstance(y, dict):
+            return None
+        try:
+            le = float(x["le"])
+            other_le = float(y.get("le", le))
+            delta = max(0, int(y["count"]) - int(x["count"]))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if abs(other_le - le) > 1e-12:
+            return None
+        buckets.append({"le_seconds": le, "count": delta})
+    for i in range(1, len(buckets)):
+        if buckets[i]["count"] < buckets[i - 1]["count"]:
+            buckets[i]["count"] = buckets[i - 1]["count"]
+    return {"count": count, "sum_seconds": sum_seconds, "buckets": buckets}
+
+
+def histogram_quantile_ms(hist, q):
+    """Prometheus histogram_quantile-style estimate from cumulative buckets."""
+    if hist is None or hist["count"] <= 0 or not hist["buckets"]:
+        return None
+    total = hist["count"]
+    rank = q * total
+    prev_bound = 0.0
+    prev_count = 0
+    for bucket in hist["buckets"]:
+        cumulative = bucket["count"]
+        if cumulative >= rank:
+            in_bucket = cumulative - prev_count
+            if in_bucket <= 0:
+                return round(prev_bound * 1000.0, 4)
+            frac = (rank - prev_count) / in_bucket
+            value = prev_bound + (bucket["le_seconds"] - prev_bound) * frac
+            return round(value * 1000.0, 4)
+        prev_bound = bucket["le_seconds"]
+        prev_count = cumulative
+    # Rank lies in the implicit +Inf bucket: report the last finite bound.
+    return round(prev_bound * 1000.0, 4)
+
+
+def histogram_summary(hist):
+    if hist is None:
+        return None
+    count = hist["count"]
+    sum_seconds = hist["sum_seconds"]
+    return {
+        "count": count,
+        "sum_seconds": round(sum_seconds, 9),
+        "total_ms": round(sum_seconds * 1000.0, 3),
+        "avg_ms": round(sum_seconds * 1000.0 / count, 4) if count > 0 else None,
+        "histogram_quantile_estimate_ms": {
+            "p50_ms": histogram_quantile_ms(hist, 0.50),
+            "p95_ms": histogram_quantile_ms(hist, 0.95),
+            "method": (
+                "linear interpolation inside cumulative Prometheus histogram "
+                "buckets (histogram_quantile style); approximate bucket bounds, "
+                "not per-event percentiles"
+            ),
+        },
+        "buckets": hist["buckets"],
+    }
+
+
+m_start = load_metrics_snapshot("start")
+m_after_modelstore = load_metrics_snapshot("after_modelstore")
+m_before_restart = load_metrics_snapshot("before_restart")
+METRICS_WINDOW_UNAVAILABLE_NOTE = (
+    METRICS_UNAVAILABLE_NOTE
+    if m_start is None
+    else "GET /metrics?format=json snapshot missing for this window; see failures"
+)
+
+
+def build_eventbus_publish(start, end):
+    if start is None or end is None:
+        return {
+            "available": False,
+            "count": None,
+            "median_ms": None,
+            "p95_ms": None,
+            "notes": METRICS_WINDOW_UNAVAILABLE_NOTE,
+        }
+    count = counter_delta(start, end, "kore_eventbus_publish_total")
+    recipients = counter_delta(start, end, "kore_eventbus_publish_recipients_total")
+    hist = histogram_delta(start, end, "kore_eventbus_publish_duration_seconds")
+    if count is None or hist is None:
+        return {
+            "available": False,
+            "count": None,
+            "median_ms": None,
+            "p95_ms": None,
+            "notes": METRICS_WINDOW_UNAVAILABLE_NOTE,
+        }
+    duration = histogram_summary(hist)
+    return {
+        "available": True,
+        "count": count,
+        "recipients_total": recipients,
+        "total_ms": duration["total_ms"],
+        "avg_ms": duration["avg_ms"],
+        "median_ms": None,
+        "p95_ms": None,
+        "duration_histogram": duration,
+        "notes": (
+            "Measured from GET /metrics?format=json deltas: "
+            "kore_eventbus_publish_total, kore_eventbus_publish_recipients_total, "
+            "and kore_eventbus_publish_duration_seconds {count,sum,buckets} on the "
+            "initial daemon (start snapshot -> snapshot immediately before SIGTERM "
+            "restart). publish_batch counts as one publish operation whose "
+            "recipients total sums deliveries across its events; recipients include "
+            "internal client_* notifications emitted on overflow. median_ms and "
+            "p95_ms stay null because per-event percentiles are not observable from "
+            "a Prometheus histogram; see duration_histogram."
+            "histogram_quantile_estimate_ms for clearly labeled bucket "
+            "approximations."
+        ),
+    }
+
+
+def build_outbox_drops(start, end):
+    if start is None or end is None:
+        return {
+            "available": False,
+            "drops": None,
+            "notes": METRICS_WINDOW_UNAVAILABLE_NOTE,
+        }
+    outbox = labeled_delta(start, end, "kore_outbox_dropped_total", ("overflow", "evict"))
+    eventbus = labeled_delta(
+        start, end, "kore_eventbus_dropped_total",
+        ("oversize", "backlog_overflow", "queue_overflow"),
+    )
+    longpoll = counter_delta(start, end, "kore_longpoll_overflow_total")
+    if outbox is None or eventbus is None or longpoll is None:
+        return {
+            "available": False,
+            "drops": None,
+            "notes": METRICS_WINDOW_UNAVAILABLE_NOTE,
+        }
+    return {
+        "available": True,
+        "drops": {
+            "kore_outbox_dropped_total": outbox,
+            "kore_eventbus_dropped_total": eventbus,
+            "kore_longpoll_overflow_total": longpoll,
+        },
+        "notes": (
+            "Measured from GET /metrics?format=json deltas on the initial daemon "
+            "(start snapshot -> snapshot immediately before SIGTERM restart). "
+            "kore_outbox_dropped_total and kore_eventbus_dropped_total are keyed by "
+            "their reason label; 'closed' can appear under kore_outbox_dropped_total "
+            "when frames are rejected after a session closed. "
+            "kore_longpoll_overflow_total counts HTTP long-poll queues that "
+            "overflowed their byte budget. 0 means measured zero."
+        ),
+    }
+
+
+def build_flush_stats(start, end):
+    if start is None or end is None:
+        return {
+            "available": False,
+            "flushes_by_kind": None,
+            "flush_count": None,
+            "flush_duration": None,
+            "bytes_total": None,
+            "revisions_total": None,
+            "coalesced_total": None,
+            "mutations_by_kind": None,
+            "notes": METRICS_WINDOW_UNAVAILABLE_NOTE,
+        }
+    flushes = labeled_delta(
+        start, end, "kore_modelstore_flushes_total", ("sync", "background", "shutdown")
+    )
+    mutations = labeled_delta(start, end, "kore_modelstore_mutations_total")
+    hist = histogram_delta(start, end, "kore_modelstore_flush_duration_seconds")
+    bytes_total = counter_delta(start, end, "kore_modelstore_flush_bytes_total")
+    revisions_total = counter_delta(start, end, "kore_modelstore_flush_revisions_total")
+    coalesced_total = counter_delta(start, end, "kore_modelstore_flush_coalesced_total")
+    if (
+        flushes is None
+        or mutations is None
+        or hist is None
+        or bytes_total is None
+        or revisions_total is None
+        or coalesced_total is None
+    ):
+        return {
+            "available": False,
+            "flushes_by_kind": None,
+            "flush_count": None,
+            "flush_duration": None,
+            "bytes_total": None,
+            "revisions_total": None,
+            "coalesced_total": None,
+            "mutations_by_kind": None,
+            "notes": METRICS_WINDOW_UNAVAILABLE_NOTE,
+        }
+    return {
+        "available": True,
+        "flushes_by_kind": flushes,
+        "flush_count": sum(flushes.values()),
+        "flush_duration": histogram_summary(hist),
+        "bytes_total": bytes_total,
+        "revisions_total": revisions_total,
+        "coalesced_total": coalesced_total,
+        "mutations_by_kind": mutations,
+        "notes": (
+            "Measured from GET /metrics?format=json deltas over the "
+            "modelstore_write window (start snapshot -> snapshot after the phase). "
+            "kore_modelstore_flushes_total{kind} covers sync, background, and "
+            "shutdown; shutdown flushes are recorded during graceful process exit "
+            "after this snapshot, so their delta is 0 here. "
+            "kore_modelstore_flush_duration_seconds is an aggregate histogram across "
+            "all flush kinds (not per kind). mutations_by_kind uses "
+            "kore_modelstore_mutations_total{kind}: revision, sync_revision, "
+            "unrevisioned, plus 'grouped' for background flush requests folded into "
+            "an in-flight background flush."
+        ),
+    }
+
+
+eventbus_publish = build_eventbus_publish(m_start, m_before_restart)
+outbox_drops = build_outbox_drops(m_start, m_before_restart)
+modelstore_flush_stats = build_flush_stats(m_start, m_after_modelstore)
+
 meta = {
     "host_timestamp_utc": get_str("host_timestamp_utc"),
     "hostname": get_str("hostname"),
@@ -1021,8 +1384,12 @@ modelstore_write = {
             "are not instrumented in 0.8.3 (tracked for 0.8.7)."
         ),
     },
+    "flush_stats": modelstore_flush_stats,
     "notes": (
-        "Mutation latency is a proxy only; actual flush/fsync instrumentation "
+        "Mutation latency is a proxy only; flush_stats records per-flush metrics "
+        "measured from GET /metrics?format=json over the modelstore_write window."
+        if modelstore_flush_stats["available"]
+        else "Mutation latency is a proxy only; actual flush/fsync instrumentation "
         "lands in 0.8.7."
     ),
 }
@@ -1062,15 +1429,33 @@ soak_15_shims = {
 }
 
 pass_all = len(failures) == 0
+unresolved_instrumented_items = []
+if m_start is None:
+    unresolved_instrumented_items = [
+        "eventbus_publish: no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
+        "outbox_drops: no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
+        "modelstore flush/fsync latency and flush counts: mutation latency proxy only "
+        "in 0.8.3; direct instrumentation tracked for 0.8.7",
+    ]
+else:
+    if not eventbus_publish["available"]:
+        unresolved_instrumented_items.append(
+            "eventbus_publish: GET /metrics?format=json snapshot missing for this window"
+        )
+    if not outbox_drops["available"]:
+        unresolved_instrumented_items.append(
+            "outbox_drops: GET /metrics?format=json snapshot missing for this window"
+        )
+    if not modelstore_flush_stats["available"]:
+        unresolved_instrumented_items.append(
+            "modelstore flush/fsync latency and flush counts: "
+            "GET /metrics?format=json snapshot missing for this window"
+        )
 summary = {
     "pass": pass_all,
     "failures": failures,
     "phases_completed": phases,
-    "unresolved_instrumented_items": [
-        "eventbus_publish: no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
-        "outbox_drops: no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
-        "modelstore flush/fsync latency and flush counts: mutation latency proxy only in 0.8.3; direct instrumentation tracked for 0.8.7",
-    ],
+    "unresolved_instrumented_items": unresolved_instrumented_items,
 }
 
 document = {
@@ -1080,16 +1465,8 @@ document = {
     "rpc_latency": rpc_latency,
     "daemon_rss_kb": daemon_rss_kb,
     "modelstore_write": modelstore_write,
-    "eventbus_publish": {
-        "count": None,
-        "median_ms": None,
-        "p95_ms": None,
-        "notes": "no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
-    },
-    "outbox_drops": {
-        "drops": None,
-        "notes": "no /metrics endpoint in 0.8.3; instrumentation tracked for 0.8.7",
-    },
+    "eventbus_publish": eventbus_publish,
+    "outbox_drops": outbox_drops,
     "soak_15_shims": soak_15_shims,
     "summary": summary,
 }

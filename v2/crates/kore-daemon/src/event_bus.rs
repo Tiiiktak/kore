@@ -31,7 +31,9 @@ use serde_json::Value;
 
 use crate::auth::{AuthContext, OwnedShareScope};
 use crate::identity::mint_uuid_v7;
-use crate::ws::outbox::{ControlSendError, PriorityOutbox, WsFrame};
+use crate::ws::outbox::{
+    ControlSendError, PriorityOutbox, WsFrame, BACKLOG_EXCEEDED_REASON,
+};
 
 /// Format current UTC wall-clock time as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn rfc3339_now() -> String {
@@ -417,9 +419,10 @@ impl EventBus {
                 rec.connection_state = ConnectionState::Lost;
                 rec.connection_lost_at = Some(now_str);
                 rec.lost_instant = Some(Instant::now());
+                crate::metrics::global().inc_eventbus_dropped("backlog_overflow");
                 return Err(HandshakeRejected {
                     code: close_code::POLICY,
-                    reason: "event backlog exceeded".into(),
+                    reason: BACKLOG_EXCEEDED_REASON.into(),
                 });
             }
 
@@ -523,9 +526,10 @@ impl EventBus {
                 .is_err()
             {
                 g.clients.remove(&cid);
+                crate::metrics::global().inc_eventbus_dropped("backlog_overflow");
                 return Err(HandshakeRejected {
                     code: close_code::POLICY,
-                    reason: "event backlog exceeded".into(),
+                    reason: BACKLOG_EXCEEDED_REASON.into(),
                 });
             }
         }
@@ -734,18 +738,29 @@ impl EventBus {
         addressee: Option<&kore_proto::object_model::ClientId>,
         call_id: Option<String>,
     ) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::publish_locked(&mut g, event, addressee, call_id);
+        let started = Instant::now();
+        let recipients = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::publish_locked(&mut g, event, addressee, call_id)
+        };
+        crate::metrics::global().record_eventbus_publish(started.elapsed(), recipients);
     }
 
     /// Publish an ordered burst of broadcast events atomically under one lock so
     /// multi-event transitions (e.g. `block_created` -> `window_created` ->
     /// `active_window_changed` -> `session_view_changed`) never interleave.
     pub fn publish_batch(&self, events: impl IntoIterator<Item = Event>) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for ev in events {
-            Self::publish_locked(&mut g, ev, None, None);
-        }
+        let started = Instant::now();
+        let recipients = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut recipients = 0usize;
+            for ev in events {
+                recipients =
+                    recipients.saturating_add(Self::publish_locked(&mut g, ev, None, None));
+            }
+            recipients
+        };
+        crate::metrics::global().record_eventbus_publish(started.elapsed(), recipients);
     }
 
     /// Return whether `client_id` currently has an active (non-Lost) connection.
@@ -766,13 +781,17 @@ impl EventBus {
         }
     }
 
+    /// Publish one event under the bus lock and return the number of recipient
+    /// deliveries fanned out (including internal `client_*` notifications emitted
+    /// when a recipient overflows its backlog).
     fn publish_locked(
         g: &mut EventBusInner,
         event: Event,
         addressee: Option<&kore_proto::object_model::ClientId>,
         call_id: Option<String>,
-    ) {
+    ) -> usize {
         let max_msg = g.max_message_bytes;
+        let mut recipients = 0usize;
         let mut newly_lost: Vec<(
             kore_proto::object_model::ClientId,
             Vec<SessionId>,
@@ -784,6 +803,7 @@ impl EventBus {
             if !event.delivered_to(addressee, &rec.receiver()) {
                 continue;
             }
+            recipients += 1;
             let seq = rec.next_seq;
             rec.next_seq = rec.next_seq.saturating_add(1);
 
@@ -795,6 +815,7 @@ impl EventBus {
             .unwrap_or_default();
 
             if wire.len() > max_msg {
+                crate::metrics::global().inc_eventbus_dropped("oversize");
                 eff_event = eff_event.dropped(wire.len() as u64);
                 wire = serde_json::to_string(&ServerFrame::Event(EventFrame {
                     seq,
@@ -833,6 +854,7 @@ impl EventBus {
                         );
                     }
                     Err(ControlSendError::BacklogExceeded) => {
+                        crate::metrics::global().inc_eventbus_dropped("backlog_overflow");
                         let now_str = rfc3339_now();
                         rec.active_outbox = None;
                         rec.ring.clear();
@@ -867,7 +889,7 @@ impl EventBus {
 
         for (cid, joined, info, lost_at) in newly_lost {
             for sid in joined {
-                Self::publish_locked(
+                recipients = recipients.saturating_add(Self::publish_locked(
                     g,
                     Event::SessionEvent(SessionEventEnvelope {
                         session_id: sid,
@@ -879,15 +901,16 @@ impl EventBus {
                     }),
                     None,
                     None,
-                );
+                ));
             }
-            Self::publish_locked(
+            recipients = recipients.saturating_add(Self::publish_locked(
                 g,
                 Event::ClientChanged(ClientPayload { client: info }),
                 None,
                 None,
-            );
+            ));
         }
+        recipients
     }
 
     /// Replace a `client_*_requested` event in a lost client's replay ring at its
@@ -962,6 +985,7 @@ impl EventBus {
         };
         if let Some(ref outbox) = rec.active_outbox {
             if outbox.send_control(WsFrame::Text(wire)) == Err(ControlSendError::BacklogExceeded) {
+                crate::metrics::global().inc_eventbus_dropped("backlog_overflow");
                 let now_str = rfc3339_now();
                 rec.active_outbox = None;
                 rec.ring.clear();
@@ -1671,5 +1695,152 @@ mod tests {
             }
             other => panic!("expected shared block_event at seq 1, got {other:?}"),
         }
+    }
+
+    fn counters_snapshot() -> Value {
+        crate::metrics::global().render_json(&[], &[])["counters"].clone()
+    }
+
+    fn publish_hist_count() -> u64 {
+        crate::metrics::global().render_json(&[], &[])["histograms"]
+            ["kore_eventbus_publish_duration_seconds"]["count"]
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn publish_instruments_latency_recipients_and_oversize_drops() {
+        let bus = EventBus::with_config(Duration::from_secs(60), 256);
+        let auth = AuthContext::local_current_user(None);
+        let (hid, nid) = test_ids();
+
+        let (tx, mut rx) = PriorityOutbox::new();
+        let hs = bus
+            .accept_hello(ControlHello::default(), &auth, &tx, &hid, &nid, "boot_1")
+            .unwrap();
+        let _ = recv_server_frame(&mut rx).await; // welcome
+        bus.set_event_scope(&hs.client_id, EventScope::All);
+
+        let before = counters_snapshot();
+        let publish_before = before["kore_eventbus_publish_total"].as_u64().unwrap_or(0);
+        let recipients_before = before["kore_eventbus_publish_recipients_total"]
+            .as_u64()
+            .unwrap_or(0);
+        let oversize_before = before["kore_eventbus_dropped_total"]["reason"]["oversize"]
+            .as_u64()
+            .unwrap_or(0);
+        let hist_before = publish_hist_count();
+
+        bus.publish(
+            Event::HostsChanged(HostsChangedPayload { hash: "ok".into() }),
+            None,
+            None,
+        );
+        bus.publish(
+            Event::SessionCreated(SessionCreatedPayload {
+                session: SessionSummary {
+                    session_id: SessionId::new("session:abcd1234"),
+                    label: "A".repeat(400),
+                },
+            }),
+            None,
+            None,
+        );
+
+        let after = counters_snapshot();
+        assert!(
+            after["kore_eventbus_publish_total"].as_u64().unwrap_or(0) >= publish_before + 2,
+            "every publish() call must be counted"
+        );
+        assert!(
+            after["kore_eventbus_publish_recipients_total"]
+                .as_u64()
+                .unwrap_or(0)
+                >= recipients_before + 2,
+            "each delivered event must count one recipient"
+        );
+        assert!(
+            publish_hist_count() >= hist_before + 2,
+            "publish duration histogram must record every publish"
+        );
+        assert!(
+            after["kore_eventbus_dropped_total"]["reason"]["oversize"]
+                .as_u64()
+                .unwrap_or(0)
+                >= oversize_before + 1,
+            "oversized event replaced by event_dropped must increment reason=oversize"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_batch_instruments_once_and_backlog_overflow_increments_dropped() {
+        let bus = EventBus::new();
+        let auth = AuthContext::local_current_user(None);
+        let (hid, nid) = test_ids();
+
+        // Small 600-byte backlog so the flood below deterministically overflows.
+        let (tx1, mut rx1) = PriorityOutbox::with_backlog_limit(600);
+        let hs1 = bus
+            .accept_hello(ControlHello::default(), &auth, &tx1, &hid, &nid, "boot_1")
+            .unwrap();
+        let _ = recv_server_frame(&mut rx1).await; // welcome
+        bus.set_event_scope(&hs1.client_id, EventScope::All);
+
+        let before = counters_snapshot();
+        let publish_before = before["kore_eventbus_publish_total"].as_u64().unwrap_or(0);
+        let recipients_before = before["kore_eventbus_publish_recipients_total"]
+            .as_u64()
+            .unwrap_or(0);
+
+        bus.publish_batch([
+            Event::HostsChanged(HostsChangedPayload { hash: "a".into() }),
+            Event::HostsChanged(HostsChangedPayload { hash: "b".into() }),
+        ]);
+        let after = counters_snapshot();
+        assert!(
+            after["kore_eventbus_publish_total"].as_u64().unwrap_or(0) >= publish_before + 1,
+            "publish_batch must record one publish operation"
+        );
+        assert!(
+            after["kore_eventbus_publish_recipients_total"]
+                .as_u64()
+                .unwrap_or(0)
+                >= recipients_before + 2,
+            "publish_batch recipients must sum deliveries across its events"
+        );
+
+        // Backlog overflow closes with 1008 and counts eventbus_dropped{reason="backlog_overflow"}.
+        let before_overflow = counters_snapshot();
+        let backlog_before = before_overflow["kore_eventbus_dropped_total"]["reason"]
+            ["backlog_overflow"]
+            .as_u64()
+            .unwrap_or(0);
+        for i in 0..20 {
+            bus.publish(
+                Event::SessionCreated(SessionCreatedPayload {
+                    session: SessionSummary {
+                        session_id: SessionId::new(format!("session:{i:08x}")),
+                        label: "x".repeat(60),
+                    },
+                }),
+                None,
+                None,
+            );
+        }
+        assert_eq!(
+            rx1.recv().await,
+            Some(WsFrame::Close {
+                code: 1008,
+                reason: BACKLOG_EXCEEDED_REASON.into(),
+            })
+        );
+        let after_overflow = counters_snapshot();
+        assert!(
+            after_overflow["kore_eventbus_dropped_total"]["reason"]["backlog_overflow"]
+                .as_u64()
+                .unwrap_or(0)
+                >= backlog_before + 1,
+            "client backlog overflow closing 1008 must increment reason=backlog_overflow"
+        );
     }
 }

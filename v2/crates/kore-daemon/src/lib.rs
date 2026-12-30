@@ -17,6 +17,7 @@ pub mod idempotency;
 pub mod identity;
 pub mod keymap;
 pub mod layout_tree;
+pub mod metrics;
 pub mod migrate;
 pub mod model_store;
 pub mod notify;

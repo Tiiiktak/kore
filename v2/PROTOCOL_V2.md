@@ -90,6 +90,59 @@ There is no wire change. `POST /api/v2/blocks/:id/verify` (auth, `node_ip` proxy
 
 ---
 
+## Observability & Backpressure (Kore 0.8.7)
+
+0.8.7 adds a metrics endpoint, coalesced ModelStore background flushes, and drop accounting to existing daemon paths. The control API revision, all wire frames/methods, and the persisted `object_model.json` format (`schema: 1`) are unchanged.
+
+### `GET /metrics`
+
+`GET /metrics` is mounted at the root (not under `/api/v2`) on both the UDS and TCP/TLS routers, GET only. Auth is the standard `check_auth`: local `0600` UDS requests are trusted via `SO_PEERCRED`; TCP/TLS requests require `Authorization: Bearer <token>` or `?token=<token>` (master or an active paired client token), otherwise `401 {"ok":false,"error":"unauthorized"}`.
+
+- No `format` query (or any value other than `json`): Prometheus text exposition, `text/plain; version=0.0.4; charset=utf-8`, with `# HELP`/`# TYPE` headers, `_bucket{le="+Inf"}`, `_sum`, and `_count` lines for histograms, and escaped label values.
+- `?format=json` (trimmed, case-insensitive): `application/json` with a deterministic key-sorted snapshot `{"counters": {...}, "gauges": {...}, "histograms": {...}, "info": {...}}`. Labeled counters are nested by label name then value (`{"reason": {...}}` or `{"kind": {...}}`); each histogram is `{"buckets": [{"le": <seconds>, "count": <cumulative>}], "count": N, "sum": <seconds>}`; gauge values are numbers; `info` is a string map.
+
+Counters (per-process, monotonically increasing):
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `kore_eventbus_publish_total` | — | EventBus publish operations (`publish` once per call; `publish_batch` once per batch). |
+| `kore_eventbus_publish_recipients_total` | — | Recipient deliveries fanned out; `publish_batch` sums across its events. Counts every client matched by `delivered_to` (connected or `Lost`, where the event is appended to the replay ring), including recipients that get an `event_dropped` replacement, plus internal `client_*` notifications published for newly lost clients. |
+| `kore_eventbus_publish_duration_seconds` | histogram | EventBus publish duration (lock + fan-out; nested internal publishes are included in the outer call's elapsed time). Buckets: `0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0` seconds. |
+| `kore_eventbus_dropped_total` | `reason` | EventBus drops: `oversize`, `backlog_overflow`, `queue_overflow`. |
+| `kore_outbox_dropped_total` | `reason` | Outbox frame drops: `overflow`, `evict`, `closed`. |
+| `kore_longpoll_overflow_total` | — | HTTP long-poll outbound queues overflowed. |
+| `kore_modelstore_mutations_total` | `kind` | ModelStore mutation requests: `revision`, `sync_revision`, `unrevisioned` (from `StoreChange`) and `grouped` (background flush requests folded into an in-flight background flush). |
+| `kore_modelstore_flushes_total` | `kind` | Recorded flush attempts: `sync`, `background`, `shutdown` (committed, superseded, or failed outcomes). |
+| `kore_modelstore_flush_duration_seconds` | histogram | Flush attempt duration aggregated across all kinds (buckets `0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0` seconds). |
+| `kore_modelstore_flush_bytes_total` | — | Captured JSON byte length of recorded flush attempts (superseded captures count their length; 0 for failed writes). |
+| `kore_modelstore_flush_revisions_total` | — | Revisions captured by recorded flush attempts. |
+| `kore_modelstore_flush_coalesced_total` | — | Completed background flushes with `coalesced = true`. |
+
+Gauges are sampled at scrape time: `kore_sessions` (`store.sessions.len()`), `kore_windows` (sum of `windows` across sessions), `kore_blocks` (`store.blocks.len()`), `kore_clients` (`EventBus::client_count()`), and `kore_pty_blocks` (`pty.list_blocks().len()`). `kore_info` is a fixed `1` gauge with sorted labels `commit`, `dirty`, `version` (and the same fields in JSON `info`).
+
+### ModelStore coalesced background group commit
+
+- **No on-disk change.** `object_model.json` keeps `schema: 1` (`STORE_SCHEMA_VERSION = 1`) and the same atomic temp-write + `fsync` + rename fenced by `StoreFile::may_rename`.
+- **Group commit.** At most one background flush is in flight per `ModelStore`. While a background flush is running, each subsequent revision mutation that requests a background flush (because `REVISION_FLUSH_EVERY` = 512 unwritten revisions has been reached) does not spawn another writer: it marks `background_pending`, increments `background_coalesced_requests`, and counts `kore_modelstore_mutations_total{kind="grouped"}` per folded request. When the in-flight job reaches any terminal outcome (committed, superseded, or failed), if a follow-up is pending with unwritten revisions remaining, it captures the latest store under the store lock and runs one follow-up background flush (`coalesced: true`) that folds every revision accumulated in the meantime into a single write/fsync.
+- **Recorded outcomes.** Every recorded flush attempt — synchronous (`sync`), background (`background`), and graceful-shutdown (`flush_sync`, `shutdown`) — updates `ModelStore::flush_stats()` and the metrics above: kind count, duration, bytes, revision count, and coalesced flag. Bytes are the captured JSON length for committed and superseded writes, and 0 for failed writes; revision counts are the unwritten revisions captured at attempt start. `shutdown` flushes happen during process exit.
+- **Flush log.** `ModelStore::flush_log()` returns the bounded in-memory ring (`FLUSH_LOG_CAPACITY = 256`, oldest first) of `FlushRecord { seq, kind, started_unix_ms, duration_us, bytes, revisions, coalesced }` with a monotonic `seq` starting at 1 that survives ring wrap. `ModelStore::flush_stats()` returns cumulative totals plus `background_flushes_started`, `background_coalesced_requests`, and live `background_in_flight` / `background_pending`. Both are in-process Rust accessors; the ring is not persisted and is not part of `object_model.json`.
+
+### Drop accounting (EventBus and WS outbox)
+
+- **`kore_eventbus_dropped_total{reason}`.** `oversize` increments when a serialized event exceeds `max_message_bytes` and is replaced by `event_dropped` for that recipient. `backlog_overflow` increments when `send_welcome_and_replay` overflows during handshake (fresh welcome or resumed welcome + replay; the handshake is rejected with 1008 `event backlog exceeded`) or when `send_control` returns `BacklogExceeded` while publishing an event or sending an RPC response (the client is moved to `Lost` with its replay ring discarded). `queue_overflow` is a pre-seeded contract reason that has no increment site in this release. A Lost client's sliding-window replay ring evicts oldest entries without a drop counter (a single event larger than the ring marks the ring discarded).
+- **`kore_outbox_dropped_total{reason}`.** `overflow` covers tier-cap evictions, Control Lane backlog overflow (queued frames cleared plus the rejected frame), discardable frames suppressed during resync, and stale frames purged while resyncing. `evict` covers `program_status` lifecycle backlog eviction. `closed` counts frames rejected because the session/outbox is already closed (including after a backlog overflow). `overflow` and `evict` are pre-seeded at zero; `closed` appears when first incremented.
+- **`kore_longpoll_overflow_total`.** Incremented once per HTTP long-poll session queue overflow (below). A `/ws` Control Lane overflow increments `kore_outbox_dropped_total{reason="overflow"}` and `kore_eventbus_dropped_total{reason="backlog_overflow"}` as applicable but not `kore_longpoll_overflow_total`.
+
+### HTTP long-poll overflow parity with `/ws`
+
+`PriorityOutbox` and `HttpTransportSession` share `BACKLOG_EXCEEDED_REASON = "event backlog exceeded"` and emit close code `close_code::POLICY` (`1008`). The HTTP transport endpoints are `POST /api/v2/transport/open`, `POST /api/v2/transport/send`, `GET /api/v2/transport/poll`, and `POST /api/v2/transport/close`.
+
+- Each HTTP session buffers outbound frames in its own queue up to `MAX_QUEUED_BYTES` (32 MiB). When `queued_bytes + frame.byte_len()` would exceed that limit, the queue is cleared and the overflowing frame is rejected; a single `Close { code: 1008, reason: "event backlog exceeded" }` frame is queued in its place, `queued_bytes` is set to that close frame's length, and the session is marked finished. The dropped-frame count (`queued_frames + 1`) increments `kore_outbox_dropped_total{reason="overflow"}` once per frame, and the overflow increments `kore_longpoll_overflow_total` once.
+- A subsequent `poll` receives `{"ok":true,"frames":[{"t":"close","code":1008,"reason":"event backlog exceeded"}],"closed":true,"more":false}`. Pushes after the session is finished return `false` without incrementing overflow metrics. Once the close frame drains, `poll` returns `frames: []` with `closed: true`. Finished sessions are reaped after 30 seconds (`FINISHED_TTL`).
+- The same `1008` code and reason string and the same per-frame `kore_outbox_dropped_total{reason="overflow"}` accounting apply to the `/ws` Control Lane backlog overflow; `/ws` additionally reports the EventBus `backlog_overflow` drop when the overflow occurs while sending an event. The `PriorityOutbox` underneath an HTTP session still enforces its own Control Lane byte budget independently, so an overflow can be observed there first.
+
+---
+
 ## 0. Canonical 4-Level Workspace Hierarchy & Polymorphic Panels (v2.1)
 
 Every Kore 2.1.0 client (CLI, macOS/iPad/iOS native SwiftUI/Metal apps, and Web Onyx) renders the same authoritative 4-level object hierarchy:

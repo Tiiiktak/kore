@@ -119,10 +119,19 @@ blocks. That file is written with atomic temp-write + fsync + rename on
 synchronous/unrevisioned changes and background flushes at revision thresholds,
 but direct per-flush/fsync duration and count are not instrumented in 0.8.3.
 
+From 0.8.7 the section also carries `flush_stats`, measured from the daemon's
+`/metrics` counters over the modelstore_write phase window: flush counts by
+kind, aggregate flush duration, bytes/revisions/coalesced totals, and mutation
+counts by kind. `mutation_latency_proxy` and `object_model_json` are unchanged.
+
 ### `eventbus_publish` and `outbox_drops`
 
-Recorded as `null` fields with a `notes` reason: there is no `/metrics` endpoint
-in 0.8.3. Instrumentation is tracked for 0.8.7. Do not treat `null` as zero.
+When the binary serves `GET /metrics?format=json` (0.8.7+), both sections are
+populated from snapshots of the isolated daemon; field definitions and the
+histogram-quantile caveat are in "Daemon metrics (0.8.7+)" below. On older
+binaries (0.8.3 / 0.8.6) they keep the null behaviour: `available: false`,
+`count`/`median_ms`/`p95_ms`/`drops` are `null`, and `notes` states that the
+endpoint is absent. `null` means "not observable", not "zero".
 
 ### `soak_15_shims`
 
@@ -160,20 +169,122 @@ Fields:
 15/15 before and after restart, all 15 blocks exist after restart, and
 `bytes_intact` is true. `failures` lists any failed checks,
 `phases_completed` lists completed phases, and `unresolved_instrumented_items`
-lists metrics blocked on 0.8.7 instrumentation. The script exits `0` on pass
-and `1` when failures were recorded (the JSON is still written).
+lists metrics that were not observable in this run (empty when all three
+`/metrics`-backed groups were measured). The script exits `0` on pass and `1`
+when failures were recorded (the JSON is still written).
 
-## Instrumentation pending (0.8.7)
+## Daemon metrics (0.8.7+)
 
-These metrics are deliberately `null` in 0.8.3 baselines rather than estimated:
+The harness queries `GET /metrics?format=json` on the isolated daemon through
+the binary's local-UDS CLI client (`kore api raw GET /metrics?format=json`); no
+token is read or printed. Three snapshots are taken of the same daemon process:
 
-- EventBus publish latency/count (`eventbus_publish`).
-- Outbox drops (`outbox_drops`).
-- Object-model per-flush/fsync latency and flush counts (`modelstore_write`).
+- `start` — right after startup, before `cli_local_latency`.
+- `after_modelstore` — after the `modelstore_write` phase, before the soak.
+- `before_restart` — after the soak blocks and captures, immediately before
+  `SIGTERM`. Process-wide counters reset when the soak restarts the daemon, so
+  the full-daemon window ends here.
 
-When those counters land in 0.8.7, extend the same JSON keys with measured
-medians/p95/counts and start tracking them in regression bands. Until then,
-`null` means "not observable", not "zero".
+Every reported counter is a delta (`after - before`) between two snapshots of
+that process. `0` is a measured zero; `null` is not observable. If the binary
+has no `/metrics` endpoint (0.8.3/0.8.6), the three snapshots are skipped and
+the sections below keep `available: false` plus the old null fields and note.
+
+### `eventbus_publish`
+
+Window: `start` → `before_restart`.
+
+- `available` — `true` when metrics were measured.
+- `count` — delta of `kore_eventbus_publish_total`. `EventBus::publish`
+  increments it once per call; `publish_batch` increments it once per batch.
+- `recipients_total` — delta of `kore_eventbus_publish_recipients_total`
+  (sum of fan-out deliveries; `publish_batch` sums across its events and
+  internal `client_*` overflow notifications count as deliveries).
+- `total_ms`, `avg_ms` — `kore_eventbus_publish_duration_seconds` `sum` delta
+  (converted to milliseconds) and `sum / count`.
+- `median_ms`, `p95_ms` — always `null`. A Prometheus histogram exposes bucket
+  counts and a sum, not per-event latency samples.
+- `duration_histogram` — `count`, `sum_seconds`, `total_ms`, `avg_ms`,
+  `buckets: [{le_seconds, count}]` (cumulative deltas) and
+  `histogram_quantile_estimate_ms: {p50_ms, p95_ms, method}`. These two values
+  are **histogram quantile estimates**, computed by linear interpolation inside
+  the cumulative bucket where the rank falls (Prometheus `histogram_quantile`
+  style, with `le` in seconds converted to ms; a rank in the implicit `+Inf`
+  bucket reports the last finite bound). They are coarse upper-bound
+  approximations, not measured per-event percentiles.
+- `notes` — provenance and the median/p95 caveat.
+
+### `outbox_drops`
+
+Window: `start` → `before_restart`. `drops` is an object keyed by exact metric
+name; reason labels are the nested keys:
+
+```json
+"drops": {
+  "kore_outbox_dropped_total": {"overflow": 0, "evict": 0},
+  "kore_eventbus_dropped_total": {"oversize": 0, "backlog_overflow": 0, "queue_overflow": 0},
+  "kore_longpoll_overflow_total": 0
+}
+```
+
+- `kore_outbox_dropped_total` — WS outbox frames dropped by reason. `overflow`
+  covers tier-cap evictions, Control Lane backlog overflow (the queued frames
+  plus the rejected frame), resync discards, and frames purged when a
+  subscription resyncs; `evict` covers `program_status` lifecycle backlog
+  eviction; `closed` counts frames rejected because the session or outbox was
+  already closed (including after a backlog overflow).
+- `kore_eventbus_dropped_total` — `oversize` (serialized event replaced by
+  `event_dropped`), `backlog_overflow` (welcome/replay rejected by
+  `send_welcome_and_replay` during handshake, or `send_control` exceeding the
+  Control Lane budget while publishing an event or sending an RPC response),
+  and `queue_overflow` (pre-seeded to 0; no increment site in 0.8.7).
+- `kore_longpoll_overflow_total` — HTTP long-poll outbound queues that
+  overflowed their byte budget (mirrors `/ws` Control Lane overflow; see
+  `v2/PROTOCOL_V2.md`).
+
+`drops` is `null` when metrics are unavailable.
+
+### `modelstore_write.flush_stats`
+
+Window: `start` → `after_modelstore`.
+
+- `flushes_by_kind` — deltas of `kore_modelstore_flushes_total{kind}` for
+  `sync`, `background`, and `shutdown` (recorded flush attempts);
+  `flush_count` is their sum. `shutdown` is recorded during graceful exit,
+  after this snapshot, so its delta is 0.
+- `flush_duration` — same shape as `duration_histogram` above, from
+  `kore_modelstore_flush_duration_seconds` (aggregate across all flush kinds,
+  not per kind). Percentiles are histogram quantile estimates; there are no
+  per-event samples.
+- `bytes_total`, `revisions_total`, `coalesced_total` — deltas of
+  `kore_modelstore_flush_bytes_total`, `kore_modelstore_flush_revisions_total`,
+  and `kore_modelstore_flush_coalesced_total` (background flushes that folded
+  revisions accumulated while a previous background flush was in flight).
+  Flush counts and durations cover recorded attempts (committed, superseded,
+  or failed); bytes are the captured JSON length (0 on failed writes), and
+  revisions are captured at attempt start.
+- `mutations_by_kind` — deltas of `kore_modelstore_mutations_total{kind}`:
+  `revision`, `sync_revision`, `unrevisioned`, plus `grouped` for each
+  background flush request folded into an in-flight background flush (not a
+  `StoreChange`).
+- `available` / `notes` — availability flag and provenance.
+
+### Comparing runs
+
+Compare only runs produced with the same script options, binary mode
+(release), and host class. For the new fields:
+
+- Check `available` first: `null`/`available: false` is not zero, and a
+  0.8.3/0.8.6 baseline cannot be numerically compared with 0.8.7 metrics.
+- Differences between runs reflect workload as well as daemon cost: `count`,
+  `recipients_total`, `mutations_by_kind`, and drop counts scale with the
+  configured sample counts and timing. Use identical `--latency-runs`,
+  `--mutation-blocks`, and `--soak-blocks` values.
+- Treat `avg_ms`, `total_ms`, and `histogram_quantile_estimate_ms` as coarse
+  regression signals. Bucket widths bound the resolution of the estimates;
+  a value moving within one adjacent bucket is noise.
+- `median_ms`/`p95_ms` are `null` by design. Do not substitute the histogram
+  estimates for exact percentiles when asserting tail behavior.
 
 ## Comparing future versions
 

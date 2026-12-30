@@ -6,6 +6,55 @@ All notable changes to **kore** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.7] — 2026-12-30
+
+### Added
+- **`GET /metrics` + metrics registry.** New `kore-daemon/src/metrics.rs` and `api/metrics.rs`
+  expose Prometheus text (`text/plain; version=0.0.4`) and `?format=json` through the standard
+  daemon auth (local UDS or bearer/`?token=`). Families: `kore_eventbus_publish_total`,
+  `kore_eventbus_publish_recipients_total`, `kore_eventbus_publish_duration_seconds` (histogram),
+  `kore_eventbus_dropped_total{reason}`, `kore_outbox_dropped_total{reason}`,
+  `kore_longpoll_overflow_total`, `kore_modelstore_mutations_total{kind}`,
+  `kore_modelstore_flushes_total{kind}`, `kore_modelstore_flush_duration_seconds` (histogram),
+  `kore_modelstore_flush_bytes_total`, `kore_modelstore_flush_revisions_total`,
+  `kore_modelstore_flush_coalesced_total`; scrape-time gauges `kore_sessions`, `kore_windows`,
+  `kore_blocks`, `kore_clients`, `kore_pty_blocks`; `kore_info{version,commit,dirty}`.
+  New `tests/e2e_metrics.rs` verifies auth (401 without credentials), both formats, live gauges
+  and RPC-driven counter increments.
+- **ModelStore coalesced group commit + flush log.** Background revision flushes now share a
+  single in-flight writer per store: requests arriving while a flush is running mark `pending`
+  and are folded into one follow-up write (mutation kind `grouped`), while `FlushTracker`
+  fencing and synchronous copy-mutate-write-rename-swap rollback are unchanged. A bounded
+  256-entry in-memory flush log (`flush_log()`) and `flush_stats()` expose per-flush
+  duration/bytes/revisions/coalesced state; every sync/background/shutdown flush is recorded to
+  the metrics registry.
+- **Per-block PTY locking.** `PtyManager` now keeps `Mutex<HashMap<String, Arc<BlockSlot>>>`
+  (`types.rs`) where each block owns its own state mutex: the registry lock is taken only for
+  lookup/insert/remove, and VT feed, capture/format/scrollback, viewport snapshots, resize,
+  input and checkpoint builds lock only the target block. Blocking `/proc` owner probes, event
+  emission, checkpoint file removal and idle-scrollback compression already ran outside the
+  lock and remain so. Shim wire protocol, checkpoint format, event ordering, persistence and the
+  public `PtyManager` API are unchanged; new `pty_stats()` exposes aggregate/per-block counters
+  and deterministic isolation tests (`parked_block_state_lock_does_not_stall_other_blocks`,
+  `slow_owner_probe_on_one_block_does_not_block_other_blocks`,
+  `saturated_block_input_queue_does_not_block_other_blocks`) guard the behavior.
+- **Baseline instrumentation.** `v2/scripts/bench-baseline.sh` snapshots `/metrics?format=json`
+  on the isolated daemon and fills the previously `null` `eventbus_publish`, `outbox_drops` and
+  `modelstore_write.flush_stats` sections (keeping null + notes when an older binary has no
+  `/metrics`). `v2/docs/baselines/README.md` and `v2/PROTOCOL_V2.md` document the new contract.
+
+### Changed
+- **EventBus/outbox drop accounting.** `publish()`/`publish_batch()` record publish duration and
+  recipients; oversize replacements, 1008 backlog closes and outbox evictions increment
+  `kore_eventbus_dropped_total`/`kore_outbox_dropped_total` without changing eviction policy.
+- **HTTP long-poll overflow parity with `/ws`.** Transport sessions now close on queue overflow
+  with the shared `1008 "event backlog exceeded"` reason (`BACKLOG_EXCEEDED_REASON`), count
+  `kore_longpoll_overflow_total` and cleared frames as outbox drops, and preserve
+  `PriorityOutbox` `seq_gap(outbox_overflow)` + viewport resync semantics; the 32 MiB queue cap
+  and non-overflow protocol shapes are unchanged.
+- **Single version source bumped to 0.8.7** across `v2/Cargo.toml`/`Cargo.lock`, both web
+  `package.json` files, Apple `MARKETING_VERSION`, `README.md` and `CLAUDE.md`.
+
 ## [0.8.6] — 2026-12-30
 
 ### Added
